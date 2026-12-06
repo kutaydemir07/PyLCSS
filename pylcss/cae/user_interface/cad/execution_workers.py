@@ -134,7 +134,17 @@ def _external_build_cad_brep(payload, path, reconstruction_strategy,
         progress_callback({"type": "topopt_progress", "status_only": True,
                            "stage": "CAD reconstruction — Preparing display mesh"}, None, 0, 0)
     body = shape.val() if hasattr(shape, "val") else shape
-    report["_preview_mesh"] = _external_prepare_cad_display(body)
+    try:
+        report["_preview_mesh"] = _external_prepare_cad_display(body)
+    except Exception:
+        # Keep the body that could not be displayed, so the failure can be
+        # reproduced from the diagnostics without rerunning the study.
+        checkpoint = options.get("failure_checkpoint_dir")
+        if checkpoint:
+            from OCP.BRepTools import BRepTools
+            os.makedirs(checkpoint, exist_ok=True)
+            BRepTools.Write_s(body.wrapped, os.path.join(checkpoint, "cad_body.brep"))
+        raise
     report["worker_pid"] = os.getpid()
     # Keep the transfer small: the prepared display mesh travels separately,
     # and importing BREP must not reimport OCC's triangulation as well.
@@ -159,7 +169,8 @@ def _external_prepare_cad_display(shape):
         raise ValueError("CAD display requires at least one native face")
     # Small valid trims can remain unmeshed at the normal preview deflection.
     # Retry once at a scale-relative finer deflection; the tessellator isolates
-    # both topology and geometry on every call. Never display a partial body.
+    # both topology and geometry on every call and scales the deflection of
+    # an isolated face to its own size. Never display a partial body.
     display_parameters = ((tolerance, .3), (tolerance / 5., .1))
     for attempt, (deflection, angle) in enumerate(display_parameters):
         vertices, faces, face_ranges = tessellate_cad_absolute(

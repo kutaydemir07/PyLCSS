@@ -26,6 +26,9 @@ def tessellate_cad_absolute(shape: Any, tolerance: float, angular_tolerance: flo
     triangulation directly so it cannot replace this absolute mesh implicitly.
     Display callers may recover missing faces in isolation; this can change
     their boundary sampling and is therefore disabled for export by default.
+    An isolated face smaller than the body is retried at the given deflection
+    scaled by its size relative to the body's, so slivers keep the same
+    relative accuracy instead of failing at a deflection wider than they are.
     """
     from OCP.BRep import BRep_Tool
     from OCP.BRepMesh import BRepMesh_IncrementalMesh
@@ -43,6 +46,9 @@ def tessellate_cad_absolute(shape: Any, tolerance: float, angular_tolerance: flo
     # geometry too; a topology-only copy can still mutate shared CAD surfaces.
     source = shape.val() if hasattr(shape, "val") else shape
     source_faces = source.Faces()
+    if retry_parameters:
+        box = source.BoundingBox()
+        body_size = float(np.linalg.norm([box.xlen, box.ylen, box.zlen]))
     shape = private_cad_mesh_copy(source)
     BRepTools.Clean_s(shape.wrapped)
     mesher = BRepMesh_IncrementalMesh(shape.wrapped, float(tolerance), False,
@@ -66,6 +72,13 @@ def tessellate_cad_absolute(shape: Any, tolerance: float, angular_tolerance: flo
             # private face alive through extraction.
             for retry_tolerance, retry_angle in retry_parameters:
                 face = private_cad_mesh_copy(source_faces[face_index])
+                # A sliver narrower than the body's deflection cannot be
+                # meshed at it (BRepMesh reports Failure). Keep the caller's
+                # accuracy relative to size, scaled to this face's own size.
+                face_box = face.BoundingBox()
+                face_size = float(np.linalg.norm([face_box.xlen, face_box.ylen, face_box.zlen]))
+                if 0. < face_size < body_size:
+                    retry_tolerance = retry_tolerance * face_size / body_size
                 BRepTools.Clean_s(face.wrapped)
                 retry = BRepMesh_IncrementalMesh(face.wrapped, float(retry_tolerance), False,
                                                  float(retry_angle), True)

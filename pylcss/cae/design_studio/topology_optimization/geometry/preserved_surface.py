@@ -30,6 +30,30 @@ def _closed_mesh(vertices, faces, label: str, *, allow_degenerate: bool = False)
     return mesh
 
 
+#: OCC treats points within Precision::Confusion (1e-7 model units) as one
+#: point, so a STEP plane can carry its vertices 1e-7 off z = 0 and two solids
+#: sharing it can tessellate it 1e-12 apart. Mesh Booleans resolve such
+#: near-coincident sheets into sub-micrometre slivers that fold over. On a
+#: lattice ten times that tolerance, faces that coincide within CAD precision
+#: coincide exactly, which the Booleans resolve consistently.
+CAD_PRECISION_LATTICE = 1e-6
+
+
+def _snap_to_cad_precision(mesh: trimesh.Trimesh, label: str) -> trimesh.Trimesh:
+    """Snap a closed operand to the CAD precision lattice and certify it again.
+
+    Corners the snap merges are welded; a triangle that loses its area with
+    them is left out. The result must still be a closed, oriented surface.
+    """
+    snapped = np.round(np.asarray(mesh.vertices, dtype=np.float64) / CAD_PRECISION_LATTICE)
+    # Adding zero turns -0.0 into 0.0, so equal lattice points weld bytewise.
+    snapped = snapped * CAD_PRECISION_LATTICE + 0.0
+    points, inverse = np.unique(snapped, axis=0, return_inverse=True)
+    faces = inverse.reshape(-1)[np.asarray(mesh.faces, dtype=np.int64)]
+    kept = (faces[:, 0] != faces[:, 1]) & (faces[:, 1] != faces[:, 2]) & (faces[:, 0] != faces[:, 2])
+    return _closed_mesh(points, faces[kept], label)
+
+
 def _manifold(mesh: trimesh.Trimesh, label: str):
     from manifold3d import Error, Manifold, Mesh64
 
@@ -114,9 +138,11 @@ def _assert_contained(material: trimesh.Trimesh, domain: trimesh.Trimesh, label:
 
     outside_volume, inside_volume = partitions(material, domain)
     retry = None
-    if outside_volume <= tolerance and inside_volume > reference + tolerance:
-        # Intersection cannot add material. Nearly coincident cuts can produce
-        # that impossible result when evaluated far from their local origin.
+    if outside_volume <= tolerance and abs(inside_volume + outside_volume - reference) > tolerance:
+        # The intersection and the difference of the same operands partition
+        # the required material: they can neither add nor lose volume. Nearly
+        # coincident cuts can produce that impossible result when evaluated
+        # far from their local origin.
         # A rigid translation of BOTH unchanged operands is a representation
         # retry, not extra volume allowance. Recheck both independent partitions
         # against the original required volume and unchanged relative tolerance.
@@ -126,7 +152,7 @@ def _assert_contained(material: trimesh.Trimesh, domain: trimesh.Trimesh, label:
         if (abs(float(local_material.volume)-reference) > tolerance
                 or abs(float(local_domain.volume)-float(domain.volume)) > abs(float(domain.volume))*1e-9):
             raise RuntimeError(f'{label} local coordinate translation changed operand volume')
-        retry = {'reason': 'Intersection volume exceeded required material volume',
+        retry = {'reason': 'Interior and exterior volumes did not sum to the required volume',
                  'original_outside_volume': outside_volume, 'original_inside_volume': inside_volume,
                  'translation': (-origin).tolist(), 'volume_tolerance': tolerance}
         outside_volume, inside_volume = partitions(local_material, local_domain)
@@ -230,6 +256,9 @@ def restore_preserved_surface(vertices, faces, payload: dict[str, Any], *,
     if not isinstance(payload, dict):
         raise TypeError('Surface preservation requires a topology result dictionary')
     original = _closed_mesh(vertices, faces, 'Recovered surface')
+    if not validate_only:
+        # Validation certifies the supplied surface itself and never moves it.
+        original = _snap_to_cad_precision(original, 'Recovered surface')
     unchanged_input = ((original.vertices.copy(), original.faces.copy()) if validate_only else None)
     input_screening = screen_mesh_intersections(original.vertices, original.faces,
                                                 include_boundary_contacts=False)
@@ -310,7 +339,7 @@ def restore_preserved_surface(vertices, faces, payload: dict[str, Any], *,
             entry = sampling_cache[role][index]
             points, triangles = entry.validated_mesh()
             mesh = trimesh.Trimesh(points, triangles, process=False)
-        mesh = _closed_mesh(mesh.vertices, mesh.faces, label)
+        mesh = _snap_to_cad_precision(_closed_mesh(mesh.vertices, mesh.faces, label), label)
         screening = screen_mesh_intersections(mesh.vertices, mesh.faces, include_boundary_contacts=False)
         if screening.get('screening_scope') != 'full' or screening.get('self_intersecting_faces') != 0:
             raise ValueError(f'{label} has unresolved triangle intersections')

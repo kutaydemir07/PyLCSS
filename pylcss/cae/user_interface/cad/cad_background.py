@@ -211,6 +211,12 @@ def _persist_cad_failure_diagnostics(folder, directory, arguments, reason, retur
             np.savez_compressed(folder / "source_mesh.npz",
                                 vertices=np.asarray(mesh["vertices"], dtype=float),
                                 faces=np.asarray(mesh["faces"], dtype=np.int64))
+            # The CAD fit uses the design surface, not the restored mesh above.
+            design = mesh.get("amrto_design_surface")
+            if isinstance(design, dict) and design.get("vertices") is not None and design.get("faces") is not None:
+                np.savez_compressed(folder / "design_mesh.npz",
+                                    vertices=np.asarray(design["vertices"], dtype=float),
+                                    faces=np.asarray(design["faces"], dtype=np.int64))
     except (OSError, TypeError, ValueError):
         logger.warning("Could not retain the failed CAD source mesh in %s", folder, exc_info=True)
     try:

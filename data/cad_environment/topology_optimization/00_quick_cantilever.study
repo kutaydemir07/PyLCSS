@@ -20,8 +20,10 @@
     "cad_export_filename": "quick_cantilever_optimized.step",
     "non_design_enabled": true,
     "non_design_regions": "[{\"name\": \"Clamp pad\", \"face_indices\": [0], \"thickness_mm\": 5.0, \"face_signatures\": [{\"type\": \"PLANE\", \"area\": 800.0, \"center\": [-50.0, 0.0, 0.0]}]}, {\"name\": \"Load pad\", \"face_indices\": [1], \"thickness_mm\": 5.0, \"face_signatures\": [{\"type\": \"PLANE\", \"area\": 800.0, \"center\": [50.0, 0.0, 0.0]}]}]",
-    "topology_minimum_solid_size_mm": 5.0,
-    "volfrac": 0.4
+    "topology_minimum_solid_size_mm": 6.0,
+    "volfrac": 0.25,
+    "voxel_size": 1.5,
+    "symmetry_axes": "Z"
   },
   "supports": [
     {
@@ -52,11 +54,12 @@
     "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
     "title": "Quick Start: Cantilever Block",
     "purpose": "A cantilever block clamped at one end and loaded at the other; the fastest TopOpt example.",
-    "engineering_decision": "Confirm the TopOpt workflow end to end before larger studies.",
+    "engineering_decision": "Find the stiffest layout with 25 % of the material.",
     "baseline": "One face is clamped, 1 kN acts on the opposite face, and both end pads are preserved. The volume limit is 40%.",
     "design_variables": [
-      "Material fraction (40 %)",
-      "Minimum member size (5 mm, giving 1.67 mm voxels)"
+      "Material fraction (25 %, pads included)",
+      "Minimum member size (6 mm on 1.5 mm voxels)",
+      "Mirror symmetry about the mid-plane (Z)"
     ],
     "load_cases": [
       "Left end face fixed; 1 kN downward on the right end face."
@@ -68,8 +71,8 @@
       "Review the recovered surface, build CAD, and run independent FEA before exporting STEP."
     ],
     "acceptance_criteria": [
-      "One connected part from the clamped face to the loaded face.",
-      "Final material fraction within 1 % of 40 %."
+      "Branched 3D frame from the clamp to the load pad, no closed thin-walled box.",
+      "Final material fraction within 1 % of 25 %."
     ]
   }
 }

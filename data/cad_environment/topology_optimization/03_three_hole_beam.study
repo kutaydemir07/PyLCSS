@@ -24,8 +24,10 @@
   "solver": {
     "non_design_regions": "[{\"name\": \"Upper left ring\", \"face_indices\": [7], \"thickness_mm\": 5, \"face_signatures\": [{\"type\": \"CYLINDER\", \"area\": 603.1857894892403, \"center\": [-65.0, 30.0, -7.332945515596442e-16]}]}, {\"name\": \"Lower left ring\", \"face_indices\": [6], \"thickness_mm\": 5, \"face_signatures\": [{\"type\": \"CYLINDER\", \"area\": 603.1857894892403, \"center\": [-65.0, -30.0, -7.332945515596442e-16]}]}, {\"name\": \"Right ring\", \"face_indices\": [8], \"thickness_mm\": 5, \"face_signatures\": [{\"type\": \"CYLINDER\", \"area\": 603.1857894892403, \"center\": [65.0, -2.1987620058006032e-16, -7.332945515596442e-16]}]}]",
     "cad_export_filename": "three_hole_bracket_optimized.step",
-    "topology_minimum_solid_size_mm": 5.0,
-    "volfrac": 0.35
+    "topology_minimum_solid_size_mm": 6.0,
+    "volfrac": 0.22,
+    "voxel_size": 1.5,
+    "symmetry_axes": "Z"
   },
   "supports": [
     {
@@ -68,12 +70,12 @@
     "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
     "title": "Three-Hole Bracket",
     "purpose": "Connect a loaded pin hole to two supported pin holes with the least material.",
-    "engineering_decision": "Find the stiffest bracket shape with 35 % of the plate material.",
+    "engineering_decision": "Find the stiffest layout with 22 % of the material.",
     "baseline": "Ready to run: left holes fixed, right hole loaded, 5 mm rings kept around all holes.",
     "design_variables": [
-      "Material fraction (35 %)",
-      "Minimum member size (5 mm, giving 1.67 mm voxels)",
-      "Script parameters L, H, T and D"
+      "Material fraction (22 %)",
+      "Minimum member size (6 mm on 1.5 mm voxels)",
+      "Mirror symmetry about the mid-plane (Z)"
     ],
     "load_cases": [
       "Both left hole walls fixed.",
@@ -87,8 +89,8 @@
       "Recover CAD and run the FEA check."
     ],
     "acceptance_criteria": [
-      "One connected part joining all three rings.",
-      "Final material fraction within 1 % of 35 %."
+      "Open truss linking the three hole rings, no filled web plate.",
+      "Final material fraction within 1 % of 22 %."
     ]
   }
 }
