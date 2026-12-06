@@ -21,7 +21,6 @@ from pylcss.cae.solver_backends.calculix import (
     resolve_calculix_executable,
 )
 from pylcss.cae.solver_backends.calculix_deck import (
-    _EQUATION_SOLVER,
     _resolve_constraint_dofs_and_transform,
 )
 from pylcss.cae.solver_backends.calculix_results import _resolve_deformation_scale
@@ -145,9 +144,10 @@ def _build_modal_deck(
             ccx_dof = dof_idx + 1
             boundary_lines.append(f"{set_name}, {ccx_dof}, {ccx_dof}, 0.0")
 
-    # Analysis step (match static backend: SPOOLES avoids spurious negative
-    # eigenvalues from the default solver on singular free-free models).
-    lines.extend(["*STEP", f"*FREQUENCY, SOLVER={_EQUATION_SOLVER}", str(max(1, int(num_modes)))])
+    # Keep SPOOLES for *FREQUENCY: the bundled default solver (PaStiX mixed
+    # precision) can emit spurious negative eigenvalues on singular free-free
+    # models.
+    lines.extend(["*STEP", "*FREQUENCY, SOLVER=SPOOLES", str(max(1, int(num_modes)))])
     if boundary_lines:
         lines.append("*BOUNDARY")
         lines.extend(boundary_lines)

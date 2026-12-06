@@ -19,7 +19,9 @@ member size (three voxels) and above are kept.
 
 The control quads are as large as the minimum member size of the study;
 detail below the member size is not kept. A net that cannot keep the
-boundary topology is refined as a whole.
+boundary topology is refined as a whole. If no density keeps it, a closed net
+may close tunnels narrower than a voxel (see build_control_mesh); the CAD
+report states how many.
 
 B-Rep faces: separatrices traced from the extraordinary vertices of the net
 split the surface into rectangles of patches. Every border line is one
@@ -261,8 +263,15 @@ def _defect_sites(vertices, quads, radius, limit=5):
 
 
 def build_control_mesh(vertices, triangles, cfg: SubdivisionConfig, progress=None, *, voxel_size):
-    """Closed pure-quad control mesh with the topology of the input boundary."""
+    """Closed pure-quad control mesh with the topology of the input boundary.
+
+    A net with the boundary's exact topology is preferred at every density. If
+    none has it, the closed net that lost the fewest handles is used, but only
+    when every quad lies within one voxel of the boundary: a tunnel it closes
+    is then narrower than the voxels, which the density field cannot resolve.
+    """
     import subprocess
+    import trimesh
     from .mesh_topology import mesh_topology_report
 
     source = mesh_topology_report(vertices, triangles)
@@ -274,6 +283,7 @@ def build_control_mesh(vertices, triangles, cfg: SubdivisionConfig, progress=Non
     # max_density_increases steps further.
     coarse_steps = max(0, int(np.ceil(np.log(cfg.control_quad_size_voxels) / np.log(step) - 1e-9)))
     attempts = []
+    fewer_handles = []      # (closed handles, attempt index, net) of closed nets that lost handles
     for _ in range(cfg.max_density_increases + 1 + coarse_steps):
         if progress:
             progress(f'Quad control mesh ({quad_size:.3g} quad edge)')
@@ -298,11 +308,12 @@ def build_control_mesh(vertices, triangles, cfg: SubdivisionConfig, progress=Non
                            nonmanifold_edges=int(topo['nonmanifold_edge_count']),
                            euler_characteristic=int(topo['euler_characteristic']))
             attempt['defect_sites'] = _defect_sites(qv, quads, 3. * quad_size)
-            same_topology = (topo['is_closed'] and not topo['nonmanifold_edge_count']
-                             and not topo['winding_conflict_count'] and not topo['degenerate_face_count']
-                             and topo['euler_characteristic'] == source['euler_characteristic']
-                             and topo['connected_components'] == source['connected_components'])
-            if same_topology:
+            closed_manifold = (topo['is_closed'] and not topo['nonmanifold_edge_count']
+                               and not topo['winding_conflict_count'] and not topo['degenerate_face_count']
+                               and topo['connected_components'] == source['connected_components'])
+            # Each closed handle raises the Euler characteristic by two.
+            lost = topo['euler_characteristic'] - source['euler_characteristic']
+            if closed_manifold and lost >= 0 and lost % 2 == 0:
                 try:
                     twins = quad_half_edge_twins(quads, len(qv))
                     pinched = int(np.count_nonzero(vertex_fan_count(quads, twins) > 1))
@@ -311,9 +322,26 @@ def build_control_mesh(vertices, triangles, cfg: SubdivisionConfig, progress=Non
                 except SubdivisionReconstructionError as error:
                     attempt['rejected'] = str(error)
                 else:
-                    return qv, quads, twins, {'attempts': attempts, 'quads': int(len(quads)),
-                                              'control_points': int(len(qv)), 'quad_size': quad_size}
+                    if not lost:
+                        return qv, quads, twins, {'attempts': attempts, 'quads': int(len(quads)),
+                                                  'control_points': int(len(qv)), 'quad_size': quad_size}
+                    fewer_handles.append((lost // 2, len(attempts) - 1, (qv, quads, twins, quad_size)))
         quad_size /= step
+    boundary = trimesh.Trimesh(vertices, triangles, process=False)
+    for closed, index, (qv, quads, twins, size) in sorted(fewer_handles, key=lambda item: item[:2]):
+        corners = qv[quads]
+        probes = np.concatenate([corners.mean(axis=1),
+                                 (.5 * (corners + np.roll(corners, -1, axis=1))).reshape(-1, 3)])
+        _, distance, _ = trimesh.proximity.closest_point(boundary, probes)
+        attempts[index].update(closed_handles=int(closed), net_to_boundary_max=float(distance.max()))
+        if float(distance.max()) <= float(voxel_size):
+            return qv, quads, twins, {'attempts': attempts, 'quads': int(len(quads)),
+                                      'control_points': int(len(qv)), 'quad_size': size,
+                                      'closed_handles': int(closed),
+                                      'net_to_boundary_max': float(distance.max()),
+                                      'net_to_boundary_limit': float(voxel_size)}
+        attempts[index]['rejected'] = (f'closes {closed} handle(s); net lies {distance.max():.3g} from the '
+                                       f'boundary, above one voxel ({float(voxel_size):.3g})')
     raise SubdivisionReconstructionError(
         'Instant Meshes did not return a closed quad mesh with the input topology: '
         + '; '.join(f"quad edge {a['quad_size']:.3g}: {a.get('boundary_edges', 'no mesh')} open edges, "
@@ -668,18 +696,22 @@ def seam_normal_angles(poles, quads, twins, n_vertices, samples=7, groups=None):
 # Rectangles of patches
 # ---------------------------------------------------------------------------
 
-def _rectangle_cover(twins, groups):
+def _rectangle_cover(twins, groups, *, blocked=None):
     """Cover the quads with rectangles of quads that carry the same group label.
 
     Each block is a list of rows; each row lists (face, exit edge) pairs,
     where the exit edge is the face's edge crossed when moving to the next
     column (block +U). Block +V crosses edge (exit + 1) % 4 because all faces
-    share one orientation.
+    share one orientation. Half-edges marked in `blocked` are never crossed,
+    so a region that touches itself along a separatrix slit stays cut open.
     """
     groups = np.asarray(groups)
     n_faces = len(groups)
     assigned = np.zeros(n_faces, bool)
     current = [None]
+
+    def can_cross(face, edge):
+        return blocked is None or not blocked[4 * face + edge]
 
     def across(face, edge):
         """Neighbour across `edge` and its edge that continues in the same direction."""
@@ -692,6 +724,8 @@ def _rectangle_cover(twins, groups):
     def walk(face, edge):
         line, seen = [(face, edge)], {face}
         while True:
+            if not can_cross(*line[-1]):
+                break
             g, ge = across(*line[-1])
             if not free(g) or g in seen:
                 break
@@ -712,17 +746,23 @@ def _rectangle_cover(twins, groups):
         while True:
             row = []
             for f, e in rows[-1]:
+                if not can_cross(f, (e + 1) % 4):
+                    break
                 g, v_exit = across(f, (e + 1) % 4)
                 if not free(g) or g in used:
                     break
                 row.append((g, (v_exit + 3) % 4))
             if (len(row) < len(rows[-1]) or len({f for f, _ in row}) != len(row)
-                    or any(across(*row[i]) != row[i + 1] for i in range(len(row) - 1))):
+                    or any(not can_cross(*row[i]) or across(*row[i]) != row[i + 1]
+                           for i in range(len(row) - 1))):
                 break
             rows.append(row)
             used.update(f for f, _ in row)
-        if len(rows) > 1 and across(rows[-1][0][0], (rows[-1][0][1] + 1) % 4)[0] == rows[0][0][0]:
-            rows.pop()
+        if len(rows) > 1 and any(across(f, (e + 1) % 4)[0] in used for f, e in rows[-1]):
+            used.difference_update(f for f, _ in rows.pop())
+        while len(rows[0]) > 1 and any(across(*row[-1])[0] in used for row in rows):
+            for row in rows:
+                used.remove(row.pop()[0])
         return rows
 
     blocks = []
@@ -754,19 +794,8 @@ _REINDEX = {edge: _reindex(edge) for edge in range(4)}
 # Region faces on the separatrix curve network
 # ---------------------------------------------------------------------------
 
-def separatrix_layout(quads, twins, n_vertices):
-    """Region label of every quad from the separatrices of the net (motorcycle graph).
-
-    A trace leaves every extraordinary vertex along each of its edges and runs
-    straight on (the opposite edge at each valence-4 vertex) until it reaches a
-    vertex or an edge that a trace has already visited. All traces advance one
-    edge per step, so the first to arrive passes and later ones end on it
-    (Eppstein et al., Motorcycle graphs, SGP 2008). Extraordinary vertices are
-    then region corners, every vertex inside a region has valence 4, and every
-    region is a rectangle of quads (or a band around a tube without corners).
-    """
-    from scipy.sparse.csgraph import connected_components
-
+def _separatrix_edges(quads, twins, n_vertices):
+    """Boolean mask of half-edges lying on the motorcycle-graph separatrices."""
     quads = np.asarray(quads, dtype=np.int64)
     n_half = 4 * len(quads)
     half = np.arange(n_half)
@@ -789,8 +818,26 @@ def separatrix_layout(quads, twins, n_vertices):
                 visited[v] = True
                 advancing.append(int(rotate[rotate[twins[h]]]))
         fronts = advancing
+    return layout
+
+
+def separatrix_layout(quads, twins, n_vertices):
+    """Region label of every quad from the separatrices of the net (motorcycle graph).
+
+    A trace leaves every extraordinary vertex along each of its edges and runs
+    straight on (the opposite edge at each valence-4 vertex) until it reaches a
+    vertex or an edge that a trace has already visited. All traces advance one
+    edge per step, so the first to arrive passes and later ones end on it
+    (Eppstein et al., Motorcycle graphs, SGP 2008). Extraordinary vertices are
+    then region corners, every vertex inside a region has valence 4, and every
+    region is a rectangle of quads (or a band around a tube without corners).
+    """
+    from scipy.sparse.csgraph import connected_components
+
+    layout = _separatrix_edges(quads, twins, n_vertices)
+    half = np.arange(4 * len(quads))
     keep = np.flatnonzero(~layout & (half < twins))
-    graph = sparse.coo_matrix((np.ones(len(keep)), (face[keep], twins[keep] // 4)), shape=(len(quads),) * 2)
+    graph = sparse.coo_matrix((np.ones(len(keep)), (half[keep] // 4, twins[keep] // 4)), shape=(len(quads),) * 2)
     return connected_components(graph, directed=False)[1]
 
 
@@ -842,6 +889,12 @@ def _split_matrix(spans, start, stop, _cache={}):
     return _cache[key]
 
 
+def _periodic_arc_matrix(count):
+    """Clamped poles (count + 3) of a `count`-span arc of a uniform periodic cubic B-spline."""
+    # Three uniform spans of padding on each side give the exact uniform periodic basis on [3, count + 3].
+    return _split_matrix(count + 6, 3, count + 3)[:, 3:count + 6]
+
+
 def _bezier_matrix(spans, _cache={}):
     """Bezier points (3 spans + 1) of a clamped uniform cubic B-spline from its poles (spans + 3)."""
     if spans not in _cache:
@@ -856,9 +909,10 @@ def _bezier_matrix(spans, _cache={}):
 def region_face_network(quads, twins, blocks, positions=None):
     """Curve network and region faces as linear maps of their free poles.
 
-    Every layout line (a maximal chain of region-boundary edges that some
+    Every open layout line (a maximal chain of region-boundary edges that some
     region side runs straight through) is one clamped cubic B-spline with a
-    knot at every patch vertex. A region side is the exact piece of its line
+    knot at every patch vertex; a closed loop without corners is one uniform
+    periodic cubic B-spline. A region side is the exact piece of its line
     between the side's corners (knot insertion), so both neighbours of an
     edge use the same curve and the faces meet without gaps. A line that ends
     on another line ends at that line's point; lines that end at the same
@@ -899,19 +953,25 @@ def region_face_network(quads, twins, blocks, positions=None):
                     if follow.setdefault((a, v), b) != b:
                         raise SubdivisionReconstructionError(f'Region sides branch at {where(v)}')
     boundary = np.unique(edge_id[block_of[half // 4] != block_of[twins // 4]])
-    edge_place, lines = {}, []          # edge -> (line, index along the line); line: (vertices, edges)
+    edge_place, lines, line_closed = {}, [], []     # edge -> (line, index); line: (vertices, edges)
     for e in boundary.tolist():
         if e in edge_place:
             continue
         verts, edges = [int(origin[e]), int(target[e])], [e]
+        closed = False
         for forward in (True, False):
+            if closed:
+                break
             while True:
                 tip_edge, tip = (edges[-1], verts[-1]) if forward else (edges[0], verts[0])
                 nxt = follow.get((tip_edge, tip))
                 if nxt is None:
                     break
                 if nxt in edges:
-                    raise SubdivisionReconstructionError(f'Region boundary line closes on itself at {where(tip)}')
+                    if nxt != edges[0] or tip != verts[0]:
+                        raise SubdivisionReconstructionError(f'Region boundary line closes on itself at {where(tip)}')
+                    closed = True
+                    break
                 other = int(origin[nxt]) if int(target[nxt]) == tip else int(target[nxt])
                 if forward:
                     edges.append(nxt)
@@ -922,23 +982,27 @@ def region_face_network(quads, twins, blocks, positions=None):
         for k, x in enumerate(edges):
             edge_place[x] = (len(lines), k)
         lines.append((verts, edges))
+        line_closed.append(closed)
     interior = {}
-    for index, (verts, _) in enumerate(lines):
-        for position, v in enumerate(verts[1:-1], 1):
+    for index, ((verts, _), closed) in enumerate(zip(lines, line_closed)):
+        span = enumerate(verts[:-1]) if closed else enumerate(verts[1:-1], 1)
+        for position, v in span:
             if v in interior:
                 raise SubdivisionReconstructionError(f'Region boundary lines cross at {where(v)}')
             interior[v] = (index, position)
 
-    # Free variables: node points, inner poles of the lines, inner poles of the faces.
+    # Free variables: node points, inner/periodic poles of the lines, inner poles of the faces.
     n_var, nodes = 0, {}
-    for verts, _ in lines:
+    for (verts, _), closed in zip(lines, line_closed):
+        if closed:
+            continue
         for v in (verts[0], verts[-1]):
             if v not in interior and v not in nodes:
                 nodes[v], n_var = n_var, n_var + 1
     line_start = []
-    for _, edges in lines:
+    for (_, edges), closed in zip(lines, line_closed):
         line_start.append(n_var)
-        n_var += len(edges) + 1
+        n_var += len(edges) if closed else len(edges) + 1
     face_start = []
     for block in blocks:
         face_start.append(n_var)
@@ -949,10 +1013,15 @@ def region_face_network(quads, twins, blocks, positions=None):
 
     def free_poles(index):
         k = len(lines[index][1])
+        if line_closed[index]:
+            return unit_rows(np.arange(k), line_start[index] + np.arange(k), k)
         return unit_rows(np.arange(1, k + 2), line_start[index] + np.arange(k + 1), k + 3)
 
     line_poles = []
-    for index, (verts, edges) in enumerate(lines):
+    for index, ((verts, edges), closed) in enumerate(zip(lines, line_closed)):
+        if closed:
+            line_poles.append(free_poles(index))
+            continue
         k = len(edges)
         ends = []
         for v in (verts[0], verts[-1]):
@@ -961,10 +1030,15 @@ def region_face_network(quads, twins, blocks, positions=None):
             else:
                 other, position = interior[v]
                 spans = len(lines[other][1])
-                weights = _split_matrix(spans, position, spans)[0]
-                # The end poles of a clamped spline do not reach its inner knots.
-                assert abs(weights[0]) < 1e-12 and abs(weights[-1]) < 1e-12
-                ends.append(sparse.csr_matrix(weights[None]) @ free_poles(other))
+                if line_closed[other]:
+                    cols = np.array([(position - 1) % spans, position % spans, (position + 1) % spans])
+                    weights = sparse.csr_matrix(([1. / 6., 4. / 6., 1. / 6.], ([0, 0, 0], cols)), shape=(1, spans))
+                    ends.append((weights @ free_poles(other)).tocsr())
+                else:
+                    weights = _split_matrix(spans, position, spans)[0]
+                    # The end poles of a clamped spline do not reach its inner knots.
+                    assert abs(weights[0]) < 1e-12 and abs(weights[-1]) < 1e-12
+                    ends.append(sparse.csr_matrix(weights[None]) @ free_poles(other))
         line_poles.append((free_poles(index)
                            + sparse.vstack([ends[0], sparse.csr_matrix((k + 1, n_var)), ends[1]])).tocsr())
 
@@ -979,18 +1053,30 @@ def region_face_network(quads, twins, blocks, positions=None):
                 raise SubdivisionReconstructionError(
                     f'A region side follows {len(line)} boundary lines near {where(origin[side[0]])}')
             line, first = places[0]
-            verts = lines[line][0]
-            if verts[first] == int(origin[side[0]]):
-                start, stop = first, first + len(side)
+            verts, edges = lines[line]
+            spans = len(edges)
+            forward = verts[first] == int(origin[side[0]])
+            if line_closed[line]:
+                step = 1 if forward else -1
+                if [p[1] for p in places] != [(first + step * r) % spans for r in range(len(side))]:
+                    raise SubdivisionReconstructionError(f'A region side is not one piece of its line near '
+                                                         f'{where(origin[side[0]])}')
+                arc_start = first if forward else (first - len(side) + 1) % spans
+                cols = (arc_start - 1 + np.arange(len(side) + 3)) % spans
+                wrap = sparse.csr_matrix((np.ones(len(side) + 3), (np.arange(len(side) + 3), cols)),
+                                         shape=(len(side) + 3, spans))
+                piece = (sparse.csr_matrix(_periodic_arc_matrix(len(side))) @ wrap @ line_poles[line]).tocsr()
+                if not forward:
+                    piece = piece[np.arange(piece.shape[0])[::-1]]
             else:
-                start, stop = first + 1, first + 1 - len(side)
-            if [p[1] for p in places] != list(range(min(start, stop), max(start, stop)))[::(1 if stop > start else -1)]:
-                raise SubdivisionReconstructionError(f'A region side is not one piece of its line near '
-                                                     f'{where(origin[side[0]])}')
-            piece = sparse.csr_matrix(_split_matrix(len(lines[line][1]), min(start, stop), max(start, stop)))
-            piece = (piece @ line_poles[line]).tocsr()
-            if stop < start:
-                piece = piece[np.arange(piece.shape[0])[::-1]]
+                start, stop = (first, first + len(side)) if forward else (first + 1, first + 1 - len(side))
+                if [p[1] for p in places] != list(range(min(start, stop), max(start, stop)))[::(1 if stop > start else -1)]:
+                    raise SubdivisionReconstructionError(f'A region side is not one piece of its line near '
+                                                         f'{where(origin[side[0]])}')
+                piece = sparse.csr_matrix(_split_matrix(spans, min(start, stop), max(start, stop)))
+                piece = (piece @ line_poles[line]).tocsr()
+                if stop < start:
+                    piece = piece[np.arange(piece.shape[0])[::-1]]
             count = piece.shape[0]
             cell = ([(i, 0) for i in range(count)], [(m + 2, j) for j in range(count)],
                     [(m + 2 - i, n + 2) for i in range(count)], [(0, n + 2 - j) for j in range(count)])[side_index]
@@ -1030,9 +1116,9 @@ def region_face_network(quads, twins, blocks, positions=None):
         faces.append((block, grid))
     bezier = sparse.vstack(bezier_parts).tocsr()[np.argsort(np.concatenate(bezier_rows))]
     sizes = np.array([len(b) * len(b[0]) for b in blocks])
-    report = {'regions': len(blocks), 'lines': len(lines), 'nodes': len(nodes),
-              'patches_per_face_median': float(np.median(sizes)), 'patches_per_face_max': int(sizes.max()),
-              'free_poles': int(n_var)}
+    report = {'regions': len(blocks), 'lines': len(lines), 'closed_lines': int(sum(line_closed)),
+              'nodes': len(nodes), 'patches_per_face_median': float(np.median(sizes)),
+              'patches_per_face_max': int(sizes.max()), 'free_poles': int(n_var)}
     return bezier, faces, report
 
 
@@ -1113,8 +1199,15 @@ def region_faces(patch_quads, patch_twins, n_patch, reference_poles, target_vert
     region borders. Returns (patch poles, face pole grids, group per patch,
     report).
     """
-    labels = separatrix_layout(patch_quads, patch_twins, n_patch)
-    blocks = _rectangle_cover(patch_twins, labels)
+    from scipy.sparse.csgraph import connected_components
+
+    layout = _separatrix_edges(patch_quads, patch_twins, n_patch)
+    half = np.arange(4 * len(patch_quads))
+    keep = np.flatnonzero(~layout & (half < patch_twins))
+    graph = sparse.coo_matrix((np.ones(len(keep)), (half[keep] // 4, patch_twins[keep] // 4)),
+                              shape=(len(patch_quads),) * 2)
+    labels = connected_components(graph, directed=False)[1]
+    blocks = _rectangle_cover(patch_twins, labels, blocked=layout)
     positions = _limit_points(reference_poles, patch_quads, n_patch)
     bezier, faces, network = region_face_network(patch_quads, patch_twins, blocks, positions=positions)
     groups = np.empty(len(patch_quads), np.int64)
@@ -1567,28 +1660,6 @@ def topology_voxel_size(payload) -> float:
     return coarsest_active_edge(voxel_edge_lengths(bounds, np.shape(field)))
 
 
-def _faceted_recovered_solid(vertices, triangles):
-    """Sew the original triangles into a native solid, preserving material and voids."""
-    import cadquery as cq
-    from .mesh_screening import screen_mesh_intersections
-    from .preserved_surface import _closed_mesh
-
-    mesh = _closed_mesh(vertices, triangles, 'Recovered topology boundary')
-    screening = screen_mesh_intersections(mesh.vertices, mesh.faces, include_boundary_contacts=False)
-    if screening.get('screening_scope') != 'full' or screening.get('self_intersecting_faces') != 0:
-        raise SubdivisionReconstructionError('The recovered boundary has unresolved triangle intersections.')
-    tolerance = 1e-7
-    points = [cq.Vector(*point) for point in mesh.vertices]
-    faces = [cq.Face.makeFromWires(cq.Wire.makePolygon([points[i] for i in triangle], close=True)).wrapped
-             for triangle in mesh.faces]
-    solid, report = sew_solid(faces, tolerance)
-    volume = solid_volume(solid)
-    if not cq.Shape.cast(solid).isValid() or not np.isclose(volume, mesh.volume, rtol=1e-5, atol=1e-8):
-        raise SubdivisionReconstructionError('Faceted CAD did not retain the recovered material volume.')
-    report.update(mesh_screening=screening, recovered_volume=float(mesh.volume), cad_volume=volume)
-    return solid, report
-
-
 def reconstruct_topopt_cad_subdivision(payload, *, config: SubdivisionConfig | None = None, repair_mesh=True,
                                        void_axial_margin=.02, void_radial_margin=0.,
                                        requested_strategy='subdivision', progress_callback=None):
@@ -1643,31 +1714,24 @@ def reconstruct_topopt_cad_subdivision(payload, *, config: SubdivisionConfig | N
     # The quad net follows the design surface (the moved regions end in steps that
     # Instant Meshes cannot follow); the smoothing spline is fitted to the moved surface.
     warnings = []
-    display = None
-    faceted = False
-    try:
-        solid, surface = reconstruct_subdivision_surface(
-            vertices, triangles, cfg, progress, voxel_size=voxel_size,
-            fit_target=(fit_vertices, fit_triangles),
-        )
-    except SubdivisionReconstructionError as error:
-        if requested_strategy != 'auto':
-            raise
-        progress('Building a faceted solid from the recovered boundary')
-        solid, surface = _faceted_recovered_solid(vertices, triangles)
-        warnings.append('Smooth CAD fitting failed. CAD was built with planar faces from the recovered surface.')
-        logger.info('Using faceted topology CAD after smooth fitting failed: %s', error)
-        faceted = True
-    else:
-        surface['restored_surface_contact'] = contact
-        mesh_report = surface['control_mesh']
-        surface['control_net'] = {
-            'minimum_member_size': member_size, 'voxel_size': voxel_size,
-            'start_quad_size': cfg.control_quad_size_voxels * voxel_size, 'quad_size': mesh_report['quad_size'],
-            'refined_net': bool(len(mesh_report['attempts']) > 1),
-            'rejected_quad_sizes': [a['quad_size'] for a in mesh_report['attempts'][:-1]]}
-        arrays = surface.pop('_arrays')
-        display = _display_layout(arrays, vertices, triangles, {'subdivision': mesh_report})
+    solid, surface = reconstruct_subdivision_surface(
+        vertices, triangles, cfg, progress, voxel_size=voxel_size,
+        fit_target=(fit_vertices, fit_triangles),
+    )
+    surface['restored_surface_contact'] = contact
+    mesh_report = surface['control_mesh']
+    if mesh_report.get('closed_handles'):
+        warnings.append(
+            f"The smooth surface closes {mesh_report['closed_handles']} tunnel(s) of the recovered "
+            f"surface that are narrower than one voxel ({voxel_size:.3g}); the density field cannot "
+            'resolve them.')
+    surface['control_net'] = {
+        'minimum_member_size': member_size, 'voxel_size': voxel_size,
+        'start_quad_size': cfg.control_quad_size_voxels * voxel_size, 'quad_size': mesh_report['quad_size'],
+        'refined_net': bool(len(mesh_report['attempts']) > 1),
+        'rejected_quad_sizes': [a['quad_size'] for a in mesh_report['attempts'][:-1]]}
+    arrays = surface.pop('_arrays')
+    display = _display_layout(arrays, vertices, triangles, {'subdivision': mesh_report})
     shape = cq.Shape.cast(solid)
     progress('Restoring exact non-design geometry')
     restore_started = time.perf_counter()
@@ -1689,35 +1753,31 @@ def reconstruct_topopt_cad_subdivision(payload, *, config: SubdivisionConfig | N
     if not valid:
         warnings.append('The final CAD body is not a valid OCC shape')
     volume = solid_volume(shape.wrapped) if is_solid else None
-    if display is not None:
-        recovered = _extract_recovered_mesh(payload)
-        display.update(source_geometry_sha256=geometry_fingerprint(*(recovered or (vertices, triangles))),
-                       design_geometry_sha256=geometry_fingerprint(vertices, triangles),
-                       requested_settings={'subdivision': asdict(cfg)})
-        if recovered is not None:
-            _, nearest = cKDTree(display['vertices'][display['quads']].mean(axis=1)).query(
-                np.asarray(recovered[0])[np.asarray(recovered[1])].mean(axis=1), workers=-1)
-            display['source_group_ids'] = display['group_ids'][nearest]
+    recovered = _extract_recovered_mesh(payload)
+    display.update(source_geometry_sha256=geometry_fingerprint(*(recovered or (vertices, triangles))),
+                   design_geometry_sha256=geometry_fingerprint(vertices, triangles),
+                   requested_settings={'subdivision': asdict(cfg)})
+    if recovered is not None:
+        _, nearest = cKDTree(display['vertices'][display['quads']].mean(axis=1)).query(
+            np.asarray(recovered[0])[np.asarray(recovered[1])].mean(axis=1), workers=-1)
+        display['source_group_ids'] = display['group_ids'][nearest]
     report = {
-        'method': 'Faceted solid' if faceted else 'Catmull-Clark subdivision surface',
+        'method': 'Catmull-Clark subdivision surface',
         'paper_pipeline': False, 'backend': 'in-process',
-        'requested_strategy': requested_strategy, 'source': source, 'editable': not faceted,
-        'parametric_surfaces': not faceted, 'valid': valid, 'is_solid': is_solid,
+        'requested_strategy': requested_strategy, 'source': source, 'editable': True,
+        'parametric_surfaces': True, 'valid': valid, 'is_solid': is_solid,
         'export_ready': export_ready, 'display_ready': True, 'cad_volume': volume,
         'cad_face_count': len(shape.Faces()),
         'validation_status': 'passed' if export_ready else 'incomplete',
-        'validation_scope': ('Closed native solid and exact non-design restoration' if faceted else
-                             'Closed native solid and exact non-design restoration; seams at extraordinary '
+        'validation_scope': ('Closed native solid and exact non-design restoration; seams at extraordinary '
                              'vertices are only approximately G1 (see surface.seam_normal_angles)'),
         'warnings': warnings, 'surface': surface, 'non_design': non_design,
         'elapsed_seconds': time.perf_counter() - started,
+        'references': 'Surface fit: Wang & Ma, CAGD 127 (2026) 102557; patches: Loop & Schaefer, ACM TOG 27(1) (2008)',
     }
-    if not faceted:
-        report['references'] = 'Surface fit: Wang & Ma, CAGD 127 (2026) 102557; patches: Loop & Schaefer, ACM TOG 27(1) (2008)'
     if not export_ready:
         report['reason'] = '; '.join(warnings) or 'Solid CAD construction is incomplete'
-    if display is not None:
-        report['_surface_layout'] = display
+    report['_surface_layout'] = display
     return cq.Workplane().newObject([shape]), report
 
 

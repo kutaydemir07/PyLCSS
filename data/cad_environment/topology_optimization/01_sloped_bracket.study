@@ -2,8 +2,8 @@
   "format": "pylcss-study",
   "version": 1,
   "kind": "topopt",
-  "name": "GE Jet-Engine Bracket — Vertical Load Case",
-  "description": "Lightest stiff layout of the GE bracket benchmark under its 35.6 kN vertical pin load.",
+  "name": "GE Jet-Engine Bracket — Four Challenge Load Cases",
+  "description": "Lightest stiff layout of the GE bracket benchmark under the four pin load cases of the GE/GrabCAD challenge.",
   "parts": [
     {
       "name": "Bracket",
@@ -57,24 +57,87 @@
         "selector_type": "Coordinate Range",
         "range_expr": "(x*x > 150) & (x*x < 260) & (y > -40) & (y < -33) & (z > 40) & (z < 50)"
       }
+    },
+    {
+      "name": "Horizontal Pin Load 37.8 kN",
+      "settings": {
+        "description": "8,500 lbf pulling the pin horizontally, out along -Y.",
+        "load_type": "Bearing Load",
+        "force_y": -37810.0,
+        "force_z": 0.0
+      },
+      "selection": {
+        "description": "Both clevis pin bores",
+        "part": "Bracket",
+        "selector_type": "Coordinate Range",
+        "range_expr": "(x*x > 150) & (x*x < 260) & (y > -40) & (y < -33) & (z > 40) & (z < 50)"
+      }
+    },
+    {
+      "name": "42 deg Pin Load 42.3 kN",
+      "settings": {
+        "description": "9,500 lbf pulling the pin out at 42° from vertical (toward -Y).",
+        "load_type": "Bearing Load",
+        "force_y": -28276.0,
+        "force_z": 31404.0
+      },
+      "selection": {
+        "description": "Both clevis pin bores",
+        "part": "Bracket",
+        "selector_type": "Coordinate Range",
+        "range_expr": "(x*x > 150) & (x*x < 260) & (y > -40) & (y < -33) & (z > 40) & (z < 50)"
+      }
+    },
+    {
+      "name": "Torsion +X Lug 19.8 kN",
+      "settings": {
+        "description": "Half of the 5,000 lbf·in torsion about the vertical axis: +Y on the +X lug.",
+        "load_type": "Bearing Load",
+        "force_y": 19770.0,
+        "force_z": 0.0
+      },
+      "selection": {
+        "description": "Clevis pin bore of the +X lug",
+        "part": "Bracket",
+        "selector_type": "Coordinate Range",
+        "range_expr": "(x*x > 150) & (x*x < 260) & (x > 0) & (y > -40) & (y < -33) & (z > 40) & (z < 50)"
+      }
+    },
+    {
+      "name": "Torsion -X Lug 19.8 kN",
+      "settings": {
+        "description": "Half of the 5,000 lbf·in torsion about the vertical axis: -Y on the -X lug.",
+        "load_type": "Bearing Load",
+        "force_y": -19770.0,
+        "force_z": 0.0
+      },
+      "selection": {
+        "description": "Clevis pin bore of the -X lug",
+        "part": "Bracket",
+        "selector_type": "Coordinate Range",
+        "range_expr": "(x*x > 150) & (x*x < 260) & (x < 0) & (y > -40) & (y < -33) & (z > 40) & (z < 50)"
+      }
     }
   ],
   "info": {
     "copyright": "Copyright (c) 2026 Kutay Demir.",
     "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
-    "title": "GE Jet-Engine Bracket — Vertical Load Case",
-    "purpose": "Remove material from the GE jet-engine bracket benchmark while keeping the bolt and pin interfaces, for the 8,000 lbf (35.6 kN) vertical pin load of the original challenge.",
-    "engineering_decision": "Find a stiff load path from the clevis to the four bolts with 30 % of the material.",
-    "baseline": "Ready to run: bolt holes fixed, pin load set, rings kept around every hole.",
+    "title": "GE Jet-Engine Bracket — Four Challenge Load Cases",
+    "purpose": "Remove material from the GE jet-engine bracket benchmark while keeping the bolt and pin interfaces, for the four pin load cases of the original challenge: 8,000 lbf vertical, 8,500 lbf horizontal, 9,500 lbf at 42° from vertical and 5,000 lbf·in torsion about the vertical axis.",
+    "engineering_decision": "Find one stiff load path from the clevis to the four bolts, with 30 % of the material, that carries all four challenge load cases.",
+    "baseline": "Ready to run: bolt holes fixed, four pin load cases set, rings kept around every hole.",
     "design_variables": [
       "Material fraction (30 %)",
       "Minimum member size (7.5 mm, giving 2.5 mm voxels)"
     ],
     "load_cases": [
-      "Four bolt hole walls fixed.",
-      "35.6 kN vertical pin load, shared by the two clevis bores as a bearing load."
+      "Four bolt hole walls fixed in every case.",
+      "Vertical: 35.6 kN (8,000 lbf) up, shared by both clevis bores as a bearing load.",
+      "Horizontal: 37.8 kN (8,500 lbf) along -Y, out from the bolt pattern.",
+      "42°: 42.3 kN (9,500 lbf) tilted 42° from vertical toward -Y.",
+      "Torsion: 565 N·m (5,000 lbf·in) about the vertical axis, applied as opposite 19.8 kN bearing loads along ±Y on the two lugs (bore centres 28.6 mm apart)."
     ],
-    "fidelity": "Linear-elastic SIMP compliance optimisation on a voxel grid; Ti-6Al-4V with E = 113.8 GPa. Only the vertical case of the four challenge load cases is used; bolt preload and pin contact are not modelled.",
+    "fidelity": "Linear-elastic SIMP compliance optimisation on a voxel grid; Ti-6Al-4V with E = 113.8 GPa. The four load cases are combined as a weighted sum of their compliances (equal weights). Bolts and pin are represented by fixed hole walls and bearing loads, not as rigid bodies; bolt preload and pin contact are not modelled. The challenge judged entries by the von Mises stress under each case against the 131 ksi (903 MPa) yield strength.",
     "visual_target": "The clevis lugs stand on a low arched shell that spreads into short arms to the four bolt bosses; most of the flat base outside this footprint is removed. The rings around every hole stay solid.",
     "workflow": [
       "Show the geometry and check the bolt holes, clevis bores and kept rings.",
@@ -87,6 +150,34 @@
       "Final material fraction close to 30 % (reference run 28.9 %).",
       "FEA check: von Mises below 903 MPa / 1.5 = 602 MPa away from the hole edges."
     ],
-    "geometry_source": "https://github.com/fenics-dolfiny/dolfiny/blob/8d3b71645ee1ac44ea78ebe19ad9bbe672575a9f/demo/structural_optimisation/ge_bracket_rotated_nonds.step"
-  }
+    "geometry_source": "https://github.com/fenics-dolfiny/dolfiny/blob/8d3b71645ee1ac44ea78ebe19ad9bbe672575a9f/demo/structural_optimisation/ge_bracket_rotated_nonds.step",
+    "load_source": "GE/GrabCAD Jet Engine Bracket Challenge (2013), rules in Carter et al., SFF 2014; load values and directions as in the dolfiny GE bracket demo."
+  },
+  "load_cases": [
+    {
+      "name": "Vertical 8,000 lbf",
+      "loads": [
+        "Vertical Pin Load 35.6 kN"
+      ]
+    },
+    {
+      "name": "Horizontal 8,500 lbf",
+      "loads": [
+        "Horizontal Pin Load 37.8 kN"
+      ]
+    },
+    {
+      "name": "42 deg 9,500 lbf",
+      "loads": [
+        "42 deg Pin Load 42.3 kN"
+      ]
+    },
+    {
+      "name": "Torsion 5,000 lbf-in",
+      "loads": [
+        "Torsion +X Lug 19.8 kN",
+        "Torsion -X Lug 19.8 kN"
+      ]
+    }
+  ]
 }

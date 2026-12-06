@@ -904,10 +904,10 @@ def _material_block(
     return lines
 
 
-# The bundled CalculiX build supports the SPOOLES direct equation solver.
-_EQUATION_SOLVER = "SPOOLES"
-
-
+# Omit SOLVER= on *STATIC so each CalculiX build uses its highest-priority
+# compiled direct solver (PaStiX in the bundled Windows ccx_static.exe,
+# PARDISO in MKL-linked builds, SPOOLES on SPOOLES-only Linux/macOS builds).
+# Forcing SOLVER=SPOOLES exhausts memory (0xC0000005) on large C3D10 meshes.
 def _step_header(
     analysis_type: str,
     *,
@@ -926,7 +926,7 @@ def _step_header(
     """
     ctrl = step_controls if isinstance(step_controls, dict) else {}
     if analysis_type == "Linear" and not force_incremented:
-        return ["*STEP", f"*STATIC, SOLVER={_EQUATION_SOLVER}"]
+        return ["*STEP", "*STATIC"]
     max_inc = integer(
         ctrl.get("max_increments", 200),
         label="Maximum increments",
@@ -954,7 +954,7 @@ def _step_header(
     nlgeom = ", NLGEOM" if analysis_type != "Linear" else ""
     return [
         f"*STEP{nlgeom}, INC={max_inc}",
-        f"*STATIC, SOLVER={_EQUATION_SOLVER}",
+        "*STATIC",
         f"{init_inc:.12g}, 1.0, {min_inc:.12g}, {max_step:.12g}",
     ]
 

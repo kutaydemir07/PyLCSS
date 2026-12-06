@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import time
 from typing import Any
 
@@ -32,14 +33,31 @@ from pylcss.cae.solver_backends.validation import validate_isotropic_material
 from pylcss.cae.solver_backends.validation import record_list
 
 
+_STATIC_PIVOT_RE = re.compile(r"Number of static pivots\s+(\d+)")
+
+
+def _warn_on_static_pivots(stdout: str, warnings: list[str]) -> None:
+    """Surface PaStiX static pivoting on the final factorization."""
+    matches = _STATIC_PIVOT_RE.findall(stdout)
+    if not matches:
+        return
+    pivots = int(matches[-1])
+    if pivots > 0:
+        warnings.append(
+            f"CalculiX applied {pivots} static pivot(s) during the final "
+            "factorization. Verify that the model has no unconstrained "
+            "rigid-body modes or severely ill-conditioned regions."
+        )
+
+
 def _collect_calculix_failure_context(
     work_dir: Path, job_name: str, returncode: int, executable: str
 ) -> str:
     """Build a diagnostic block when ccx exits non-zero with little to no stdout.
 
     Reads the small log files CalculiX writes (.sta, .cvg, .dat, .log) and
-    surfaces them.  Also detects the Windows 0xC0000135 / -1073741515 case
-    where the .exe failed to load because of a missing DLL.
+    surfaces them.  Also detects common Windows native failure codes such as
+    0xC0000135 (missing DLL) and 0xC0000005 (access violation / OOM crash).
     """
     parts: list[str] = []
     parts.append(f"Exit code: {returncode} (0x{(returncode & 0xFFFFFFFF):08X})")
@@ -53,6 +71,15 @@ def _collect_calculix_failure_context(
             "'ccx_static.exe' instead (already preferred by install_solvers.py "
             "as of CalculiX 2.23).  Re-run:  python scripts/install_solvers.py "
             "--only ccx  to refresh the path."
+        )
+    elif returncode in (-1073741819, 3221225477):
+        parts.append(
+            "Windows reports STATUS_ACCESS_VIOLATION (0xC0000005).  On large "
+            "meshes this typically means the sparse direct equation solver "
+            "exhausted available RAM or the Windows commit limit (buffered "
+            "solver output right before the crash may be missing above).  Try "
+            "a coarser element size, linear C3D4 elements, closing other "
+            "memory-heavy applications, or increasing the Windows paging file."
         )
 
     for ext in (".sta", ".cvg", ".log", ".dat"):
@@ -191,7 +218,8 @@ def run_calculix_static(
                 cancel_callback=config.cancel_callback,
             )
             solver_elapsed_s = time.perf_counter() - started
-            solver_log = tail(proc.stdout or "")
+            raw_stdout = proc.stdout or ""
+            solver_log = tail(raw_stdout)
             if proc.returncode != 0:
                 # CCX writes its own diagnostics to .sta / .dat even when stdout
                 # is empty (which it always is when the .exe fails to load due
@@ -205,6 +233,7 @@ def run_calculix_static(
                     + "\n"
                     + aux
                 )
+            _warn_on_static_pivots(raw_stdout, warnings)
             status = "completed"
             frd_path = work_dir / f"{job_name}.frd"
             if not frd_path.is_file():
@@ -338,7 +367,8 @@ def run_calculix_assembly(
             cancel_callback=config.cancel_callback,
         )
         solver_elapsed_s = time.perf_counter() - started
-        solver_log = tail(proc.stdout or "")
+        raw_stdout = proc.stdout or ""
+        solver_log = tail(raw_stdout)
         if proc.returncode != 0:
             context = _collect_calculix_failure_context(
                 work_dir,
@@ -352,6 +382,7 @@ def run_calculix_assembly(
                 + "\n"
                 + context
             )
+        _warn_on_static_pivots(raw_stdout, warnings)
         status = "completed"
         frd_path = work_dir / f"{job_name}.frd"
         if not frd_path.is_file():
