@@ -102,8 +102,9 @@ def _recovered_shape_volume(recovered: Any) -> Optional[float]:
             faces=faces[:, :3],
             process=False,
         )
-        parts = mesh.split(only_watertight=False)
-        volume = float(sum(abs(float(part.volume)) for part in parts))
+        # An inward-oriented cavity shell subtracts from the material volume.
+        # Take the absolute value only after integrating the whole boundary.
+        volume = abs(float(mesh.volume))
         return volume if np.isfinite(volume) and volume > 0.0 else None
     except Exception:
         logger.debug("Could not measure recovered topology volume", exc_info=True)
@@ -192,7 +193,7 @@ def _effective_density_cutoff(cutoff: Any, density: Optional[np.ndarray] = None,
     return float(np.clip(cutoff_value, 0.01, 0.95))
 
 
-@numba.njit(cache=True)
+@numba.njit(cache=True, nogil=True)
 def _numba_voxelize_tets(
     pts: np.ndarray,
     tets: np.ndarray,
@@ -437,7 +438,7 @@ def _surface_design_domain_grid(
                 pass
         if not surface.is_watertight:
             logger.warning(
-                "TopologyOptVoxelNode: imported/CAD surface is not watertight; "
+                "Topology optimization: imported/CAD surface is not watertight; "
                 "it cannot define a reliable design volume."
             )
             return None
@@ -466,7 +467,7 @@ def _surface_design_domain_grid(
         return inside.reshape((nelx, nely, nelz))
     except Exception:
         logger.exception(
-            "TopologyOptVoxelNode: failed to voxelize surface design domain"
+            "Topology optimization: failed to voxelize surface design domain"
         )
         return None
 
@@ -510,7 +511,7 @@ def _cad_design_domain_grid(
                         continue
                     classifier.Perform(gp_Pnt(axes[0][ix], axes[1][iy], axes[2][iz]), tolerance)
                     mask[ix, iy, iz] = classifier.State() in (TopAbs_IN, TopAbs_ON)
-    logger.info("TopologyOptVoxelNode: classified CAD cell centres after tessellation rejection.")
+    logger.info("Topology optimization: classified CAD cell centres after tessellation rejection.")
     return mask
 
 
@@ -595,7 +596,7 @@ def _mesh_design_domain_grid(
 
     if not np.any(active):
         logger.warning(
-            "TopologyOptVoxelNode: source mesh produced an empty voxel design domain; "
+            "Topology optimization: source mesh produced an empty voxel design domain; "
             "continuing with passive contact regions only."
         )
     return active
@@ -627,7 +628,7 @@ def _non_design_region_masks(
         if mask is None or not np.any(mask):
             raise ValueError(
                 "A non-design face layer could not be resolved on the design grid. "
-                "Increase its thickness or refine the grid in Advanced Settings."
+                "Increase its thickness or refine the voxel grid in Mesh."
             )
         if region_type == "void":
             void |= np.asarray(mask, dtype=bool)

@@ -19,7 +19,10 @@ from .problem import (
 )
 from .pymoto_modules import (
     _make_concat_module,
+    _make_element_product_module,
     _make_heaviside_module,
+    _make_lattice_interpolation_module,
+    _make_manufacturing_module,
     _make_passive_clamp_module,
     _make_simp_module,
     _make_sparse_to_csc_module,
@@ -39,9 +42,11 @@ logger = logging.getLogger(__name__)
 # Sparse direct factorization is economical for tiny systems. Larger compatible
 # grids use geometric-multigrid CG to reduce factorization memory and runtime.
 DIRECT_SOLVE_VOXEL_LIMIT = 256
-# Keep linear residuals below topology convergence tolerances so solution error
-# does not dominate compliance sensitivities.
-ITERATIVE_SOLVE_TOLERANCE = 1e-6
+# Relative residual of the preconditioned CG solves. Compliance error is
+# quadratic in the solution error, and 1e-4 keeps the sensitivity error well
+# below the 0.5 % objective tolerance; tighter solves only cost CG iterations
+# (Amir, Aage & Lazarov 2014, Struct Multidisc Optim 49:815-829).
+ITERATIVE_SOLVE_TOLERANCE = 1e-4
 ITERATIVE_SOLVE_MAX_ITER = 5_000
 JOINT_SOLVE_TOLERANCE = 1e-6
 JOINT_SOLVE_MAX_ITER = 2_000
@@ -240,8 +245,109 @@ def _linear_solver_for_case(
     return solver
 
 
+def _lattice_law(
+    p: TopologyOptVoxelProblem,
+    *,
+    cancel_callback: Any = None,
+) -> Any:
+    """Homogenized law of the study's cell family, within its measured range."""
+    from ..manufacturing.cell_material import cell_material_law
+
+    law = cell_material_law(p.lattice_family, poisson=p.nu, allow_build=False)
+    if law is None and -0.99 < float(p.nu) < 0.495:
+        law = cell_material_law(
+            p.lattice_family,
+            poisson=p.nu,
+            allow_build=True,
+            cancel_callback=cancel_callback,
+        )
+    if law is None:
+        raise ValueError(
+            f"No homogenized material law is available for "
+            f"{p.lattice_family or 'this lattice type'} at Poisson ratio {p.nu:.3g}."
+        )
+    lowest = float(law.relative_density[0])
+    highest = float(law.maximum_lattice_density)
+    if p.lattice_min_density < lowest - 1e-9 or p.lattice_max_density > highest + 1e-9:
+        raise ValueError(
+            f"{law.cell_type} cells are characterized from {lowest:.0%} to "
+            f"{highest:.0%} relative density. Keep the minimum and maximum "
+            "density within that range."
+        )
+    return law
+
+
+def _lattice_zone_report(p, law, interpolation, solve_modules, load_cases, existence,
+                         cell_density, active_mask, source_mask, case_signals) -> dict[str, object]:
+    """Void, lattice and solid zones of the final design, and their reanalysis.
+
+    The projected existence decides where material is; the cell density
+    grades it. The built part snaps both: no material where the existence is
+    below the envelope threshold, solid where the cell density exceeds the maximum and
+    graded cells in between. One more solve per load case reports what that
+    costs, like OptiStruct's lattice lower-bound check.
+    """
+    lower, upper = float(p.lattice_min_density), float(p.lattice_max_density)
+    existence = np.asarray(existence, dtype=float)
+    cell_density = np.asarray(cell_density, dtype=float)
+    threshold = p.lattice_existence_cutoff
+    material = existence >= threshold
+    void = active_mask & ~material
+    solid = active_mask & material & (cell_density > upper)
+    cells = active_mask & material & ~solid
+    zoned_existence = existence.copy()
+    zoned_existence[void] = 0.0
+    zoned_existence[active_mask & material] = 1.0
+    zoned_density = cell_density.copy()
+    zoned_density[solid] = 1.0
+    coefficients = interpolation.constants(zoned_existence, zoned_density)[0]
+    optimized = {case.name: float(np.asarray(signal.state).reshape(-1)[0])
+                 for case, signal in zip(load_cases, case_signals)}
+    zoned_compliance = {}
+    for case, module in zip(load_cases, solve_modules):
+        module.elasticity.update(coefficients)
+        displacement = module.elasticity.solve(case.force, module.solution)
+        zoned_compliance[case.name] = float(case.force @ displacement)
+
+    def aggregate(values):
+        weighted = [case.weight * values[case.name] for case in load_cases]
+        if len(weighted) > 1 and p.load_aggregation == "worst_case":
+            return float(np.linalg.norm(weighted, ord=p.load_pnorm_p))
+        return sum(weighted)
+
+    before, after = aggregate(optimized), aggregate(zoned_compliance)
+    count = max(int(np.count_nonzero(active_mask)), 1)
+    opt_vol = float(np.mean((existence * cell_density)[source_mask]))
+    zoned_vol = float(np.mean((zoned_existence * zoned_density)[source_mask]))
+    return {
+        "method": ("Homogenized lattice optimization: projected existence "
+                   "and graded cell density (cubic C11, C12, C44 cell law)"),
+        "family": law.cell_type,
+        "minimum_density": lower,
+        "maximum_density": upper,
+        "existence_cutoff": threshold,
+        "compliance_aggregation": (
+            f"Smooth worst case (p = {p.load_pnorm_p:g})"
+            if len(load_cases) > 1 and p.load_aggregation == "worst_case"
+            else "Weighted sum" if len(load_cases) > 1 else "Single load case"
+        ),
+        "void_fraction": float(np.count_nonzero(void)) / count,
+        "lattice_fraction": float(np.count_nonzero(cells)) / count,
+        "solid_fraction": float(np.count_nonzero(solid)) / count,
+        "mean_cell_density": float(cell_density[cells].mean()) if np.any(cells) else 0.0,
+        "optimized_volume_fraction": opt_vol,
+        "zoned_volume_fraction": zoned_vol,
+        "zoning_volume_change_pct": 100.0 * (zoned_vol - opt_vol) / max(opt_vol, 1e-30),
+        "optimized_compliance": before,
+        "zoned_compliance": after,
+        "zoning_compliance_change_pct": 100.0 * (after - before) / max(abs(before), 1e-30),
+        "case_zoned_compliances": zoned_compliance,
+        "material_law": law.diagnostics(),
+    }
+
+
 class TopologyOptVoxelSolver(_SolverAssemblyMixin):
-    """Optimize a 3-D solid density field with SIMP and optional robust projection."""
+    """Optimize a 3-D solid density field with SIMP and Heaviside projection."""
 
     def __init__(self, problem: TopologyOptVoxelProblem) -> None:
         self.problem = problem
@@ -365,29 +471,52 @@ class TopologyOptVoxelSolver(_SolverAssemblyMixin):
 
         sx = pym.Signal("x", state=x0)
         minimum_mass_objective = str(p.objective_mode).lower() == "minimum_mass"
+        lattice = p.material_model == "lattice"
+        lattice_law = (
+            _lattice_law(p, cancel_callback=lambda: self.stop_requested)
+            if lattice
+            else None
+        )
+        sr: Any = None
+        if lattice:
+            # A lattice design has two fields: the existence (``sx``), filtered
+            # and projected like a topology density, and the relative density
+            # of the cells (``sr``), bounded by the study's minimum density and
+            # solid. Start at the material budget split evenly between them.
+            cell_start = max(float(np.sqrt(max(active_volfrac, 0.0))),
+                             float(p.lattice_min_density))
+            existence_start = np.clip(np.asarray(sx.state, dtype=float) / cell_start, 1e-3, 1.0)
+            existence_start[~active_mask] = passive_density[~active_mask]
+            sx.state = existence_start
+            cell_state = np.full(domain.nel, cell_start)
+            # Prescribed regions keep their own existence; full cells make
+            # their material fraction equal to it.
+            cell_state[~active_mask] = 1.0
+            sr = pym.Signal("cell_density", state=cell_state)
         optimizer_choice = p.optimizer.upper()
         if optimizer_choice == "AUTO":
             if minimum_mass_objective or p.stress_constraint_enabled:
                 optimizer_choice = "GCMMA"
-            elif p.heaviside_enabled:
+            elif p.heaviside_enabled or lattice:
                 optimizer_choice = "MMA"
             else:
                 optimizer_choice = "OC"
         if (
-            minimum_mass_objective
-            or p.stress_constraint_enabled
-            or p.robust_length_scale
+            minimum_mass_objective or p.stress_constraint_enabled
         ) and optimizer_choice not in MMA_FAMILY:
             logger.info(
                 "The selected objective/constraints require an MMA-family "
                 "optimizer (was '%s').",
                 optimizer_choice,
             )
-            optimizer_choice = (
-                "GCMMA"
-                if minimum_mass_objective or p.stress_constraint_enabled
-                else "MMA"
-            )
+            optimizer_choice = "GCMMA"
+        shape_controls = {p.symmetry_axes, p.extrusion_axis, p.draw_direction} != {"NONE"}
+        if p.draw_direction != "NONE" and optimizer_choice not in MMA_FAMILY:
+            optimizer_choice = "MMA"
+        if lattice and optimizer_choice not in MMA_FAMILY:
+            # OC updates a single field under one volume constraint.
+            logger.info("Lattice optimization uses MMA (was '%s').", optimizer_choice)
+            optimizer_choice = "MMA"
         use_heaviside = bool(p.heaviside_enabled and optimizer_choice in MMA_FAMILY)
         if p.heaviside_enabled and not use_heaviside:
             logger.info(
@@ -395,20 +524,6 @@ class TopologyOptVoxelSolver(_SolverAssemblyMixin):
                 "does not solve its physical-volume constraint.",
                 optimizer_choice,
             )
-        use_robust = bool(p.robust_length_scale and use_heaviside)
-        if use_robust:
-            logger.info(
-                "Robust length scale: eta_dilated %.3f / blueprint %.3f / "
-                "eta_eroded %.3f at filter radius %.4g -> minimum member "
-                "%.4g, minimum void %.4g model units.",
-                float(p.eta_dilated),
-                float(p.heaviside_eta),
-                float(p.eta_eroded),
-                float(p.rmin),
-                float(p.minimum_solid_size),
-                float(p.minimum_void_size),
-            )
-
         # Start softly, then raise the SIMP exponent toward the study's target.
         penal_init = (
             float(p.penal_init) if p.penal_continuation_enabled else float(p.penal)
@@ -440,6 +555,7 @@ class TopologyOptVoxelSolver(_SolverAssemblyMixin):
         heaviside_module_ref: Any = None
         # SIMP interpolations paired with their target exponents.
         simp_modules: list[tuple[Any, float]] = []
+        lattice_interpolations: list[Any] = []
         # Every projection module in the network, nominal first. beta continuation
         # has to advance all of them together or the branches stop describing the
         # same design at different thresholds.
@@ -474,6 +590,9 @@ class TopologyOptVoxelSolver(_SolverAssemblyMixin):
                 radius=filter_radius,
                 relative_units=not radius_is_physical,
             )(sx)
+            if shape_controls:
+                Manufacturing = _make_manufacturing_module()
+                sxfilt_raw = Manufacturing(domain.elements, source_mask_flat, active_mask, passive_density, p)(sxfilt_raw)
             sxfilt = PassiveClamp(active_mask, passive_density)(sxfilt_raw)
             if use_heaviside:
                 HeavisideCls = _make_heaviside_module()
@@ -490,43 +609,22 @@ class TopologyOptVoxelSolver(_SolverAssemblyMixin):
                     heaviside_module_ref(sxfilt)
                 )
                 sx_blueprint.tag = "physical_density"
-                if use_robust:
-                    # Robust formulation: one filtered field, three thresholds.
-                    #
-                    # The eroded field is what the physics is evaluated on. That
-                    # is the whole mechanism by which the requested minimum
-                    # member size binds -- a member thinner than the length
-                    # scale survives in the blueprint but is gone from the
-                    # eroded field, so the analysed structure loses that load
-                    # path and the optimizer is charged for it. For compliance
-                    # the eroded design is also the worst of the three, so
-                    # optimizing it alone is the worst case and costs no
-                    # additional linear solves: the other two branches are
-                    # element-wise projections with no FE attached.
-                    eroded_module = HeavisideCls(
-                        beta=float(p.heaviside_beta_init),
-                        eta=float(p.eta_eroded),
-                    )
-                    dilated_module = HeavisideCls(
-                        beta=float(p.heaviside_beta_init),
-                        eta=float(p.eta_dilated),
-                    )
-                    projection_modules.extend([eroded_module, dilated_module])
-                    sxphys = PassiveClamp(active_mask, passive_density)(
-                        eroded_module(sxfilt)
-                    )
-                    sxphys.tag = "eroded_density"
-                    sx_volume = PassiveClamp(active_mask, passive_density)(
-                        dilated_module(sxfilt)
-                    )
-                    sx_volume.tag = "dilated_density"
-                else:
-                    sxphys = sx_blueprint
-                    sx_volume = sx_blueprint
+                sxphys = sx_blueprint
             else:
                 sxphys = sxfilt
                 sx_blueprint = sxfilt
-                sx_volume = sxfilt
+            srfilt: Any = None
+            if lattice:
+                # The same cone grades the cell density smoothly; a filtered
+                # field stays within its bounds.
+                srfilt = PassiveClamp(active_mask, np.ones(domain.nel))(
+                    pym.FilterConv(
+                        domain=domain,
+                        radius=filter_radius,
+                        relative_units=not radius_is_physical,
+                    )(sr)
+                )
+                srfilt.tag = "cell_density"
             SparseToCSC = _make_sparse_to_csc_module()
             SimpCls = _make_simp_module()
             def _compliance_branch(
@@ -539,13 +637,23 @@ class TopologyOptVoxelSolver(_SolverAssemblyMixin):
                 displacement signals and the unweighted per-case compliances.
                 Costs one linear solve per load case.
                 """
-                simp = SimpCls(
-                    minimum=float(p.Emin),
-                    full=float(p.E0),
-                    penal=_continued_penal(penal_target),
-                )
-                simp_modules.append((simp, penal_target))
-                material = simp(density_signal)
+                if lattice:
+                    # The cells' own law where the existence puts material; the
+                    # existence exponent follows the SIMP continuation.
+                    interpolation = _make_lattice_interpolation_module()(
+                        lattice_law, _continued_penal(penal_target),
+                        float(p.E0), float(p.Emin) / float(p.E0))
+                    lattice_interpolations.append(interpolation)
+                    simp_modules.append((interpolation, penal_target))
+                    material = interpolation(density_signal, srfilt)
+                else:
+                    simp = SimpCls(
+                        minimum=float(p.Emin),
+                        full=float(p.E0),
+                        penal=_continued_penal(penal_target),
+                    )
+                    simp_modules.append((simp, penal_target))
+                    material = simp(density_signal)
 
                 # Per-load-case compliance, then weighted sum → objective.
                 # pym.Scaling normalises (NOT multiplies) so we use MathExpression
@@ -555,15 +663,19 @@ class TopologyOptVoxelSolver(_SolverAssemblyMixin):
                 branch_raw: list[Any] = []
                 shared_operators = {}
                 for case in load_cases:
-                    matrix_free = p.linear_solver == 'matrix_free' or (p.linear_solver == 'auto' and domain.nel >= 4096)
+                    # A cubic lattice law needs three constitutive weights per
+                    # element, which only the matrix-free operator carries.
+                    matrix_free = lattice or p.linear_solver == 'matrix_free' or (
+                        p.linear_solver == 'auto' and domain.nel >= 4096)
                     if matrix_free:
-                        from .matrix_free import make_elastic_solve_module
+                        from .matrix_free import cubic_constitutive_basis, make_elastic_solve_module
                         operator_key = (np.asarray(case.boundary_dofs, dtype=np.int64).tobytes(),
                                         id(case.joint_stiffness) if getattr(case.joint_stiffness, 'nnz', 0) else None)
                         module = make_elastic_solve_module(pym)(domain, case.force, case.boundary_dofs,
                                                               p.nu, case.joint_stiffness,
                                                               cancel_callback=lambda: self.stop_requested,
-                                                              elasticity=shared_operators.get(operator_key))
+                                                              elasticity=shared_operators.get(operator_key),
+                                                              constitutive=cubic_constitutive_basis() if lattice else None)
                         shared_operators[operator_key] = module.elasticity
                         matrix_free_modules.append(module)
                         performance['linear_solvers'].append(dict(case=case.name,
@@ -621,13 +733,15 @@ class TopologyOptVoxelSolver(_SolverAssemblyMixin):
 
             sg0_scaled = pym.Scaling(scaling=100.0)(structural_objective)
 
-            # Compliance studies adapt the dilated bound until the delivered
-            # blueprint reaches the requested budget. Minimum-mass studies
-            # may use less material, so constrain their blueprint directly
-            # without rescaling the bound toward a full-budget design. Keep
-            # the robust mass objective on the dilated field in both cases.
-            volume_density = sx_blueprint if minimum_mass_objective else sx_volume
-            svol = pym.EinSum(expression="i->")(sx_volume)
+            # The material budget and the mass objective both act on the
+            # delivered (projected) density; a lattice's material fraction is
+            # its existence times its cell density.
+            if lattice:
+                volume_density = _make_element_product_module()()(sx_blueprint, srfilt)
+                volume_density.tag = "material_fraction"
+            else:
+                volume_density = sx_blueprint
+            svol = pym.EinSum(expression="i->")(volume_density)
             svol.tag = "volume"
             VolumeConstraint = _make_volume_constraint_module()
             volume_constraint_module_ref = VolumeConstraint(total_vol_target)
@@ -695,17 +809,16 @@ class TopologyOptVoxelSolver(_SolverAssemblyMixin):
                 )
                 sg_stress.tag = "stress constraint"
 
-        # Sub-network that produces the filtered field, i.e. everything up to
-        # but not including the projection. It contains no linear solve, so the
-        # volume-preserving threshold can be re-solved against the design that
-        # is about to be analyzed instead of the previous one, without paying
-        # for a second FE evaluation.
+        # Sub-networks without linear solves for physical-volume evaluation
+        # (OC bisection and volume-preserving projection threshold updates).
         filter_stage: Any = None
-        if heaviside_module_ref is not None:
-            for index, module in enumerate(net.mods):
-                if any(signal is sxfilt for signal in (module.sig_out or ())):
-                    filter_stage = net[: index + 1]
-                    break
+        volume_stage: Any = None
+        for index, module in enumerate(net.mods):
+            outputs = module.sig_out or ()
+            if filter_stage is None and any(signal is sxfilt for signal in outputs):
+                filter_stage = net[: index + 1]
+            if volume_stage is None and any(signal is volume_density for signal in outputs):
+                volume_stage = net[: index + 1]
 
         performance['setup_seconds'] = perf_counter()-started
         def timed_response():
@@ -716,16 +829,26 @@ class TopologyOptVoxelSolver(_SolverAssemblyMixin):
 
         timed_response()
 
+        # FilterConv + PassiveClamp is strictly affine in the active design
+        # variables whenever smooth Heaviside projection is off (always true
+        # for OC). Precomputing dv and the passive offset once gives exact
+        # physical-volume bisection without running FilterConv per trial.
+        oc_volume_gradient: np.ndarray | None = None
+        oc_volume_offset: float = 0.0
+        if optimizer_choice == "OC" and heaviside_module_ref is None:
+            net.reset()
+            svol.sensitivity = 1.0
+            net.sensitivity()
+            oc_volume_gradient = np.asarray(sx.sensitivity, dtype=float).copy()
+            oc_volume_offset = float(np.sum(volume_density.state)) - float(
+                np.dot(oc_volume_gradient[active_mask], sx.state[active_mask])
+            )
+
         # ── iteration loop ────────────────────────────────────────────────
-        # `sx_blueprint` is the design that gets delivered: the nominal
-        # projection at the blueprint threshold, which is the shape recovery, the report and
-        # the CAD all describe. Without the robust formulation it is the same
-        # signal the FEA runs on; with it the FEA runs on the eroded field
-        # (`sxphys`) and the blueprint is the nominal member of that family.
-        # Reporting the eroded field instead would hand back a part thinner
-        # than the one that was designed.
+        # `sx_blueprint` is the delivered design: the projected density the
+        # FEA runs on and that recovery, the report and the CAD describe.
         result = TopologyOptVoxelResult(
-            density=_physical_density_grid(np.asarray(sx_blueprint.state, dtype=float)),
+            density=_physical_density_grid(np.asarray(volume_density.state, dtype=float)),
             design_density=_density_grid_from_state(sx.state, domain),
             active_target_volfrac=active_volfrac,
             min_source_volfrac=float(volume_budget["min_source_volfrac"]),
@@ -734,7 +857,8 @@ class TopologyOptVoxelSolver(_SolverAssemblyMixin):
                 / max(float(volume_budget["source_count"]), 1.0)
             ),
             optimizer_used=optimizer_choice,
-            formulation_used="Density (SIMP)",
+            formulation_used=(f"Lattice (homogenized {lattice_law.cell_type})"
+                              if lattice else "Density (SIMP)"),
         )
         comp_hist: list[float] = []
         change_hist: list[float] = []
@@ -751,6 +875,9 @@ class TopologyOptVoxelSolver(_SolverAssemblyMixin):
             # exact for the physical problem and much faster numerically.
             xmin = np.full(domain.nel, 1e-3)
             xmax = np.ones(domain.nel)
+            if lattice:
+                xmin = np.concatenate([xmin, np.full(domain.nel, float(p.lattice_min_density))])
+                xmax = np.concatenate([xmax, np.ones(domain.nel)])
             # Target Volume is an upper material budget for both objectives.
             # A stress-limited study must satisfy it together with the stress
             # bound; an incompatible pair is an infeasible design request.
@@ -758,7 +885,7 @@ class TopologyOptVoxelSolver(_SolverAssemblyMixin):
             if sg_stress is not None:
                 mma_responses.append(sg_stress)
             mma = pym.MMA(
-                sx,
+                [sx, sr] if lattice else sx,
                 mma_responses,
                 net,
                 xmin=xmin,
@@ -847,6 +974,7 @@ class TopologyOptVoxelSolver(_SolverAssemblyMixin):
 
             it += 1
             x_old = sx.state.copy()
+            cell_old = sr.state.copy() if lattice else None
             update_started = perf_counter()
 
             # ── design update ─────────────────────────────────────────────
@@ -862,16 +990,47 @@ class TopologyOptVoxelSolver(_SolverAssemblyMixin):
                 sobjective_scaled.sensitivity = 1.0
                 net.sensitivity()
                 dc = sx.sensitivity.copy()
+                if oc_volume_gradient is not None:
+                    dv = oc_volume_gradient
+                    dv_active_exact = dv[active_mask]
+
+                    def _evaluate_physical_volume(candidate_x: np.ndarray) -> float:
+                        return oc_volume_offset + float(
+                            np.dot(dv_active_exact, candidate_x[active_mask])
+                        )
+
+                    evaluator = _evaluate_physical_volume
+                else:
+                    net.reset()
+                    svol.sensitivity = 1.0
+                    net.sensitivity()
+                    dv = sx.sensitivity.copy()
+
+                    def _evaluate_physical_volume(candidate_x: np.ndarray) -> float:
+                        sx.state = candidate_x
+                        volume_stage.response()
+                        return float(np.sum(volume_density.state))
+
+                    evaluator = _evaluate_physical_volume if volume_stage is not None else None
+
                 sx.state = optimality_criteria_update(
-                    sx.state,
+                    x_old,
                     dc,
                     active_volfrac,
                     active_mask=active_mask,
                     passive_density=passive_density,
+                    volume_gradient=dv,
+                    volume_evaluator=evaluator,
+                    total_volume_target=float(volume_budget["flat_total_target"]),
                 )
             else:
-                x_new, _, _ = mma.step(x=sx.state)
+                x_new, _, _ = mma.step(x=mma.x if lattice else sx.state)
                 x_new = np.asarray(x_new, dtype=float)
+                if lattice:
+                    cell_new = x_new[domain.nel:].copy()
+                    cell_new[~active_mask] = 1.0
+                    sr.state = cell_new
+                    x_new = x_new[:domain.nel].copy()
                 # Passive variables have ordinary MMA bounds and zero physical
                 # sensitivities. Restore their prescribed values after the step.
                 x_new[~active_mask] = passive_density[~active_mask]
@@ -915,7 +1074,6 @@ class TopologyOptVoxelSolver(_SolverAssemblyMixin):
                     should_step_beta = True
             if should_step_beta:
                 hv_beta = min(hv_beta * 2.0, hv_beta_max)
-                # All projections share beta; the thresholds are what differ.
                 for module in projection_modules:
                     module.beta = hv_beta
                 # A continuation step changes the optimization problem. Any
@@ -926,46 +1084,15 @@ class TopologyOptVoxelSolver(_SolverAssemblyMixin):
                 latest_obj_change = None
                 last_beta_step = it
 
-            if use_robust and not minimum_mass_objective:
-                # The three thresholds are the length scale, so none of them
-                # may drift: moving the blueprint off 0.5 would change the
-                # member size the eroded field is enforcing, silently, in the
-                # middle of the solve. Volume is held instead by rescaling the
-                # bound on the dilated field until the blueprint -- the design
-                # actually delivered -- sits on the requested fraction. This is
-                # the standard robust volume update, and it is why the bound
-                # can be placed on a field that is not the one being reported.
-                if it % max(1, int(p.dilated_volume_update_iters)) == 0:
-                    # Re-run the filter chain so the blueprint volume is the
-                    # one about to be analysed rather than the previous
-                    # iteration's; no linear solve sits in that stage.
-                    if filter_stage is not None:
-                        filter_stage.response()
-                    blueprint_state = _smooth_heaviside_values(
-                        np.asarray(sxfilt.state, dtype=float),
-                        beta=hv_beta,
-                        eta=float(p.heaviside_eta),
-                    )
-                    blueprint_state[~active_mask] = passive_density[~active_mask]
-                    blueprint_mean = float(np.mean(blueprint_state))
-                    if blueprint_mean > 1e-9:
-                        volume_constraint_module_ref.target_fraction = float(
-                            np.clip(
-                                volume_constraint_module_ref.target_fraction
-                                * total_vol_target
-                                / blueprint_mean,
-                                1e-6,
-                                1.0,
-                            )
-                        )
-            elif (
-                heaviside_module_ref is not None
+            if (
+                should_step_beta
+                and heaviside_module_ref is not None
                 and not minimum_mass_objective
+                and not lattice
             ):
-                # Keep beta continuation from silently deleting material.
-                # Re-run the filter chain first so the threshold is solved
-                # against the design that is about to be analyzed; those
-                # modules carry no linear solve, so this is nearly free.
+                # Re-center the projection threshold only when beta advances,
+                # so beta continuation preserves material without shifting eta
+                # (whose derivative is omitted) between constant-beta MMA steps.
                 if filter_stage is not None:
                     filter_stage.response()
                 updated_eta = _volume_preserving_projection_eta(
@@ -1008,6 +1135,9 @@ class TopologyOptVoxelSolver(_SolverAssemblyMixin):
                 if np.any(active_mask)
                 else float(np.mean(delta))
             )
+            if lattice and np.any(active_mask):
+                cell_delta = np.abs(sr.state - cell_old)[active_mask]
+                change = 0.5 * (change + float(np.mean(cell_delta)))
             comp_hist.append(comp_val)
             change_hist.append(change)
             if s_pn_stress is not None:
@@ -1018,7 +1148,7 @@ class TopologyOptVoxelSolver(_SolverAssemblyMixin):
 
             if callback is not None:
                 density_3d = _physical_density_grid(
-                    np.asarray(sx_blueprint.state, dtype=float)
+                    np.asarray(volume_density.state, dtype=float)
                 )
                 callback(
                     it,
@@ -1072,9 +1202,7 @@ class TopologyOptVoxelSolver(_SolverAssemblyMixin):
                     volume_constraint_module_ref.target_fraction
                 )
                 # A plateau above the upper bound is infeasible, even when
-                # the design has stopped changing. Also check the delivered
-                # blueprint: the robust dilated bound can be satisfied before
-                # its periodic rescaling has reached the requested budget.
+                # the design has stopped changing.
                 volume_tolerance = max(1e-4, 0.01 * current_volume_target)
                 material_budget_settled = (
                     current_constrained_fraction
@@ -1085,13 +1213,6 @@ class TopologyOptVoxelSolver(_SolverAssemblyMixin):
                         current_constrained_fraction
                         >= current_volume_target
                         - max(0.01, 0.03 * current_volume_target)
-                    )
-                if use_robust and not minimum_mass_objective:
-                    blueprint_fraction = float(np.mean(sx_blueprint.state))
-                    material_budget_settled = material_budget_settled and (
-                        total_vol_target - max(0.01, 0.03 * total_vol_target)
-                        <= blueprint_fraction
-                        <= total_vol_target + max(1e-4, 0.01 * total_vol_target)
                     )
                 if (
                     latest_obj_change < obj_tol
@@ -1121,7 +1242,7 @@ class TopologyOptVoxelSolver(_SolverAssemblyMixin):
         # Re-evaluating here repeats assembly and every load-case solve.
         result.design_density = _density_grid_from_state(sx.state, domain)
         result.density = _physical_density_grid(
-            np.asarray(sx_blueprint.state, dtype=float)
+            np.asarray(volume_density.state, dtype=float)
         )
         # Surface recovery needs the filtered field, not the projected one; see
         # TopologyOptVoxelResult.recovery_density.
@@ -1143,10 +1264,20 @@ class TopologyOptVoxelSolver(_SolverAssemblyMixin):
             else None
         )
         result.recovery_cutoff = _projection_matched_level(
-            0.5,
+            p.lattice_existence_cutoff if lattice else 0.5,
             beta=result.projection_beta or 0.0,
             eta=result.projection_eta if result.projection_eta is not None else 0.5,
         )
+        if lattice:
+            # The recovered body is the existence's material, found on its
+            # filtered field like a topology; the cells grade its inside.
+            existence = np.asarray(sx_blueprint.state, dtype=float)
+            cell_density = np.asarray(srfilt.state, dtype=float)
+            result.lattice_existence = _physical_density_grid(existence)
+            result.lattice_cell_density = _density_grid_from_state(cell_density, domain)
+            result.lattice = _lattice_zone_report(
+                p, lattice_law, lattice_interpolations[0], matrix_free_modules, load_cases,
+                existence, cell_density, active_mask, source_mask_flat, raw_scomps)
         result.compliance_history = comp_hist
         result.change_history = change_hist
         result.stress_history = stress_hist
@@ -1172,8 +1303,7 @@ class TopologyOptVoxelSolver(_SolverAssemblyMixin):
         performance.update(total_seconds=perf_counter()-started,
                            grid_shape=[int(domain.nelx), int(domain.nely), int(domain.nelz)],
                            voxel_count=int(domain.nel), load_cases=len(load_cases),
-                           stress_constraint_enabled=bool(p.stress_constraint_enabled),
-                           robust_length_scale=bool(use_robust))
+                           stress_constraint_enabled=bool(p.stress_constraint_enabled))
         if matrix_free_modules:
             performance['matrix_free'] = [module.elasticity.statistics for module in matrix_free_modules]
         result.performance = performance

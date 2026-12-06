@@ -1,0 +1,1172 @@
+# Copyright (c) 2026 Kutay Demir.
+# Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
+
+"""Editor pages for the items of a study (one page per outline item)."""
+
+from __future__ import annotations
+
+import html
+import logging
+from typing import TYPE_CHECKING
+
+from PySide6 import QtCore, QtWidgets
+
+from pylcss.cae.studies.conditions import ImpactSettings, LoadSettings, SupportSettings
+from pylcss.cae.studies.model import LoadCase, Part, Study
+from pylcss.cae.studies.selection import SELECTOR_TYPES, SelectionSettings
+from pylcss.user_interface.common.ui_kit import SegmentedControl
+
+from . import layouts
+from .forms import Field, Section, SettingsForm
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .workbench import StudyWorkbench
+
+logger = logging.getLogger(__name__)
+
+
+def _title(text: str) -> QtWidgets.QLabel:
+    label = QtWidgets.QLabel(text)
+    label.setObjectName("StudyPageTitle")
+    label.setStyleSheet("font-size: 14px; font-weight: 600; padding: 2px 0 4px 0;")
+    return label
+
+
+def _hint(text: str) -> QtWidgets.QLabel:
+    label = QtWidgets.QLabel(text)
+    label.setWordWrap(True)
+    label.setStyleSheet("color: #8f98a5; font-size: 11px;")
+    return label
+
+
+class Page(QtWidgets.QWidget):
+    """Base of an editor page: a title and a vertical stack of widgets."""
+
+    def __init__(self, workbench: "StudyWorkbench", title: str) -> None:
+        super().__init__()
+        self.workbench = workbench
+        # Keep the page at its natural height; a taller viewport must not spread the rows apart.
+        self.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Maximum)
+        self.body = QtWidgets.QVBoxLayout(self)
+        self.body.setContentsMargins(10, 8, 10, 10)
+        self.body.setSpacing(8)
+        self.body.setAlignment(QtCore.Qt.AlignTop)
+        self.title_label = _title(title)
+        self.body.addWidget(self.title_label)
+
+    @property
+    def study(self) -> Study:
+        return self.workbench.study
+
+    def form(self, block, sections) -> SettingsForm:
+        form = SettingsForm(
+            block, sections,
+            base_dir=self.workbench.project_dir,
+            code_editor=self.workbench.edit_code,
+        )
+        self.body.addWidget(form)
+        # A changed setting can show or hide rows, and with them the widest label.
+        form.changed.connect(lambda *_: QtCore.QTimer.singleShot(0, self, self.align_label_columns))
+        return form
+
+    def align_label_columns(self) -> None:
+        """Give the forms placed directly on the page one label column.
+
+        The name row and a settings form are separate form layouts; without a
+        shared label width their fields start at different heights of indent.
+        Forms inside a group box keep their own column.
+        """
+        labels = []
+        for form in self.findChildren(QtWidgets.QFormLayout):
+            host = form.parentWidget()
+            inside_group = False
+            while host is not None and host is not self:
+                if isinstance(host, QtWidgets.QGroupBox):
+                    inside_group = True
+                    break
+                host = host.parentWidget()
+            if inside_group:
+                continue
+            for row in range(form.rowCount()):
+                item = form.itemAt(row, QtWidgets.QFormLayout.LabelRole)
+                label = item.widget() if item is not None else None
+                if isinstance(label, QtWidgets.QLabel) and label.text():
+                    label.ensurePolished()
+                    labels.append((label, form.isRowVisible(row)))
+        shown = [label.sizeHint().width() for label, visible in labels if visible]
+        if shown:
+            width = max(shown)
+            for label, _visible in labels:
+                label.setMinimumWidth(width)
+
+    def name_edit(self, value: str, on_commit) -> QtWidgets.QLineEdit:
+        edit = QtWidgets.QLineEdit(value)
+        edit.editingFinished.connect(lambda: on_commit(edit))
+        row = QtWidgets.QFormLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addRow("Name", edit)
+        self.body.addLayout(row)
+        return edit
+
+    def shown(self) -> None:
+        """Called when the page becomes the visible editor."""
+
+
+# -- study --------------------------------------------------------------------
+
+class StudyPage(Page):
+    def __init__(self, workbench) -> None:
+        super().__init__(workbench, workbench.study.title + " Study")
+        study = self.study
+        form = QtWidgets.QFormLayout()
+        name = QtWidgets.QLineEdit(study.name)
+        name.editingFinished.connect(lambda: self._rename(name.text()))
+        form.addRow("Name", name)
+        description = QtWidgets.QPlainTextEdit(study.description)
+        description.setMaximumHeight(90)
+
+        def _description_changed() -> None:
+            text = description.toPlainText()
+            if study.description != text:
+                study.description = text
+                workbench._set_modified()
+
+        description.textChanged.connect(_description_changed)
+        form.addRow("Description", description)
+        self.body.addLayout(form)
+        self.body.addWidget(_hint(self._workflow_text()))
+        self.checks = QtWidgets.QLabel()
+        self.checks.setWordWrap(True)
+        self.checks.setTextFormat(QtCore.Qt.RichText)
+        self.checks.linkActivated.connect(lambda index: workbench.open_setup_issue(self._issues[int(index)]))
+        self._issues = []
+        self.body.addWidget(self.checks)
+        run = QtWidgets.QPushButton("Generate Lattice" if study.kind == "lattice" else "Run Study")
+        run.setObjectName("StudyRunButton")
+        run.clicked.connect(workbench.run_study)
+        self.body.addWidget(run)
+
+    def _workflow_text(self) -> str:
+        return {
+            "fea": "Define the parts, mesh, supports and loads. A static study solves "
+                   "each load case; a modal study finds natural frequencies.",
+            "crash": "Define the part, its shell or solid mesh, supports and the impact "
+                     "event. OpenCourant solves the explicit dynamics.",
+            "topopt": "Define the design space, supports and loads, then set the target "
+                      "volume. The optimizer keeps the stiffest material layout.",
+            "lattice": "Choose a source body, unit cell, cell size, and target relative density.",
+        }[self.study.kind]
+
+    def _rename(self, text: str) -> None:
+        new_name = text.strip() or self.study.name
+        if new_name != self.study.name:
+            self.study.name = new_name
+            mark_mod = getattr(self.workbench, "_set_modified", None)
+            if callable(mark_mod):
+                mark_mod()
+        self.workbench.refresh_outline()
+
+    def shown(self) -> None:
+        issues = self.study.issues()
+        if not issues and self.study.kind == "crash":
+            if issue := self.workbench.cached_crash_impact_issue():
+                issues.append(issue)
+        if issues:
+            self._issues = issues
+            items = "".join(
+                f'<li><a href="{i}">{html.escape(issue)}</a></li>' if self.study.kind == "fea"
+                else f"<li>{html.escape(issue)}</li>" for i, issue in enumerate(issues)
+            )
+            heading = "Before generating" if self.study.kind == "lattice" else "Before running:"
+            self.checks.setText(f"<b>{heading}</b><ul style='margin-left:-20px'>{items}</ul>")
+            self.checks.setStyleSheet("color: #ffb35c;")
+        else:
+            self.checks.setText("Ready to generate." if self.study.kind == "lattice" else "Ready to run.")
+            self.checks.setStyleSheet("color: #72d38a;")
+
+
+# -- parts --------------------------------------------------------------------
+
+class PartPage(Page):
+    def __init__(self, workbench, part: Part) -> None:
+        super().__init__(workbench, "Design Space" if workbench.study.kind == "topopt" else "Part")
+        self.part = part
+        self.name_edit(part.name, self._rename)
+        geometry_group = QtWidgets.QGroupBox("Geometry")
+        geometry_layout = QtWidgets.QVBoxLayout(geometry_group)
+        self.geometry_form = SettingsForm(
+            part.geometry, layouts.geometry_layout(self.study),
+            base_dir=workbench.project_dir, code_editor=workbench.edit_code,
+        )
+        self.geometry_form.changed.connect(self._geometry_changed)
+        geometry_layout.addWidget(self.geometry_form)
+        buttons = QtWidgets.QHBoxLayout()
+        show = QtWidgets.QPushButton("Show Geometry")
+        show.clicked.connect(lambda: workbench.preview_part(part, force=True))
+        buttons.addWidget(show)
+        if part.geometry.source == "FreeCAD Part":
+            open_freecad = QtWidgets.QPushButton("Open in FreeCAD")
+            open_freecad.clicked.connect(lambda: workbench.open_in_freecad(part))
+            buttons.addWidget(open_freecad)
+        geometry_layout.addLayout(buttons)
+        self.body.addWidget(geometry_group)
+        if self.study.uses_material:
+            material_group = QtWidgets.QGroupBox("Material")
+            material_layout = QtWidgets.QVBoxLayout(material_group)
+            self.material_form = SettingsForm(part.material, layouts.material_layout(self.study))
+            self.material_form.changed.connect(lambda *_: workbench.mark_dirty("material"))
+            material_layout.addWidget(self.material_form)
+            self.body.addWidget(material_group)
+        if not self.study.single_part and len(self.study.parts) > 1:
+            remove = QtWidgets.QPushButton("Remove Part")
+            remove.clicked.connect(lambda: workbench.remove_item(part))
+            self.body.addWidget(remove)
+
+    def _rename(self, edit: QtWidgets.QLineEdit) -> None:
+        self.workbench.rename_part(self.part, edit.text())
+        edit.setText(self.part.name)
+
+    def _geometry_changed(self, name: str, value) -> None:
+        if name == "source":
+            from pylcss.cae.studies.geometry import DEFAULT_CADQUERY_PARAMETERS
+
+            params = str(self.part.geometry.get_property("parameters") or "")
+            if value == "FreeCAD Part" and params.strip() == DEFAULT_CADQUERY_PARAMETERS.strip():
+                self.part.geometry.set_property("parameters", "")
+            elif value == "CadQuery Script" and not params.strip():
+                self.part.geometry.set_property("parameters", DEFAULT_CADQUERY_PARAMETERS)
+            # The page shows different fields and buttons for each source.
+            QtCore.QTimer.singleShot(0, self.workbench.refresh_current_page)
+        self.workbench.mark_dirty("geometry", part=self.part)
+
+    def shown(self) -> None:
+        self.workbench.preview_part(self.part)
+
+
+# -- mesh -----------------------------------------------------------------------
+
+class MeshPage(Page):
+    def __init__(self, workbench) -> None:
+        super().__init__(workbench, "Mesh")
+        form = self.form(self.study.mesh, layouts.mesh_layout(self.study))
+        self.refinement_editors = []
+        if self.study.kind == "fea":
+            for part in self.study.parts:
+                if part.geometry.is_mesh_source():
+                    continue
+                part.refinement.set_property("part", part.name)
+                editor = SelectionEditor(workbench, part.refinement, title=f"Refinement faces · {part.name}",
+                                         refinement=True)
+                self.body.addWidget(editor)
+                self.refinement_editors.append(editor)
+
+        def update_refinement():
+            active = bool(self.study.mesh.get_property("refinement_size"))
+            for editor in self.refinement_editors:
+                editor.setVisible(active)
+        update_refinement()
+
+        def mesh_changed(name, _value):
+            if name == "refinement_size":
+                workbench.cancel_pick()
+                update_refinement()
+            workbench.mark_dirty("mesh")
+
+        form.changed.connect(mesh_changed)
+        generate = QtWidgets.QPushButton("Generate Mesh")
+        generate.clicked.connect(workbench.generate_mesh)
+        self.body.addWidget(generate)
+        self.status = _hint(workbench.cached_mesh_summary())
+        self.body.addWidget(self.status)
+        workbench.mesh_status_changed.connect(self._set_mesh_status)
+
+    def _set_mesh_status(self, text: str) -> None:
+        try:
+            self.status.setText(text)
+        except RuntimeError:
+            pass
+
+
+# -- selections -------------------------------------------------------------------
+
+_RULES = tuple(name for name in SELECTOR_TYPES if name != "Picked")
+_PLURAL = {"face": "faces", "edge": "edges", "vertex": "vertices", "mesh node": "mesh nodes"}
+_OK_STYLE = "font-weight: 600;"
+_WARN_STYLE = "color: #d29922; font-weight: 600;"
+_ERROR_STYLE = "color: #e5534b;"
+
+
+def _count_text(count: int, entity: str) -> str:
+    return f"{count} {entity if count == 1 else _PLURAL.get(entity, entity + 's')}"
+
+
+def _selection_fields(study: Study, refinement: bool = False) -> list:
+    method = lambda *values: (lambda block: str(block.get_property("selector_type")) in values)  # noqa: E731
+    names = [part.name for part in study.parts]
+    fields = []
+    if not refinement and len(names) > 1:
+        fields.append(Field("part", "Part", options={"items": names}))
+    if not refinement:
+        fields.append(Field("entity_type", "Entity"))
+    hide_mesh_condition = refinement or study.kind == "topopt"
+    rules = [rule for rule in _RULES if not hide_mesh_condition or rule != "Mesh Condition"]
+    fields += [
+        Field("selector_type", "Rule", lambda block: str(block.get_property("selector_type")) != "Picked",
+              options={"items": rules, "labels": {"NearestToPoint": "Nearest to Point"}},
+              tooltip="A rule follows the geometry when dimensions change. Direction/Box/Point/"
+                      "Range/Index/Largest Area select by position; Tag uses faces named in a "
+                      "CadQuery part; Mesh Condition is a solver-side node expression such as x < 0.001."),
+        Field("direction", "Direction", method("Direction"),
+              tooltip="CadQuery selector: >Z top, <Z bottom, >X, <X, >Y, <Y, |Z parallel to Z."),
+        Field("near_x", "Point X (mm)", method("NearestToPoint")),
+        Field("near_y", "Point Y (mm)", method("NearestToPoint")),
+        Field("near_z", "Point Z (mm)", method("NearestToPoint")),
+        Field("box_min_x", "Box min X (mm)", method("Box")),
+        Field("box_max_x", "Box max X (mm)", method("Box")),
+        Field("box_min_y", "Box min Y (mm)", method("Box")),
+        Field("box_max_y", "Box max Y (mm)", method("Box")),
+        Field("box_min_z", "Box min Z (mm)", method("Box")),
+        Field("box_max_z", "Box max Z (mm)", method("Box")),
+        Field("range_expr", "Range", method("Coordinate Range"),
+              tooltip="Expression on the entity centre, e.g. (x > 0) & (y < 20)."),
+        Field("tag", "Tag", method("Tag")),
+        Field("face_index", "Index", method("Index"), minimum=0),
+        Field("condition", "Node condition", method("Mesh Condition"),
+              tooltip="Expression on mesh node coordinates in mm, e.g. x < 0.001."),
+    ]
+    return fields
+
+
+class SelectionEditor(QtWidgets.QGroupBox):
+    """Where a condition applies: entities picked in the viewer or a selection rule."""
+
+    def __init__(self, workbench, selection: SelectionSettings, *, title: str = "Applies To",
+                 optional_text: str | None = None, refinement: bool = False) -> None:
+        super().__init__(title)
+        self.workbench = workbench
+        self.selection = selection
+        self._picking = False
+        current = str(selection.get_property("selector_type") or "Picked")
+        self._last_rule = current if current in _RULES else "Direction"
+        study = workbench.study
+        if not selection.get_property("part") and study.parts:
+            selection.set_property("part", study.parts[0].name)
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(8, 6, 8, 8)
+        layout.setSpacing(6)
+        if optional_text:
+            layout.addWidget(_hint(optional_text))
+        self.scope = SegmentedControl(["Pick in Viewer", "Rule"])
+        self.scope.setToolTip("Pick: click entities in the 3D view.\n"
+                              "Rule: select by direction, position, tag or a mesh expression.")
+        self.scope.index_changed.connect(self._scope_changed)
+        layout.addWidget(self.scope)
+        self.form = SettingsForm(selection, _selection_fields(study, refinement))
+        rule_box = self.form.widgets.get("selector_type")
+        if isinstance(rule_box, QtWidgets.QComboBox) and rule_box.findData("Picked") >= 0:
+            blocker = QtCore.QSignalBlocker(rule_box)
+            rule_box.removeItem(rule_box.findData("Picked"))
+            del blocker
+        self.form.changed.connect(self._changed)
+        layout.addWidget(self.form)
+        self.status = QtWidgets.QLabel()
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        self.pick_row = QtWidgets.QWidget()
+        row = QtWidgets.QHBoxLayout(self.pick_row)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.pick_button = QtWidgets.QPushButton()
+        self.pick_button.clicked.connect(self._pick_clicked)
+        self.clear_button = QtWidgets.QPushButton("Clear")
+        self.clear_button.clicked.connect(self.clear)
+        row.addWidget(self.pick_button, 1)
+        row.addWidget(self.clear_button)
+        layout.addWidget(self.pick_row)
+        workbench.selection_resolved.connect(self._resolved)
+        self.set_picking(False)
+        self.refresh()
+
+    # -- state ---------------------------------------------------------------------
+    def is_pick_mode(self) -> bool:
+        return str(self.selection.get_property("selector_type")) == "Picked"
+
+    def _entity(self) -> str:
+        return str(self.selection.get_property("entity_type") or "Face").lower()
+
+    def _set_status(self, text: str, style: str = "") -> None:
+        self.status.setText(text)
+        self.status.setStyleSheet(style)
+
+    # -- user actions ----------------------------------------------------------------
+    def _scope_changed(self, index: int) -> None:
+        target = "Picked" if index == 0 else self._last_rule
+        if str(self.selection.get_property("selector_type")) == target:
+            return
+        self.workbench.cancel_pick()
+        self.selection.set_property("selector_type", target)
+        self.form.refresh_values()
+        self.form.refresh_visibility()
+        self._changed("selector_type", target)
+
+    def _pick_clicked(self) -> None:
+        if self._picking:
+            self.workbench.finish_pick()
+        else:
+            self.workbench.start_pick(self)
+
+    def _changed(self, name: str, value) -> None:
+        if name == "selector_type" and str(value) in _RULES:
+            self._last_rule = str(value)
+        if name in {"part", "entity_type"}:
+            self.workbench.cancel_pick()
+            if self.selection.picked_indices():
+                # Indices of another part or entity type would select the wrong entities.
+                self.selection.set_picked_entities([])
+        self.refresh()
+        self.workbench.mark_dirty("selection")
+        if not self._picking:
+            self.workbench.show_selection(self.selection)
+
+    def clear(self) -> None:
+        self.workbench.cancel_pick()
+        self.selection.set_picked_entities([])
+        self.refresh()
+        self.workbench.mark_dirty("selection")
+        self.workbench.show_selection(self.selection)
+
+    # -- called by the workbench -------------------------------------------------
+    def set_picked(self, indices) -> None:
+        self.selection.set_picked_entities(sorted(set(int(i) for i in indices)))
+        self.refresh()
+        self.workbench.mark_dirty("selection")
+
+    def set_picking(self, active: bool) -> None:
+        self._picking = bool(active)
+        if active:
+            self.pick_button.setText("Done")
+            self.pick_button.setStyleSheet(
+                "QPushButton { background: #27ae60; color: white; font-weight: bold; }"
+            )
+        else:
+            self.pick_button.setText("Select in Viewer")
+            self.pick_button.setStyleSheet("")
+            self.refresh()
+
+    def show_live_count(self, indices) -> None:
+        count = len(indices)
+        self._set_status(
+            f"{_count_text(count, self._entity())} selected. Click selects, Ctrl+click adds or "
+            "removes, Shift+click removes.",
+            _OK_STYLE if count else _WARN_STYLE,
+        )
+
+    def _resolved(self, selection, count: int, noun: str, problem: str) -> None:
+        if selection is not self.selection or self.is_pick_mode():
+            return
+        noun = noun or self._entity()
+        try:
+            if problem:
+                self._set_status(problem, _ERROR_STYLE)
+            elif self.selection.is_condition():
+                self._set_status("Applied by the solver to the mesh nodes where "
+                                 f"{self.selection.get_property('condition')}.")
+            elif count == 0:
+                self._set_status(f"The rule matches no {noun}.", _ERROR_STYLE)
+            else:
+                self._set_status(f"Rule matches {_count_text(count, noun)}.", _OK_STYLE)
+        except RuntimeError:
+            pass  # the page was closed while the selection was resolved
+
+    def refresh(self) -> None:
+        picked = self.is_pick_mode()
+        self.scope.set_index(0 if picked else 1)
+        self.pick_row.setVisible(picked)
+        if self._picking:
+            return
+        if picked:
+            count = len(self.selection.picked_indices())
+            entity = self._entity()
+            if count:
+                self._set_status(f"{_count_text(count, entity)} selected.", _OK_STYLE)
+            else:
+                self._set_status(f"No {entity} selected yet. Click Select in Viewer.", _WARN_STYLE)
+        elif self.selection.is_condition():
+            self._set_status("Applied by the solver to the mesh nodes where "
+                             f"{self.selection.get_property('condition')}.")
+        else:
+            self._set_status("")
+
+
+class ConditionPage(Page):
+    """A support, load or the impact event, with its selection."""
+
+    def __init__(self, workbench, condition) -> None:
+        kind = {SupportSettings: "Support", LoadSettings: "Load", ImpactSettings: "Impact"}[type(condition)]
+        super().__init__(workbench, kind)
+        self.condition = condition
+        if not isinstance(condition, ImpactSettings):
+            self.name_edit(condition.name(), self._rename)
+        study = self.study
+        if isinstance(condition, SupportSettings):
+            sections = layouts.support_layout(study)
+        elif isinstance(condition, LoadSettings):
+            sections = layouts.load_layout(study)
+        else:
+            sections = layouts.impact_layout()
+        self.settings_form = self.form(condition, sections)
+        self.settings_form.changed.connect(self._settings_changed)
+        self._impact_summary = _hint("") if isinstance(condition, ImpactSettings) else None
+        if self._impact_summary is not None:
+            self.body.addWidget(self._impact_summary)
+        self.selection_editor = SelectionEditor(
+            workbench, condition.selection,
+            title="Impact Face" if isinstance(condition, ImpactSettings) else "Applies To",
+        )
+        self.selection_editor.form.changed.connect(lambda *_: self._update_impact_summary())
+        workbench.selection_resolved.connect(self._selection_resolved)
+        self.body.addWidget(self.selection_editor)
+        self._face_only_hint = _hint("This load type applies to CAD faces only.")
+        self._face_only_hint.setVisible(False)
+        self.body.addWidget(self._face_only_hint)
+        self._update_selection_visibility()
+        if not isinstance(condition, ImpactSettings):
+            remove = QtWidgets.QPushButton(f"Remove {kind}")
+            remove.clicked.connect(lambda: workbench.remove_item(condition))
+            self.body.addWidget(remove)
+
+    def _rename(self, edit: QtWidgets.QLineEdit) -> None:
+        self.workbench.rename_condition(self.condition, edit.text())
+        edit.setText(self.condition.name())
+
+    def _settings_changed(self, _name, _value) -> None:
+        self._update_selection_visibility()
+        self.workbench.mark_dirty("condition")
+
+    def _selection_resolved(self, selection, _count, _noun, _problem) -> None:
+        if selection is self.condition.selection:
+            self._update_impact_summary()
+
+    def _update_impact_summary(self) -> None:
+        if self._impact_summary is None:
+            return
+        condition = self.condition
+        scope = condition.get_property("application_scope")
+        try:
+            mass = float(condition.get_property("impactor_mass_kg"))
+            velocity = tuple(float(condition.get_property(f"velocity_{axis}")) for axis in "xyz")
+        except (TypeError, ValueError):
+            self._impact_summary.setText("Enter numeric impact velocity and mass values.")
+            return
+        if scope == "Prescribed moving wall" or (
+            scope == "Fixed specimen + moving impactor" and mass == 0
+        ):
+            text = "The rigid wall moves at the specified constant velocity throughout the event."
+        elif scope == "Moving body + fixed wall":
+            text = "The body starts with the specified velocity. Optional ballast is applied at its trailing end."
+        else:
+            text = "The rigid impactor starts with the specified velocity and decelerates on contact."
+        issue = condition.direction_issue(velocity) or self.workbench.cached_crash_impact_issue()
+        self._impact_summary.setText(issue or text)
+        self._impact_summary.setToolTip(text if issue else "")
+
+    def _update_selection_visibility(self) -> None:
+        needs = getattr(self.condition, "needs_selection", lambda: True)()
+        if not needs:
+            self.workbench.cancel_pick()
+        self.selection_editor.setVisible(needs)
+        from pylcss.cae.studies.conditions import FACE_ONLY_LOAD_TYPES
+
+        face_only_load = (
+            needs
+            and isinstance(self.condition, LoadSettings)
+            and self.condition.load_type in FACE_ONLY_LOAD_TYPES
+        )
+        face_only = face_only_load or isinstance(self.condition, ImpactSettings)
+        entity_box = self.selection_editor.form.widgets.get("entity_type")
+        if isinstance(entity_box, QtWidgets.QComboBox):
+            model = entity_box.model()
+            for idx in range(entity_box.count()):
+                item_data = str(entity_box.itemData(idx) or entity_box.itemText(idx)).title()
+                item = model.item(idx) if hasattr(model, "item") else None
+                if item is not None:
+                    item.setEnabled(not face_only or item_data == "Face")
+            if face_only and str(self.condition.selection.get_property("entity_type") or "Face").title() != "Face":
+                self.workbench.cancel_pick()
+                self.condition.selection.set_property("entity_type", "Face")
+                face_idx = entity_box.findData("Face")
+                if face_idx < 0:
+                    face_idx = entity_box.findText("Face")
+                if face_idx >= 0:
+                    blocker = QtCore.QSignalBlocker(entity_box)
+                    entity_box.setCurrentIndex(face_idx)
+                    del blocker
+                self.selection_editor.refresh()
+        self._face_only_hint.setVisible(face_only_load)
+        self._update_impact_summary()
+
+    def shown(self) -> None:
+        if self.selection_editor.isVisible():
+            self.workbench.show_selection(self.condition.selection)
+
+
+# -- load cases ---------------------------------------------------------------------
+
+class LoadCasesPage(Page):
+    """Which loads act together; supports apply to every load case.
+
+    The cases are listed on top and the loads of the selected case below it,
+    so the page stays readable in a narrow column however many loads there
+    are (a case-by-load grid needs a column per load).
+    """
+
+    def __init__(self, workbench) -> None:
+        super().__init__(workbench, "Load Cases")
+        self.body.addWidget(_hint(
+            "Each load case is solved on its own with all supports. Without load cases "
+            "every load acts in one case."
+        ))
+        self.cases = QtWidgets.QListWidget()
+        self.cases.setEditTriggers(QtWidgets.QAbstractItemView.DoubleClicked
+                                   | QtWidgets.QAbstractItemView.EditKeyPressed)
+        self.cases.setToolTip("Double-click a load case to rename it.")
+        self.cases.currentRowChanged.connect(self._show_loads)
+        self.cases.itemChanged.connect(self._case_renamed)
+        self.body.addWidget(self.cases)
+        buttons = QtWidgets.QHBoxLayout()
+        add = QtWidgets.QPushButton("Add Load Case")
+        add.clicked.connect(self._add)
+        self.remove_button = QtWidgets.QPushButton("Remove")
+        self.remove_button.clicked.connect(self._remove)
+        buttons.addWidget(add)
+        buttons.addWidget(self.remove_button)
+        self.body.addLayout(buttons)
+        self.loads_group = QtWidgets.QGroupBox("Loads in This Case")
+        group_layout = QtWidgets.QVBoxLayout(self.loads_group)
+        group_layout.setContentsMargins(8, 6, 8, 8)
+        self.loads = QtWidgets.QListWidget()
+        self.loads.itemChanged.connect(self._load_toggled)
+        group_layout.addWidget(self.loads)
+        self.body.addWidget(self.loads_group)
+        self._fill()
+
+    @staticmethod
+    def _fit(view: QtWidgets.QListWidget, rows: int) -> None:
+        """Show every row up to twelve without an inner scroll bar."""
+        row_height = view.sizeHintForRow(0) if view.count() else view.fontMetrics().height() + 8
+        shown = min(max(rows, 1), 12)
+        view.setFixedHeight(shown * row_height + 2 * view.frameWidth() + 2)
+
+    def _fill(self, row: int = 0) -> None:
+        study = self.study
+        blocker = QtCore.QSignalBlocker(self.cases)
+        self.cases.clear()
+        for case in study.load_cases:
+            item = QtWidgets.QListWidgetItem(case.name)
+            item.setFlags(item.flags() | QtCore.Qt.ItemIsEditable)
+            self.cases.addItem(item)
+        del blocker
+        self._fit(self.cases, self.cases.count())
+        has_cases = bool(study.load_cases)
+        self.cases.setVisible(has_cases)
+        self.remove_button.setEnabled(has_cases)
+        self.loads_group.setVisible(has_cases)
+        if has_cases:
+            self.cases.setCurrentRow(min(max(row, 0), len(study.load_cases) - 1))
+            self._show_loads(self.cases.currentRow())
+
+    def _show_loads(self, row: int) -> None:
+        study = self.study
+        if not 0 <= row < len(study.load_cases):
+            return
+        case = study.load_cases[row]
+        self.loads_group.setTitle(f"Loads in {case.name}")
+        blocker = QtCore.QSignalBlocker(self.loads)
+        self.loads.clear()
+        for load in study.loads:
+            item = QtWidgets.QListWidgetItem(load.name())
+            item.setData(QtCore.Qt.UserRole, load.name())
+            item.setFlags(QtCore.Qt.ItemIsUserCheckable | QtCore.Qt.ItemIsEnabled)
+            item.setCheckState(QtCore.Qt.Checked if load.name() in case.loads else QtCore.Qt.Unchecked)
+            self.loads.addItem(item)
+        del blocker
+        self._fit(self.loads, self.loads.count())
+
+    def _case_renamed(self, item: QtWidgets.QListWidgetItem) -> None:
+        row = self.cases.row(item)
+        case = self.study.load_cases[row]
+        name = item.text().strip()
+        if not name or name == case.name:
+            blocker = QtCore.QSignalBlocker(self.cases)
+            item.setText(case.name)
+            del blocker
+            return
+        case.name = name
+        self.loads_group.setTitle(f"Loads in {case.name}")
+        self.workbench.mark_dirty("load_cases")
+
+    def _load_toggled(self, item: QtWidgets.QListWidgetItem) -> None:
+        row = self.cases.currentRow()
+        if not 0 <= row < len(self.study.load_cases):
+            return
+        case = self.study.load_cases[row]
+        load = str(item.data(QtCore.Qt.UserRole))
+        names = [name for name in case.loads if name != load]
+        if item.checkState() == QtCore.Qt.Checked:
+            names.append(load)
+        case.loads = [l.name() for l in self.study.loads if l.name() in names]
+        self.workbench.mark_dirty("load_cases")
+
+    def _add(self) -> None:
+        study = self.study
+        name = study.unique_name(f"LC{len(study.load_cases) + 1}", (c.name for c in study.load_cases))
+        study.load_cases.append(LoadCase(name, [load.name() for load in study.loads]))
+        self._fill(len(study.load_cases) - 1)
+        self.workbench.mark_dirty("load_cases")
+
+    def _remove(self) -> None:
+        row = self.cases.currentRow()
+        if not 0 <= row < len(self.study.load_cases):
+            return
+        del self.study.load_cases[row]
+        self._fill(row)
+        self.workbench.mark_dirty("load_cases")
+
+
+# -- solver ------------------------------------------------------------------------
+
+class SolverPage(Page):
+    def __init__(self, workbench) -> None:
+        super().__init__(workbench, "Solver")
+        study = self.study
+        if study.kind == "fea":
+            form = self.form(study.solver, layouts.fea_solver_layout(study))
+            form.changed.connect(self._changed)
+        else:
+            sections = layouts.crash_solver_layout()
+            form = self.form(study.solver, [item for item in sections if isinstance(item, Field)])
+            form.changed.connect(self._changed)
+            toggle = QtWidgets.QToolButton()
+            toggle.setText("Advanced settings")
+            toggle.setCheckable(True)
+            toggle.setArrowType(QtCore.Qt.RightArrow)
+            toggle.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
+            self.body.addWidget(toggle, alignment=QtCore.Qt.AlignLeft)
+            advanced = self.form(study.solver, [item for item in sections if isinstance(item, Section)])
+            advanced.changed.connect(self._changed)
+            advanced.hide()
+            toggle.toggled.connect(advanced.setVisible)
+            toggle.toggled.connect(lambda expanded: toggle.setArrowType(
+                QtCore.Qt.DownArrow if expanded else QtCore.Qt.RightArrow
+            ))
+
+    def _changed(self, name, _value) -> None:
+        if name in {"visualization", "deformation_scale", "disp_scale"}:
+            self.workbench.apply_display_settings()
+            return
+        self.workbench.mark_dirty("solver")
+        if name == "analysis_type":
+            self.workbench.refresh_outline()
+
+
+# -- results -------------------------------------------------------------------------
+
+class ResultsPage(Page):
+    def __init__(self, workbench) -> None:
+        super().__init__(workbench, "Results")
+        # The workbench puts its result display settings (field, markers) here.
+        self.display_index = self.body.count()
+        result = workbench.result
+        if result is None:
+            text = "Generate the lattice to see results." if self.study.kind == "lattice" else "Run the study to see results."
+            self.body.addWidget(_hint(text))
+            return
+        if len(result.results) > 1:
+            form = QtWidgets.QFormLayout()
+            cases = QtWidgets.QComboBox()
+            cases.addItems(list(result.results))
+            cases.setCurrentText(workbench.active_case or next(iter(result.results)))
+            cases.currentTextChanged.connect(workbench.show_case)
+            self._case_combo = cases
+            form.addRow("Load case", cases)
+            self.body.addLayout(form)
+            self.display_index = self.body.count()
+        payload = result.case(workbench.active_case) if workbench.active_case else result.primary
+        payload = payload or {}
+        if self.study.kind == "crash":
+            self.status_box = QtWidgets.QGroupBox("Run status")
+            self._status_form = QtWidgets.QFormLayout(self.status_box)
+            self.body.addWidget(self.status_box)
+            self.display_index = self.body.count()
+        if self.study.kind == "topopt":
+            actions = QtWidgets.QHBoxLayout()
+            self.generate_lattice = QtWidgets.QPushButton("Generate Lattice")
+            self.generate_lattice.clicked.connect(lambda: workbench.run_topology_result_action("lattice"))
+            actions.addWidget(self.generate_lattice)
+            self.build_cad = QtWidgets.QPushButton("Build CAD")
+            self.build_cad.clicked.connect(lambda: workbench.run_topology_result_action("cad"))
+            actions.addWidget(self.build_cad)
+            self.verify_fea = QtWidgets.QPushButton("Verify with FEA")
+            self.verify_fea.clicked.connect(lambda: workbench.run_topology_result_action("fea"))
+            actions.addWidget(self.verify_fea)
+            self.body.addLayout(actions)
+        self.summary_box = QtWidgets.QGroupBox("Summary")
+        self._summary_form = QtWidgets.QFormLayout(self.summary_box)
+        self._summary_form.setContentsMargins(8, 6, 8, 8)
+        self._summary_form.setHorizontalSpacing(10)
+        self._summary_form.setVerticalSpacing(4)
+        self._summary_form.setLabelAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter)
+        if self.study.kind == "lattice":
+            self._summary_form.setRowWrapPolicy(QtWidgets.QFormLayout.WrapLongRows)
+        self.body.addWidget(self.summary_box)
+        self.topology_warnings = None
+        if self.study.kind == "topopt":
+            self.topology_warnings = _hint("")
+            warnings_box = QtWidgets.QGroupBox("Warnings")
+            QtWidgets.QVBoxLayout(warnings_box).addWidget(self.topology_warnings)
+        self.update_summary(payload)
+        if self.study.kind == "topopt":
+            self.display_index = self.body.count()
+            self._add_density_preview(payload)
+        if self.study.kind == "lattice":
+            elapsed = f"Generated in {result.elapsed_s:.1f} s."
+        elif self.study.kind == "crash":
+            elapsed = f"Elapsed time {result.elapsed_s:.1f} s"
+        else:
+            elapsed = f"Solved in {result.elapsed_s:.1f} s."
+        self.body.addWidget(_hint(elapsed))
+        if self.topology_warnings is not None:
+            self.body.addWidget(warnings_box)
+        elif result.warnings:
+            box = QtWidgets.QGroupBox("Warnings")
+            box_layout = QtWidgets.QVBoxLayout(box)
+            for warning in dict.fromkeys(result.warnings):
+                box_layout.addWidget(_hint(str(warning)))
+            self.body.addWidget(box)
+        if self.study.kind == "lattice":
+            export = QtWidgets.QPushButton("Export STL…")
+            export.clicked.connect(workbench.export_lattice_stl)
+            self.body.addWidget(export)
+        if self.study.kind == "crash":
+            if payload.get("frames"):
+                playback = QtWidgets.QPushButton("Show Playback")
+                playback.setToolTip("Open or restore the 3D impact animation toolbar")
+                playback.clicked.connect(workbench.show_crash_playback)
+                self.body.addWidget(playback)
+            histories = (payload.get("histories") or {}).get("raw") or {}
+            if len(histories.get("time_ms", [])) >= 2:
+                curves = QtWidgets.QPushButton("Crash Curves")
+                curves.clicked.connect(workbench.show_crash_curves)
+                self.body.addWidget(curves)
+            if payload.get("external_status") != "deck_written":
+                tables = QtWidgets.QPushButton("Checks && Tables")
+                tables.clicked.connect(lambda: workbench.results.open_detailed_results("crash_checks"))
+                self.body.addWidget(tables)
+        else:
+            tables = QtWidgets.QPushButton("Detailed Results")
+            tables.clicked.connect(lambda: workbench.results.open_detailed_results("overview"))
+            self.body.addWidget(tables)
+        if self.study.kind in {"fea", "crash", "topopt"}:
+            export = QtWidgets.QPushButton("Export Results…")
+            export.clicked.connect(lambda: workbench.export_results())
+            self.body.addWidget(export)
+
+    def refresh_topology_actions(self, payload=None) -> None:
+        if not hasattr(self, "build_cad"):
+            return
+        from pylcss.cae.design_studio.topology_optimization.geometry.cad_config import cached_cad_shape
+        from pylcss.cae.design_studio.topology_optimization.geometry.lattice_cad import topopt_export_formats
+        from pylcss.cae.design_studio.topology_optimization.integration.lattice_optimization import lattice_generation_unavailable_reason
+        from pylcss.cae.design_studio.topology_optimization.verification.fea_analysis import topopt_fea_unavailable_reason
+
+        result = self.workbench.result
+        if payload is None and result is not None:
+            payload = result.case(self.workbench.active_case)
+        payload = payload or {}
+        busy = bool(getattr(self.workbench, "_execution_is_active", lambda: False)()
+                    or getattr(self.workbench, "_active_topopt_subworkers", lambda: [])())
+        ready = cached_cad_shape(payload, "auto") is not None
+        lattice = bool(payload.get("lattice_optimization") or payload.get("generated_lattice"))
+        generated = bool(payload.get("generated_lattice"))
+        generation_reason = lattice_generation_unavailable_reason(payload) if lattice else ""
+        self.generate_lattice.setVisible(lattice and not generated)
+        self.generate_lattice.setEnabled(not busy and lattice and not generation_reason)
+        self.generate_lattice.setToolTip(generation_reason or "Generate the physical lattice from the optimized density field.")
+        self.build_cad.setVisible(not lattice or bool(generation_reason and not generated))
+        self.build_cad.setEnabled(not busy and not ready and bool(payload)
+                                  and "STEP" in topopt_export_formats(payload))
+        self.build_cad.setText("Build Lattice Envelope" if lattice else "CAD Built" if ready else "Build CAD")
+        reason = topopt_fea_unavailable_reason(payload)
+        self.verify_fea.setVisible(not lattice or generated)
+        self.verify_fea.setText("Verify Lattice with FEA" if lattice else "Verify with FEA")
+        self.verify_fea.setEnabled(not busy and not reason)
+        self.verify_fea.setToolTip(reason or "Run independent linear FEA with mesh refinement for every load case.")
+
+    def _add_density_preview(self, payload):
+        from pylcss.cae.user_interface.cad.result_fields import density_preview_values
+
+        values = density_preview_values(payload)
+        if values is None:
+            return
+        box = QtWidgets.QGroupBox("Density Preview")
+        form = QtWidgets.QFormLayout(box)
+        threshold = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        threshold.setRange(1, 95)
+        threshold.setValue(round(100 * float(payload.get("_density_preview_cutoff", payload.get("density_cutoff", .3)))))
+        threshold.setAccessibleName("Density threshold")
+        value_label = QtWidgets.QLabel()
+
+        def display(percent):
+            cutoff = percent / 100
+            count = len(values) - values.searchsorted(values.dtype.type(cutoff))
+            value_label.setText(f"{cutoff:.2f} · {count / len(values):.1%} of design voxels")
+
+        timer = QtCore.QTimer(threshold)
+        timer.setSingleShot(True)
+        timer.setInterval(100)
+        timer.timeout.connect(lambda: self.workbench.preview_topology_density(threshold.value() / 100))
+
+        def preview(percent):
+            display(percent)
+            if not timer.isActive():
+                timer.start()
+
+        threshold.valueChanged.connect(preview)
+        display(threshold.value())
+        form.addRow("Threshold", threshold)
+        form.addRow(value_label)
+        box.setToolTip("Hides voxels below the threshold in the Density view. This control only changes the preview.")
+        self.body.addWidget(box)
+
+    def update_summary(self, payload: dict | None) -> None:
+        while self._summary_form.rowCount():
+            self._summary_form.removeRow(0)
+        if not isinstance(payload, dict):
+            self.summary_box.setVisible(False)
+            return
+        from pylcss.cae.user_interface.cad.result_presentation import (
+            crash_status_rows, fea_context_rows, metric_value,
+        )
+
+        if self.study.kind == "crash":
+            while self._status_form.rowCount():
+                self._status_form.removeRow(0)
+            for label, value in crash_status_rows(payload):
+                state = QtWidgets.QLabel(value)
+                state.setStyleSheet("font-weight: 600;")
+                self._status_form.addRow(label, state)
+
+        rows: list[tuple[str, str]] = []
+        metric_help: dict[str, str] = {}
+        rtype = str(payload.get("type") or "").lower()
+        if self.study.kind == "fea":
+            combo = getattr(self, "_case_combo", None)
+            if combo is not None:
+                blocker = QtCore.QSignalBlocker(combo)
+                combo.setCurrentText(self.workbench.active_case or combo.currentText())
+                del blocker
+            rows.extend(fea_context_rows(payload, include_case=combo is None))
+        status = str(payload.get("external_status") or "").lower()
+        if status == "deck_written":
+            rows.append(("Status", "Input deck written"))
+            deck_path = payload.get("input_file") or payload.get("input_deck")
+            if deck_path:
+                rows.append(("Input file", str(deck_path)))
+        elif rtype == "modal":
+            modes = payload.get("modes") or []
+            rows.append(("Modes", str(len(modes))))
+            if payload.get("active_mode") is not None:
+                rows.append(("Active mode", str(payload["active_mode"])))
+            if payload.get("frequency_hz") is not None:
+                rows.append(("Frequency", metric_value(payload["frequency_hz"], "Hz")))
+        elif self.study.kind == "crash":
+            metrics = payload.get("crash_metrics") or {}
+            def _mval(key: str, mkey: str | None = None):
+                val = payload.get(key)
+                if val is None and mkey:
+                    val = metrics.get(mkey)
+                return val
+
+            peak_f = _mval("peak_force", "peak_crushing_force_kN")
+            mean_f = _mval("mean_force", "mean_crushing_force_kN")
+            cfe = _mval("crush_force_efficiency", "crush_force_efficiency")
+            e_abs = _mval("absorbed_energy_kj", "absorbed_energy_kJ")
+            sea = _mval("specific_energy_absorption", "specific_energy_absorption_kJ_kg")
+            stroke = _mval("crush_distance", "useful_crush_stroke_mm")
+            peak_g = _mval("peak_acceleration_g", "peak_acceleration_g")
+            n_failed = payload.get("n_failed")
+            if peak_f is not None:
+                filtering = (payload.get("histories") or {}).get("processing", {}).get("force_filter", {})
+                suffix = f" · CFC {filtering['cfc']}" if filtering.get("applied") else " · unfiltered"
+                rows.append(("Peak force", metric_value(peak_f, "kN") + suffix))
+            if mean_f is not None:
+                rows.append(("Mean force", metric_value(mean_f, "kN")))
+            if cfe is not None:
+                rows.append(("Crush force efficiency", f"{float(cfe) * 100.0:.1f} %"))
+            if e_abs is not None:
+                rows.append(("Internal energy at end", metric_value(e_abs, "kJ")))
+            if sea is not None:
+                rows.append(("Specific energy absorption", metric_value(sea, "kJ/kg")))
+            if stroke is not None:
+                rows.append(("Crush stroke", metric_value(stroke, "mm")))
+            if peak_g is not None and float(peak_g) > 0.0:
+                measurement = (payload.get("histories") or {}).get("measurement") or {}
+                label = "Peak impact-face acceleration" if measurement.get("effective_prescribed_wall") else "Peak deceleration"
+                rows.append((label, metric_value(peak_g, "g")))
+            if payload.get("peak_stress") is not None:
+                rows.append(("Peak von Mises", metric_value(payload["peak_stress"], "MPa")))
+            if n_failed is not None:
+                rows.append(("Eroded elements", str(int(n_failed))))
+        elif rtype in {"fea", "external_solver"}:
+            if payload.get("peak_stress_nodal") is not None:
+                rows.append(("Peak von Mises stress", metric_value(payload["peak_stress_nodal"], "MPa")))
+            if payload.get("peak_displacement") is not None:
+                rows.append(("Peak displacement", metric_value(payload["peak_displacement"], "mm")))
+            if payload.get("peak_plastic_strain") is not None:
+                rows.append(("Peak equivalent plastic strain", metric_value(payload["peak_plastic_strain"])))
+            min_fos = payload.get("minimum_yield_safety_factor", payload.get("min_safety_factor"))
+            if min_fos is not None:
+                rows.append(("Minimum yield safety factor", metric_value(min_fos)))
+            if payload.get("equilibrium_error_pct") is not None:
+                err = float(payload["equilibrium_error_pct"])
+                tag = "OK" if payload.get("equilibrium_balanced", err < 1.0) else "Check"
+                rows.append(("Force equilibrium error", f"{err:.3g}% ({tag})"))
+            if payload.get("moment_residual_nmm") is not None:
+                rows.append(("Moment residual", metric_value(payload["moment_residual_nmm"], "N·mm")))
+            if payload.get("mass") is not None:
+                rows.append(("Mass", metric_value(payload["mass"], "kg", scale=1000.0)))
+        elif rtype == "topopt_voxel" and self.study.kind == "lattice":
+            from pylcss.cae.user_interface.cad.result_presentation import lattice_infill_metrics
+
+            rows.extend((label, value) for label, value, _meaning in lattice_infill_metrics(payload))
+        elif rtype == "topopt_voxel":
+            from pylcss.cae.user_interface.cad.result_presentation import (
+                fea_result,
+                is_lattice_result,
+                lattice_material_rows,
+                run_status,
+            )
+
+            lattice_res = is_lattice_result(payload)
+            lattice_solve = bool(payload.get("lattice_optimization") or payload.get("generated_lattice"))
+            optimization = payload.get("topology_source") or payload
+            is_opt = bool(optimization.get("lattice_optimization")) or not payload.get("generated_lattice")
+            gate = payload.get("quality_gate") or {}
+            if self.study.kind == "topopt":
+                self.title_label.setText(f"Results · {str(gate.get('status') or 'Verification pending').capitalize()}")
+                self.refresh_topology_actions(payload)
+                warnings = list(payload.get("warnings") or [])
+                cad = payload.get("cad_reconstruction") or {}
+                warnings.extend(cad.get("warnings") or [])
+                if payload.get("cad_error") or payload.get("fea_analysis_error"):
+                    warnings.append(str(payload.get("cad_error") or payload["fea_analysis_error"]))
+                self.topology_warnings.setText("\n\n".join(dict.fromkeys(warnings)))
+                self.topology_warnings.parentWidget().setVisible(bool(warnings))
+            rows.append(("Status", run_status(payload)))
+            if is_opt and optimization.get("iterations") is not None:
+                rows.append(("Optimization iterations" if lattice_solve else "Iterations", str(int(optimization["iterations"]))))
+            final_vf = payload.get("final_vol_frac")
+            target_vf = payload.get("target_vol_frac") if is_opt else None
+            if lattice_solve:
+                for label, value, meaning in lattice_material_rows(payload):
+                    rows.append((label, value))
+                    metric_help[label] = meaning
+            elif target_vf is not None:
+                rows.append(("Volume limit", metric_value(target_vf, "%", scale=100.0)))
+            if not lattice_solve and final_vf is not None:
+                rows.append(("Material retained", metric_value(final_vf, "%", scale=100.0)))
+            if not lattice_res and payload.get("volume") is not None:
+                rows.append(("Optimized volume", metric_value(payload["volume"], "mm³")))
+            if not lattice_solve and not lattice_res and payload.get("recovered_design_volume") is not None:
+                rows.append(("Recovered volume", metric_value(payload["recovered_design_volume"], "mm³")))
+            if not lattice_solve and not lattice_res and payload.get("recovery_volume_delta_pct") is not None:
+                rows.append(("Volume change on recovery", f"{float(payload['recovery_volume_delta_pct']):+.1f}%"))
+            cad = payload.get("cad_reconstruction") or {}
+            if cad.get("export_ready") is True and cad.get("cad_volume") is not None:
+                rows.append(("CAD solid volume", metric_value(cad["cad_volume"], "mm³")))
+            manufacturing = payload.get("manufacturing") if isinstance(payload.get("manufacturing"), dict) else {}
+            mass_val = manufacturing.get("mass") if lattice_res else None
+            if mass_val is None:
+                mass_val = payload.get("mass")
+            if mass_val is not None:
+                mass_label = "Lattice mass" if lattice_res else "Simulated mass"
+                rows.append((mass_label, metric_value(mass_val, "kg", scale=1000.0)))
+            if not lattice_solve and not lattice_res and payload.get("recovered_design_mass") is not None:
+                rows.append(("Recovered mass", metric_value(payload["recovered_design_mass"], "kg", scale=1000.0)))
+            if is_opt:
+                if optimization.get("compliance") is not None:
+                    rows.append(("Optimized compliance" if lattice_solve else "Compliance", metric_value(optimization["compliance"], "N mm")))
+                cases = [c for c in (optimization.get("structural_cases") or []) if isinstance(c, dict)]
+                disps = [float(c["maximum_displacement"]) for c in cases if c.get("maximum_displacement") is not None]
+                peak_disp = max(disps) if disps else optimization.get("peak_displacement")
+                if peak_disp is not None:
+                    rows.append(("Optimized peak displacement" if lattice_solve else "Peak displacement", metric_value(peak_disp, "mm")))
+                if payload.get("stress_pnorm") is not None:
+                    rows.append(("Aggregated stress", metric_value(payload["stress_pnorm"], "MPa")))
+            lat_opt = payload.get("lattice_optimization")
+            if isinstance(lat_opt, dict):
+                rows.append((
+                    "Lattice zones",
+                    f"cells {float(lat_opt.get('lattice_fraction', 0.0)):.0%} · "
+                    f"solid {float(lat_opt.get('solid_fraction', 0.0)):.0%} · "
+                    f"void {float(lat_opt.get('void_fraction', 0.0)):.0%}",
+                ))
+                zc = lat_opt.get("zoning_compliance_change_pct")
+                zv = lat_opt.get("zoning_volume_change_pct")
+                if zc is not None:
+                    ztxt = f"{float(zc):+.1f}% compliance"
+                    if zv is not None:
+                        ztxt += f" · {float(zv):+.1f}% volume"
+                    rows.append(("Homogenized reanalysis", ztxt))
+            if lattice_res:
+                infill = payload.get("lattice_infill") if isinstance(payload.get("lattice_infill"), dict) else {}
+                generated = payload.get("generated_lattice") if isinstance(payload.get("generated_lattice"), dict) else {}
+                pattern = infill.get("pattern") or generated.get("cell_family") or manufacturing.get("structure")
+                if pattern:
+                    rows.append(("Cell pattern", str(pattern)))
+                cell_sz = infill.get("cell_size") or generated.get("cell_size_mm") or manufacturing.get("cell_size_physical")
+                if cell_sz is not None:
+                    rows.append(("Cell size", metric_value(cell_sz, "mm")))
+            analysis = fea_result(payload)
+            if analysis:
+                import numpy as np
+
+                peak_vm = analysis.get("peak_stress_nodal", analysis.get("max_stress_gauss"))
+                if peak_vm is None and analysis.get("stress") is not None:
+                    arr = np.asarray(analysis["stress"], dtype=float)
+                    peak_vm = float(np.max(arr)) if arr.size else None
+                if peak_vm is not None:
+                    rows.append(("FEA peak von Mises", metric_value(peak_vm, "MPa")))
+                fea_disp = (payload.get("validation_summary") or {}).get("max_displacement",
+                                                                          analysis.get("peak_displacement"))
+                if fea_disp is None and analysis.get("displacement") is not None:
+                    darr = np.asarray(analysis["displacement"], dtype=float).reshape(-1, 3)
+                    fea_disp = float(np.max(np.linalg.norm(darr, axis=1))) if darr.size else None
+                if fea_disp is not None:
+                    rows.append(("FEA peak displacement", metric_value(fea_disp, "mm")))
+                if analysis.get("load_case"):
+                    rows.append(("FEA contour case", str(analysis["load_case"])))
+                min_fos = analysis.get("minimum_yield_safety_factor", analysis.get("min_safety_factor"))
+                if min_fos is not None:
+                    rows.append(("FEA min safety", metric_value(min_fos)))
+            if self.study.kind != "topopt" and gate.get("status"):
+                rows.append(("Checks", str(gate["status"])))
+        for label, text in rows:
+            val_label = QtWidgets.QLabel(text)
+            val_label.setWordWrap(True)
+            val_label.setStyleSheet("font-weight: 600;")
+            if label in metric_help:
+                val_label.setToolTip(metric_help[label])
+            if label == "Volume limit check" and text == "Failed":
+                val_label.setStyleSheet(_WARN_STYLE)
+            if label == "Homogenized reanalysis":
+                report = payload["lattice_optimization"]
+                description = "Change from the optimized model to the homogenized void, lattice, and solid zones."
+                cutoff = report.get("existence_cutoff")
+                if cutoff is not None:
+                    description += f" Envelope threshold {float(cutoff):.2f}."
+                if report.get("compliance_aggregation"):
+                    description += f" Compliance response: {report['compliance_aggregation']}."
+                val_label.setToolTip(description)
+            val_label.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+            self._summary_form.addRow(label, val_label)
+        self.summary_box.setVisible(bool(rows))

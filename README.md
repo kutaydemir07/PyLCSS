@@ -34,8 +34,11 @@ python -m pip install -e ".[mdao,cae]"
 python -m pylcss.main
 ```
 
-For one workspace, install `.[mdao]` or `.[cae]` instead. To download CalculiX,
-OpenCourant and FreeCAD, run `python scripts/install_solvers.py`.
+For one workspace, install `.[mdao]` or `.[cae]` instead. CAE mesh generation
+requires the standalone Gmsh executable. Install it with
+`python scripts/install_solvers.py --only gmsh` or set `PYLCSS_GMSH_EXE` to an
+existing Gmsh executable. To install Gmsh, CalculiX, OpenCourant and FreeCAD
+together, run `python scripts/install_solvers.py`.
 
 For only the crash solver, run `python scripts/install_solvers.py --only opencourant`.
 

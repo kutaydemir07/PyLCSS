@@ -353,10 +353,15 @@ class RenderQualityMixin:
             top, bottom = (0.99, 0.99, 1.00), (0.72, 0.77, 0.85)
         else:
             top, bottom = (0.22, 0.25, 0.30), (0.06, 0.07, 0.09)
+        radial = self._gl_capable and hasattr(vtk.vtkViewport, "GradientModes")
         try:
-            # VTK names Background as the *bottom* stop and Background2 the top.
-            self.renderer.SetBackground(*bottom)
-            self.renderer.SetBackground2(*top)
+            # VTK blends from Background to Background2: bottom to top in the
+            # vertical mode, centre to corners in the radial one. The radial
+            # backdrop is lit in the middle, behind the model, and falls off
+            # towards the corners.
+            first, second = (top, bottom) if radial else (bottom, top)
+            self.renderer.SetBackground(*first)
+            self.renderer.SetBackground2(*second)
         except Exception:
             _LOG.debug("Could not set the background colours.", exc_info=True)
             return
@@ -373,13 +378,12 @@ class RenderQualityMixin:
             self.renderer.GradientBackgroundOn()
         except Exception:
             _LOG.debug("Could not enable the gradient background.", exc_info=True)
-        try:
+        if radial:
+            # Radial gradients arrived in VTK 9.3; older versions keep the
+            # vertical default set up above.
             self.renderer.SetGradientMode(
                 vtk.vtkViewport.GradientModes.VTK_GRADIENT_RADIAL_VIEWPORT_FARTHEST_CORNER
             )
-        except Exception:
-            # Radial gradients arrived in VTK 9.3; the vertical default is fine.
-            _LOG.debug("Radial gradient unavailable.", exc_info=True)
 
     # ------------------------------------------------------------------
     # materials

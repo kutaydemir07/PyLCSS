@@ -346,6 +346,8 @@ def _copy_global_channels(
         "contact_friction_energy_kj": ("contact_friction_energy_kj",),
         "contact_damping_energy_kj": ("contact_damping_energy_kj",),
         "hourglass_energy_kj": ("hourglass_energy_kj",),
+        "plastic_work_kj": ("plastic_work_kj",),
+        "added_mass_pct": ("added_mass_pct",),
         "external_work_kj": ("external_work_kj",),
         "timestep_ms": ("timestep_ms",),
         "momentum_x": ("momentum_x",),
@@ -383,6 +385,11 @@ def _copy_global_channels(
     elif solver_history.get("total_mass_kg") is not None:
         output["mass_kg"] = _serialise(
             np.full(target_time.size, float(solver_history["total_mass_kg"]))
+        )
+    added_mass = _array(solver_history.get("added_mass_tonne"))
+    if added_mass.size and source_time.size:
+        output["added_mass_kg"] = _serialise(
+            1000.0 * resample_channel(source_time, added_mass, target_time)
         )
     return output
 
@@ -533,6 +540,12 @@ def build_crash_measurements(
     )
     independent_body_kinematics = body_channels["time_ms"].size >= 2
 
+    effective_prescribed_wall = (
+        bool(measurement.get("effective_prescribed_wall"))
+        or scenario == "prescribed_moving_wall"
+        or (scenario == "fixed_specimen_moving_impactor" and impactor_mass_kg <= 0.0)
+    )
+    body_velocity_m_s = np.asarray([], dtype=float)
     if scenario == "moving_body_fixed_wall" and time_ms.size:
         if independent_body_kinematics:
             body_velocity_m_s = body_channels["velocity_m_s"]
@@ -545,11 +558,11 @@ def build_crash_measurements(
             pulse_source = "independent OpenCourant global momentum / global mass"
             displacement_source = "integrated OpenCourant centre-of-mass velocity"
         elif impactor_mass_kg > 0.0 and force_kn.size:
-            deceleration_m_s2 = force_kn * 1000.0 / impactor_mass_kg
-            body_velocity_m_s = np.maximum(
-                initial_speed - _integrate(time_ms, deceleration_m_s2),
-                0.0,
+            fallback_mass_kg = (
+                float(measurement.get("structural_mass_kg") or 0.0) + impactor_mass_kg
             )
+            deceleration_m_s2 = force_kn * 1000.0 / fallback_mass_kg
+            body_velocity_m_s = initial_speed - _integrate(time_ms, deceleration_m_s2)
             crush_mm = _integrate(time_ms, body_velocity_m_s) * 1000.0
             pulse_g = deceleration_m_s2 / STANDARD_GRAVITY_M_S2
             pulse_source = "rigid-wall force / moving-body mass fallback"
@@ -561,7 +574,7 @@ def build_crash_measurements(
             pulse_source = "impact-face structural acceleration fallback"
             displacement_source = "impact-face structural displacement fallback"
     elif scenario == "fixed_specimen_moving_impactor" and time_ms.size:
-        if independent_wall_kinematics:
+        if independent_wall_kinematics and not effective_prescribed_wall:
             crush_mm = wall_displacement_mm
             pulse_g = np.maximum(
                 -wall_acceleration_mm_ms2 * 1000.0 / STANDARD_GRAVITY_M_S2,
@@ -573,10 +586,7 @@ def build_crash_measurements(
             )
         elif impactor_mass_kg > 0.0 and force_kn.size:
             deceleration_m_s2 = force_kn * 1000.0 / impactor_mass_kg
-            impactor_speed = np.maximum(
-                initial_speed - _integrate(time_ms, deceleration_m_s2),
-                0.0,
-            )
+            impactor_speed = initial_speed - _integrate(time_ms, deceleration_m_s2)
             crush_mm = _integrate(time_ms, impactor_speed) * 1000.0
             pulse_g = deceleration_m_s2 / STANDARD_GRAVITY_M_S2
             pulse_source = "finite-mass rigid-wall force / impactor mass"
@@ -597,11 +607,12 @@ def build_crash_measurements(
         pulse_source = "reference-node structural acceleration"
         displacement_source = "reference-to-support relative displacement"
 
-    crush_mm = np.maximum.accumulate(np.maximum(crush_mm, 0.0))
-    if not np.any(force_kn) and impactor_mass_kg > 0.0 and pulse_g.size:
+    signed_crush_mm = np.asarray(crush_mm, dtype=float).copy()
+    crush_mm = np.maximum.accumulate(np.maximum(signed_crush_mm, 0.0))
+    if force_source == "unavailable" and impactor_mass_kg > 0.0 and pulse_g.size:
         force_kn = pulse_g * STANDARD_GRAVITY_M_S2 * impactor_mass_kg / 1000.0
         force_source = (
-            "independent rigid-wall acceleration × measured impactor mass"
+            "independent rigid-wall acceleration × impactor mass fallback"
             if independent_wall_kinematics
             else "reference acceleration × impactor mass fallback"
         )
@@ -612,14 +623,32 @@ def build_crash_measurements(
     filtered_pulse = np.maximum(filtered_pulse, 0.0)
 
     global_channels = _copy_global_channels(solver_history, time_ms)
+    if (
+        "total_energy_kj" not in global_channels
+        and "kinetic_energy_kj" in global_channels
+        and "internal_energy_kj" in global_channels
+    ):
+        ke_arr = _array(global_channels["kinetic_energy_kj"])
+        ie_arr = _array(global_channels["internal_energy_kj"])
+        n_tot = min(ke_arr.size, ie_arr.size)
+        if n_tot > 0:
+            tot_arr = ke_arr[:n_tot] + ie_arr[:n_tot]
+            rke_arr = _array(global_channels.get("rotational_kinetic_energy_kj"))
+            if rke_arr.size >= n_tot:
+                tot_arr = tot_arr + rke_arr[:n_tot]
+            global_channels["total_energy_kj"] = _serialise(tot_arr)
+
     raw = {
         "time_ms": _serialise(time_ms),
         "rigid_wall_force_kN": _serialise(force_kn),
         "crush_displacement_mm": _serialise(crush_mm),
+        "signed_crush_displacement_mm": _serialise(signed_crush_mm),
         "reference_velocity_m_s": _serialise(reference_vel),
         "acceleration_g": _serialise(pulse_g),
         **global_channels,
     }
+    if scenario == "moving_body_fixed_wall" and body_velocity_m_s.size == time_ms.size:
+        raw["moving_body_velocity_m_s"] = _serialise(body_velocity_m_s)
     if wall_impulse_ns.size and history_time.size:
         raw["rigid_wall_impulse_N_s"] = _serialise(
             resample_channel(
@@ -638,6 +667,15 @@ def build_crash_measurements(
                 ),
             }
         )
+    elif effective_prescribed_wall and time_ms.size:
+        raw.update(
+            {
+                "rigid_wall_displacement_mm": _serialise(initial_speed * time_ms),
+                "rigid_wall_velocity_m_s": _serialise(
+                    np.full(time_ms.size, float(initial_speed), dtype=float)
+                ),
+            }
+        )
     processed = {
         **raw,
         "rigid_wall_force_kN": _serialise(filtered_force),
@@ -645,30 +683,84 @@ def build_crash_measurements(
     }
 
     useful_crush = float(crush_mm[-1]) if crush_mm.size else 0.0
+    raw_peak_force = float(np.max(force_kn)) if force_kn.size else 0.0
     peak_force = float(np.max(filtered_force)) if filtered_force.size else 0.0
     peak_acceleration = float(np.max(filtered_pulse)) if filtered_pulse.size else 0.0
-    force_energy_kj = 0.0
+    loading_force_energy_kj = 0.0
+    net_force_energy_kj = 0.0
+    filtered_loading_energy_kj = 0.0
     if time_ms.size >= 2 and useful_crush > 0.0:
-        force_energy_kj = float(np.trapezoid(force_kn, crush_mm) / 1000.0)
+        loading_force_energy_kj = float(np.trapezoid(force_kn, crush_mm) / 1000.0)
+        # Signed work-energy integral subtracts elastic unloading work during
+        # rebound while matching loading_force_energy_kj for monotonic crush.
+        # When native cumulative rigid-wall impulse and independent velocity are
+        # both available, integrate v · dJ directly to avoid central-difference
+        # gradient smearing across sharp elastic impact pulses.
+        if (
+            scenario == "moving_body_fixed_wall"
+            and independent_body_kinematics
+            and body_velocity_m_s.size == time_ms.size
+            and wall_impulse_ns.size
+            and history_time.size
+        ):
+            imp_on_t = resample_channel(history_time, wall_impulse_ns, time_ms)
+            # Global momentum is staggered by half a solver cycle. T01 can
+            # skip cycles, so align using the recorded solver step at each sample.
+            solver_step_ms = _array(global_channels.get("timestep_ms"))
+            if solver_step_ms.size == time_ms.size and np.all(solver_step_ms > 0):
+                imp_on_t = np.interp(time_ms - 0.5 * solver_step_ms, time_ms, imp_on_t)
+            net_force_energy_kj = float(
+                np.sum(
+                    0.5
+                    * (body_velocity_m_s[:-1] + body_velocity_m_s[1:])
+                    * np.abs(np.diff(imp_on_t))
+                )
+                / 1000.0
+            )
+        else:
+            net_force_energy_kj = float(np.trapezoid(force_kn, signed_crush_mm) / 1000.0)
+        filtered_loading_energy_kj = float(
+            np.trapezoid(filtered_force, crush_mm) / 1000.0
+        )
+    force_energy_kj = max(net_force_energy_kj, 0.0)
     ie = _array(global_channels.get("internal_energy_kj"))
     absorbed_energy_kj = float(ie[-1]) if ie.size else force_energy_kj
-    mean_force = force_energy_kj * 1000.0 / useful_crush if useful_crush > 0.0 else 0.0
-    cfe = mean_force / peak_force if peak_force > 0.0 else 0.0
+    # Derive mean_force from the same filtered signal and monotonic stroke as
+    # peak_force so 0 <= mean_force <= peak_force (0 <= CFE <= 1) holds on short
+    # or heavily filtered records.  Raw integral metrics stay exposed separately.
+    raw_mean_force = (
+        loading_force_energy_kj * 1000.0 / useful_crush if useful_crush > 0.0 else 0.0
+    )
+    mean_force = (
+        filtered_loading_energy_kj * 1000.0 / useful_crush if useful_crush > 0.0 else 0.0
+    )
+    cfe = min(mean_force / peak_force, 1.0) if peak_force > 0.0 else 0.0
     mass = _array(global_channels.get("mass_kg"))
     structural_mass_kg = float(
         measurement.get("structural_mass_kg") or (mass[0] if mass.size else 0.0)
+    )
+    effective_moving_mass_kg = (
+        structural_mass_kg + impactor_mass_kg
+        if scenario == "moving_body_fixed_wall"
+        else (0.0 if effective_prescribed_wall else impactor_mass_kg)
     )
     sea = absorbed_energy_kj / structural_mass_kg if structural_mass_kg > 0.0 else 0.0
     # Integral checks use raw channels. Applying different CFC profiles to
     # structural force (normally CFC 600) and occupant pulse (normally CFC 60)
     # is correct for peak reporting but can change short-record edge integrals.
+    v0_ref = float(initial_speed)
     if scenario == "moving_body_fixed_wall" and independent_body_kinematics:
         body_velocity_m_s = body_channels["velocity_m_s"]
+        v0_ref = abs(float(body_velocity_m_s[0]))
         delta_v = float(abs(body_velocity_m_s[0] - body_velocity_m_s[-1]))
         final_speed = abs(float(body_velocity_m_s[-1]))
-    elif independent_wall_kinematics and wall_velocity_m_s.size:
+    elif independent_wall_kinematics and wall_velocity_m_s.size and not effective_prescribed_wall:
+        v0_ref = abs(float(wall_velocity_m_s[0]))
         delta_v = float(abs(wall_velocity_m_s[0] - wall_velocity_m_s[-1]))
         final_speed = abs(float(wall_velocity_m_s[-1]))
+    elif effective_prescribed_wall:
+        delta_v = 0.0
+        final_speed = float(initial_speed)
     else:
         delta_v = (
             float(
@@ -680,7 +772,7 @@ def build_crash_measurements(
             if time_ms.size
             else 0.0
         )
-        final_speed = max(initial_speed - delta_v, 0.0)
+        final_speed = abs(initial_speed - delta_v)
     if wall_impulse_ns.size:
         impulse_ns = float(abs(wall_impulse_ns[-1] - wall_impulse_ns[0]))
     else:
@@ -693,20 +785,24 @@ def build_crash_measurements(
         float(time_ms[active[-1]] - time_ms[active[0]]) if len(active) >= 2 else 0.0
     )
     impactor_ke_loss_kj = (
-        0.5 * impactor_mass_kg * (initial_speed**2 - final_speed**2) / 1000.0
-        if impactor_mass_kg > 0.0
+        0.5 * effective_moving_mass_kg * (v0_ref**2 - final_speed**2) / 1000.0
+        if effective_moving_mass_kg > 0.0
         else 0.0
     )
 
     metrics = {
         "peak_crushing_force_kN": peak_force,
         "mean_crushing_force_kN": mean_force,
+        "raw_peak_crushing_force_kN": raw_peak_force,
+        "raw_mean_crushing_force_kN": raw_mean_force,
         "crush_force_efficiency": cfe,
         "absorbed_energy_kJ": absorbed_energy_kj,
         "force_displacement_energy_kJ": force_energy_kj,
+        "loading_force_displacement_energy_kJ": loading_force_energy_kj,
         "impactor_kinetic_energy_loss_kJ": impactor_ke_loss_kj,
         "specific_energy_absorption_kJ_kg": sea,
         "structural_mass_kg": structural_mass_kg,
+        "effective_moving_mass_kg": effective_moving_mass_kg,
         "useful_crush_stroke_mm": useful_crush,
         "peak_acceleration_g": peak_acceleration,
         "delta_v_m_s": delta_v,
@@ -717,7 +813,9 @@ def build_crash_measurements(
         "time_ms": "ms",
         "rigid_wall_force_kN": "kN",
         "crush_displacement_mm": "mm",
+        "signed_crush_displacement_mm": "mm",
         "reference_velocity_m_s": "m/s",
+        "moving_body_velocity_m_s": "m/s",
         "acceleration_g": "g",
         "rigid_wall_displacement_mm": "mm",
         "rigid_wall_velocity_m_s": "m/s",
@@ -730,6 +828,9 @@ def build_crash_measurements(
         "hourglass_energy_kj": "kJ",
         "external_work_kj": "kJ",
         "mass_kg": "kg",
+        "added_mass_kg": "kg",
+        "added_mass_pct": "%",
+        "plastic_work_kj": "kJ",
         "timestep_ms": "ms",
     }
     energy_error_unit = solver_history.get("units", {}).get(
@@ -746,6 +847,8 @@ def build_crash_measurements(
         ],
         "measurement": {
             **dict(measurement),
+            "effective_prescribed_wall": bool(effective_prescribed_wall),
+            "effective_moving_mass_kg": float(effective_moving_mass_kg),
             "impact_axis": _serialise(axis),
             "positive_force_convention": "compression_positive",
             "positive_acceleration_convention": "deceleration_positive",

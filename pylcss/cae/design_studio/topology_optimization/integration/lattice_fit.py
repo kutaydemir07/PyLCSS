@@ -10,24 +10,28 @@ from skimage.morphology import skeletonize
 
 from ..manufacturing.lattice_families import tpms_specific_surface_area
 
-POST_LATTICE_QUALITY_BUDGETS = {"Standard": 8_000_000, "High": 64_000_000, "Professional": 128_000_000}
-POST_LATTICE_QUALITY_SCALES = {"Standard": 1.0, "High": 1.5, "Professional": 2.0}
-DEFAULT_POST_LATTICE_QUALITY = "High"
-MAX_POST_LATTICE_VOXELS = POST_LATTICE_QUALITY_BUDGETS[DEFAULT_POST_LATTICE_QUALITY]
+LATTICE_QUALITY_BUDGETS = {"Standard": 8_000_000, "High": 64_000_000, "Professional": 128_000_000}
+LATTICE_QUALITY_SCALES = {"Standard": 1.0, "High": 1.5, "Professional": 2.0}
+DEFAULT_LATTICE_QUALITY = "High"
+MAX_LATTICE_VOXELS = LATTICE_QUALITY_BUDGETS[DEFAULT_LATTICE_QUALITY]
 CELLS_ACROSS_FEATURE = 2.0
+
+
+class LatticeSamplingBudgetError(ValueError):
+    """The surface grid exceeds the configured sample budget."""
 
 
 def resolve_lattice_quality(value=None):
     """Return one explicit sampling preset; physical dimensions are separate."""
-    text = str(value or DEFAULT_POST_LATTICE_QUALITY).strip().lower()
-    for name in POST_LATTICE_QUALITY_BUDGETS:
+    text = str(value or DEFAULT_LATTICE_QUALITY).strip().lower()
+    for name in LATTICE_QUALITY_BUDGETS:
         if text == name.lower():
             return name
     raise ValueError("Lattice quality must be Standard, High, or Professional.")
 
 
 def plan_lattice_sampling(span, pitch, member, family, surface_quality="High", max_samples=None,
-                          *, refined_pitch=None):
+                          *, refined_pitch=None, check_resources=True):
     """Plan resolved continuous cells without changing pitch or member size.
 
     Each quality preset resolves at least its scaled family sampling guidance
@@ -40,10 +44,10 @@ def plan_lattice_sampling(span, pitch, member, family, surface_quality="High", m
     if not np.isfinite([pitch, member]).all() or min(pitch, member) <= 0:
         raise ValueError("Lattice sampling needs positive cell size and wall/strut thickness.")
     quality = resolve_lattice_quality(surface_quality)
-    budget = POST_LATTICE_QUALITY_BUDGETS[quality] if max_samples is None else int(max_samples)
+    budget = LATTICE_QUALITY_BUDGETS[quality] if max_samples is None else int(max_samples)
     if budget <= 0:
         raise ValueError("The lattice sampling budget must be positive.")
-    samples_per_cell = POST_LATTICE_QUALITY_SCALES[quality] * float(family.minimum_cell_voxels)
+    samples_per_cell = LATTICE_QUALITY_SCALES[quality] * float(family.minimum_cell_voxels)
     edge = min(float(pitch) / samples_per_cell, float(member) / 3.)
     if refined_pitch is not None:
         if not np.isfinite(refined_pitch) or not 0 < refined_pitch <= pitch:
@@ -56,20 +60,20 @@ def plan_lattice_sampling(span, pitch, member, family, surface_quality="High", m
     required = float(np.prod(counts))
     if not np.isfinite(required) or required > budget:
         required_text = f"{required:,.0f}" if np.isfinite(required) else "an unbounded number of"
-        raise ValueError(
+        raise LatticeSamplingBudgetError(
             f"{quality} lattice quality needs {required_text} samples for the requested "
             f"{float(pitch):g} mm cell size and {float(member):g} mm minimum wall/strut; "
             f"its limit is {budget:,}. Choose a higher quality budget, a larger cell size, "
             "or a thicker minimum wall/strut. The requested dimensions were not changed."
         )
     from ..configuration.voxel_meshing import available_voxel_memory_bytes
-    available = available_voxel_memory_bytes()
+    available = available_voxel_memory_bytes() if check_resources else None
     estimated_memory = int(required*80.+512*1024**2)
     if available is not None and estimated_memory > .65*available:
         raise ValueError(
             f"The requested lattice needs approximately {estimated_memory/1024**3:.1f} GB of working memory; "
             f"only {available/1024**3:.1f} GB is currently available. Choose a lower sampling quality "
-            "or a larger minimum wall/strut. Cell dimensions were not changed.")
+            "or a larger cell size. Cell dimensions were not changed.")
     intervals = counts.astype(np.int64) - 3
     spacing = span / intervals
     report = {
@@ -113,7 +117,7 @@ def design_feature_widths(design, spacing):
     return np.where(design, local, 0.0), samples
 
 
-def _budget_edge(span, budget=MAX_POST_LATTICE_VOXELS):
+def _budget_edge(span, budget=MAX_LATTICE_VOXELS):
     """Cubic sampling edge within budget, including nodes and exterior border."""
     span = np.asarray(span, dtype=float)
     edge = float(np.cbrt(np.prod(span) / budget))
@@ -135,7 +139,7 @@ def fit_lattice_dimensions(
     requested_cell=0.0,
     requested_member=0.0,
     requested_skin=0.0,
-    surface_quality=DEFAULT_POST_LATTICE_QUALITY,
+    surface_quality=DEFAULT_LATTICE_QUALITY,
     max_recovery_voxels=None,
     boundary_adaptation=False,
 ):
@@ -161,7 +165,7 @@ def fit_lattice_dimensions(
     local, samples = design_feature_widths(design, spacing)
     feature = float(np.percentile(samples, 10))
     quality = resolve_lattice_quality(surface_quality)
-    budget = POST_LATTICE_QUALITY_BUDGETS[quality] if max_recovery_voxels is None else int(max_recovery_voxels)
+    budget = LATTICE_QUALITY_BUDGETS[quality] if max_recovery_voxels is None else int(max_recovery_voxels)
     if budget <= 0:
         raise ValueError("The lattice sampling budget must be positive.")
     budget_edge = _budget_edge(span, budget)
@@ -181,7 +185,7 @@ def fit_lattice_dimensions(
         member = max(member, 3.0 * budget_edge)
 
     skin = float(requested_skin)
-    resolution_floor = POST_LATTICE_QUALITY_SCALES[quality] * float(family.minimum_cell_voxels) * budget_edge
+    resolution_floor = LATTICE_QUALITY_SCALES[quality] * float(family.minimum_cell_voxels) * budget_edge
 
     # The TPMS renderer caps its wall-derived occupancy at 80%. Do not request
     # a thicker wall than that cap can represent and silently lose the floor.

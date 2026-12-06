@@ -234,7 +234,9 @@ def nodes_matching_geometries(
     mesh: Any,
     geometries: Sequence[Any],
     tolerance: float = 1.5,
-    *, return_facets: bool = False,
+    *,
+    return_facets: bool = False,
+    cap_to_mesh_tolerance: bool = True,
 ) -> IntArray:
     """Return zero-based nodes close to CAD entities or stored selections."""
     try:
@@ -247,9 +249,10 @@ def nodes_matching_geometries(
         raise SolverBackendError(
             "Geometry-selection tolerance must be finite and non-negative."
         )
-    resolved_tolerance = getattr(mesh, 'geometry_selection_tolerance_mm', None)
-    if resolved_tolerance is not None:
-        tolerance_value = min(tolerance_value, float(resolved_tolerance))
+    if cap_to_mesh_tolerance:
+        resolved_tolerance = getattr(mesh, 'geometry_selection_tolerance_mm', None)
+        if resolved_tolerance is not None:
+            tolerance_value = min(tolerance_value, float(resolved_tolerance))
 
     entities = [geometry for geometry in geometries if geometry is not None]
     if not entities:
@@ -376,21 +379,40 @@ def nodes_matching_geometries(
         if by_facets:
             # Native linear surface corners lie on the selected CAD face.
             # Straight quadratic mids lie on its chords and can be farther
-            # away. Inherit all six nodes from the owning boundary facets;
+            # away. Inherit all face nodes from the owning boundary facets;
             # a broad node-distance band also loads adjacent roof faces.
-            belongs=np.zeros(points.shape[1],dtype=bool);belongs[matched]=True
-            face_ids=facets[np.all(belongs[mesh.facets[:,facets]],axis=0)]
+            belongs = np.zeros(points.shape[1], dtype=bool)
+            belongs[matched] = True
+            face_ids = facets[np.all(belongs[mesh.facets[:, facets]], axis=0)]
             if len(face_ids):
-                xyz=points[:,mesh.facets[:,face_ids]].transpose(2,1,0)
-                normal=np.cross(xyz[:,1]-xyz[:,0],xyz[:,2]-xyz[:,0])
-                length=np.linalg.norm(normal,axis=1)
-                normal/=np.maximum(length[:,None],1e-30)
-                native=np.array([entity.normalAt(Vector(*point)).toTuple() for point in xyz.mean(axis=1)])
+                xyz = points[:, mesh.facets[:, face_ids]].transpose(2, 1, 0)
+                normal = np.cross(xyz[:, 1] - xyz[:, 0], xyz[:, 2] - xyz[:, 0])
+                length = np.linalg.norm(normal, axis=1)
+                normal /= np.maximum(length[:, None], 1e-30)
+                native_list = []
+                for point in xyz.mean(axis=1):
+                    try:
+                        native_list.append(entity.normalAt(Vector(*point)).toTuple())
+                    except Exception:
+                        native_list.append((0.0, 0.0, 0.0))
+                native = np.asarray(native_list, dtype=float)
+                native_len = np.linalg.norm(native, axis=1)
+                native /= np.maximum(native_len[:, None], 1e-30)
                 # Corner incidence alone is ambiguous on the cap of an outer
                 # cylinder. Require facet normals to agree with the CAD face.
-                face_ids=face_ids[(length>0)&(np.abs(np.einsum('ij,ij->i',normal,native))>=np.sqrt(.5))]
+                aligned = (native_len == 0.0) | (
+                    np.abs(np.einsum("ij,ij->i", normal, native)) >= np.sqrt(0.5)
+                )
+                face_ids = face_ids[(length > 0) & aligned]
             selected_facets.extend(face_ids.tolist())
-            matched=mesh.dofs.get_facet_dofs(face_ids).all().tolist()
+            if len(face_ids):
+                dofs = getattr(mesh, "dofs", None)
+                if dofs is not None and callable(getattr(dofs, "get_facet_dofs", None)):
+                    matched = dofs.get_facet_dofs(face_ids).all().tolist()
+                else:
+                    matched = np.unique(mesh.facets[:, face_ids]).tolist()
+            else:
+                matched = []
         selected.extend(matched)
 
     if cache_key is not None:

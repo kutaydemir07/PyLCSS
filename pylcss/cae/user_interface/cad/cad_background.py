@@ -21,7 +21,7 @@ import atexit
 from time import monotonic, sleep
 from uuid import uuid4
 
-from pylcss.process_utils import headless_subprocess_kwargs
+from pylcss.process_utils import WORKER_PROCESS_BUDGET, claim_worker_budget, headless_subprocess_kwargs
 
 
 logger = logging.getLogger(__name__)
@@ -33,11 +33,12 @@ _ANALYSIS_LOG = None
 
 def _close_analysis_worker():
     global _ANALYSIS_WORKER, _ANALYSIS_JOBS, _ANALYSIS_LOG
-    if _ANALYSIS_WORKER is not None:
-        _terminate_cad_process(_ANALYSIS_WORKER)
-        if _ANALYSIS_WORKER.stdin is not None:
-            _ANALYSIS_WORKER.stdin.close()
-    _ANALYSIS_WORKER, _ANALYSIS_JOBS = None, 0
+    # A job thread and the exit handler may both close the worker.
+    worker, _ANALYSIS_WORKER, _ANALYSIS_JOBS = _ANALYSIS_WORKER, None, 0
+    if worker is not None:
+        _terminate_cad_process(worker)
+        if worker.stdin is not None:
+            worker.stdin.close()
     if _ANALYSIS_LOG is not None:
         _ANALYSIS_LOG.close()
         _ANALYSIS_LOG = None
@@ -54,7 +55,7 @@ def _job_process(operation, command, job, result, out, err, cancel_callback):
     recycled after eight jobs or high resident memory; all inputs are reloaded.
     """
     global _ANALYSIS_WORKER, _ANALYSIS_JOBS, _ANALYSIS_LOG
-    reusable = operation in {'fea', 'lattice', 'lattice_display'}
+    reusable = operation in {'fea', 'lattice', 'lattice_infill', 'lattice_display'}
     if not reusable:
         process = subprocess.Popen(command, stdout=out, stderr=err,
             cwd=Path(__file__).resolve().parents[4], **_cad_job_process_options(operation))
@@ -94,8 +95,6 @@ def _job_process(operation, command, job, result, out, err, cancel_callback):
             # Optional resource telemetry must not change a completed job.
             pass
         if recycle:
-            if result.is_file() and not result.with_suffix('.error.json').is_file():
-                _ANALYSIS_WORKER._completed_retirement = True
             _close_analysis_worker()
     finally:
         _ANALYSIS_LOCK.release()
@@ -107,9 +106,10 @@ class _CadJobPickler(pickle.Pickler):
     CadQuery's binary Shape pickle can fail to reimport large fitted bodies.
     Keep geometry outside pickle and deduplicate references in result payloads.
     """
-    def __init__(self, stream, directory):
+    def __init__(self, stream, directory, prefix="shape"):
         super().__init__(stream, protocol=pickle.HIGHEST_PROTOCOL)
         self.directory = Path(directory)
+        self.prefix = prefix
         self.shapes = {}
 
     def persistent_id(self, obj):
@@ -122,7 +122,7 @@ class _CadJobPickler(pickle.Pickler):
         shape = obj.val() if isinstance(obj, cq.Workplane) else obj
         key = id(shape)
         if key not in self.shapes:
-            path = self.directory / f"shape_{len(self.shapes)}.brep"
+            path = self.directory / f"{self.prefix}_{len(self.shapes)}.brep"
             if not BRepTools.Write_s(shape.wrapped, str(path), False, False,
                                     TopTools_FormatVersion_VERSION_1):
                 raise RuntimeError("Could not transfer the cached CAD body to the export process")
@@ -186,7 +186,7 @@ def _persist_cad_failure_diagnostics(folder, directory, arguments, reason, retur
     except OSError:
         logger.warning("Could not retain CAD worker diagnostics in %s", folder, exc_info=True)
 
-    if operation in {'step', 'step_shape', 'fea', 'lattice', 'lattice_display'}:
+    if operation in {'step', 'step_shape', 'fea', 'lattice', 'lattice_infill', 'lattice_display'}:
         try:
             # Private job inputs disappear at cleanup. Preserve their portable
             # CAD bodies and any rejected STEP transfer for reproduction.
@@ -199,7 +199,7 @@ def _persist_cad_failure_diagnostics(folder, directory, arguments, reason, retur
         except (OSError, TypeError, IndexError):
             logger.warning('Could not retain failed CAD geometry in %s', folder, exc_info=True)
 
-    # A numerical source mesh makes even failures before the AMRTO checkpoint
+    # A numerical source mesh makes even failures before the CAD checkpoint
     # reproducible, without retaining executable pickle input or OCC caches.
     try:
         payload = arguments[0]
@@ -253,10 +253,13 @@ def _terminate_cad_process(process):
 
 def _cad_job_process_options(operation):
     options = headless_subprocess_kwargs()
-    if operation in {"lattice", "lattice_display"}:
+    if operation != "worker_environment":
         # Native numerical pools otherwise compete for every core while Qt
         # renders the existing model. Apply limits only to the child process.
-        limit = max(1, min(4, (os.cpu_count() or 1) - 1))
+        available = os.cpu_count() or 1
+        max_threads = 8 if operation == "topopt" else 4
+        limit = max(1, min(max_threads, available - 1))
+        pool_budget = max(1, min(4, limit))
         environment = os.environ.copy()
         for name in (
             "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
@@ -267,6 +270,8 @@ def _cad_job_process_options(operation):
             except ValueError:
                 requested = limit
             environment[name] = str(max(1, min(limit, requested)))
+        # Batched geometry steps may split across processes within the same cores.
+        environment[WORKER_PROCESS_BUDGET] = str(pool_budget)
         options["env"] = environment
         if os.name == "nt":
             options["creationflags"] |= subprocess.BELOW_NORMAL_PRIORITY_CLASS
@@ -275,11 +280,15 @@ def _cad_job_process_options(operation):
 
 def run_cad_job(operation: str, *arguments, timeout_seconds: float | None = None,
                 progress_callback=None, cancel_callback=None):
-    if operation not in {"brep", "step", "step_shape", "mesh", "surface_layout", "display_mesh", "fea", "lattice", "lattice_display", "worker_environment"}:
+    if operation not in {
+        "brep", "step", "step_shape", "mesh", "display_mesh", "fea",
+        "lattice", "lattice_infill", "lattice_display", "topopt", "non_design",
+        "worker_environment",
+    }:
         raise ValueError(f"Unsupported CAD background operation: {operation}")
     failure_checkpoint = None
     if operation == "brep":
-        # The AMRTO worker writes fitted geometry only when a fit is rejected.
+        # The CAD worker writes fitted geometry only when a fit is rejected.
         # Successful builds never create this directory or export stage files.
         payload, destination, *optional = arguments
         strategy = optional[0] if optional else "auto"
@@ -287,12 +296,13 @@ def run_cad_job(operation: str, *arguments, timeout_seconds: float | None = None
         failure_checkpoint = Path(options.get("failure_checkpoint_dir") or _new_failure_checkpoint_directory()).resolve()
         options["failure_checkpoint_dir"] = str(failure_checkpoint)
         arguments = (payload, destination, strategy, options)
-    elif operation in {'step', 'step_shape', 'fea', 'lattice', 'lattice_display'}:
+    elif operation in {'step', 'step_shape', 'fea', 'lattice', 'lattice_infill', 'lattice_display', 'topopt'}:
         failure_checkpoint = _new_failure_checkpoint_directory().resolve()
     with _cad_job_directory("pylcss_cad_job_") as directory:
         job = Path(directory) / "job.pkl"
         result = Path(directory) / "result.pkl"
         progress = Path(directory) / "progress.json"
+        preview = Path(directory) / "preview.pkl"
         with job.open("wb") as stream:
             _CadJobPickler(stream, directory).dump((operation, arguments))
         command = [sys.executable, "-m", __name__, str(job), str(result)]
@@ -304,6 +314,7 @@ def run_cad_job(operation: str, *arguments, timeout_seconds: float | None = None
                 operation, command, job, result, out, err, cancel_callback) as process:
             started = monotonic()
             previous_progress = ""
+            previous_preview_stamp = None
             while True:
                 if cancel_callback is not None and cancel_callback():
                     raise CadJobCancelled("CAD reconstruction cancelled")
@@ -313,9 +324,23 @@ def run_cad_job(operation: str, *arguments, timeout_seconds: float | None = None
                     except (PermissionError, FileNotFoundError):
                         current = previous_progress
                     if current != previous_progress:
-                        payload, step, total = json.loads(current)
-                        progress_callback(payload, None, step, total)
-                        previous_progress = current
+                        try:
+                            payload, step, total = json.loads(current)
+                            progress_callback(payload, None, step, total)
+                            previous_progress = current
+                        except (ValueError, TypeError):
+                            pass
+                if progress_callback is not None and operation == "topopt" and preview.is_file():
+                    try:
+                        stat = preview.stat()
+                        stamp = (stat.st_mtime_ns, stat.st_size)
+                        if stamp != previous_preview_stamp:
+                            with preview.open("rb") as pstream:
+                                preview_payload, p_step, p_total = pickle.load(pstream)
+                            progress_callback(preview_payload, None, p_step, p_total)
+                            previous_preview_stamp = stamp
+                    except (OSError, EOFError, pickle.UnpicklingError, ValueError):
+                        pass
                 remaining = None if timeout_seconds is None else timeout_seconds - (monotonic() - started)
                 if remaining is not None and remaining <= 0:
                     raise RuntimeError(f"CAD {operation} job exceeded {timeout_seconds:g} seconds; "
@@ -326,8 +351,10 @@ def run_cad_job(operation: str, *arguments, timeout_seconds: float | None = None
                     process.wait(timeout=.1 if remaining is None else min(.1, remaining))
                 except subprocess.TimeoutExpired:
                     pass
-        if ((process.returncode and not getattr(process, '_completed_retirement', False))
-                or result.with_suffix('.error.json').is_file() or not result.is_file()):
+        # A worker can take longer to exit than it took to publish its output.
+        # The ready marker is written after the result and all export files close.
+        published = result.with_suffix(".ready").is_file()
+        if (process.returncode and not published) or result.with_suffix(".error.json").is_file() or not result.is_file():
             details = stderr.read_text(encoding="utf-8", errors="replace")
             if not details.strip():
                 details = stdout.read_text(encoding="utf-8", errors="replace")
@@ -338,9 +365,10 @@ def run_cad_job(operation: str, *arguments, timeout_seconds: float | None = None
             else:
                 reason = next((line.strip() for line in reversed(details.splitlines()) if line.strip()),
                               f"Worker exited with code {process.returncode}")
-                if operation in {'fea', 'lattice', 'lattice_display'} and process.returncode:
+                if operation in {'fea', 'lattice', 'lattice_infill', 'lattice_display', 'topopt', 'non_design'} and process.returncode:
                     label = {'fea': 'CAD analysis', 'lattice': 'Lattice generation',
-                             'lattice_display': 'Lattice display'}[operation]
+                             'lattice_infill': 'Lattice infill', 'lattice_display': 'Lattice display',
+                             'topopt': 'Topology optimization', 'non_design': 'Non-design geometry'}[operation]
                     reason = f"{label} worker exited with code {process.returncode}: {reason}"
             if failure_checkpoint is not None:
                 saved = _persist_cad_failure_diagnostics(
@@ -349,10 +377,11 @@ def run_cad_job(operation: str, *arguments, timeout_seconds: float | None = None
                     reason += f"\nDiagnostics saved to: {saved}"
             logger.error("CAD %s worker diagnostics:\n%s", operation, details)
             label = {'fea': 'CAD analysis', 'lattice': 'Lattice generation',
-                     'lattice_display': 'Lattice display'}.get(operation, 'CAD job')
+                     'lattice_infill': 'Lattice infill', 'lattice_display': 'Lattice display',
+                     'topopt': 'Topology optimization', 'non_design': 'Non-design geometry'}.get(operation, 'CAD job')
             raise CadJobFailed(f"{label} failed: {reason}", details)
         with result.open("rb") as stream:
-            return pickle.load(stream)
+            return _CadJobUnpickler(stream, directory).load()
 
 
 def reconstruct_cad_in_background(payload, *, reconstruction_strategy="auto",
@@ -361,7 +390,7 @@ def reconstruct_cad_in_background(payload, *, reconstruction_strategy="auto",
     """Return the native body, report and display mesh from one isolated build.
 
     ``preview_only`` is retained for old callers; viewing and export now share
-    the same AMRTO construction.
+    the same CAD construction.
     """
     import cadquery as cq
     # These are viewer/analysis caches, never inputs to reconstruction. In
@@ -402,12 +431,18 @@ def main(job_path=None, result_path=None):
         if operation == 'lattice':
             from .execution_workers import _external_generate_lattice
             functions['lattice'] = _external_generate_lattice
+        if operation == 'lattice_infill':
+            from .execution_workers import _external_lattice_infill
+            functions['lattice_infill'] = _external_lattice_infill
         if operation == 'lattice_display':
             from .execution_workers import _external_prepare_lattice_display
             functions['lattice_display'] = _external_prepare_lattice_display
-        if operation == 'surface_layout':
-            from pylcss.cae.design_studio.topology_optimization.geometry.amrto_surface import prepare_amrto_surface
-            functions['surface_layout'] = prepare_amrto_surface
+        if operation == 'topopt':
+            from .execution_workers import _external_run_topopt
+            functions['topopt'] = _external_run_topopt
+        if operation == 'non_design':
+            from .execution_workers import _external_build_non_design
+            functions['non_design'] = _external_build_non_design
         if operation == 'fea':
             from pylcss.cae.design_studio.topology_optimization.verification.fea_analysis import run_topopt_fea
             def isolated_fea(result, material, supports, loads, options, *, progress_callback):
@@ -418,8 +453,21 @@ def main(job_path=None, result_path=None):
             functions['fea'] = isolated_fea
         if operation not in functions:
             raise ValueError(f"Unsupported CAD background operation: {operation}")
-        if operation in {"brep", "surface_layout", "fea", "lattice", "lattice_display"}:
+        if operation in {"brep", "fea", "lattice", "lattice_infill", "lattice_display", "topopt"}:
             def progress_callback(payload, _density, step, total):
+                if isinstance(payload, dict) and "_preview_payload" in payload:
+                    preview_path = job.parent / "preview.pkl"
+                    preview_tmp = preview_path.with_suffix(".tmp")
+                    try:
+                        with preview_tmp.open("wb") as pstream:
+                            pickle.dump((payload["_preview_payload"], step, total), pstream, protocol=pickle.HIGHEST_PROTOCOL)
+                        os.replace(preview_tmp, preview_path)
+                    except OSError:
+                        pass
+                    stage_text = payload.get("stage")
+                    if not stage_text:
+                        return
+                    payload = {"status_only": True, "stage": stage_text}
                 path = job.parent / "progress.json"
                 temporary = path.with_suffix(".tmp")
                 temporary.write_text(json.dumps([payload, step, total]), encoding="utf-8")
@@ -434,7 +482,11 @@ def main(job_path=None, result_path=None):
             answer = functions[operation](*arguments)
     temporary = result_path.with_suffix('.tmp')
     with temporary.open("wb") as stream:
-        pickle.dump(answer, stream, protocol=pickle.HIGHEST_PROTOCOL)
+        if operation in {"lattice_infill", "topopt", "non_design"}:
+            # CAD bodies made by the job travel as BREP files beside the result.
+            _CadJobPickler(stream, result_path.parent, prefix="result_shape").dump(answer)
+        else:
+            pickle.dump(answer, stream, protocol=pickle.HIGHEST_PROTOCOL)
     os.replace(temporary, result_path)
     result_path.with_suffix('.ready').touch()
 
@@ -468,6 +520,7 @@ def _serve_analysis_jobs():
 
 
 if __name__ == "__main__":
+    claim_worker_budget()
     try:
         if len(sys.argv) > 1 and sys.argv[1] == '--persistent':
             _serve_analysis_jobs()

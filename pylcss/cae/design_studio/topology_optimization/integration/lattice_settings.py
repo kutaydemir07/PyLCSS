@@ -25,10 +25,10 @@ def _characteristic_bounds_span(bounds: Any) -> float:
     return float(np.cbrt(np.prod(span)))
 
 
-def _infill_structure_options(node, mode, voxel_size, bounds, resolve_cell_size):
+def infill_structure_options(node, mode, voxel_size, cell_physical):
     if voxel_size is None or not np.isfinite(voxel_size) or voxel_size <= 0.0:
         raise ValueError("Lattice infill needs a positive physical voxel size.")
-    cell_physical = float(resolve_cell_size(_characteristic_bounds_span(bounds)))
+    cell_physical = float(cell_physical)
     if not np.isfinite(cell_physical) or cell_physical <= 0.0:
         raise ValueError("Lattice cell pitch must be finite and positive.")
     cell = cell_physical / voxel_size
@@ -70,10 +70,9 @@ def resolve_lattice_structure_options(
     mode = node.get_property("structure_mode")
     if family_for(mode) is None:
         raise ValueError("Choose a supported lattice family.")
-    return _infill_structure_options(
+    return infill_structure_options(
         node,
         mode,
         voxel_size_from_bounds(shape, bounds),
-        bounds,
-        resolve_cell_size,
+        resolve_cell_size(_characteristic_bounds_span(bounds)),
     )

@@ -119,7 +119,6 @@ covers transitive distributions and bundled native libraries.
 | vtk | 9.3.1 | BSD-3-Clause |
 | scikit-fem | 11.0.0 | BSD-3-Clause |
 | pypardiso | 0.4.7 | BSD-3-Clause; native Intel runtime retains its packaged terms |
-| netgen-mesher | 6.2.2506 | LGPL-2.1 |
 | meshio | 5.3.5 | MIT |
 | scikit-image | 0.26.0 | BSD-3-Clause and bundled terms |
 | numpy-stl | 3.2.0 | BSD-3-Clause |
@@ -187,15 +186,14 @@ Corresponding-source locations for the selected versions include:
   https://download.qt.io/official_releases/QtForPython/pyside6/
 - Qt 6.10.1 libraries carried by those wheels:
   https://download.qt.io/official_releases/qt/6.10/6.10.1/single/
-- Netgen 6.2.2506: https://github.com/NGSolve/netgen/tree/v6.2.2506
-- netgen-occt 7.8.1 and CadQuery OCP 7.8.1.1.post1:
+- CadQuery OCP 7.8.1.1.post1:
   https://github.com/CadQuery/OCP and https://github.com/CadQuery/ocp-build-system
 - CasADi 3.7.2: https://github.com/casadi/casadi/tree/3.7.2
 - py7zr 0.20.8 and its separately packaged codecs:
   https://github.com/miurahr/py7zr/tree/v0.20.8
 
-The exporter preserves CasADi and CadQuery OCP package-internal license trees,
-Netgen's pybind11 notice, and license files declared by transitive wheels. A
+The exporter preserves CasADi and CadQuery OCP package-internal license trees
+and license files declared by transitive wheels. A
 redistributor should archive the exact source releases and build scripts used
 and must preserve all applicable notices, source offers, replacement rights,
 and reverse-engineering rights.

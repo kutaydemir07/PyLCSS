@@ -11,8 +11,6 @@ from typing import Any
 import cadquery as cq
 from OCP.BRepOffsetAPI import BRepOffsetAPI_MakeThickSolid
 
-_NON_DESIGN_GEOMETRY_REVISION = 2
-
 
 def design_domain_shape(value: Any) -> cq.Shape:
     """Resolve the same CAD face order used by the viewer, including assemblies."""
@@ -94,7 +92,7 @@ def _clip_cylindrical_layer(layer: cq.Shape, domain: cq.Shape) -> cq.Shape:
     Only an exact trim normalization may precede a retry. The older two-Cut
     construction remains a checked fallback for the coincident-face case.
     """
-    from .amrto_volume import measure_cad_volume
+    from .cad_volume import measure_cad_volume
     from .cad_features import (
         _assert_source_contains_material, _native_boolean, _normalize_boolean_trims,
     )
@@ -237,8 +235,7 @@ def cached_non_design_payloads(
     if not read_non_design_regions(raw):
         return []
     cached = getattr(node, "_non_design_cache", None)
-    if (cached is not None and len(cached) == 4
-            and cached[3] == _NON_DESIGN_GEOMETRY_REVISION and cached[0] == raw):
+    if cached is not None and cached[0] == raw:
         domain = design_domain_shape(design_domain)
         if domain.isSame(cached[1]):
             return cached[2]
@@ -255,9 +252,7 @@ def non_design_payloads(node: Any, design_domain: Any) -> list[dict[str, Any]]:
         return []
     domain = design_domain_shape(design_domain)
     cached = getattr(node, "_non_design_cache", None)
-    if (cached is not None and len(cached) == 4
-            and cached[3] == _NON_DESIGN_GEOMETRY_REVISION
-            and cached[0] == raw and domain.isSame(cached[1])):
+    if cached is not None and cached[0] == raw and domain.isSame(cached[1]):
         return cached[2]
     faces = domain.Faces()
     payloads = []
@@ -288,5 +283,5 @@ def non_design_payloads(node: Any, design_domain: Any) -> list[dict[str, Any]]:
                 "geometry": geometry,
             }
         )
-    node._non_design_cache = (raw, domain, payloads, _NON_DESIGN_GEOMETRY_REVISION)
+    node._non_design_cache = (raw, domain, payloads)
     return payloads

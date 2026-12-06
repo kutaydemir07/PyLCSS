@@ -1,0 +1,98 @@
+{
+  "format": "pylcss-study",
+  "version": 1,
+  "kind": "topopt",
+  "name": "MBB Beam",
+  "description": "Classic MBB beam: 180 x 60 x 12 mm, simply supported, loaded at midspan.",
+  "parts": [
+    {
+      "name": "Design Space",
+      "geometry": {
+        "description": "Rectangular block split into small bearing pads and a midspan load pad.",
+        "source": "CadQuery Script",
+        "code": "# Full-span rectangular MBB domain. Coplanar face partitions define\n# small bearing/load pads without changing the rectangular envelope.\ncuts = [-L/2, -L/2+6, -6, 6, L/2-6, L/2]\nresult = None\nfor i in range(len(cuts)-1):\n    a, b = cuts[i], cuts[i+1]\n    block = cq.Workplane('XY').box(b-a, H, T).translate(((a+b)/2, 0, 0))\n    result = block if result is None else result.union(block, clean=False)\nresult.faces(cq.NearestToPointSelector((0, H/2, 0))).tag('midspan_load')\nresult.faces(cq.NearestToPointSelector((-L/2+3, -H/2, 0))).tag('left_pad')\nresult.faces(cq.NearestToPointSelector((L/2-3, -H/2, 0))).tag('right_pad')\n",
+        "parameters": "L = 180\nH = 60\nT = 12"
+      },
+      "material": {
+        "name": "Structural Steel",
+        "settings": {
+          "yield_strength": 355.0
+        }
+      }
+    }
+  ],
+  "solver": {
+    "non_design_regions": "[{\"name\": \"Left bearing pad\", \"face_indices\": [1], \"thickness_mm\": 4, \"face_signatures\": [{\"type\": \"PLANE\", \"area\": 72.0, \"center\": [-87.0, -30.0, 1.5612511283791264e-16]}]}, {\"name\": \"Right bearing pad\", \"face_indices\": [17], \"thickness_mm\": 4, \"face_signatures\": [{\"type\": \"PLANE\", \"area\": 72.0, \"center\": [87.0, -30.0, 1.5612511283791264e-16]}]}, {\"name\": \"Midspan load pad\", \"face_indices\": [11], \"thickness_mm\": 4, \"face_signatures\": [{\"type\": \"PLANE\", \"area\": 144.0, \"center\": [7.401486830834377e-17, 30.0, 1.5612511283791264e-16]}]}]",
+    "cad_export_filename": "mbb_beam_optimized.step",
+    "topology_minimum_solid_size_mm": 5.5,
+    "volfrac": 0.3,
+    "voxel_size": 1.5,
+    "symmetry_axes": "XZ"
+  },
+  "supports": [
+    {
+      "name": "Left Pin",
+      "settings": {},
+      "selection": {
+        "description": "Left bearing pad (bottom)",
+        "part": "Design Space",
+        "selector_type": "Tag",
+        "tag": "left_pad"
+      }
+    },
+    {
+      "name": "Right Roller",
+      "settings": {
+        "description": "Free to slide along the beam (X).",
+        "support_type": "Block YZ Translation"
+      },
+      "selection": {
+        "description": "Right bearing pad (bottom)",
+        "part": "Design Space",
+        "selector_type": "Tag",
+        "tag": "right_pad"
+      }
+    }
+  ],
+  "loads": [
+    {
+      "name": "Midspan Load 1 kN",
+      "settings": {},
+      "selection": {
+        "description": "Load pad (top, midspan)",
+        "part": "Design Space",
+        "selector_type": "Tag",
+        "tag": "midspan_load"
+      }
+    }
+  ],
+  "info": {
+    "copyright": "Copyright (c) 2026 Kutay Demir.",
+    "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+    "title": "MBB Beam",
+    "purpose": "The textbook topology optimisation problem: a simply supported beam with a central load.",
+    "engineering_decision": "Find the stiffest layout with 30 % of the material.",
+    "baseline": "Ready to run: pin and roller pads, 1 kN midspan load, pads kept solid.",
+    "design_variables": [
+      "Material fraction (30 %)",
+      "Minimum member size (5.5 mm on 1.5 mm voxels)",
+      "Mirror symmetry about the midspan and the mid-plane (XZ)"
+    ],
+    "load_cases": [
+      "Left bottom pad fixed (pin).",
+      "Right bottom pad held in Y and Z, free in X (roller).",
+      "1 kN downward on the 12 x 12 mm top pad at midspan."
+    ],
+    "fidelity": "Linear-elastic SIMP compliance optimisation on a voxel grid, full 3D (no extrusion constraint).",
+    "visual_target": "A symmetric truss: an arched top chord in compression, a bottom chord in tension and diagonals running from the load pad to the two bearings. The node under the load pad can come out hollow; the results then report a sealed cavity.",
+    "workflow": [
+      "Run the optimisation.",
+      "Review the density shape and convergence history.",
+      "Recover CAD and export STEP."
+    ],
+    "acceptance_criteria": [
+      "Symmetric, connected truss from the load pad to both bearings.",
+      "Final material fraction within 1 % of 30 %."
+    ]
+  }
+}

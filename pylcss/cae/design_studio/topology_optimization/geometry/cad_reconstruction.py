@@ -13,7 +13,7 @@ from typing import Any
 import cadquery as cq
 import numpy as np
 
-from .cad_config import CadReconstructionConfig, CAD_RECONSTRUCTION_REVISION
+from .cad_config import CadReconstructionConfig
 from ._compat import warn_retired_options
 from .cad_diagnostics import _export_cad_animation_mesh
 from .cad_features import (_payload_bounds, _apply_passive_regions_to_step,
@@ -42,9 +42,10 @@ def normalize_cad_strategy(value):
         return 'spline'
     if key in {'tpms', 'tpms spline'}:
         return 'tpms'
-    if key in {'amrto', 'amrto bicubic nurbs'}:
-        return 'amrto'
-    if key in {'auto', 'auto (amrto)',
+    if key in {'subdivision', 'catmull-clark', 'catmull clark', 'subdivision surface'} or key.startswith('subdivision'):
+        return 'subdivision'
+    # Retired AMRTO selections map to the current continuum method.
+    if key in {'auto', 'auto (amrto)', 'amrto', 'amrto bicubic nurbs',
                'recovered shape', 'faceted'}:
         return 'auto'
     raise ValueError(f'Unknown CAD reconstruction strategy: {value}')
@@ -111,12 +112,12 @@ def reconstruct_topopt_cad(
     progress_callback=None, quad_layout=None, mechanical_validation=None, amrto_config=None,
     preview_only=False, **legacy_options,
 ):
-    """Return AMRTO CAD with solid integration, or analytic beam lattice CAD.
+    """Return subdivision-surface CAD for continuum results, or analytic beam lattice CAD.
 
-    Continuum boundaries use the five paper stages, common seam constraints
-    and the original non-design CAD interfaces. Each patch is fitted once.
-    Historical optional keyword arguments are accepted for saved callers;
-    they cannot reactivate a removed reconstruction engine.
+    Continuum boundaries are fitted with a Catmull-Clark surface whose patches
+    share their boundaries; the original non-design CAD interfaces are then
+    restored. Historical optional keyword arguments are accepted for saved
+    callers; they cannot reactivate a removed reconstruction engine.
     """
     if not isinstance(payload, dict):
         raise TypeError('CAD reconstruction needs a topology result dictionary')
@@ -153,35 +154,23 @@ def reconstruct_topopt_cad(
             progress_callback({'type': 'topopt_progress', 'status_only': True,
                                'stage': f'CAD reconstruction — {name}'}, None, 0, 0)
     report = {'requested_strategy': strategy, 'source_geometry': source_geometry,
-              'backend': 'in-process', 'revision': CAD_RECONSTRUCTION_REVISION, 'stage_reports': stages,
+              'backend': 'in-process', 'stage_reports': stages,
               'configuration': asdict(config)}
     if strategy in {'beam', 'beam_fused'} and kind != 'beam':
         raise ValueError('Analytic beam export requires a strut lattice family')
     if kind != 'beam' or strategy not in {'auto', 'beam', 'beam_fused'}:
-        # Viewing and export share the five-stage fit and the same downstream
-        # stitching/exact-interface integration. No second fitting loop.
-        from .amrto_reconstruction import reconstruct_topopt_cad as reconstruct_amrto
-        from .amrto_surface import cached_surface_layout
-        amrto_payload = dict(payload)
-        cache = cached_surface_layout(payload)
-        if isinstance(cache, dict) and cache.get('reports', {}).get('quadrangulation', {}).get('paper_pipeline'):
-            amrto_payload['amrto_cached_quadrangulation'] = {
-                'vertices': cache['vertices'], 'quads': cache['quads'],
-                'report': {**cache['reports']['quadrangulation'],
-                           'source_geometry_sha256': cache['design_geometry_sha256'],
-                           'requested_settings': cache['requested_settings']}}
-        paper_model, paper_report = reconstruct_amrto(
-            amrto_payload, reconstruction_strategy='amrto',
-            sew_tolerance=sew_tolerance, relative_sew_tolerance=relative_sew_tolerance,
-            crease_angle_deg=crease_angle_deg, max_faces=max_faces,
-            repair_mesh=repair_mesh, return_report=True, amrto_config=amrto_config,
-            maximum_volume_delta=maximum_volume_delta,
-            maximum_relative_deviation=maximum_relative_deviation,
-            void_axial_margin=void_axial_margin, void_radial_margin=void_radial_margin,
-            export_steps_dir=folder, failure_checkpoint_dir=failure_checkpoint_dir,
+        # Continuum boundaries: Catmull-Clark surface fit, watertight by construction.
+        from .subdivision_reconstruction import reconstruct_topopt_cad_subdivision
+        model, sub_report = reconstruct_topopt_cad_subdivision(
+            payload, repair_mesh=repair_mesh, void_axial_margin=void_axial_margin,
+            void_radial_margin=void_radial_margin, requested_strategy=strategy,
             progress_callback=progress_callback)
-        paper_report['requested_strategy'] = strategy
-        return (paper_model, paper_report) if return_report else paper_model
+        if folder:
+            layout = sub_report.pop('_surface_layout', None)
+            (folder / 'cad_stage_reports.json').write_text(json.dumps(sub_report, indent=2, default=str),
+                                                          encoding='utf-8')
+            sub_report['_surface_layout'] = layout
+        return (model, sub_report) if return_report else model
 
     if kind == 'beam' and strategy in {'auto', 'beam', 'beam_fused'}:
         progress('Building analytic lattice members')
@@ -202,7 +191,7 @@ def reconstruct_topopt_cad(
         report['volume_semantics'] = ('Sum of member solids; overlapping joints are counted repeatedly'
                                     if not beam_report['fused'] else 'Boolean union material volume')
     progress('Checking the recovered CAD solid')
-    if merge_angle_deg and 'amrto' not in stages:
+    if merge_angle_deg:
         shape = _unify_same_domain_shape(shape, merge_angle_deg=merge_angle_deg)
     if not shape.isValid() or not shape.Solids():
         raise SmoothCadUnavailable('Reconstruction did not produce valid material solids')

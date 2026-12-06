@@ -24,6 +24,7 @@ from pylcss.cae.crash.provenance import (
 )
 from pylcss.cae.crash.quality import crash_quality_warnings, evaluate_crash_quality
 from pylcss.cae.crash.signals import build_crash_measurements
+from pylcss.process_utils import windows_io_path
 
 
 Frame: TypeAlias = dict[str, Any]
@@ -406,7 +407,7 @@ def compute_structural_mass_kg(mesh: Any, material: dict[str, Any]) -> float:
 
 def read_engine_energy_history(output_path: Path | str) -> dict[str, Any]:
     """Parse the authoritative global energy table from an Engine output log."""
-    path = Path(output_path)
+    path = windows_io_path(Path(output_path))
     if not path.is_file():
         return {}
     try:
@@ -633,9 +634,7 @@ def _energy_balance_summary(
     final_energy_error = (
         float(energy_errors[-1]) / 100.0 if energy_errors.size else None
     )
-    maximum_mass_error = (
-        float(np.max(np.abs(mass_errors))) / 100.0 if mass_errors.size else None
-    )
+    maximum_mass_error = max(0.0, float(np.max(mass_errors))) if mass_errors.size else None
     return (
         history,
         maximum_energy_error,
@@ -665,12 +664,14 @@ def _generated_result_details(
     acceleration_cfc: int,
     force_cfc: int,
     warnings: list[str],
+    engine_added_mass_ratio: float | None = None,
 ) -> dict[str, Any]:
     """Finalize measurements, quality, and provenance for any generated run."""
     measurement = dict(measurement)
     measurement["source_point_count"] = int(np.asarray(mesh.p).shape[1])
     measurement["material_validation"] = dict(material.get("validation") or {})
     measurement["structural_mass_kg"] = compute_structural_mass_kg(mesh, material)
+    measurement["engine_added_mass_ratio"] = engine_added_mass_ratio
     measurements = build_crash_measurements(
         solver_history=solver_history,
         frames=frames,
@@ -810,9 +811,17 @@ def build_generated_crash_result(
         acceleration_cfc=acceleration_cfc,
         force_cfc=force_cfc,
         warnings=warnings,
+        engine_added_mass_ratio=maximum_mass_error,
     )
     quality = details["quality"]
-    prescribed_wall = str(measurement.get("scenario") or "") == "prescribed_moving_wall"
+    prescribed_wall = (
+        bool(measurement.get("effective_prescribed_wall"))
+        or str(measurement.get("scenario") or "") == "prescribed_moving_wall"
+        or (
+            str(measurement.get("scenario") or "") == "fixed_specimen_moving_impactor"
+            and float(measurement.get("impactor_mass_kg") or 0.0) <= 0.0
+        )
+    )
     qualified_energy_error = quality.get("energy_balance_max_error")
     metrics = details["crash_metrics"]
     return {
@@ -859,7 +868,7 @@ def build_generated_crash_result(
         ),
         "solver_energy_balance_max_error": maximum_energy_error,
         "solver_energy_balance_final_error": final_energy_error,
-        "mass_balance_max_error": maximum_mass_error,
+        "mass_balance_max_error": quality.get("added_mass_ratio"),
         "wall": wall,
         "end_time": end_time,
         "time_history": solver_history or time_history,
@@ -901,6 +910,7 @@ def build_generated_fallback_result(
     force_cfc: int,
 ) -> dict[str, Any]:
     """Build the deck-only or no-animation result for a generated model."""
+    mass_errors = read_engine_energy_history(work_dir / f"{job_name}_0001.out").get("mass_error", [])
     details = _generated_result_details(
         mesh=mesh,
         material=material,
@@ -921,6 +931,7 @@ def build_generated_fallback_result(
         acceleration_cfc=acceleration_cfc,
         force_cfc=force_cfc,
         warnings=warnings,
+        engine_added_mass_ratio=max(0.0, max(mass_errors)) if mass_errors else None,
     )
     return {
         "type": "external_solver",
@@ -932,6 +943,7 @@ def build_generated_fallback_result(
         "wall": wall,
         "end_time": end_time,
         "time_history": solver_history,
+        "mass_balance_max_error": details["quality"].get("added_mass_ratio"),
         **details,
         "input_file": str(deck_path),
         "engine_file": str(engine_deck_path),

@@ -5,9 +5,6 @@ from dataclasses import dataclass
 import math
 
 
-CAD_RECONSTRUCTION_REVISION = 36
-
-
 def cached_cad_shape(payload, strategy):
     """Reuse current CAD for display, including an incomplete surface model.
 
@@ -19,7 +16,6 @@ def cached_cad_shape(payload, strategy):
         return None
     report = payload.get('cad_reconstruction')
     if (not isinstance(report, dict) or report.get('backend') != 'in-process'
-            or report.get('revision') != CAD_RECONSTRUCTION_REVISION
             or report.get('requested_strategy') != strategy
             or report.get('preview_only') or report.get('validation_status') == 'unverified'):
         return None

@@ -176,15 +176,9 @@ class CadCodeEditorDialog(QtWidgets.QDialog):
     # ──────────────────────────────────────────────────────────────
     def _refresh_params(self):
         self.params_list.clear()
-        names = []
-        for i in range(1, 7):
-            try:
-                name = (self.node.get_property(f"param_{i}_name") or "").strip()
-            except Exception:
-                name = ""
-            if name:
-                names.append(name)
-                self.params_list.addItem(name)
+        names = list(self.node.parameter_names()) if hasattr(self.node, "parameter_names") else []
+        for name in names:
+            self.params_list.addItem(name)
         self.editor.update_variables(names)
 
     def _populate_cheat_sheet(self, list_widget: QtWidgets.QListWidget) -> None:
@@ -286,10 +280,12 @@ class CadCodeEditorDialog(QtWidgets.QDialog):
         def do_replace():
             txt = find_edit.text()
             new = repl_edit.text()
+            if not txt:
+                return
             cursor = self.editor.textCursor()
-            if txt and cursor.hasSelection():
+            if cursor.hasSelection() and cursor.selectedText() == txt:
                 cursor.insertText(new)
-                do_find()
+            do_find()
 
         def do_replace_all():
             txt = find_edit.text()
@@ -299,6 +295,7 @@ class CadCodeEditorDialog(QtWidgets.QDialog):
             content = self.editor.toPlainText().replace(txt, new)
             self.editor.setPlainText(content)
 
+        find_edit.returnPressed.connect(do_find)
         find_btn.clicked.connect(do_find)
         replace_btn.clicked.connect(do_replace)
         replace_all_btn.clicked.connect(do_replace_all)

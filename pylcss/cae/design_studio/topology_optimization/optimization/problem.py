@@ -10,31 +10,33 @@ from typing import Optional
 
 import numpy as np
 
-from ..configuration.length_scale import (
-    MAX_THRESHOLD_OFFSET,
-    coarsest_active_edge,
-)
+from ..configuration.length_scale import coarsest_active_edge
 from ..models.study import VoxelBC
 from ..configuration.voxel_meshing import DEFAULT_MAX_VOXEL_ELEMENTS
 
 INDUSTRIAL_STRESS_RELAXATION_Q = 0.5
 INDUSTRIAL_STRESS_PNORM_P = 8.0
 INDUSTRIAL_STRESS_SCALING_DAMPING = 0.5
+# Projection continuation: beta doubles 1 -> 2 -> 4 -> 8, each level advancing
+# once the objective settles (after a short dwell) or after the interval below.
 INDUSTRIAL_HEAVISIDE_ENABLED = True
 INDUSTRIAL_HEAVISIDE_BETA_INIT = 1.0
-INDUSTRIAL_HEAVISIDE_BETA_MAX = 16.0
-INDUSTRIAL_HEAVISIDE_BETA_STEP_ITERS = 30
+INDUSTRIAL_HEAVISIDE_BETA_MAX = 8.0
+INDUSTRIAL_HEAVISIDE_BETA_STEP_ITERS = 15
 INDUSTRIAL_HEAVISIDE_ETA = 0.5
-# Increase the SIMP exponent gradually so the load path can develop before
-# intermediate densities receive the full stiffness penalty.
-INDUSTRIAL_PENAL_CONTINUATION = True
+# The study's SIMP exponent applies from the first iteration, as in the
+# standard 88-line/top3d codes. Continuation remains available to callers.
+INDUSTRIAL_PENAL_CONTINUATION = False
 INDUSTRIAL_PENAL_INIT = 1.0
 INDUSTRIAL_PENAL_STEP = 0.5
-# Fraction of the iteration budget the p-continuation is scheduled to finish
-# within, leaving the remainder to the projection continuation and the final
-# convergence at full penalization.
+# Fraction of the iteration budget a p-continuation is scheduled to finish in.
 INDUSTRIAL_PENAL_BUDGET_FRACTION = 0.4
 MMA_FAMILY = {"MMA", "GCMMA"}
+# Stopping rule: relative objective change below 0.5 % (the OptiStruct OBJTOL
+# default) for three consecutive iterations, within a 100-iteration cap.
+DEFAULT_MAX_ITERATIONS = 100
+DEFAULT_OBJECTIVE_TOLERANCE = 0.005
+DEFAULT_CONVERGENCE_PATIENCE = 3
 
 
 @dataclass
@@ -55,17 +57,19 @@ class TopologyOptVoxelProblem:
     # preserves the meaning of legacy/programmatic problem definitions.
     filter_radius_is_physical: bool = False
     minimum_solid_size: float = 0.0
-    minimum_void_size: float = 0.0
+    symmetry_axes: str = "None"
+    extrusion_axis: str = "None"
+    draw_direction: str = "None"
     unitx: float = 1.0
     unity: float = 1.0
     unitz: float = 1.0
     optimizer: str = "AUTO"  # 'AUTO' | 'OC' | 'MMA' | 'GCMMA'
     formulation: str = "density"  # density
-    max_iter: int = 80
-    tol: float = 0.01
+    max_iter: int = DEFAULT_MAX_ITERATIONS
+    tol: float = DEFAULT_OBJECTIVE_TOLERANCE
     # Early-stop is judged on the objective: stop once the relative compliance
     # change stays below `tol` for `patience` consecutive iterations.
-    patience: int = 5
+    patience: int = DEFAULT_CONVERGENCE_PATIENCE
     bc: VoxelBC = field(default_factory=VoxelBC)
     # Optional raw design-density field used to warm-start a refined grid.
     # This is an internal continuation state, not a user-facing parameter.
@@ -105,23 +109,6 @@ class TopologyOptVoxelProblem:
     # adaptive-constraint-scaling practice without exposing a fragile UI knob.
     stress_scaling_damping: float = INDUSTRIAL_STRESS_SCALING_DAMPING
 
-    # Robust (eroded/blueprint/dilated) formulation. This is what makes
-    # `minimum_solid_size` and `minimum_void_size` bind: the objective is
-    # evaluated on the eroded projection, so a member thinner than the
-    # requested size disappears from the analysed design and costs stiffness,
-    # while compliance studies hold an adapted budget on the dilated field.
-    # Minimum-mass studies constrain the blueprint volume and minimize the
-    # dilated mass. Off leaves a single projection at `heaviside_eta`, which
-    # regularizes but constrains nothing. `eta_eroded`/`eta_dilated` come from
-    # the length-scale policy,
-    # which derives them from the requested sizes and the filter radius.
-    robust_length_scale: bool = False
-    eta_eroded: float = 0.5 + MAX_THRESHOLD_OFFSET
-    eta_dilated: float = 0.5 - MAX_THRESHOLD_OFFSET
-    # Iterations between rescalings of the dilated volume budget so the
-    # blueprint lands on the requested volume fraction.
-    dilated_volume_update_iters: int = 10
-
     # Three-field SIMP projection is an internal solver default. It drives
     # intermediate densities toward 0/1 without exposing continuation knobs.
     heaviside_enabled: bool = INDUSTRIAL_HEAVISIDE_ENABLED
@@ -140,9 +127,33 @@ class TopologyOptVoxelProblem:
     max_voxel_elements: int = DEFAULT_MAX_VOXEL_ELEMENTS
     # Library override for comparisons. Desktop studies select automatically.
     linear_solver: str = 'auto'
+    # 'solid' optimizes a solid/void SIMP field. 'lattice' optimizes two
+    # fields: a projected existence, which places material as a topology
+    # density does, and the relative density of lattice_family's cells inside
+    # it, bounded by lattice_min_density and lattice_max_density, with the
+    # family's homogenized cubic stiffness. The built part has void, graded
+    # cells, and solid where the cell density exceeds the maximum.
+    material_model: str = "solid"
+    lattice_family: str = ""
+    lattice_min_density: float = 0.1
+    lattice_max_density: float = 0.7
+    lattice_existence_cutoff: float = 0.5
 
     def __post_init__(self) -> None:
         """Reject physically invalid or memory-dangerous studies up front."""
+        self.symmetry_axes = str(self.symmetry_axes or "None").upper()
+        self.extrusion_axis = str(self.extrusion_axis or "None").upper()
+        self.draw_direction = str(self.draw_direction or "None").upper()
+        if self.symmetry_axes not in {"NONE", "X", "Y", "Z", "XY", "XZ", "YZ", "XYZ"}:
+            raise ValueError("Select grid symmetry axes from X, Y and Z.")
+        if self.extrusion_axis not in {"NONE", "X", "Y", "Z"}:
+            raise ValueError("Select an extrusion axis from X, Y and Z.")
+        if self.draw_direction not in {"NONE", "+X", "-X", "+Y", "-Y", "+Z", "-Z"}:
+            raise ValueError("Select a signed draw direction from X, Y and Z.")
+        if self.draw_direction != "NONE" and self.draw_direction[-1] in self.symmetry_axes:
+            raise ValueError("A single draw and mirror symmetry along the same axis conflict. Use extrusion for a constant section.")
+        if self.material_model == "lattice" and {self.symmetry_axes, self.extrusion_axis, self.draw_direction} != {"NONE"}:
+            raise ValueError("Manufacturing controls require solid topology optimization.")
         self.nelx, self.nely, self.nelz = int(self.nelx), int(self.nely), int(self.nelz)
         if self.linear_solver not in ('auto', 'assembled', 'matrix_free'):
             raise ValueError('Topology linear solver must be auto, assembled, or matrix_free.')
@@ -175,7 +186,6 @@ class TopologyOptVoxelProblem:
             "unitz": self.unitz,
             "tol": self.tol,
             "minimum_solid_size": self.minimum_solid_size,
-            "minimum_void_size": self.minimum_void_size,
         }
         if self.stress_constraint_enabled:
             finite_fields.update(
@@ -192,10 +202,6 @@ class TopologyOptVoxelProblem:
             )
         if self.penal_continuation_enabled:
             finite_fields.update(penal_init=self.penal_init, penal_step=self.penal_step)
-        if self.robust_length_scale:
-            finite_fields.update(
-                eta_eroded=self.eta_eroded, eta_dilated=self.eta_dilated
-            )
         for name, raw in finite_fields.items():
             value = float(raw)
             if not np.isfinite(value):
@@ -305,23 +311,27 @@ class TopologyOptVoxelProblem:
                 )
             if self.penal_step <= 0.0:
                 raise ValueError("SIMP continuation step must be positive.")
-        if self.minimum_solid_size < 0.0 or self.minimum_void_size < 0.0:
-            raise ValueError("Minimum solid and void sizes cannot be negative.")
-        self.robust_length_scale = bool(self.robust_length_scale)
-        if self.robust_length_scale:
-            if not self.heaviside_enabled:
+        if self.minimum_solid_size < 0.0:
+            raise ValueError("Minimum member size cannot be negative.")
+        self.material_model = str(self.material_model).strip().lower()
+        if self.material_model not in {"solid", "lattice"}:
+            raise ValueError("Topology material model must be solid or lattice.")
+        if self.material_model == "lattice":
+            self.lattice_existence_cutoff = float(self.lattice_existence_cutoff)
+            if not 0.0 < self.lattice_existence_cutoff < 1.0:
+                raise ValueError("The lattice envelope threshold must be between zero and one.")
+            self.lattice_min_density = float(self.lattice_min_density)
+            self.lattice_max_density = float(self.lattice_max_density)
+            if not 0.0 < self.lattice_min_density < self.lattice_max_density < 1.0:
                 raise ValueError(
-                    "The robust length-scale formulation requires the projection; "
-                    "it is defined by the eroded and dilated projected fields."
+                    "Lattice optimization needs 0 < minimum density < maximum density < 1."
                 )
-            if not 0.0 < self.eta_dilated < self.heaviside_eta < self.eta_eroded < 1.0:
+            if self.objective_mode != "compliance" or self.stress_constraint_enabled:
                 raise ValueError(
-                    "Robust projection thresholds must satisfy "
-                    "0 < eta_dilated < eta_blueprint < eta_eroded < 1."
+                    "Lattice optimization minimizes compliance at a material budget. "
+                    "Homogenized stress is not the stress inside a cell, so a "
+                    "stress-limited lattice needs resolved cell analysis."
                 )
-            self.dilated_volume_update_iters = int(self.dilated_volume_update_iters)
-            if self.dilated_volume_update_iters < 1:
-                raise ValueError("The dilated volume update interval must be positive.")
         if self.design_domain is not None:
             domain = np.asarray(self.design_domain, dtype=bool)
             expected = (self.nelx, self.nely, self.nelz)

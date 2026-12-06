@@ -11,13 +11,21 @@ import os
 logger = logging.getLogger(__name__)
 
 
-def calculix_thread_environment(warnings: list[str]) -> dict[str, str]:
+def calculix_thread_environment(
+    warnings: list[str], *, serial_equation_solver: bool = False
+) -> dict[str, str]:
     """Select solver threads without changing the application's environment.
 
     Large inherited OpenMP thread counts can make small and medium FEA models
     substantially slower. Keep a conservative default, with a solver-specific
     override for larger models. BLAS runtimes receive the same limit so an
     inherited library setting cannot independently oversubscribe the solve.
+
+    *serial_equation_solver* factorizes on one thread while assembly and
+    stress recovery keep the others. CalculiX 2.23's multithreaded SPOOLES
+    factorization inside a *FREQUENCY step is not reproducible: the same deck
+    returns a spurious negative eigenvalue or shifted frequencies in about one
+    run in four, with or without supports.
     """
     available = max(1, os.cpu_count() or 1)
     threads = min(4, available)
@@ -47,8 +55,11 @@ def calculix_thread_environment(warnings: list[str]) -> dict[str, str]:
                 logger.warning(message)
 
     logger.info("CalculiX: using %d thread(s) (%s).", threads, source)
-    return {
+    environment = {
         "OMP_NUM_THREADS": str(threads),
         "MKL_NUM_THREADS": str(threads),
         "OPENBLAS_NUM_THREADS": str(threads),
     }
+    if serial_equation_solver:
+        environment["CCX_NPROC_EQUATION_SOLVER"] = "1"
+    return environment

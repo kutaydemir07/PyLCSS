@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE.
-"""Background execution and export workers for Design Studio."""
+"""Background workers for topology result tools: CAD build, lattice, export."""
 
 from __future__ import annotations
 
@@ -15,7 +15,6 @@ from PySide6 import QtCore
 logger = logging.getLogger(__name__)
 
 __all__ = [
-    "GraphExecutionWorker",
     "TopOptCadDisplayWorker",
     "TopOptCadPreviewWorker",
     "TopOptLatticeDisplayWorker",
@@ -23,78 +22,6 @@ __all__ = [
     "TopOptMeshExportWorker",
     "TopOptStepExportWorker",
 ]
-
-
-class GraphExecutionWorker(QtCore.QThread):
-    """Background worker to run the node graph without freezing the UI."""
-
-    computation_finished = QtCore.Signal(object)  # Emits results dict
-    computation_cancelled = QtCore.Signal(object)  # Emits safe partial results
-    computation_error = QtCore.Signal(str)
-    optimization_step = QtCore.Signal(
-        object, object, int, int
-    )  # preview/status payload, optional density, step, total
-
-    def __init__(self, nodes, skip_simulation=False, skip_meshing=False, parent=None):
-        super().__init__(parent)
-        self.nodes = nodes
-        self.skip_simulation = skip_simulation
-        # Opening a project previews geometry only; meshing waits for Run.
-        self.skip_meshing = skip_meshing
-        self._is_running = False
-
-    def run(self):
-        self._is_running = not self.isInterruptionRequested()
-        try:
-            from pylcss.cae.design_studio.engine import (
-                GraphExecutionCancelled,
-                execute_graph,
-            )
-
-            # The TopOpt node sends one design-domain preview and then tiny
-            # iteration-status payloads. Final rendering is owned by the
-            # normal computation_finished path.
-            def progress_cb(mesh, densities, step, total):
-                if self._is_running:
-                    self.optimization_step.emit(mesh, densities, step, total)
-
-            # Pass skip_simulation and callback to engine.  A preview is an
-            # automatic background refresh the user never asked for, so a node
-            # that is still being wired up must not interrupt them with a
-            # dialog; its diagnosis stays on the node for the panel to show.
-            results = execute_graph(
-                self.nodes,
-                skip_simulation=self.skip_simulation,
-                skip_meshing=self.skip_meshing,
-                cancel_callback=lambda: (
-                    not self._is_running or self.isInterruptionRequested()
-                ),
-                progress_callback=progress_cb,
-                raise_on_error=not self.skip_simulation,
-            )
-
-            if self._is_running:
-                self.computation_finished.emit(results)
-            else:
-                self.computation_cancelled.emit(results)
-        except GraphExecutionCancelled as exc:
-            self.computation_cancelled.emit(exc.results)
-        except Exception as e:
-            import traceback
-
-            traceback.print_exc()
-            self.computation_error.emit(str(e))
-        finally:
-            self._is_running = False
-
-    def cancel(self):
-        """Ask long-running simulation nodes to stop cleanly."""
-        self._is_running = False
-        self.requestInterruption()
-        for node in self.nodes:
-            request_stop = getattr(node, "request_stop", None)
-            if callable(request_stop):
-                request_stop()
 
 
 #: STEP application protocol. AP242 is the current MBD schema and supersedes
@@ -367,39 +294,82 @@ def _cad_stl_boundary(vertices, faces):
                   "intersections": screening}
 
 
-def _write_certified_ascii_stl(path, vertices, faces):
-    """Store certified double coordinates without binary STL quantization."""
+_STL_RECORD = np.dtype([("normal", "<f4", (3,)), ("vertices", "<f4", (3, 3)), ("attribute", "<u2")])
+_STL_WRITE_BATCH = 1_000_000
+
+
+def _write_certified_stl(path, vertices, faces):
+    """Write a binary STL and certify the boundary a reader gets back.
+
+    Binary STL is what Inspire, Ansys and nTop export; an ASCII copy of a
+    multi-million-triangle lattice is gigabytes of text. STL keeps float32
+    corners, not indexed topology, so identical stored corners are welded and
+    must close a consistently oriented, positive-volume boundary. A triangle
+    whose corners the rounding merges has no area and is left out; a thin
+    triangle with three distinct corners stays. A sliver narrower than the
+    float32 spacing can also fold onto itself: two coincident triangles of
+    opposite orientation at merged corners, which bound no volume and are left
+    out as a pair. Any other coincidence stays and fails the check. Returns the
+    written triangle count and the coordinate report.
+    """
     import trimesh
 
-    vertices = np.asarray(vertices, dtype=np.float64)
+    corners = np.asarray(vertices, dtype=np.float64)
     faces = np.asarray(faces, dtype=np.int64)
-    triangles = vertices[faces]
-    normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
-    lengths = np.linalg.norm(normals, axis=1)
-    if not len(faces) or not np.isfinite(triangles).all() or np.any(lengths <= 0):
+    if (corners.ndim != 2 or corners.shape[1:] != (3,) or faces.ndim != 2 or faces.shape[1:] != (3,)
+            or not len(faces) or not np.isfinite(corners).all()
+            or faces.min() < 0 or faces.max() >= len(corners)):
         raise ValueError("The certified STL mesh contains invalid triangles.")
-    normals /= lengths[:, None]
-    with open(path, "w", encoding="ascii", newline="\n") as stream:
-        stream.write("solid PyLCSS_preserved_boundary\n")
-        for normal, triangle in zip(normals, triangles):
-            stream.write("facet normal " + " ".join(format(v, ".17g") for v in normal) + "\nouter loop\n")
-            for point in triangle:
-                stream.write("vertex " + " ".join(format(v, ".17g") for v in point) + "\n")
-            stream.write("endloop\nendfacet\n")
-        stream.write("endsolid PyLCSS_preserved_boundary\n")
-    # No merging or process tolerance: each reloaded triangle must reproduce
-    # the exact certified double coordinates and winding, in order.
-    reloaded = trimesh.load_mesh(path, file_type="stl", process=False)
-    if not np.array_equal(reloaded.triangles, triangles):
-        raise ValueError("STL roundtrip changed the certified boundary coordinates.")
-    # STL carries coordinates, not the original indexed topology. Exact
-    # coincident vertices must still form a closed boundary after reloading.
-    sites, inverse = np.unique(reloaded.triangles.reshape(-1, 3), axis=0, return_inverse=True)
-    welded = trimesh.Trimesh(sites, inverse.reshape(-1, 3), process=False)
-    if (not welded.is_watertight or not welded.is_winding_consistent
-            or not np.isfinite(welded.volume) or welded.volume <= 0):
-        raise ValueError('STL roundtrip does not retain a closed oriented positive-volume boundary.')
-    return len(faces)
+    # Adding zero turns -0.0 into 0.0, so equal coordinates weld bytewise.
+    stored = corners.astype(np.float32) + np.float32(0.0)
+    if not np.isfinite(stored).all():
+        raise ValueError("STL coordinates exceed the single-precision range.")
+    keys = np.ascontiguousarray(stored).view(np.dtype((np.void, 12))).ravel()
+    _, first, site = np.unique(keys, return_index=True, return_inverse=True)
+    sites = stored[first]
+    welded = site.reshape(-1)[faces]
+    distinct = (welded[:, 0] != welded[:, 1]) & (welded[:, 1] != welded[:, 2]) & (welded[:, 0] != welded[:, 2])
+    welded = welded[distinct]
+    # Only triangles at corners the rounding merged can newly coincide.
+    merged = np.bincount(site.reshape(-1), minlength=len(sites)) > 1
+    candidates = np.flatnonzero(merged[welded].any(axis=1))
+    folded = np.zeros(len(welded), dtype=bool)
+    if len(candidates) > 1:
+        _, group, uses = np.unique(np.sort(welded[candidates], axis=1), axis=0,
+                                   return_inverse=True, return_counts=True)
+        group = group.reshape(-1)
+        paired = candidates[uses[group] == 2]
+        paired = paired[np.argsort(group[uses[group] == 2], kind="stable")]
+        first_of, second_of = welded[paired[0::2]], welded[paired[1::2]]
+        same_orientation = np.zeros(len(first_of), dtype=bool)
+        for shift in range(3):
+            same_orientation |= np.all(np.roll(second_of, shift, axis=1) == first_of, axis=1)
+        folded[paired[0::2][~same_orientation]] = True
+        folded[paired[1::2][~same_orientation]] = True
+        welded = welded[~folded]
+    boundary = trimesh.Trimesh(sites.astype(np.float64), welded, process=False)
+    if (not len(welded) or not boundary.is_watertight or not boundary.is_winding_consistent
+            or not np.isfinite(boundary.volume) or boundary.volume <= 0):
+        raise ValueError("The STL corners do not close a consistently oriented positive-volume boundary.")
+    with open(path, "wb") as stream:
+        stream.write(b"Binary STL exported by PyLCSS".ljust(80, b"\0"))
+        stream.write(np.asarray([len(welded)], dtype="<u4").tobytes())
+        for start in range(0, len(welded), _STL_WRITE_BATCH):
+            triangles = sites[welded[start:start + _STL_WRITE_BATCH]]
+            normals = np.cross((triangles[:, 1] - triangles[:, 0]).astype(np.float64),
+                               (triangles[:, 2] - triangles[:, 0]).astype(np.float64))
+            lengths = np.linalg.norm(normals, axis=1)
+            np.divide(normals, lengths[:, None], out=normals, where=lengths[:, None] > 0)
+            records = np.zeros(len(triangles), dtype=_STL_RECORD)
+            records["normal"] = normals
+            records["vertices"] = triangles
+            records.tofile(stream)
+    return len(welded), {
+        "encoding": "binary_float32",
+        "maximum_coordinate_rounding": float(np.max(np.abs(stored - corners))),
+        "collapsed_triangles_omitted": int(np.count_nonzero(~distinct)),
+        "folded_triangle_pairs_omitted": int(np.count_nonzero(folded)) // 2,
+    }
 
 
 def _commit_export(temporary: str, destination: str) -> None:
@@ -474,6 +444,8 @@ def _topopt_cad_payload(
 
 
 _LATTICE_INPUT_REFERENCE = "__pylcss_lattice_input_reference__"
+# Path step to the n-th object held by a CadQuery Workplane, as from val().
+_WORKPLANE_OBJECT = "__pylcss_workplane_object__"
 
 
 def _lattice_job_input(result):
@@ -483,7 +455,7 @@ def _lattice_job_input(result):
     removes obsolete analysis fields when it is applied to the original solve.
     Unchanged metadata is restored from the parent, never from placeholders.
     """
-    from pylcss.cae.design_studio.topology_optimization.integration.post_lattice import topology_source
+    from pylcss.cae.design_studio.topology_optimization.integration.lattice_optimization import topology_source
 
     source = topology_source(result)
     required = {
@@ -491,7 +463,8 @@ def _lattice_job_input(result):
         "recovery_cutoff", "density_cutoff", "passive_solid_mask",
         "passive_void_mask", "passive_regions", "cad_shape", "shape",
         "source_cad_shape", "mass", "volume", "source_volume",
-        "physics_mode", "multibody",
+        "physics_mode", "multibody", "lattice_optimization", "density_equivalent_volume",
+        "lattice_existence", "lattice_cell_density", "target_vol_frac", "verification_criteria",
     }
     payload = {key: value if key in required else None for key, value in source.items()}
     recovered = source.get("recovered_shape")
@@ -511,6 +484,9 @@ def _lattice_native_reference_paths(value, path=(), references=None):
     references = {} if references is None else references
     if isinstance(value, (cq.Shape, cq.Workplane)):
         references.setdefault(id(value), path)
+        for index, item in enumerate(getattr(value, "objects", ()) if isinstance(value, cq.Workplane) else ()):
+            if isinstance(item, cq.Shape):
+                references.setdefault(id(item), path + (_WORKPLANE_OBJECT, index))
     elif isinstance(value, dict):
         for key, item in value.items():
             _lattice_native_reference_paths(item, path + (key,), references)
@@ -520,18 +496,25 @@ def _lattice_native_reference_paths(value, path=(), references=None):
     return references
 
 
-def _encode_lattice_references(value, references):
+def _encode_lattice_references(value, references, *, new_bodies=False):
+    """Replace inherited CAD objects by their input paths.
+
+    With *new_bodies*, CAD objects made by the job stay in place for the
+    job's BREP result transfer; otherwise they are an error.
+    """
     import cadquery as cq
     if isinstance(value, (cq.Shape, cq.Workplane)):
-        if id(value) not in references:
-            raise RuntimeError("Lattice generation returned an unexpected native CAD object")
-        return {_LATTICE_INPUT_REFERENCE: references[id(value)]}
+        if id(value) in references:
+            return {_LATTICE_INPUT_REFERENCE: references[id(value)]}
+        if new_bodies:
+            return value
+        raise RuntimeError("Lattice generation returned an unexpected native CAD object")
     if isinstance(value, dict):
-        return {key: _encode_lattice_references(item, references) for key, item in value.items()}
+        return {key: _encode_lattice_references(item, references, new_bodies=new_bodies) for key, item in value.items()}
     if isinstance(value, list):
-        return [_encode_lattice_references(item, references) for item in value]
+        return [_encode_lattice_references(item, references, new_bodies=new_bodies) for item in value]
     if isinstance(value, tuple):
-        return tuple(_encode_lattice_references(item, references) for item in value)
+        return tuple(_encode_lattice_references(item, references, new_bodies=new_bodies) for item in value)
     return value
 
 
@@ -539,8 +522,9 @@ def _decode_lattice_references(value, source):
     if isinstance(value, dict):
         if set(value) == {_LATTICE_INPUT_REFERENCE}:
             original = source
-            for key in value[_LATTICE_INPUT_REFERENCE]:
-                original = original[key]
+            keys = iter(value[_LATTICE_INPUT_REFERENCE])
+            for key in keys:
+                original = original.objects[next(keys)] if key == _WORKPLANE_OBJECT else original[key]
             return original
         return {key: _decode_lattice_references(item, source) for key, item in value.items()}
     if isinstance(value, list):
@@ -552,11 +536,11 @@ def _decode_lattice_references(value, source):
 
 def _external_generate_lattice(result, settings, *, progress_callback=None):
     """Generate physical cells in the isolated process; return a data delta."""
-    from pylcss.cae.design_studio.topology_optimization.integration.post_lattice import (
-        generate_post_topopt_lattice, topology_source,
+    from pylcss.cae.design_studio.topology_optimization.integration.lattice_optimization import (
+        generate_lattice_geometry, topology_source,
     )
     source = topology_source(result)
-    output = generate_post_topopt_lattice(result, settings, progress_callback=progress_callback)
+    output = generate_lattice_geometry(result, settings, progress_callback=progress_callback)
     # Prepare the bounded preview before the full manufacturing mesh leaves
     # the generation process. Keep native display filters in their own child:
     # a reducer crash must not discard the completed manufacturing mesh.
@@ -565,7 +549,7 @@ def _external_generate_lattice(result, settings, *, progress_callback=None):
         output["lattice_preview_mesh"] = run_cad_job(
             "lattice_display",
             _lattice_display_input(output["recovered_shape"]),
-            output["generated_lattice"]["settings"].get("post_lattice_quality") or "High",
+            output["generated_lattice"]["settings"].get("lattice_quality") or "High",
             progress_callback=progress_callback,
         )
     except Exception as exc:
@@ -583,6 +567,182 @@ def _external_generate_lattice(result, settings, *, progress_callback=None):
     }
 
 
+def _external_lattice_infill(name, values, design_domain, *, progress_callback=None):
+    """Build a lattice infill in the isolated process; inherited CAD bodies return as references."""
+    from pylcss.cae.design_studio.topology_optimization.integration.lattice_infill import LatticeInfillSettings
+
+    def stage(info, _density=None, step=0, total=0):
+        # Only stage names cross the process boundary; previews stay here.
+        if callable(progress_callback) and isinstance(info, dict) and isinstance(info.get("stage"), str):
+            progress_callback({"status_only": True, "stage": info["stage"]}, None, int(step or 0), int(total or 0))
+
+    settings = LatticeInfillSettings(name, values)
+    settings.inputs = {"design_domain": design_domain}
+    output = settings.run(progress_callback=stage)
+    if output is None:
+        raise ValueError(settings.get_error() or "Lattice infill did not produce a result.")
+    # As for Generate Lattice: Qt only draws a bounded preview of the cells.
+    from pylcss.cae.design_studio.topology_optimization.geometry.lattice_display import lattice_display_quality
+    from .cad_background import run_cad_job
+    try:
+        output["lattice_preview_mesh"] = run_cad_job(
+            "lattice_display", _lattice_display_input(output["recovered_shape"]),
+            lattice_display_quality(output), progress_callback=progress_callback)
+    except Exception as exc:
+        output["_lattice_display_error"] = str(exc)
+        logger.exception("Could not prepare lattice display")
+    references = _lattice_native_reference_paths({"design_domain": design_domain})
+    # CAD bodies made here (e.g. a compound of assembly parts) return as BREP.
+    return {"output": _encode_lattice_references(output, references, new_bodies=True), "values": settings.values()}
+
+
+def run_lattice_infill_job(settings, progress_callback=None, cancel_callback=None):
+    """Run Lattice Infill settings in the CAD worker process.
+
+    The interface thread only waits on the process, so it stays responsive,
+    and Stop ends the process at once. Returns None when stopped or failed;
+    a failure reason is left on *settings*.
+    """
+    from .cad_background import CadJobCancelled, run_cad_job
+
+    design_domain = settings.inputs.get("design_domain")
+    try:
+        transfer = run_cad_job("lattice_infill", settings.properties()["name"], settings.values(), design_domain,
+                               progress_callback=progress_callback, cancel_callback=cancel_callback)
+    except CadJobCancelled:
+        return None
+    except Exception as exc:
+        settings.set_error(str(exc))
+        return None
+    # The build grid chosen in the worker is part of the study's settings.
+    settings.update({key: value for key, value in transfer["values"].items()
+                     if value != settings.get_property(key)})
+    return _decode_lattice_references(transfer["output"], {"design_domain": design_domain})
+
+
+def _external_run_topopt(name, values, inputs, *, progress_callback=None):
+    """Run topology optimization & surface recovery in an isolated subprocess."""
+    from time import monotonic
+    from pylcss.cae.design_studio.topology_optimization.integration.topology_settings import (
+        TopologyOptimizationSettings,
+    )
+
+    last_preview = 0.0
+
+    def relay(info, density=None, step=0, total=0):
+        nonlocal last_preview
+        if not callable(progress_callback) or not isinstance(info, dict):
+            return
+        step_i, total_i = int(step or 0), int(total or 0)
+        if info.get("type") == "topopt_voxel" and not info.get("status_only"):
+            now = monotonic()
+            is_final = "finished" in str(info.get("stage", "")).lower() or (total_i > 0 and step_i >= total_i)
+            if is_final or (now - last_preview) >= 0.5:
+                last_preview = now
+                compact = {
+                    k: v
+                    for k, v in info.items()
+                    if k in {
+                        "type", "stage", "density", "bounds", "origin", "voxel_size",
+                        "density_cutoff", "display_density_cutoff", "visualization_mode",
+                        "recovered_shape", "study_kind", "iteration", "compliance",
+                        "volfrac", "change", "target_vol_frac", "final_vol_frac",
+                    }
+                }
+                if "density" in compact and compact["density"] is not None:
+                    compact["density"] = np.asarray(compact["density"], dtype=np.float32)
+                progress_callback({"_preview_payload": compact, "stage": str(info.get("stage") or "")}, None, step_i, total_i)
+                return
+        stage = info.get("stage")
+        if isinstance(stage, str):
+            progress_callback({"status_only": True, "stage": stage}, None, step_i, total_i)
+
+    settings = TopologyOptimizationSettings(name, values)
+    settings.inputs = dict(inputs or {})
+    output = settings.run(progress_callback=relay)
+    if output is None:
+        raise ValueError(settings.get_error() or "Topology optimization did not produce a result.")
+    design_domain = settings.inputs.get("design_domain")
+    references = _lattice_native_reference_paths({"design_domain": design_domain}) if design_domain is not None else {}
+    return {
+        "output": _encode_lattice_references(output, references, new_bodies=True),
+        "values": settings.values(),
+        "resolved_voxel_meshing": dict(getattr(settings, "_resolved_voxel_meshing", {}) or {}),
+    }
+
+
+def run_topopt_job(settings, progress_callback=None, cancel_callback=None):
+    """Run Topology Optimization in an isolated worker process off the GUI GIL."""
+    from .cad_background import CadJobCancelled, run_cad_job
+
+    inputs = dict(settings.inputs or {})
+    design_domain = inputs.get("design_domain")
+    try:
+        transfer = run_cad_job(
+            "topopt",
+            settings.properties()["name"],
+            settings.values(),
+            inputs,
+            progress_callback=progress_callback,
+            cancel_callback=cancel_callback,
+        )
+    except CadJobCancelled:
+        return None
+    except Exception as exc:
+        settings.set_error(str(exc))
+        return None
+    settings.update({
+        key: value
+        for key, value in transfer.get("values", {}).items()
+        if value != settings.get_property(key)
+    })
+    if transfer.get("resolved_voxel_meshing"):
+        settings._resolved_voxel_meshing = dict(transfer["resolved_voxel_meshing"])
+    base_refs = {"design_domain": design_domain} if design_domain is not None else {}
+    return _decode_lattice_references(transfer["output"], base_refs)
+
+
+def _external_build_non_design(enabled, raw_regions, design_domain):
+    """Build and pre-tessellate non-design face layers in an isolated subprocess."""
+    from types import SimpleNamespace
+    from pylcss.cae.design_studio.topology_optimization.geometry.cad_tessellation import (
+        private_cad_mesh_copy,
+    )
+    from pylcss.cae.design_studio.topology_optimization.geometry.non_design import (
+        non_design_payloads,
+    )
+
+    props = {
+        "non_design_enabled": bool(enabled),
+        "non_design_regions": str(raw_regions or "[]"),
+    }
+    stub = SimpleNamespace(get_property=lambda key, default=None: props.get(key, default))
+    payloads = non_design_payloads(stub, design_domain)
+    meshes = []
+    for entry in payloads:
+        layer = entry["geometry"]
+        vertices, triangles = private_cad_mesh_copy(layer).tessellate(0.05, 0.1)
+        np_verts = np.ascontiguousarray(
+            [(v.x, v.y, v.z) for v in vertices], dtype=np.float64
+        ).reshape(-1, 3)
+        np_tris = np.ascontiguousarray(triangles, dtype=np.int64).reshape(-1, 3)
+        meshes.append({"vertices": np_verts, "triangles": np_tris})
+    return {"payloads": payloads, "meshes": meshes}
+
+
+def run_non_design_job(enabled, raw_regions, design_domain, *, cancel_callback=None):
+    """Compute non-design OCCT face layers and tessellations in a child process."""
+    from .cad_background import run_cad_job
+
+    return run_cad_job(
+        "non_design",
+        bool(enabled),
+        str(raw_regions or "[]"),
+        design_domain,
+        cancel_callback=cancel_callback,
+    )
+
+
 def _external_prepare_lattice_display(recovered, quality="High", *, progress_callback=None):
     from pylcss.cae.design_studio.topology_optimization.geometry.lattice_display import prepare_lattice_display
     if progress_callback:
@@ -591,7 +751,7 @@ def _external_prepare_lattice_display(recovered, quality="High", *, progress_cal
 
 
 def _restore_lattice_output(result, transfer):
-    from pylcss.cae.design_studio.topology_optimization.integration.post_lattice import (
+    from pylcss.cae.design_studio.topology_optimization.integration.lattice_optimization import (
         _copy_containers, topology_source,
     )
     source = topology_source(result)
@@ -757,6 +917,7 @@ class TopOptMeshExportWorker(QtCore.QThread):
 
     export_finished = QtCore.Signal(object)
     export_error = QtCore.Signal(str)
+    export_cancelled = QtCore.Signal()
 
     def __init__(
         self,
@@ -838,7 +999,7 @@ class TopOptMeshExportWorker(QtCore.QThread):
         )
         mesh, tessellation_validation = _cad_stl_boundary(vertices, triangles)
         vertices, triangles = mesh.vertices, mesh.faces
-        triangle_count = _write_certified_ascii_stl(temporary, vertices, triangles)
+        triangle_count, coordinates = _write_certified_stl(temporary, vertices, triangles)
         preservation = {
             "method": "Tessellation of the final CAD solid",
             "exact_cad_restoration_applied": restored_cad,
@@ -851,8 +1012,7 @@ class TopOptMeshExportWorker(QtCore.QThread):
             "triangles": triangle_count,
             "chordal_tolerance": tolerance,
             "relative_occ_deflection": False,
-            "encoding": "ascii_float64_17_digits",
-            "roundtrip_coordinates_unchanged": True,
+            **coordinates,
             "tessellation_validation": tessellation_validation,
             "recovered_shape": None,
             "stl_shape": {"vertices": vertices, "faces": triangles,
@@ -863,7 +1023,8 @@ class TopOptMeshExportWorker(QtCore.QThread):
 
     def _export_recovered_stl(self, temporary, cad_tessellation_failure=None):
         recovered = self.recovered_shape
-        if not isinstance(recovered, dict) and self.topology_result:
+        computed_here = not isinstance(recovered, dict)
+        if computed_here and self.topology_result:
             field = (
                 self.topology_result.get("recovery_density")
                 if self.topology_result.get("recovery_density") is not None
@@ -933,28 +1094,30 @@ class TopOptMeshExportWorker(QtCore.QThread):
         if cad_tessellation_failure and preservation.get("source_cad_applied") is not True:
             raise ValueError('CAD tessellation failed and the recovered boundary lacks its original CAD source certificate.')
         preservation = dict(preservation, exact_cad_restoration_applied=False)
-        # Restoration follows simplification. Retain its original double CAD
-        # region boundaries in both the STL and its display; never simplify.
-        exported = trimesh.Trimesh(vertices, faces, process=False)
-        if (not exported.is_watertight or not exported.is_winding_consistent
-                or exported.volume <= 0):
-            raise ValueError("The preserved boundary is not a valid closed mesh.")
-        triangle_count = _write_certified_ascii_stl(temporary, vertices, faces)
+        # Restoration follows simplification. Retain its original CAD region
+        # boundaries in both the STL and its display; never simplify. The
+        # writer certifies the closed boundary as stored in the file.
+        triangle_count, coordinates = _write_certified_stl(temporary, vertices, faces)
         warning = (f'CAD tessellation was rejected: {cad_tessellation_failure} '
                    'STL uses the recovered surface with certified tessellated original CAD regions.'
                    if cad_tessellation_failure else None)
+        from pylcss.cae.design_studio.topology_optimization.geometry.lattice_display import lattice_cell_result
         return {
             "format": "stl", "path": self.path, "triangles": triangle_count,
-            "encoding": "ascii_float64_17_digits", "roundtrip_coordinates_unchanged": True,
+            **coordinates,
             "source": ("Recovered boundary with certified tessellated CAD regions"
                        if preservation.get("applied") else "Recovered manufacturing boundary"),
             "cad_tessellation_fallback": bool(cad_tessellation_failure),
             "cad_tessellation_error": cad_tessellation_failure,
             "warnings": [warning] if warning else [],
             "mesh_reduction": reduction,
-            "recovered_shape": recovered,
-            "stl_shape": {"vertices": vertices, "faces": faces,
-                          "non_design_preservation": preservation},
+            # Only a surface recovered here is new to the caller.
+            "recovered_shape": recovered if computed_here else None,
+            # Lattice cells display their prepared preview; never ship the
+            # full manufacturing mesh back for display.
+            "stl_shape": (None if lattice_cell_result(self.topology_result) else
+                          {"vertices": vertices, "faces": faces,
+                           "non_design_preservation": preservation}),
             "non_design_preservation": preservation,
         }
 
@@ -986,7 +1149,20 @@ class TopOptMeshExportWorker(QtCore.QThread):
         temporary = ""
         try:
             temporary = _temporary_export_path(self.path)
-            from .cad_background import run_cad_job
+            from .cad_background import CadJobCancelled, run_cad_job
+
+            # Strip display/analysis caches that are never needed for STL/3MF
+            # generation so parent QThread pickling stays fast and light.
+            skip_keys = {
+                "cad_preview_mesh", "lattice_preview_mesh", "validation",
+                "_geometry_fingerprint_cache", "_beam_lattice_surface",
+                "design_domain", "shape", "cad_shape",
+            }
+            if self.recovered_shape is not None:
+                skip_keys.add("recovered_shape")
+            pruned_result = {
+                k: v for k, v in self.topology_result.items() if k not in skip_keys
+            }
 
             # OCC can retain the GIL in tessellation even inside QThread, and
             # cleaning a shared shape also invalidates the viewer's mesh.
@@ -995,15 +1171,21 @@ class TopOptMeshExportWorker(QtCore.QThread):
                 "path": self.path,
                 "cad_shape": self.cad_shape,
                 "recovered_shape": self.recovered_shape,
-                "topology_result": self.topology_result,
+                "topology_result": pruned_result,
                 "structure_options": self.structure_options,
                 "member_plan": self.member_plan,
                 "export_format": self.export_format,
             }, temporary, cancel_callback=self.isInterruptionRequested)
+            if self.isInterruptionRequested():
+                self.export_cancelled.emit()
+                return
             _commit_export(temporary, self.path)
             temporary = ""
             self.export_finished.emit(details)
         except Exception as exc:
+            if self.isInterruptionRequested() or type(exc).__name__ == "CadJobCancelled":
+                self.export_cancelled.emit()
+                return
             logger.exception("Topology %s export failed", self.export_format.upper())
             self.export_error.emit(str(exc))
         finally:
@@ -1019,6 +1201,7 @@ class TopOptStepExportWorker(QtCore.QThread):
 
     export_finished = QtCore.Signal(str)
     export_error = QtCore.Signal(str)
+    export_cancelled = QtCore.Signal()
 
     def __init__(
         self,
@@ -1102,10 +1285,16 @@ class TopOptStepExportWorker(QtCore.QThread):
                     cancel_callback=self.isInterruptionRequested,
                 )
 
+            if self.isInterruptionRequested():
+                self.export_cancelled.emit()
+                return
             _commit_export(temporary, self.path)
             temporary = ""
             self.export_finished.emit(self.path)
         except Exception as exc:
+            if self.isInterruptionRequested() or type(exc).__name__ == "CadJobCancelled":
+                self.export_cancelled.emit()
+                return
             logger.exception("Topology STEP export failed")
             self.export_error.emit(str(exc))
         finally:

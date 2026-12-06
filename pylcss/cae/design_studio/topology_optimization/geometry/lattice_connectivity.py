@@ -33,7 +33,7 @@ def filter_anchored_lattice_material(level, envelope, solid_level, void_level, *
     if spacing.shape != (3,) or not np.isfinite(spacing).all() or np.any(spacing <= 0.):
         raise ValueError("Lattice connectivity needs positive physical grid spacing")
     if callable(progress_callback):
-        progress_callback("Checking lattice material attachments")
+        progress_callback("Checking lattice attachment to solid regions")
     labels, count = ndi.label(level > threshold)
     counts = np.bincount(labels.ravel())
     counts[0] = 0
@@ -65,7 +65,7 @@ def filter_anchored_lattice_material(level, envelope, solid_level, void_level, *
     pairs = set()
     for start in range(0, level.shape[0], 16):
         if callable(progress_callback):
-            progress_callback("Checking prescribed lattice regions")
+            progress_callback("Checking kept solid regions")
         selection = slice(start, min(start + 16, level.shape[0]))
         mask = prescribed[selection]
         local_pairs = np.unique(np.column_stack((domain_labels[selection][mask], labels[selection][mask])), axis=0)
@@ -102,7 +102,7 @@ def filter_anchored_lattice_material(level, envelope, solid_level, void_level, *
     removed = int(counts[remove_ids].sum())
     if removed:
         if callable(progress_callback):
-            progress_callback("Removing unattached lattice clipping fragments")
+            progress_callback("Removing loose fragments")
         remove_lookup = np.zeros(len(counts), dtype=bool)
         remove_lookup[remove_ids] = True
         removed_mask = remove_lookup[labels]

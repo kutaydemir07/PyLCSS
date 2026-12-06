@@ -111,8 +111,70 @@ def boundary_with_force(region: tuple, vector: Any = None, pressure: float | Non
     if pressure is not None:
         if area_vectors is None:
             raise ValueError("Pressure requires a selected CAD face.")
-        boundary.cell_forces = float(pressure) * area_vectors
+        # Positive pressure follows the structural/CalculiX convention: inward
+        # compression pushing into the solid (opposite outward face normals).
+        boundary.cell_forces = -float(pressure) * area_vectors
     else:
         boundary.cell_forces = measures[:, None] / float(np.sum(measures)) * np.asarray(vector, dtype=float)
     return boundary
+
+
+def boundaries_with_bearing_load(regions: list[tuple], vector: Any) -> list[BoundaryMesh]:
+    """Apply radial cosine compressive bearing traction ``p(theta) = p_max cos(theta) n_in``.
+
+    Matches the CalculiX and sparse-direct bearing convention: only triangles
+    with a positive inward normal component along ``vector`` carry load
+    (zero tension on the unloaded back half), evaluated jointly across all
+    faces of the selection (e.g. a split cylindrical bore).
+    """
+    force = np.asarray(vector, dtype=float)
+    if force.shape != (3,) or not np.all(np.isfinite(force)):
+        raise ValueError("Bearing load needs three finite force components.")
+    force_mag = float(np.linalg.norm(force))
+    if force_mag <= 1e-12:
+        raise ValueError("Bearing load force vector magnitude is zero.")
+    force_hat = force / force_mag
+
+    if not regions:
+        raise ValueError("Bearing load requires a selected CAD face.")
+    area_blocks: list[np.ndarray] = []
+    boundaries: list[BoundaryMesh] = []
+    for region in regions:
+        if not isinstance(region[0], BoundaryMesh) or region[2] is None:
+            raise ValueError("Bearing load requires selected CAD face geometry.")
+        boundaries.append(region[0])
+        area_blocks.append(np.asarray(region[2], dtype=float))
+
+    all_area_vectors = np.concatenate(area_blocks, axis=0)
+    inward_vectors = -all_area_vectors
+    areas = np.linalg.norm(inward_vectors, axis=1)
+    normals_in = np.divide(inward_vectors, np.maximum(areas[:, None], 1e-30))
+    cos_theta = np.maximum(normals_in @ force_hat, 0.0)
+    cos_theta = np.where(cos_theta > 1e-6, cos_theta, 0.0)
+    traction_vec = cos_theta[:, None] * inward_vectors
+    total_area = float(np.sum(areas))
+    proj_total = float(np.sum(traction_vec @ force_hat))
+    if proj_total <= max(1e-16, 1e-4 * total_area):
+        raise ValueError(
+            "Bearing load force vector has no compressive component against "
+            "the selected boundary face(s). Reverse the force direction or "
+            "select the loaded bore surface."
+        )
+    cell_forces = traction_vec * (force_mag / proj_total)
+
+    weights = cos_theta * areas
+    active = np.flatnonzero(weights > 1e-14 * max(float(weights.max()), 1e-30))
+    residual_perp = cell_forces.sum(axis=0) - force
+    if active.size and float(np.linalg.norm(residual_perp)) > 1e-14 * force_mag:
+        total_w = float(weights[active].sum())
+        if abs(total_w) > 1e-16:
+            cell_forces[active] -= residual_perp[None, :] * (weights[active, None] / total_w)
+    cell_forces[np.abs(cell_forces) < 1e-14 * force_mag] = 0.0
+
+    offset = 0
+    for boundary, block in zip(boundaries, area_blocks):
+        count = len(block)
+        boundary.cell_forces = cell_forces[offset : offset + count].copy()
+        offset += count
+    return boundaries
 

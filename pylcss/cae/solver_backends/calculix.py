@@ -14,6 +14,8 @@ from pylcss.cae.solver_backends.calculix_deck import (
 )
 from pylcss.cae.solver_backends.calculix_results import (
     _ingest_frd_into_result,
+    parse_calculix_cvg,
+    parse_calculix_sta,
 )
 from pylcss.cae.solver_backends.calculix_runtime import calculix_thread_environment
 from pylcss.cae.solver_backends.calculix_assembly import (
@@ -86,6 +88,29 @@ def resolve_calculix_executable(override: str | None = None) -> str | None:
     )
 
 
+def _step_convergence_metadata(
+    work_dir: Path, job_name: str, warnings: list[str]
+) -> dict[str, Any]:
+    """Read ``.sta`` and ``.cvg`` solver status and verify full step completion."""
+    sta_rows = parse_calculix_sta(work_dir / f"{job_name}.sta")
+    cvg_rows = parse_calculix_cvg(work_dir / f"{job_name}.cvg")
+    converged_rows = [r for r in sta_rows if r.get("converged")]
+    step_time = converged_rows[-1]["step_time"] if converged_rows else None
+    converged = True
+    if step_time is not None and step_time < 1.0 - 1e-4:
+        converged = False
+        warnings.append(
+            f"CalculiX stopped at step time {step_time:.4g} of 1.0 "
+            "(incomplete load increment). Inspect Solver Log and adjust step controls."
+        )
+    return {
+        "converged": converged,
+        "step_time_reached": step_time if step_time is not None else 1.0,
+        "step_summary": sta_rows,
+        "convergence_history": cvg_rows,
+    }
+
+
 def run_calculix_static(
     mesh: Any,
     material: dict,
@@ -95,6 +120,7 @@ def run_calculix_static(
     visualization_mode: str = "Von Mises Stress",
     analysis_type: str = "Linear",
     deformation_scale: Any = "Auto",
+    step_controls: dict[str, Any] | None = None,
 ) -> dict:
     """Write and optionally run a CalculiX static analysis deck.
 
@@ -129,6 +155,7 @@ def run_calculix_static(
                 loads,
                 warnings,
                 analysis_type=effective_analysis_type,
+                step_controls=step_controls,
             ),
             encoding="utf-8",
         )
@@ -147,8 +174,8 @@ def run_calculix_static(
     if config.run_solver:
         if executable is None:
             raise SolverBackendError(
-                "CalculiX executable not found. Set the node path, add ccx to PATH, "
-                "define PYLCSS_CALCULIX_CCX, or run scripts/install_solvers.py."
+                "CalculiX executable not found. Set the solver path in Solver settings, "
+                "add ccx to PATH, define PYLCSS_CALCULIX_CCX, or run scripts/install_solvers.py."
             )
         else:
             exe_dir = str(Path(executable).resolve().parent)
@@ -201,6 +228,9 @@ def run_calculix_static(
                     rho = float(material.get("rho", material.get("density", 0.0)))
                     if rho > 0.0 and "volume" in result_payload:
                         result_payload["mass"] = float(result_payload["volume"] * rho)
+                    result_payload.update(
+                        _step_convergence_metadata(work_dir, job_name, warnings)
+                    )
                 except Exception as exc:
                     raise SolverBackendError(
                         f"CalculiX FRD ingest failed: {exc}"
@@ -245,8 +275,11 @@ def run_calculix_assembly(
     deformation_scale: Any = "Auto",
     connection_mode: str = "Automatic Bonded",
     connection_tolerance_mm: float = 0.25,
+    contact_friction: float = 0.0,
+    contact_stiffness: float = 0.0,
+    step_controls: dict[str, Any] | None = None,
 ) -> dict:
-    """Write and optionally solve a bonded multi-component CalculiX model."""
+    """Write and optionally solve a bonded or contacting multi-component CalculiX model."""
     warnings: list[str] = []
     allowed_analysis = {"Linear", "Nonlinear (Geometric)", "Nonlinear (Plastic)"}
     if analysis_type not in allowed_analysis:
@@ -264,6 +297,9 @@ def run_calculix_assembly(
         analysis_type=analysis_type,
         connection_mode=connection_mode,
         connection_tolerance_mm=connection_tolerance_mm,
+        contact_friction=contact_friction,
+        contact_stiffness=contact_stiffness,
+        step_controls=step_controls,
     )
 
     job_name = config.validated_job_name(default="pylcss_calculix")
@@ -286,8 +322,8 @@ def run_calculix_assembly(
     if config.run_solver:
         if executable is None:
             raise SolverBackendError(
-                "CalculiX executable not found. Set the node path, add ccx to PATH, "
-                "define PYLCSS_CALCULIX_CCX, or run scripts/install_solvers.py."
+                "CalculiX executable not found. Set the solver path in Solver settings, "
+                "add ccx to PATH, define PYLCSS_CALCULIX_CCX, or run scripts/install_solvers.py."
             )
         exe_dir = str(Path(executable).resolve().parent)
         thread_env = calculix_thread_environment(warnings)
@@ -336,6 +372,9 @@ def run_calculix_assembly(
             result_payload.update(
                 assembly_result_summary(result_payload, prepared)
             )
+            result_payload.update(
+                _step_convergence_metadata(work_dir, job_name, warnings)
+            )
         except Exception as exc:
             raise SolverBackendError(
                 f"CalculiX assembly FRD ingest failed: {exc}"
@@ -370,11 +409,11 @@ def run_calculix_assembly(
         "connections": list(prepared.connections),
         "component_count": len(prepared.parts),
         "connection_count": len(prepared.connections),
-        "assembly_model": "automatic_bonded_tie",
+        "assembly_model": prepared.assembly_model,
         "message": (
-            "CalculiX bonded-assembly deck generated."
+            "CalculiX assembly deck generated."
             if status == "deck_written"
-            else "CalculiX bonded-assembly run complete; results imported."
+            else "CalculiX assembly run complete; results imported."
         ),
     }
     output.update(result_payload)

@@ -1,0 +1,69 @@
+{
+  "format": "pylcss-study",
+  "version": 1,
+  "kind": "fea",
+  "name": "Cantilever Beam Natural Frequencies",
+  "description": "First six natural frequencies and mode shapes of a clamped steel beam.",
+  "parts": [
+    {
+      "name": "Beam",
+      "geometry": {
+        "description": "100 x 10 x 10 mm square bar along X; the root face is at x = 0.",
+        "source": "CadQuery Script",
+        "code": "result = cq.Workplane('XY').box(L, W, H, centered=(False, True, True))\n",
+        "parameters": "L = 100\nW = 10\nH = 10"
+      },
+      "material": {
+        "name": "Structural Steel",
+        "settings": {}
+      }
+    }
+  ],
+  "solver": {
+    "analysis_type": "Modal"
+  },
+  "mesh": {
+    "element_size": 2.5
+  },
+  "supports": [
+    {
+      "name": "Clamped Root",
+      "settings": {},
+      "selection": {
+        "description": "Root face at x = 0",
+        "part": "Beam",
+        "selector_type": "Direction",
+        "direction": "<X"
+      }
+    }
+  ],
+  "loads": [],
+  "info": {
+    "copyright": "Copyright (c) 2026 Kutay Demir.",
+    "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+    "title": "Cantilever Beam Natural Frequencies",
+    "purpose": "Find the natural frequencies of a 100 mm steel cantilever and look at its mode shapes.",
+    "engineering_decision": "Keep the first bending frequency clear of the excitation band.",
+    "baseline": "Ready to run: clamped root, six modes requested. No load is needed for a modal study.",
+    "design_variables": [
+      "L: beam length (100 mm)",
+      "W and H: cross-section (10 x 10 mm)",
+      "Mesh element size (2.5 mm)"
+    ],
+    "load_cases": [
+      "Root face clamped; free vibration."
+    ],
+    "fidelity": "Linear-elastic Tet10 CalculiX eigenvalue analysis; units mm, N, s, tonne. Mode amplitudes are mass-normalised and have no physical size.",
+    "visual_target": "Hand estimates: Timoshenko beam theory (shear and rotary inertia, L/h = 10) gives 829 Hz for first bending and 4.97 kHz for second bending; Euler-Bernoulli gives 835 Hz and 5.24 kHz, 5 % high on the second mode. Saint-Venant torsion gives 7.37 kHz and rod theory 12.93 kHz for the first axial mode. The square section makes each bending pair equal, so a pair may bend along any two perpendicular directions, diagonals included. Reference run (2.5 mm): 833.3, 833.3, 4998, 4998, 7395 (torsion) and 12970 Hz (axial).",
+    "workflow": [
+      "Run the study.",
+      "Open Results and step through the modes.",
+      "Compare mode 1 with the 829 Hz Timoshenko estimate and the 833 Hz reference run.",
+      "Reduce the element size and check that the frequencies settle."
+    ],
+    "acceptance_criteria": [
+      "Each frequency within 1 % of its theory value; the clamped solid root is slightly stiffer than the beam, torsion and rod idealisations (reference run: +0.3 % to +0.5 %).",
+      "Frequencies change less than 1 % when the element size is halved (reference: at most 0.2 % from 2.5 mm to 1.25 mm)."
+    ]
+  }
+}

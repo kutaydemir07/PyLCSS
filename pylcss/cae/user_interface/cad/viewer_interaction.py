@@ -15,6 +15,7 @@ Everything here is display-only.
 from __future__ import annotations
 
 import logging
+import time
 
 import numpy as np
 import vtk
@@ -25,6 +26,9 @@ __all__ = ["CadInteractorStyle", "ViewerInteractionMixin"]
 _LOG = logging.getLogger(__name__)
 
 _ZOOM_STEP = 1.12
+_ZOOM_ANCHOR_TTL_S = 0.35
+_ZOOM_ANCHOR_RADIUS_PX = 4
+_ZOOM_SETTLE_MS = 160
 _ANIM_MS = 16
 _ANIM_STEPS = 16
 _HOVER_INTERVAL_MS = 45
@@ -136,9 +140,16 @@ class CadInteractorStyle(vtk.vtkInteractorStyleTrackballCamera):
     the point under the cursor is what every CAD package does.
     """
 
-    def __init__(self, renderer):
+    def __init__(self, renderer, *, request_render=None, on_wheel_start=None, get_picker=None):
         super().__init__()
         self._renderer = renderer
+        self._request_render = request_render
+        self._on_wheel_start = on_wheel_start
+        self._get_picker = get_picker
+        self._fallback_picker = vtk.vtkCellPicker()
+        self._last_anchor = None
+        self._last_anchor_pos = None
+        self._last_anchor_time = 0.0
         self.AddObserver("MouseWheelForwardEvent", self._on_wheel_forward)
         self.AddObserver("MouseWheelBackwardEvent", self._on_wheel_backward)
 
@@ -150,13 +161,31 @@ class CadInteractorStyle(vtk.vtkInteractorStyleTrackballCamera):
 
     def _world_under_cursor(self, renderer, x, y):
         """World point under the pointer — on geometry if hit, else focal plane."""
+        now = time.monotonic()
+        if (
+            self._last_anchor is not None
+            and self._last_anchor_pos is not None
+            and (now - self._last_anchor_time) <= _ZOOM_ANCHOR_TTL_S
+            and abs(x - self._last_anchor_pos[0]) <= _ZOOM_ANCHOR_RADIUS_PX
+            and abs(y - self._last_anchor_pos[1]) <= _ZOOM_ANCHOR_RADIUS_PX
+        ):
+            self._last_anchor_time = now
+            return self._last_anchor
+
         # Hardware prop picking re-renders the scene. VTK 9.3's custom
         # SSAA/SSAO passes bypass selector setup, producing invalid prop IDs
-        # ("Too many props") and missed hits. Intersect geometry directly.
-        picker = vtk.vtkCellPicker()
+        # ("Too many props") and missed hits. Intersect geometry directly
+        # using a reused spatial-locator cell picker.
+        picker = self._get_picker() if callable(self._get_picker) else None
+        if picker is None:
+            picker = self._fallback_picker
         try:
             if picker.Pick(x, y, 0, renderer) and picker.GetViewProp() is not None:
-                return np.asarray(picker.GetPickPosition(), dtype=float)
+                hit = np.asarray(picker.GetPickPosition(), dtype=float)
+                self._last_anchor = hit
+                self._last_anchor_pos = (x, y)
+                self._last_anchor_time = now
+                return hit
         except Exception:
             _LOG.debug("Cell pick failed during zoom.", exc_info=True)
         # Nothing under the pointer: unproject onto the plane through the
@@ -170,7 +199,11 @@ class CadInteractorStyle(vtk.vtkInteractorStyleTrackballCamera):
             renderer.DisplayToWorld()
             world = np.asarray(renderer.GetWorldPoint(), dtype=float)
             if abs(world[3]) > 1e-12:
-                return world[:3] / world[3]
+                hit = world[:3] / world[3]
+                self._last_anchor = hit
+                self._last_anchor_pos = (x, y)
+                self._last_anchor_time = now
+                return hit
         except Exception:
             _LOG.debug("Could not unproject the cursor.", exc_info=True)
         return None
@@ -182,6 +215,11 @@ class CadInteractorStyle(vtk.vtkInteractorStyleTrackballCamera):
         interactor = self.GetInteractor()
         if interactor is None:
             return
+        if callable(self._on_wheel_start):
+            try:
+                self._on_wheel_start()
+            except Exception:
+                _LOG.debug("Optional wheel quality callback failed.", exc_info=True)
         camera = renderer.GetActiveCamera()
         x, y = interactor.GetEventPosition()
         target = self._world_under_cursor(renderer, x, y)
@@ -197,7 +235,10 @@ class CadInteractorStyle(vtk.vtkInteractorStyleTrackballCamera):
             else:
                 camera.Dolly(factor)
             renderer.ResetCameraClippingRange()
-            interactor.Render()
+            if callable(self._request_render):
+                self._request_render()
+            else:
+                interactor.Render()
         except Exception:
             _LOG.debug("Zoom-to-cursor failed.", exc_info=True)
 
@@ -226,10 +267,67 @@ class ViewerInteractionMixin:
         self._hover_timer.setSingleShot(True)
         self._hover_timer.timeout.connect(self._resolve_hover)
 
+        self._wheel_settle_timer = QtCore.QTimer(self)
+        self._wheel_settle_timer.setInterval(_ZOOM_SETTLE_MS)
+        self._wheel_settle_timer.setSingleShot(True)
+        self._wheel_settle_timer.timeout.connect(self._on_wheel_settle)
+        self._wheel_interacting = False
+        self._picker_cache = {}
+
+    def _on_wheel_interaction(self):
+        if not getattr(self, "_wheel_interacting", False):
+            self._wheel_interacting = True
+            if hasattr(self, "_on_interaction_start"):
+                self._on_interaction_start()
+        self._wheel_settle_timer.start()
+
+    def _on_wheel_settle(self):
+        self._wheel_interacting = False
+        if hasattr(self, "_on_interaction_end"):
+            self._on_interaction_end()
+
+    def _cached_cell_picker(self, actor, tolerance=0.005):
+        """Return a reused vtkCellPicker with a cached spatial locator for *actor*."""
+        if actor is None:
+            return None
+        mapper = actor.GetMapper() if hasattr(actor, "GetMapper") else None
+        dataset = mapper.GetInput() if mapper is not None else None
+        mtime = int(dataset.GetMTime()) if dataset is not None else 0
+        key = (id(actor), float(tolerance))
+        cache = getattr(self, "_picker_cache", None)
+        if cache is None:
+            cache = self._picker_cache = {}
+        entry = cache.get(key)
+        if entry is not None and entry[0] is actor and entry[1] is dataset and entry[2] == mtime:
+            return entry[3]
+        picker = vtk.vtkCellPicker()
+        picker.SetTolerance(float(tolerance))
+        picker.AddPickList(actor)
+        picker.PickFromListOn()
+        if dataset is not None and dataset.GetNumberOfCells() > 256:
+            try:
+                locator = vtk.vtkStaticCellLocator() if hasattr(vtk, "vtkStaticCellLocator") else vtk.vtkCellLocator()
+                locator.SetDataSet(dataset)
+                locator.BuildLocator()
+                picker.AddLocator(locator)
+            except Exception:
+                _LOG.debug("Could not attach cached cell locator.", exc_info=True)
+        if len(cache) >= 8:
+            cache.clear()
+        cache[key] = (actor, dataset, mtime, picker)
+        return picker
+
     def _install_cad_interactor_style(self):
         """Swap VTK's trackball for the zoom-to-cursor variant."""
         try:
-            style = CadInteractorStyle(self.renderer)
+            style = CadInteractorStyle(
+                self.renderer,
+                request_render=self._request_render,
+                on_wheel_start=self._on_wheel_interaction,
+                get_picker=lambda: self._cached_cell_picker(
+                    getattr(self, "current_actor", None), 0.005
+                ),
+            )
             # VTK's built-in keyboard picking uses the interactor's picker.
             # Keep that path independent of the quality render passes too.
             self.interactor.SetPicker(vtk.vtkCellPicker())
@@ -274,6 +372,8 @@ class ViewerInteractionMixin:
             "start": (start_focal, start_rotation, start_distance),
             "end": (end_focal, end_rotation, float(distance)),
         }
+        if hasattr(self, "_on_interaction_start"):
+            self._on_interaction_start()
         self._camera_anim_timer.start()
 
     def _apply_camera_pose(self, focal, direction, view_up, distance):
@@ -372,19 +472,13 @@ class ViewerInteractionMixin:
         x, y = self._hover_pending
         index = None
         if self._hover_kind == "face" and self.current_actor is not None:
-            picker = vtk.vtkCellPicker()
-            picker.SetTolerance(0.001)
-            picker.AddPickList(self.current_actor)
-            picker.PickFromListOn()
+            picker = self._cached_cell_picker(self.current_actor, 0.001)
             picker.Pick(x, y, 0, self.renderer)
             cell_id = picker.GetCellId()
             if cell_id >= 0:
                 index = self._face_map.get(cell_id)
         elif self._hover_kind == "edge" and self._edge_actor is not None:
-            picker = vtk.vtkCellPicker()
-            picker.SetTolerance(0.02)
-            picker.AddPickList(self._edge_actor)
-            picker.PickFromListOn()
+            picker = self._cached_cell_picker(self._edge_actor, 0.02)
             picker.Pick(x, y, 0, self.renderer)
             cell_id = picker.GetCellId()
             if cell_id >= 0:

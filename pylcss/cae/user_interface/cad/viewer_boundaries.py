@@ -203,7 +203,62 @@ class BoundaryOverlayMixin:
                 rgb = 0.72 * rgb + 0.28
             return tuple(float(component) for component in rgb)
 
+        from vtk.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray
+
+        # Cache per-face tessellations across sub-calls (avoids 3-5× duplicate
+        # tessellation per face in a single render) AND across field/theme swaps.
+        tri_cache = getattr(self, "_bc_face_tri_cache", None)
+        if tri_cache is None:
+            tri_cache = self._bc_face_tri_cache = {}
+        local_tri_cache = {}
+
+        def _face_cache_key(occ_face):
+            wrapped = getattr(occ_face, "wrapped", None)
+            if wrapped is not None and callable(getattr(wrapped, "TShape", None)):
+                try:
+                    tshape = wrapped.TShape()
+                    loc = wrapped.Location()
+                    return (
+                        id(tshape),
+                        int(wrapped.Orientation().value) if hasattr(wrapped.Orientation(), "value") else int(wrapped.Orientation()),
+                        hash(loc) if loc is not None else 0,
+                    )
+                except Exception:
+                    pass
+            return ("obj", id(occ_face))
+
+        def _polydata_from_np_tris(np_verts, np_tris):
+            verts_arr = np.ascontiguousarray(np_verts[:, :3], dtype=np.float64)
+            tris_arr = np.ascontiguousarray(np_tris[:, :3], dtype=np.int64)
+            if len(verts_arr) == 0 or len(tris_arr) == 0:
+                return None
+            pts = vtk.vtkPoints()
+            pts.SetData(numpy_to_vtk(verts_arr, deep=True, array_type=vtk.VTK_DOUBLE))
+            n_t = len(tris_arr)
+            conn = np.empty((n_t, 4), dtype=np.int64)
+            conn[:, 0] = 3
+            conn[:, 1:] = tris_arr
+            polys = vtk.vtkCellArray()
+            polys.SetCells(n_t, numpy_to_vtkIdTypeArray(conn.ravel(), deep=True))
+            pd = vtk.vtkPolyData()
+            pd.SetPoints(pts)
+            pd.SetPolys(polys)
+            return pd
+
         def _triangulate_face(occ_face):
+            obj_id = id(occ_face)
+            if obj_id in local_tri_cache:
+                return local_tri_cache[obj_id]
+            key = _face_cache_key(occ_face)
+            cached = tri_cache.get(key)
+            if cached is not None:
+                ref_face, cached_val = cached
+                if ref_face is occ_face or (
+                    callable(getattr(occ_face, "isSame", None))
+                    and occ_face.isSame(ref_face)
+                ):
+                    local_tri_cache[obj_id] = cached_val
+                    return cached_val
             try:
                 from ...design_studio.topology_optimization.geometry.cad_tessellation import private_cad_mesh_copy
                 tri = private_cad_mesh_copy(occ_face).tessellate(tolerance=0.15, angularTolerance=0.3)
@@ -213,30 +268,25 @@ class BoundaryOverlayMixin:
                 else:
                     verts, tris = tri[0], tri[1]
                 if not verts:
-                    return None, None
-                np_verts = np.array([[v.x, v.y, v.z] for v in verts], dtype=float)
-                return np_verts, tris
+                    result = (None, None)
+                else:
+                    np_verts = np.ascontiguousarray([[v.x, v.y, v.z] for v in verts], dtype=float)
+                    np_tris = np.ascontiguousarray(tris, dtype=np.int64) if len(tris) else np.empty((0, 3), dtype=np.int64)
+                    result = (np_verts, np_tris)
+                local_tri_cache[obj_id] = result
+                if len(tri_cache) >= 512:
+                    tri_cache.clear()
+                tri_cache[key] = (occ_face, result)
+                return result
             except Exception:
                 return None, None
 
         def _face_to_polydata(occ_face):
             verts, tris = _triangulate_face(occ_face)
-            if verts is None or tris is None:
+            if verts is None or tris is None or len(tris) == 0:
                 return None
             try:
-                pts = vtk.vtkPoints()
-                polys = vtk.vtkCellArray()
-                for v in verts:
-                    pts.InsertNextPoint(float(v[0]), float(v[1]), float(v[2]))
-                for t in tris:
-                    polys.InsertNextCell(3)
-                    polys.InsertCellPoint(t[0])
-                    polys.InsertCellPoint(t[1])
-                    polys.InsertCellPoint(t[2])
-                pd = vtk.vtkPolyData()
-                pd.SetPoints(pts)
-                pd.SetPolys(polys)
-                return pd
+                return _polydata_from_np_tris(verts, tris)
             except Exception:
                 return None
 
@@ -245,7 +295,7 @@ class BoundaryOverlayMixin:
                 return None
             try:
                 verts = np.asarray(selection.get("surface_vertices") or [], dtype=float)
-                tris = np.asarray(selection.get("surface_triangles") or [], dtype=int)
+                tris = np.asarray(selection.get("surface_triangles") or [], dtype=np.int64)
                 if (
                     verts.ndim == 2
                     and verts.shape[1] >= 3
@@ -254,22 +304,10 @@ class BoundaryOverlayMixin:
                     and tris.shape[1] >= 3
                     and len(tris) > 0
                 ):
-                    pts = vtk.vtkPoints()
-                    polys = vtk.vtkCellArray()
-                    for v in verts[:, :3]:
-                        pts.InsertNextPoint(float(v[0]), float(v[1]), float(v[2]))
-                    for tri in tris[:, :3]:
-                        if np.any(tri < 0) or np.any(tri >= len(verts)):
-                            continue
-                        polys.InsertNextCell(3)
-                        polys.InsertCellPoint(int(tri[0]))
-                        polys.InsertCellPoint(int(tri[1]))
-                        polys.InsertCellPoint(int(tri[2]))
-                    if polys.GetNumberOfCells() > 0:
-                        pd = vtk.vtkPolyData()
-                        pd.SetPoints(pts)
-                        pd.SetPolys(polys)
-                        return pd
+                    t3 = tris[:, :3]
+                    valid = np.all((t3 >= 0) & (t3 < len(verts)), axis=1)
+                    if np.any(valid):
+                        return _polydata_from_np_tris(verts[:, :3], t3[valid])
 
                 # Open shell ends have no cap triangles. Draw their true free
                 # edges rather than collapsing the selection to one centroid.
@@ -684,8 +722,8 @@ class BoundaryOverlayMixin:
                     "Optional UI operation failed.", exc_info=True
                 )
 
-        def _selection_label_position(selection, fallback):
-            """Move a region label just outside the displayed body."""
+        def _selection_label_position(selection, fallback, distance=0.55):
+            """Move a region label *distance* overlay sizes outside the body."""
             try:
                 position = np.asarray(
                     selection.get("centroid")
@@ -708,7 +746,7 @@ class BoundaryOverlayMixin:
                     outward = np.asarray((0.0, 0.0, 1.0))
                 else:
                     outward /= length
-                return position + 0.55 * _overlay_scale() * outward
+                return position + distance * _overlay_scale() * outward
             except Exception:
                 return np.asarray(fallback, dtype=float)
 
@@ -1174,8 +1212,18 @@ class BoundaryOverlayMixin:
                                     self.bc_renderer.AddActor(actor)
                                     self._bc_overlay_actors.append(actor)
                         if points:
+                            # Outside the face and past the tips of its support
+                            # glyphs (0.82 overlay sizes long): the face's own
+                            # size, capped so a large face keeps its label near.
+                            sampled = np.asarray(points, dtype=float)
+                            middle = np.mean(sampled, axis=0)
+                            reach = float(np.max(np.linalg.norm(sampled - middle, axis=1)))
+                            scale = max(_overlay_scale(), 1e-9)
                             _add_bc_label(
-                                points[0],
+                                _selection_label_position(
+                                    {"centroid": middle.tolist()}, points[0],
+                                    distance=1.2 + min(reach / scale, 2.0),
+                                ),
                                 _constraint_label(viz_meta),
                                 (r, g, b),
                             )

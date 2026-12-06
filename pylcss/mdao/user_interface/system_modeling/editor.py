@@ -632,13 +632,13 @@ class CodeEditorDialog(QtWidgets.QDialog):
         project_group = QtWidgets.QGroupBox("1. Choose the saved analysis")
         project_layout = QtWidgets.QVBoxLayout(project_group)
         project_help = QtWidgets.QLabel(
-            "Select a .cad file that already contains the geometry, material, loads and solver setup."
+            "Select a .study file that already contains the geometry, material, loads and solver setup."
         )
         project_help.setWordWrap(True)
         project_layout.addWidget(project_help)
         project_row = QtWidgets.QHBoxLayout()
         self.project_edit = QtWidgets.QLineEdit()
-        self.project_edit.setPlaceholderText("Saved Design Studio file (.cad)")
+        self.project_edit.setPlaceholderText("Saved Design Studio study (.study)")
         self.project_edit.setSizePolicy(
             QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed
         )
@@ -789,7 +789,7 @@ class CodeEditorDialog(QtWidgets.QDialog):
             self,
             "Select Design Studio Project",
             self.project_edit.text(),
-            "Design Studio Projects (*.cad);;All Files (*)",
+            "PyLCSS Studies (*.study);;All Files (*)",
         )
         if path:
             self.project_edit.setText(QtCore.QDir.toNativeSeparators(path))
@@ -824,7 +824,7 @@ class CodeEditorDialog(QtWidgets.QDialog):
         path = Path(path_text)
         if not path.is_file():
             self.project_status.setText(
-                "This file cannot be found. Select an existing .cad file."
+                "This file cannot be found. Select an existing .study file."
             )
             self.project_status.setStyleSheet("color: #ed4245;")
             self._refresh_coupling_mappings()
@@ -832,29 +832,16 @@ class CodeEditorDialog(QtWidgets.QDialog):
 
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            nodes = data.get("nodes", {})
-            from pylcss.cae.design_studio.runtime import (
+            from pylcss.cae.studies.runtime import (
                 discover_exposed_parameters,
                 discover_override_controls,
+                study_analysis,
             )
 
             self._studio_controls = discover_override_controls(data)
             parameters = set(discover_exposed_parameters(data))
-            solvers = set()
-            for node_data in nodes.values():
-                node_type = str(node_data.get("type_", "")).lower()
-
-                if "crash_solver" in node_type:
-                    solvers.add("impact")
-                elif (
-                    "topopt" in node_type
-                    or "topology" in node_type
-                    or "lattice" in node_type
-                ):
-                    # Both density studies are reached through `cad.topopt`.
-                    solvers.add("topopt")
-                elif ".sim.solver" in node_type or node_type.endswith(".solvernode"):
-                    solvers.add("fea")
+            analysis = study_analysis(data)
+            solvers = {analysis} if analysis else set()
 
             self._studio_parameters = parameters
             solver_names = {
@@ -879,12 +866,12 @@ class CodeEditorDialog(QtWidgets.QDialog):
                 if index >= 0:
                     self.solver_combo.setCurrentIndex(index)
             else:
-                details.append("no solver node found")
+                details.append("unknown study type")
             if parameters:
                 details.append(f"{len(parameters)} geometry parameter(s)")
             material_names = sorted(
                 {
-                    item["node"]
+                    item["item"]
                     for item in self._studio_controls
                     if item["group"] == "Material"
                 }
@@ -947,7 +934,7 @@ class CodeEditorDialog(QtWidgets.QDialog):
         parameters = sorted(getattr(self, "_studio_parameters", set()))
         controls = sorted(
             getattr(self, "_studio_controls", []),
-            key=lambda item: (item["group"], item["node"], item["label"]),
+            key=lambda item: (item["group"], item["item"], item["label"]),
         )
         self.input_target_combos = {}
         for name in inputs:
@@ -981,10 +968,10 @@ class CodeEditorDialog(QtWidgets.QDialog):
             for control in controls:
                 value = control["value"]
                 display = (
-                    f"{control['group']} / {control['node']} / "
+                    f"{control['group']} / {control['item']} / "
                     f"{control['label']}  [{value:g}]"
                     if isinstance(value, (int, float)) and not isinstance(value, bool)
-                    else f"{control['group']} / {control['node']} / {control['label']}  [{value}]"
+                    else f"{control['group']} / {control['item']} / {control['label']}  [{value}]"
                 )
                 target_combo.addItem(display, ("setting", control["key"]))
 
@@ -1054,7 +1041,7 @@ class CodeEditorDialog(QtWidgets.QDialog):
         project_path = self.project_edit.text().strip()
         if not project_path:
             self.coupling_status.setText(
-                "Select a saved .cad project before inserting the adapter."
+                "Select a saved .study file before inserting the adapter."
             )
             self.inspector_tabs.setCurrentIndex(1)
             return
@@ -1137,29 +1124,27 @@ class CodeEditorDialog(QtWidgets.QDialog):
         ("— Commands —", None, None),
         (
             "cad.fea(path, **inputs)",
-            'cad.fea("file.cad", param=value)',
-            "Run CalculiX linear-static FEA on a .cad graph file.\n"
-            "Args:  cad_path (str), then **inputs matched against\n"
-            "       'exposed_name' on Number/Variable nodes, or named\n"
-            "       Code Part parameters in the graph.\n"
+            'cad.fea("file.study", param=value)',
+            "Run an FEA study (CalculiX static load case or modal).\n"
+            "Args:  study path (str), then **inputs naming geometry\n"
+            "       parameters of the study's CadQuery or FreeCAD parts.\n"
+            "       _case='LC1' picks a load case (default: the first).\n"
             "Returns CadResult — see the 'FEA result' rows below.",
         ),
         (
             "cad.impact(path, **inputs)",
-            'cad.impact("file.cad", param=value)',
-            "Run OpenCourant explicit dynamics for an impact study in a .cad graph file.\n"
-            "Args:  cad_path (str), then **inputs matched against\n"
-            "       'exposed_name' on Number/Variable nodes, or named\n"
-            "       Code Part parameters in the graph.\n"
+            'cad.impact("file.study", param=value)',
+            "Run a crash study with OpenCourant explicit dynamics.\n"
+            "Args:  study path (str), then **inputs naming geometry\n"
+            "       parameters of the study's CadQuery or FreeCAD part.\n"
             "Returns CadResult — see the 'Impact result' rows below.",
         ),
         (
             "cad.topopt(path, **inputs)",
-            'cad.topopt("file.cad", param=value)',
-            "Run SIMP topology optimization through a .cad graph file.\n"
-            "Args:  cad_path (str), then **inputs matched against\n"
-            "       'exposed_name' on Number/Variable nodes, or named\n"
-            "       Code Part parameters in the graph.\n"
+            'cad.topopt("file.study", param=value)',
+            "Run a topology optimization or lattice infill study.\n"
+            "Args:  study path (str), then **inputs naming geometry\n"
+            "       parameters of the study's CadQuery or FreeCAD part.\n"
             "Returns CadResult — see the 'TopOpt result' rows below.",
         ),
         # ── Helpers ────────────────────────────────────────────────────
@@ -1355,19 +1340,19 @@ class CodeEditorDialog(QtWidgets.QDialog):
                 "  - numpy is available as np, math is imported, and the Design Studio runtime is available as cad.",
                 "",
                 "Design Studio connection",
-                "  1. Build and save a .cad graph in Design Studio.",
-                "  2. Add the terminal analysis node you want to call: Static Structural, Explicit Impact, or Topology Optimization.",
-                "  3. Open the Simulation tab in this editor and select the saved .cad file.",
+                "  1. Create and save an FEA, Crash or Topology Optimization study in Design Studio.",
+                "  2. Give the parts CadQuery or FreeCAD parameters for the values to vary.",
+                "  3. Open the Simulation tab in this editor and select the saved .study file.",
                 "  4. Connect block inputs to geometry, material, mesh, load, impact, or solver controls.",
                 "  5. PyLCSS creates the cad.fea(...), cad.impact(...), or cad.topopt(...) call for you.",
                 "  6. The call returns CadResult with stable scalar fields plus raw solver data through raw().",
                 "",
                 "Examples",
-                '  r = cad.fea("bracket.cad", thickness=t, hole_r=hr)',
+                '  r = cad.fea("bracket.study", thickness=t, hole_r=hr)',
                 '  stress, mass = r.pick("max_stress", "mass")',
                 "  safety_factor = yield_strength / max(stress, 1e-9)",
                 "",
-                '  c = cad.topopt("mbb_beam.cad", vol_frac=0.35).compliance',
+                '  c = cad.topopt("mbb_beam.study", _settings={"solver::volfrac": 0.35}).compliance',
                 "",
                 "Result access",
                 "  - Attribute: r.max_stress",
@@ -1379,8 +1364,8 @@ class CodeEditorDialog(QtWidgets.QDialog):
                 *command_lines,
                 "",
                 "Notes",
-                "  - Repeated cad.* calls are cached by .cad path, file mtime, solver kind, and inputs.",
-                "  - Relative .cad paths resolve from the current PyLCSS process working directory.",
+                "  - Repeated cad.* calls are cached by study file, referenced files, analysis, and inputs.",
+                "  - Relative .study paths resolve from the current PyLCSS process working directory.",
                 "  - For topology optimization, volume is retained material volume; total_volume is the original design-domain volume.",
             ]
         )

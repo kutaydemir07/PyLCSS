@@ -18,7 +18,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from pylcss.process_utils import headless_subprocess_kwargs
+from pylcss.process_utils import headless_subprocess_kwargs, windows_io_path
 from pylcss.cae.solver_backends.base import SolverBackendError
 
 
@@ -96,23 +96,29 @@ def _prune_solver_runs(
         shutil.rmtree(old_run, ignore_errors=True)
 
 
-def make_work_dir(prefix: str, requested_dir: str | None) -> Path:
+def make_work_dir(prefix: str, requested_dir: str | None, *, isolate: bool = False) -> Path:
     """Create a managed scratch directory or reuse an explicit directory."""
     if requested_dir:
         path = Path(
             os.path.expandvars(os.path.expanduser(str(requested_dir)))
         ).resolve()
+        io_path = windows_io_path(path) if isolate else path
         try:
-            path.mkdir(parents=True, exist_ok=True)
+            io_path.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             raise SolverBackendError(
                 f"Could not create solver work directory {path}: {exc}"
             ) from exc
-        if not path.is_dir():
+        if not io_path.is_dir():
             raise SolverBackendError(
                 f"Solver work directory is not a directory: {path}"
             )
-        return path
+        if not isolate:
+            return path
+        try:
+            return path / Path(tempfile.mkdtemp(prefix="run-", dir=io_path)).name
+        except OSError as exc:
+            raise SolverBackendError(f"Could not create a solver run folder in {path}: {exc}") from exc
 
     if (
         not prefix
@@ -250,6 +256,7 @@ def _wait_for_process(
 def _log_solver_progress(
     log_path: Path,
     stop_event: threading.Event,
+    on_cycle: Callable[[str], None] | None = None,
 ) -> None:
     """Emit throttled progress records while a verbose solver writes its log."""
     emit_interval_s = 30.0
@@ -257,6 +264,7 @@ def _log_solver_progress(
     last_emit = 0.0
     latest_cycle = ""
     latest_elapsed = ""
+    remainder = ""
 
     while not stop_event.is_set():
         try:
@@ -268,14 +276,24 @@ def _log_solver_progress(
             stop_event.wait(0.5)
             continue
 
-        for line in chunk.decode("utf-8", errors="replace").splitlines():
+        lines = (remainder + chunk.decode("utf-8", errors="replace")).split("\n")
+        remainder = lines.pop()
+        cycle_changed = False
+        for line in lines:
             stripped = line.strip()
             if stripped.startswith("NC="):
                 latest_cycle = stripped
+                cycle_changed = True
             elif "ELAPSED TIME" in stripped:
                 latest_elapsed = stripped
             elif "TERMINATION" in stripped:
                 logger.info("Solver: %s", stripped)
+
+        if cycle_changed and on_cycle is not None:
+            try:
+                on_cycle(latest_cycle)
+            except Exception:
+                logger.exception("Solver progress callback failed.")
 
         now = time.monotonic()
         if now - last_emit >= emit_interval_s and (latest_cycle or latest_elapsed):
@@ -310,6 +328,7 @@ def run_process(
     extra_env: Mapping[str, object] | None = None,
     stdout_file: Path | None = None,
     cancel_callback: Callable[[], bool] | None = None,
+    on_cycle: Callable[[str], None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run an external solver with cancellation, timeout, and tree cleanup."""
     command = [str(arg) for arg in args]
@@ -343,7 +362,7 @@ def run_process(
         stop_event = threading.Event()
         watcher = threading.Thread(
             target=_log_solver_progress,
-            args=(log_path, stop_event),
+            args=(log_path, stop_event, on_cycle),
             daemon=True,
             name="pylcss-solver-log",
         )

@@ -27,6 +27,10 @@ from pylcss.cae.solver_backends.validation import (
 
 
 _MPA_TO_TONNE_MM_MS2 = 1.0e-6
+# OpenCourant Starter reads Cowper-Symonds SRC directly in the deck's time
+# unit (1/ms for *CONTROL_UNITS: mm ms mtrc_ton), whereas material cards and
+# presets store C in SI 1/s.
+_PER_S_TO_PER_MS = 1.0e-3
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,12 +119,13 @@ def _plastic_material(material: dict[str, Any]) -> _PlasticMaterial:
     if not as_bool(material.get("enable_fracture", True)):
         failure_strain = 0.0
 
-    # OpenCourant documents SRC in 1/s and does not auto-scale it to the
-    # deck's millisecond time unit. Zero for both values disables hardening.
-    strain_rate_c = nonnegative_float(
+    # Material inputs provide Cowper-Symonds C in 1/s; convert to 1/ms to match
+    # *CONTROL_UNITS (mm, ms, mtrc_ton). Zero for both disables rate hardening.
+    strain_rate_c_per_s = nonnegative_float(
         material.get("strain_rate_c", 0.0) or 0.0,
         label="Material Cowper-Symonds C",
     )
+    strain_rate_c = strain_rate_c_per_s * _PER_S_TO_PER_MS
     strain_rate_p = nonnegative_float(
         material.get("strain_rate_p", 0.0) or 0.0,
         label="Material Cowper-Symonds P",
@@ -221,7 +226,11 @@ def _append_solid_part(lines: list[str], tetrahedra: np.ndarray) -> None:
     )
 
 
-def _append_material(lines: list[str], material: _PlasticMaterial) -> None:
+def _append_material(
+    lines: list[str],
+    material: _PlasticMaterial,
+    warnings: list[str] | None = None,
+) -> None:
     if material.elastic:
         lines.extend(
             [
@@ -234,7 +243,15 @@ def _append_material(lines: list[str], material: _PlasticMaterial) -> None:
     if material.plastic_strain_curve:
         # MAT_024 maps to Courant LAW36 and prevents a bilinear tangent from
         # being extrapolated into implausible multi-GPa flow stresses during
-        # severe folding. The raw peak remains available in the result.
+        # severe folding.  Non-zero inline (c, p) causes OpenCourant Starter to
+        # downgrade inline MAT_024 to LAW44 with SIGY=0 (dropping the flow
+        # curve), so keep c=p=0 and warn explicitly if rate terms were supplied.
+        if (material.strain_rate_c > 0.0 or material.strain_rate_p > 0.0) and warnings is not None:
+            warnings.append(
+                "Inline *MAT_024 plastic flow curves in OpenCourant do not support "
+                "Cowper-Symonds rate parameters (C, p) alongside the 8-point table; "
+                "strain-rate hardening was ignored to preserve the flow curve."
+            )
         lines.extend(
             [
                 "*MAT_PIECEWISE_LINEAR_PLASTICITY",
@@ -255,6 +272,8 @@ def _append_material(lines: list[str], material: _PlasticMaterial) -> None:
         return
 
     # The second *MAT_PLASTIC_KINEMATIC card is mandatory for OpenCourant.
+    # beta=1.0 selects isotropic hardening (LAW44 factor 0.0), standard for
+    # monotonic crash folding when no cyclic Bauschinger data is supplied.
     lines.extend(
         [
             "*MAT_PLASTIC_KINEMATIC",
@@ -263,7 +282,7 @@ def _append_material(lines: list[str], material: _PlasticMaterial) -> None:
                 f"1, {material.density:.12g}, {material.youngs_modulus:.12g}, "
                 f"{material.poissons_ratio:.12g}, "
                 f"{material.yield_strength:.12g}, "
-                f"{material.tangent_modulus:.12g}, 0.0"
+                f"{material.tangent_modulus:.12g}, 1.0"
             ),
             "$#     src       srp        fs        vp",
             (
@@ -336,7 +355,7 @@ def _model_cards(
         )
     else:
         _append_solid_part(lines, tetrahedra)
-    _append_material(lines, _plastic_material(material))
+    _append_material(lines, _plastic_material(material), warnings)
     return lines, points
 
 

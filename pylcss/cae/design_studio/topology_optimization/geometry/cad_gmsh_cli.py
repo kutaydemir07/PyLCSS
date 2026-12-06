@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE.
-"""CAD meshing through an optional, separately installed Gmsh executable.
+"""CAD meshing through the standalone Gmsh executable.
 
 Only STEP, GEO and MSH files cross the process boundary. Gmsh's Python API or
 shared libraries are never imported. The CAD is neither healed nor replaced.
@@ -37,7 +37,7 @@ def resolve_gmsh_executable(explicit=None):
     return resolve_executable(explicit, ('PYLCSS_GMSH_EXE',), (*candidates, 'gmsh'))
 
 
-def _geo_script(maximum, minimum, volume_maximum, timeout_s, grading=.3):
+def _geo_script(maximum, minimum, volume_maximum, timeout_s, grading=.3, *, quadratic=False):
     """Fixed local filenames avoid injecting arbitrary paths into GEO syntax."""
     settings = {
         'General.AbortOnError': 4, 'General.NoPopup': 1,
@@ -73,8 +73,7 @@ def _geo_script(maximum, minimum, volume_maximum, timeout_s, grading=.3):
                   '  Exit 1;', 'EndIf',
                   f'Mesh.MeshSizeMax = {volume_maximum:.17g};'))
     if maximum < volume_maximum:
-        # A physical size slope, rather than an invented equivalence with
-        # Netgen's algorithm-specific grading. This affects only volume sizing.
+        # Use a physical size slope for volume sizing.
         distance = (volume_maximum - maximum) / grading
         lines.extend(('_pylcss_surfaces[] = Surface{:};', 'Field[1] = Distance;',
                       'Field[1].SurfacesList = {_pylcss_surfaces[]};',
@@ -87,22 +86,26 @@ def _geo_script(maximum, minimum, volume_maximum, timeout_s, grading=.3):
                       'Field[2].Sigmoid = 0;', 'Background Field = 2;',
                       'Mesh.MeshSizeExtendFromBoundary = 0;',
                       'Mesh.MeshSizeFromPoints = 0;'))
-    lines.extend(('Mesh 3;', 'Save "volume.msh";'))
+    lines.append('Mesh 3;')
+    if quadratic:
+        lines.extend(('Mesh.SecondOrderLinear = 0;', 'SetOrder 2;'))
+    lines.append('Save "volume.msh";')
     return '\n'.join(lines) + '\n'
 
 
-def _mesh_arrays(path, *, volume=False):
-    import meshio
-
-    data = meshio.read(path)
+def _mesh_arrays(data, *, volume=False, quadratic=False):
+    if isinstance(data, (str, Path)):
+        import meshio
+        data = meshio.read(data)
     points = np.asarray(data.points[:, :3], dtype=float)
     if not len(points) or not np.isfinite(points).all():
         raise ValueError('Gmsh returned missing or nonfinite mesh coordinates.')
-    allowed = {'vertex', 'line', 'triangle', 'tetra'}
+    line, triangle, tetra = ('line3', 'triangle6', 'tetra10') if quadratic else ('line', 'triangle', 'tetra')
+    allowed = {'vertex', line, triangle, tetra}
     if any(block.type not in allowed for block in data.cells):
-        raise ValueError('Gmsh returned unsupported or nonlinear mesh elements.')
-    triangles = [block.data for block in data.cells if block.type == 'triangle']
-    tetrahedra = [block.data for block in data.cells if block.type == 'tetra']
+        raise ValueError('Gmsh returned elements of unexpected type or order.')
+    triangles = [block.data[:, :3] for block in data.cells if block.type == triangle]
+    tetrahedra = [block.data[:, :4] for block in data.cells if block.type == tetra]
     if not triangles:
         raise ValueError('Gmsh returned no native CAD surface triangles.')
     triangles = np.concatenate(triangles).astype(np.int64, copy=False)
@@ -214,10 +217,14 @@ def cad_tet_mesh_cli(shape, element_size, directory, *, name='analysis',
                      max_elements=500000, reference_volume=None, executable=None,
                      timeout_s=300., cancel_callback=None):
     """Run one native surface stage and one volume stage, with no retry loop."""
-    from skfem import MeshTet, MeshTet2
-    from pylcss.cae.design_studio.fem.quality import attach_mesh_quality
+    import meshio
+    from skfem import MeshTet
+    from skfem.io import from_meshio
+    from pylcss.cae.solver_backends.mesh import straight_sided_tetrahedra, tet10_connectivity
+    from pylcss.cae.solver_backends.tet10_geometry import straighten_folded_tet10, tet10_volumes
+    from pylcss.cae.studies.mesh_quality import attach_mesh_quality
     from ..verification._common import finite_nonnegative, validation_integer, validated_cad_shape
-    from .amrto_volume import measure_cad_volume
+    from .cad_volume import measure_cad_volume
 
     maximum = finite_nonnegative(element_size, name='CAD maximum element size', positive=True)
     minimum = finite_nonnegative(minimum_size, name='CAD minimum element size')
@@ -246,7 +253,7 @@ def cad_tet_mesh_cli(shape, element_size, directory, *, name='analysis',
               'effective_boundary_maximum_size_mm': boundary_maximum,
               'effective_volume_maximum_size_mm': maximum,
               'effective_minimum_size_mm': minimum, 'requested_grading': grading,
-              'grading_policy': ('Linear volume-size slope from sampled CAD surface distance; native Netgen equivalence is not assumed'
+              'grading_policy': ('Linear volume-size slope from sampled CAD surface distance'
                                  if boundary_maximum < maximum else 'Uniform size: requested minimum equals maximum'),
               'background_size_field_applied': boundary_maximum < maximum,
               'volume_size_gradient': grading if boundary_maximum < maximum else 0.,
@@ -270,7 +277,9 @@ def cad_tet_mesh_cli(shape, element_size, directory, *, name='analysis',
         if not report['cad_self_intersections']['passed']:
             raise ValueError('CAD contains geometric self-intersections; rebuild the CAD before FEA.')
         source = folder / 'cad_input.step'
-        shape.exportStep(str(source))
+        # STEP transfer may adjust the input shape's edge tolerances. The FEA
+        # result must still match the native CAD held by the workbench.
+        shape.copy(mesh=False).exportStep(str(source))
         source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
         report['exported_cad_step_sha256'] = source_hash
         for filename in ('surface.msh', 'surface.ready', 'surface.accepted', 'volume.msh'):
@@ -278,14 +287,16 @@ def cad_tet_mesh_cli(shape, element_size, directory, *, name='analysis',
             if stale.exists():
                 stale.unlink()
         script = folder / 'cad_mesh.geo'
-        script.write_text(_geo_script(boundary_maximum, minimum, maximum, timeout, grading), encoding='utf-8')
+        quadratic = element_order == 'C3D10'
+        script.write_text(_geo_script(boundary_maximum, minimum, maximum, timeout, grading,
+                                      quadratic=quadratic), encoding='utf-8')
         surface_state = {}
 
         def check_surface_and_cancel():
             if cancel_callback is not None and cancel_callback():
                 return True
             if not surface_state and (folder / 'surface.ready').is_file():
-                before_points, before_faces, _ = _mesh_arrays(folder / 'surface.msh')
+                before_points, before_faces, _ = _mesh_arrays(meshio.read(folder / 'surface.msh'))
                 report['native_surface'] = _closed_boundary(before_points, before_faces)
                 report['native_surface_intersections'] = _screen_boundary(before_points, before_faces)
                 surface_state.update(points=before_points, faces=before_faces)
@@ -318,29 +329,39 @@ def cad_tet_mesh_cli(shape, element_size, directory, *, name='analysis',
         if not surface_state:
             raise ValueError('Gmsh generated volume without an accepted CAD surface.')
         before_points, before_faces = surface_state['points'], surface_state['faces']
-        points, faces, tetrahedra = _mesh_arrays(folder / 'volume.msh', volume=True)
+        data = meshio.read(folder / 'volume.msh')
+        points, faces, tetrahedra = _mesh_arrays(data, volume=True, quadratic=quadratic)
         if len(tetrahedra) > maximum_elements:
             raise ValueError(f'CAD mesh has {len(tetrahedra):,} elements, exceeding the requested limit of {maximum_elements:,}.')
         report.update(_same_surface(before_points, before_faces, points, faces))
         volume, checks = _tetrahedral_boundary(points, tetrahedra, faces)
-        report.update(checks, material_volume_mm3=volume,
-                      material_volume_relative_error=abs(volume - reference) / reference)
-        if report['material_volume_relative_error'] > .01:
-            raise ValueError('Gmsh tetrahedral material volume differs from CAD by more than the allowed 1%.')
-        mesh = MeshTet(points.T, tetrahedra.T)
+        report.update(checks, corner_volume_mm3=volume)
+        mesh = MeshTet(points.T, tetrahedra.T).remove_unused_nodes()
         linear_quality = attach_mesh_quality(mesh)
         if not linear_quality['solver_ready']:
             raise ValueError('CAD volume mesh contains invalid or collapsed elements.')
         report['linear_quality'] = linear_quality
-        if element_order == 'C3D10':
-            mesh = MeshTet2.from_mesh(mesh)
-        quality = attach_mesh_quality(mesh)
+        quality = linear_quality
+        if quadratic:
+            mesh = from_meshio(data)
+            elements, nodes = straighten_folded_tet10(mesh.doflocs.T, tet10_connectivity(mesh).T)
+            report.update(straightened_quadratic_elements=elements, straightened_midside_nodes=nodes)
+            if elements:
+                report['native_warnings'].append(
+                    f'{nodes} curved midside nodes of {elements} folded C3D10 elements were moved '
+                    'to their straight edge midpoints to keep every Jacobian positive.')
+            quality = attach_mesh_quality(mesh)
+            volume = float(tet10_volumes(mesh.p.T, tet10_connectivity(mesh).T).sum())
         if not quality['solver_ready']:
             raise ValueError('CAD quadratic mesh contains invalid or collapsed elements.')
+        report.update(material_volume_mm3=volume,
+                      material_volume_relative_error=abs(volume - reference) / reference)
+        if not math.isfinite(volume) or report['material_volume_relative_error'] > .01:
+            raise ValueError('Gmsh tetrahedral material volume differs from CAD by more than the allowed 1%.')
         if hashlib.sha256(source.read_bytes()).hexdigest() != source_hash:
             raise ValueError('External CAD mesher modified its STEP input.')
         report.update(passed=True, quality=quality, source_cad_step_unchanged=True,
-                      element_count=len(tetrahedra), quadratic_geometry_curved=False)
+                      element_count=len(tetrahedra), quadratic_geometry_curved=not straight_sided_tetrahedra(mesh))
         save()
         mesh.cad_meshing_report = report
         return mesh

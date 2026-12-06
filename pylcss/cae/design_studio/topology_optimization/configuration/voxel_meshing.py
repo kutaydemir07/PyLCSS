@@ -1,12 +1,14 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Element-budget presets, cubic-grid plans, and resource estimates.
+"""Element size, resolution presets, cubic-grid plans and resource estimates.
 
+The element size is resolved the way commercial density codes size their
+design-space mesh: an explicit element size wins; otherwise a requested
+minimum member size sets the element size to a third of it (Altair Inspire
+and OptiStruct keep the minimum member at three elements or more); otherwise
+the resolution preset picks the finest cubic grid inside its element budget.
 Preset budgets are PyLCSS policy, not standardized accuracy guarantees.
-The optional global continuation borrows the early, bounded update timing from
-Wang, de Sturler and Paulino (2010), https://arxiv.org/abs/1009.4975. It does
-not implement that paper's local adaptive refinement or void derefinement.
 """
 
 from __future__ import annotations
@@ -26,19 +28,23 @@ VOXEL_MESH_ELEMENT_BUDGETS = {
     "Fine": 160_000,
     "Very Fine": 640_000,
 }
-DEFAULT_VOXEL_MESH_QUALITY = "Fine"
+DEFAULT_VOXEL_MESH_QUALITY = "Medium"
 DEFAULT_MAX_VOXEL_ELEMENTS = 1_000_000
+# Voxel count at which automatic execution switches from assembled sparse
+# direct solves to the compiled matrix-free multigrid solver.
+MATRIX_FREE_THRESHOLD_ELEMENTS = 4096
+ASSEMBLED_VOXEL_BYTES_PER_ELEMENT = 65_536
+MATRIX_FREE_VOXEL_BYTES_PER_ELEMENT = 16_384
 # With at least two cells per axis, nodes/elements is at most (3/2)**3.
-# Bound the existing memory estimate even for thin, highly padded grids.
-AUTOMATIC_VOXEL_BYTES_PER_ELEMENT = 65_536 + 512 * 27 // 8
+# Automatic resolution budgets above 4,096 voxels run matrix-free single-branch
+# SIMP/lattice optimization, so budget against the matrix-free working set.
+AUTOMATIC_VOXEL_BYTES_PER_ELEMENT = MATRIX_FREE_VOXEL_BYTES_PER_ELEMENT + 512 * 27 // 8
 # Small robust-SIMP RSS probes include about 100 MiB of one-time runtime/import
 # overhead beyond the element estimate. Reserve 128 MiB for cold startup.
 # This remains a planning allowance, not a factorization-memory guarantee.
 VOXEL_SOLVER_STARTUP_BYTES = 128 * 1024**2
-REFINEMENT_MIN_ITERATIONS = 5
-REFINEMENT_MAX_ITERATIONS = 10
-REFINEMENT_STABILITY_TOLERANCE = 0.01
-INITIAL_REFINEMENT_ELEMENTS = 5_000
+# Elements across the minimum member when the member size sets the mesh.
+ELEMENTS_PER_MINIMUM_MEMBER = 3
 
 
 if os.name == "nt":
@@ -88,10 +94,14 @@ def available_voxel_memory_bytes() -> int | None:
 
 def estimated_voxel_memory_bytes(shape: Sequence[int]) -> int:
     """Conservative planning allowance, not a measured allocation guarantee."""
-    # Assembly keeps several sparsity maps for the robust SIMP fields and
-    # creates large temporary maps. Include that peak, rather than only the
-    # final sparse matrix and solution vectors.
-    return VOXEL_SOLVER_STARTUP_BYTES + 65_536 * prod(shape) + 512 * prod(count + 1 for count in shape)
+    elements = prod(shape)
+    nodes = prod(count + 1 for count in shape)
+    bytes_per_element = (
+        MATRIX_FREE_VOXEL_BYTES_PER_ELEMENT
+        if elements >= MATRIX_FREE_THRESHOLD_ELEMENTS
+        else ASSEMBLED_VOXEL_BYTES_PER_ELEMENT
+    )
+    return VOXEL_SOLVER_STARTUP_BYTES + bytes_per_element * elements + 512 * nodes
 
 
 def voxel_mesh_quality(value: object) -> str:
@@ -118,29 +128,6 @@ def voxel_element_limit(value: object) -> int:
     if not isfinite(number) or number < 0 or not number.is_integer():
         raise ValueError("Maximum voxel elements must be a non-negative integer (0 is unlimited).")
     return int(number)
-
-
-def _positive_grid_shape(shape: Sequence[int], error_message: str) -> tuple[int, int, int]:
-    try:
-        if isinstance(shape, (str, bytes)):
-            raise ValueError
-        items = tuple(shape)
-    except TypeError as exc:
-        raise ValueError(error_message) from exc
-    if len(items) != 3:
-        raise ValueError(error_message)
-    counts: list[int] = []
-    for raw in items:
-        if isinstance(raw, (bool, np.bool_)):
-            raise ValueError(error_message)
-        try:
-            number = float(raw)
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise ValueError(error_message) from exc
-        if not isfinite(number) or number < 1 or not number.is_integer():
-            raise ValueError(error_message)
-        counts.append(int(number))
-    return counts[0], counts[1], counts[2]
 
 
 def voxel_grid_from_size(span: Sequence[float], size: float) -> tuple[int, int, int]:
@@ -219,15 +206,15 @@ class VoxelMeshPlan:
         if self.element_limit and self.elements > self.element_limit:
             return (
                 f"Requested voxel mesh needs {self.elements:,} elements; the configured "
-                f"maximum is {self.element_limit:,}. Increase Maximum Elements, choose "
-                "a coarser preset, or increase voxel size. The requested resolution was preserved."
+                f"maximum is {self.element_limit:,}. Increase Maximum Elements, the "
+                "element size or the minimum member size. The requested size was preserved."
             )
         return None
 
 
 def voxel_mesh_plan(
     bounds: tuple[Sequence[float], Sequence[float]], quality: object = None,
-    *, voxel_size: float = 0, automatic: bool = True, manual_shape: Sequence[int] = (30, 20, 10),
+    *, voxel_size: float = 0, minimum_member_size: float = 0,
     max_elements: object = None,
     available_memory_bytes: int | None = None,
     memory_fraction: float | None = 0.5,
@@ -242,63 +229,37 @@ def voxel_mesh_plan(
     fraction = float(0.5 if memory_fraction is None else memory_fraction)
     if not isfinite(fraction) or not 0 < fraction <= 1:
         raise ValueError("Available RAM allocation must be greater than 0 and at most 1.")
-    if isinstance(voxel_size, (bool, np.bool_)):
-        raise ValueError("Voxel size must be finite and non-negative (0 uses the preset).")
-    size = float(voxel_size)
-    if not isfinite(size) or size < 0:
-        raise ValueError("Voxel size must be finite and non-negative (0 uses the preset).")
+    sizes = []
+    for label, raw in (("Element size", voxel_size), ("Minimum member size", minimum_member_size)):
+        if isinstance(raw, (bool, np.bool_)):
+            raise ValueError(f"{label} must be finite and non-negative (0 is automatic).")
+        value = float(raw or 0.0)
+        if not isfinite(value) or value < 0:
+            raise ValueError(f"{label} must be finite and non-negative (0 is automatic).")
+        sizes.append(value)
+    size, member = sizes
     if not np.all(np.isfinite(span)) or np.any(span <= 0) or span.shape != (3,):
         raise ValueError("Voxel meshing needs three finite, positive domain extents.")
     preset_budget = automatic_budget = None
-    if size > 0 or automatic:
-        if size > 0:
-            pitch = size
-        else:
-            preset_budget = VOXEL_MESH_ELEMENT_BUDGETS[quality]
-            budgets = [preset_budget]
-            if limit:
-                budgets.append(limit)
-            if available_memory_bytes is not None:
-                # Default to half the available RAM; the user can change the
-                # allowance without weakening the configurable element cap.
-                allocation = int(int(available_memory_bytes) * fraction) - VOXEL_SOLVER_STARTUP_BYTES
-                budgets.append(max(8, max(0, allocation) // AUTOMATIC_VOXEL_BYTES_PER_ELEMENT))
-            automatic_budget = min(budgets)
-            pitch = budget_voxel_size(span, max(8, automatic_budget))
-        shape = voxel_grid_from_size(span, pitch)
-        # Anchor at the CAD minimum; only extend the far sides. Source
-        # geometry defines solids, and every cell has the exact same pitch.
-        grid_bounds = lower, lower + np.asarray(shape) * pitch
-        mode = "Voxel Size" if size > 0 else "Preset"
+    if size > 0:
+        pitch, mode = size, "Element Size"
+    elif member > 0:
+        pitch, mode = member / ELEMENTS_PER_MINIMUM_MEMBER, "Minimum Member Size"
     else:
-        shape = _positive_grid_shape(
-            manual_shape,
-            "Topology grid dimensions must be positive integers.",
-        )
-        grid_bounds, pitch, mode = (lower, upper), None, "Element Counts"
+        preset_budget = VOXEL_MESH_ELEMENT_BUDGETS[quality]
+        budgets = [preset_budget]
+        if limit:
+            budgets.append(limit)
+        if available_memory_bytes is not None:
+            allocation = int(int(available_memory_bytes) * fraction) - VOXEL_SOLVER_STARTUP_BYTES
+            budgets.append(max(8, max(0, allocation) // AUTOMATIC_VOXEL_BYTES_PER_ELEMENT))
+        automatic_budget = min(budgets)
+        pitch = budget_voxel_size(span, max(8, automatic_budget))
+        mode = "Resolution"
+    shape = voxel_grid_from_size(span, pitch)
+    # Anchor at the CAD minimum; only extend the far sides. Source
+    # geometry defines solids, and every cell has the exact same pitch.
+    grid_bounds = lower, lower + np.asarray(shape) * pitch
     return VoxelMeshPlan(shape, grid_bounds, (lower, upper), pitch, quality, mode, limit,
                          preset_budget, automatic_budget,
                          bool(preset_budget is not None and automatic_budget < preset_budget), fraction)
-
-
-def progressive_voxel_shapes(target: Sequence[int], *, isotropic: bool = False) -> list[tuple[int, int, int]]:
-    """Return short warm starts and the exact target; cubic grids stay cubic."""
-    final = _positive_grid_shape(
-        target,
-        "Voxel grid dimensions must be three positive integers.",
-    )
-    levels = [final]
-    while prod(levels[0]) > INITIAL_REFINEMENT_ELEMENTS and len(levels) < 4:
-        current = levels[0]
-        if isotropic:
-            # Exact common halving over fixed bounds preserves cubic pitch and
-            # keeps coarse dimensions even so geometric multigrid stays active.
-            if any(count < 4 or count % 4 for count in current):
-                break
-            coarse = tuple(count // 2 for count in current)
-        else:
-            coarse = tuple(1 if count == 1 else min(count, max(2, 2 * round(count / 4))) for count in current)
-        if coarse == current:
-            break
-        levels.insert(0, coarse)
-    return levels

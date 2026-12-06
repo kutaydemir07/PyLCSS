@@ -45,8 +45,15 @@ class TopologyOptVoxelResult:
     # Compare compliance within segments of constant SIMP exponent.
     penal_history: list[float] = field(default_factory=list)
     topology_convergence: dict[str, object] | None = None
-    progressive_resolution: dict[str, object] | None = None
     performance: dict[str, object] = field(default_factory=dict)
+    # Lattice optimization only: zones of the final design and the cost of
+    # snapping the optimized densities to void / graded cells / solid.
+    lattice: dict[str, object] | None = None
+    # Lattice optimization only: the projected existence (void or material)
+    # and the filtered relative density of the cells inside it. `density`
+    # holds their product, the material fraction.
+    lattice_existence: np.ndarray | None = None
+    lattice_cell_density: np.ndarray | None = None
 
 
 @dataclass

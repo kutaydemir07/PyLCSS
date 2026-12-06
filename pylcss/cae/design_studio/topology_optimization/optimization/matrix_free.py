@@ -18,7 +18,7 @@ from scipy import sparse
 from scipy.sparse.linalg import LinearOperator, cg, splu
 
 
-@njit(cache=True, parallel=True)
+@njit(cache=True, parallel=True, nogil=True)
 def _action(conn, adjacent, matrices, scales, vector):
     result = np.zeros(len(vector))
     for node in prange(len(adjacent)):
@@ -38,7 +38,7 @@ def _action(conn, adjacent, matrices, scales, vector):
     return result
 
 
-@njit(cache=True, parallel=True)
+@njit(cache=True, parallel=True, nogil=True)
 def _diagonal(adjacent, matrices, scales, row_norms):
     result = np.zeros(3*len(adjacent))
     bound = np.zeros(3*len(adjacent))
@@ -54,7 +54,7 @@ def _diagonal(adjacent, matrices, scales, row_norms):
     return result, bound
 
 
-@njit(cache=True, parallel=True)
+@njit(cache=True, parallel=True, nogil=True)
 def _energy_gradient(conn, matrices, left, right):
     result = np.zeros((len(matrices), len(conn)))
     for element in prange(len(conn)):
@@ -118,7 +118,7 @@ def _average_axis(nfine, ncoarse):
 
 class MatrixFreeElasticity:
     """One geometry/BC operator, with mutable constitutive scales per element."""
-    def __init__(self, domain, constitutive, fixed, *, constant=None, tolerance=1e-6,
+    def __init__(self, domain, constitutive, fixed, *, constant=None, tolerance=1e-4,
                  max_iterations=5000, coarse_elements=512, cancel_callback=None):
         from .pymoto_runtime import import_pymoto
         self.domain = domain
@@ -177,6 +177,11 @@ class MatrixFreeElasticity:
             raise ValueError('Matrix-free material fields must match the physical element grid.')
         with kernel_threads():
             self.diagonal, bound = _diagonal(self.adjacent, self.matrices, self.scales, self.row_norms)
+        free_mask = np.ones(self.shape[0], dtype=bool)
+        if len(self.fixed):
+            free_mask[self.fixed] = False
+        max_free = float(np.max(self.diagonal[free_mask])) if np.any(free_mask) else 0.0
+        self.bc_diagonal = max_free if max_free > 0.0 else float(np.max(np.abs(self.matrices)))
         self.diagonal[self.fixed] = self.bc_diagonal
         bound[self.fixed] = self.bc_diagonal
         if self.constant is not None:
@@ -235,17 +240,30 @@ class MatrixFreeElasticity:
         return u
 
     def solve(self, rhs, initial=None):
-        rhs = np.asarray(rhs, dtype=float)
+        rhs = np.asarray(rhs, dtype=float).copy()
+        if len(self.fixed):
+            rhs[self.fixed] = 0.0
+        rhs_norm = float(np.linalg.norm(rhs))
+        if rhs_norm == 0.0:
+            self.statistics['solves'].append(dict(seconds=0.0, iterations=0, relative_residual=0.0))
+            return np.zeros_like(rhs)
+        x0 = None
+        if initial is not None:
+            x0 = np.asarray(initial, dtype=float).copy()
+            if len(self.fixed):
+                x0[self.fixed] = 0.0
         started = perf_counter(); count = [0]
         def iteration_done(_):
             count[0] += 1
             if callable(self.cancel_callback) and self.cancel_callback():
                 raise InterruptedError('Matrix-free structural solve cancelled.')
         with kernel_threads():
-            solution, status = cg(self.operator, rhs, x0=initial, M=self.preconditioner,
+            solution, status = cg(self.operator, rhs, x0=x0, M=self.preconditioner,
                 rtol=self.tolerance, atol=0., maxiter=self.max_iterations,
                 callback=iteration_done)
-            relative = float(np.linalg.norm(self.matvec(solution)-rhs)/max(np.linalg.norm(rhs), 1e-30))
+            if len(self.fixed):
+                solution[self.fixed] = 0.0
+            relative = float(np.linalg.norm(self.matvec(solution)-rhs)/max(rhs_norm, 1e-30))
         self.statistics['solves'].append(dict(seconds=perf_counter()-started, iterations=count[0],
                                               relative_residual=relative))
         if status != 0 or not np.isfinite(solution).all() or relative > self.tolerance*1.05:
@@ -259,15 +277,35 @@ class MatrixFreeElasticity:
             return _energy_gradient(self.conn, self.matrices, left, right)
 
 
+def cubic_constitutive_basis():
+    """Voigt basis tensors whose weights are a cubic material's C11, C12, C44."""
+    c11, c12, c44 = np.zeros((3, 6, 6))
+    c11[:3, :3] = np.eye(3)
+    c12[:3, :3] = np.ones((3, 3))-np.eye(3)
+    c44[3:, 3:] = np.eye(3)
+    return np.array([c11, c12, c44])
+
+
 def make_elastic_solve_module(pym):
     class ElasticSolve(pym.Module):
-        def __init__(self, domain, force, fixed, poisson, constant=None, cancel_callback=None, elasticity=None):
+        """Solve K(material) u = f for one load case.
+
+        Without ``constitutive`` the material is one isotropic modulus per
+        element. With it, the material holds one weight per basis tensor and
+        element, and the sensitivity has the same shape.
+        """
+        def __init__(self, domain, force, fixed, poisson, constant=None, cancel_callback=None,
+                     elasticity=None, constitutive=None):
             from pymoto.modules.assembly import get_D
             super().__init__()
-            self.force = np.asarray(force, dtype=float)
+            self.force = np.asarray(force, dtype=float).copy()
+            basis = [get_D(1., poisson, '3d')] if constitutive is None else list(constitutive)
+            self.single_basis = len(basis) == 1
             self.elasticity = (elasticity if elasticity is not None else
-                MatrixFreeElasticity(domain, [get_D(1., poisson, '3d')], fixed,
+                MatrixFreeElasticity(domain, basis, fixed,
                                      constant=constant, cancel_callback=cancel_callback))
+            if len(self.elasticity.fixed):
+                self.force[self.elasticity.fixed] = 0.0
             self.solution = None
 
         def __call__(self, material):
@@ -276,11 +314,14 @@ def make_elastic_solve_module(pym):
             return self.solution
 
         def _sensitivity(self, derivative):
-            derivative = np.asarray(derivative, dtype=float)
+            derivative = np.asarray(derivative, dtype=float).copy()
+            if len(self.elasticity.fixed):
+                derivative[self.elasticity.fixed] = 0.0
             factor = float(derivative@self.force/max(self.force@self.force, 1e-30))
             if np.linalg.norm(derivative-factor*self.force) <= 1e-12*max(np.linalg.norm(derivative), 1e-30):
                 adjoint = factor*self.solution
             else:
                 adjoint = self.elasticity.solve(derivative)
-            return [self.elasticity.gradient(adjoint, self.solution)[0]]
+            gradient = self.elasticity.gradient(adjoint, self.solution)
+            return [gradient[0] if self.single_basis else gradient]
     return ElasticSolve

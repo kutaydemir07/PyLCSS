@@ -139,7 +139,12 @@ def evaluate_crash_quality(
     )
     measurement_meta = measurements.get("measurement", {})
     scenario = str(measurement_meta.get("scenario") or "")
-    prescribed_wall = scenario == "prescribed_moving_wall"
+    impactor_mass_meta = float(measurement_meta.get("impactor_mass_kg") or 0.0)
+    prescribed_wall = (
+        bool(measurement_meta.get("effective_prescribed_wall"))
+        or scenario == "prescribed_moving_wall"
+        or (scenario == "fixed_specimen_moving_impactor" and impactor_mass_meta <= 0.0)
+    )
     checks = []
 
     terminated = external_status == "engine_completed"
@@ -464,18 +469,30 @@ def evaluate_crash_quality(
     ce = _array(raw.get("contact_energy_kj"))
     he = _array(raw.get("hourglass_energy_kj"))
     denominator = np.asarray([], dtype=float)
+    active_energy_mask = np.asarray([], dtype=bool)
     if ke.size and ie.size:
         n = min(ke.size, ie.size)
         denominator = np.abs(ke[:n] + ie[:n])
         if rke.size >= n:
             denominator += np.abs(rke[:n])
+        peak_energy = float(np.max(denominator)) if denominator.size else 0.0
+        # Skip pre-contact zero-energy samples (e.g. prescribed platen closing gap)
+        # so tiny numerical noise does not divide by 1e-12.
+        active_floor = max(1.0e-6 * peak_energy, 1.0e-12)
+        active_energy_mask = denominator >= active_floor
         denominator = np.maximum(denominator, 1.0e-12)
 
-    if denominator.size and he.size >= denominator.size:
+    if denominator.size and he.size >= denominator.size and np.any(active_energy_mask):
         hourglass_ratio = 100.0 * float(
-            np.max(np.abs(he[: denominator.size]) / denominator)
+            np.max(
+                np.abs(he[: denominator.size][active_energy_mask])
+                / denominator[active_energy_mask]
+            )
         )
         hg_status = _threshold_status(hourglass_ratio, 10.0, 15.0)
+    elif denominator.size and he.size >= denominator.size:
+        hourglass_ratio = 0.0
+        hg_status = "pass"
     else:
         hourglass_ratio = None
         hg_status = "not_evaluated"
@@ -490,14 +507,25 @@ def evaluate_crash_quality(
         )
     )
 
-    if denominator.size and he.size >= denominator.size and ce.size >= denominator.size:
+    if (
+        denominator.size
+        and he.size >= denominator.size
+        and ce.size >= denominator.size
+        and np.any(active_energy_mask)
+    ):
         artificial_ratio = 100.0 * float(
             np.max(
-                (np.abs(he[: denominator.size]) + np.abs(ce[: denominator.size]))
-                / denominator
+                (
+                    np.abs(he[: denominator.size][active_energy_mask])
+                    + np.abs(ce[: denominator.size][active_energy_mask])
+                )
+                / denominator[active_energy_mask]
             )
         )
         artificial_status = "pass" if artificial_ratio <= 15.0 else "fail"
+    elif denominator.size and he.size >= denominator.size and ce.size >= denominator.size:
+        artificial_ratio = 0.0
+        artificial_status = "pass"
     else:
         artificial_ratio = None
         artificial_status = "not_evaluated"
@@ -512,23 +540,29 @@ def evaluate_crash_quality(
         )
     )
 
+    added_mass_pct = _array(raw.get("added_mass_pct"))
     mass_kg = _array(raw.get("mass_kg"))
-    mass_kg = mass_kg[np.isfinite(mass_kg)]
-    if mass_kg.size and abs(mass_kg[0]) > 1.0e-12:
-        mass_error_pct = 100.0 * float(
-            np.max(np.maximum(mass_kg - mass_kg[0], 0.0)) / abs(mass_kg[0])
-        )
-        mass_status = _threshold_status(mass_error_pct, 1.0, 3.0)
-    else:
-        mass_error_pct = None
-        mass_status = "not_evaluated"
+    added_mass_kg = _array(raw.get("added_mass_kg"))
+    if not np.isfinite(added_mass_pct).any() and added_mass_kg.size == mass_kg.size:
+        # Native total mass includes artificial mass, including at the first sample.
+        original_mass = mass_kg - added_mass_kg
+        valid = np.isfinite(original_mass) & np.isfinite(added_mass_kg) & (original_mass > 0.0)
+        added_mass_pct = 100.0 * added_mass_kg[valid] / original_mass[valid]
+    values = added_mass_pct[np.isfinite(added_mass_pct)]
+    engine_ratio = measurement_meta.get("engine_added_mass_ratio")
+    mass_error_pct = (
+        max(0.0, float(np.max(values))) if values.size
+        else 100.0 * engine_ratio if engine_ratio is not None
+        else None
+    )
+    mass_status = _threshold_status(mass_error_pct, 1.0, 3.0) if mass_error_pct is not None else "not_evaluated"
     checks.append(
         _check(
             "added_mass",
             mass_status,
             mass_error_pct,
             "<= 1% pass; <= 3% warning",
-            "Mass added by explicit time-step control must remain limited.",
+            "Peak solver-reported added mass, relative to the original system mass.",
             "Explicit-solver nodal time-step and results-checking practice",
         )
     )
@@ -553,9 +587,37 @@ def evaluate_crash_quality(
         )
     )
 
+    structural_mass = float(
+        metrics.get("structural_mass_kg")
+        or measurement_meta.get("structural_mass_kg")
+        or 0.0
+    )
+    impactor_mass = float(measurement_meta.get("impactor_mass_kg") or 0.0)
+    effective_moving_mass = float(
+        metrics.get("effective_moving_mass_kg")
+        or (
+            structural_mass + impactor_mass
+            if scenario == "moving_body_fixed_wall"
+            else impactor_mass
+        )
+    )
+
     fd_energy = float(metrics.get("force_displacement_energy_kJ") or 0.0)
     absorbed = float(metrics.get("absorbed_energy_kJ") or 0.0)
-    transferred = float(metrics.get("impactor_kinetic_energy_loss_kJ") or absorbed)
+    if prescribed_wall and ke.size and ie.size:
+        n_e = min(ke.size, ie.size)
+        mech = ke[:n_e] + ie[:n_e]
+        if rke.size >= n_e:
+            mech = mech + rke[:n_e]
+        transferred = abs(float(mech[-1] - mech[0]))
+    elif (
+        not prescribed_wall
+        and effective_moving_mass > 0.0
+        and metrics.get("impactor_kinetic_energy_loss_kJ") is not None
+    ):
+        transferred = float(metrics["impactor_kinetic_energy_loss_kJ"])
+    else:
+        transferred = absorbed
     if max(abs(fd_energy), abs(transferred)) > 1.0e-9:
         energy_consistency_pct = (
             100.0 * abs(fd_energy - transferred) / max(abs(fd_energy), abs(transferred))
@@ -571,8 +633,9 @@ def evaluate_crash_quality(
             energy_consistency_pct,
             "<= 10% pass; <= 20% warning",
             (
-                "Area under force-displacement is compared with the impactor "
-                "kinetic-energy loss (or internal energy when no finite mass exists)."
+                "Net area under force-displacement (subtracting elastic rebound) is "
+                "compared with the moving mass's centre-of-mass kinetic-energy loss "
+                "(or total mechanical energy change for a prescribed-speed wall)."
             ),
             "Work-energy theorem and PyLCSS consistency policy",
         )
@@ -580,15 +643,15 @@ def evaluate_crash_quality(
 
     impulse = float(metrics.get("force_impulse_N_s") or 0.0)
     delta_v = float(metrics.get("delta_v_m_s") or 0.0)
-    impactor_mass = float(measurement_meta.get("impactor_mass_kg") or 0.0)
     if prescribed_wall:
         momentum_error_pct = None
         momentum_status = "pass"
         momentum_limit = "not applicable to a massless prescribed-speed wall"
     elif (
-        impactor_mass > 0.0 and max(abs(impulse), impactor_mass * abs(delta_v)) > 1.0e-9
+        effective_moving_mass > 0.0
+        and max(abs(impulse), effective_moving_mass * abs(delta_v)) > 1.0e-9
     ):
-        momentum_delta = impactor_mass * abs(delta_v)
+        momentum_delta = effective_moving_mass * abs(delta_v)
         momentum_error_pct = (
             100.0
             * abs(impulse - momentum_delta)
@@ -610,20 +673,29 @@ def evaluate_crash_quality(
                 "Momentum closure is not applicable to a massless "
                 "prescribed-speed wall."
                 if prescribed_wall
-                else "Rigid-wall impulse is compared with impactor momentum change."
+                else "Rigid-wall impulse is compared with total moving-mass momentum change."
             ),
             "Impulse-momentum theorem",
         )
     )
 
+    checks.append(
+        _check(
+            "physical_benchmark", "unverified", None, "correlation to a physical impact test",
+            "No physical impact test correlation is attached to this run.",
+            "PyLCSS crash benchmark policy",
+        )
+    )
     overall = assessment_status(str(check["status"]) for check in checks)
     numerical_checks = [
-        check for check in checks if check["id"] != "material_validation"
+        check for check in checks if check["id"] not in {"material_validation", "physical_benchmark"}
     ]
     numerical_status = assessment_status(
         str(check["status"]) for check in numerical_checks
     )
-    physical_validation_status = material_status
+    physical_validation_status = assessment_status(
+        str(check["status"]) for check in checks if check["id"] in {"material_validation", "physical_benchmark"}
+    )
     failed = [check["id"] for check in checks if check["status"] == "fail"]
     warned = [check["id"] for check in checks if check["status"] == "warning"]
     unavailable = [
@@ -637,7 +709,7 @@ def evaluate_crash_quality(
         "status": overall,
         "numerical_status": numerical_status,
         "physical_validation_status": physical_validation_status,
-        "ml_eligible": overall == "pass",
+        "ml_eligible": overall == "pass" and physical_validation_status == "pass",
         "checks": checks,
         "failed_checks": failed,
         "warning_checks": warned,

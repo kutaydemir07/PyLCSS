@@ -77,9 +77,8 @@ def _surface_area_weights_from_mesh_selection(
 def _consistent_surface_force_weights(mesh, node_ids, geometries=None):
     """Integrate constant traction over selected material boundary triangles.
 
-    Quadratic triangle corner integrals are zero and midpoint integrals A/3.
-    Equal force at every Tet10 boundary node is not a constant traction and
-    creates artificial concentrated loads at the vertices.
+    Integrate the six shape functions on the actual curved surface. Flat
+    quadratic triangles recover zero corner weights and A/3 at the midpoints.
     """
     if not callable(getattr(mesh, 'boundary_facets', None)):
         return {}
@@ -102,13 +101,489 @@ def _consistent_surface_force_weights(mesh, node_ids, geometries=None):
     if not np.any(mask):
         return {}
     corners = corners[:, mask]
-    xyz = mesh.p[:, corners].transpose(2, 1, 0)
-    area = .5*np.linalg.norm(np.cross(xyz[:, 1]-xyz[:, 0], xyz[:, 2]-xyz[:, 0]), axis=1)
-    nodes = mids[:, mask] if quadratic else corners
+    from .tet10_geometry import triangle_quadrature
+
+    nodes = np.vstack((corners, mids[:, mask])) if quadratic else corners
+    shape_values, vectors = triangle_quadrature(mesh.p.T[nodes.T])
+    areas = np.linalg.norm(vectors, axis=2)
+    local = areas @ shape_values
+    local[np.abs(local) < 1e-14 * areas.sum(axis=1, keepdims=True)] = 0.
     values = np.zeros(mesh.p.shape[1])
-    for index in range(3):
-        np.add.at(values, nodes[index], area/3.)
+    np.add.at(values, nodes.T, local)
     return {int(node): float(values[node]) for node in np.flatnonzero(values)}
+
+
+_GRAVITY_DIR_MAP: dict[str, tuple[float, float, float]] = {
+    "-X": (-1.0, 0.0, 0.0),
+    "+X": (1.0, 0.0, 0.0),
+    "-Y": (0.0, -1.0, 0.0),
+    "+Y": (0.0, 1.0, 0.0),
+    "-Z": (0.0, 0.0, -1.0),
+    "+Z": (0.0, 0.0, 1.0),
+}
+
+
+def _orthonormal_basis_from_normal(normal: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return unit vectors ``(e1, e2)`` with ``e1`` parallel to ``normal``."""
+    e1 = np.asarray(normal, dtype=float).reshape(3)
+    norm = float(np.linalg.norm(e1))
+    if not np.isfinite(norm) or norm <= 1e-12:
+        raise SolverBackendError("Cannot build a local frame from a zero normal vector.")
+    e1 = e1 / norm
+    ref = np.array([1.0, 0.0, 0.0]) if abs(e1[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+    e2 = ref - float(np.dot(ref, e1)) * e1
+    e2 = e2 / float(np.linalg.norm(e2))
+    return e1, e2
+
+
+def _planar_face_normal(geoms: list[Any], label: str) -> np.ndarray:
+    """Return shared unit normal of planar CAD face(s)."""
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.GeomAbs import GeomAbs_Plane
+
+    normals: list[np.ndarray] = []
+    for geom in geoms:
+        wrapped = getattr(geom, "wrapped", None)
+        if wrapped is None or getattr(geom, "ShapeType", lambda: None)() != "Face":
+            raise SolverBackendError(
+                f"{label}: Roller / Frictionless support requires planar CAD face selection(s)."
+            )
+        surf = BRepAdaptor_Surface(wrapped)
+        if surf.GetType() != GeomAbs_Plane:
+            raise SolverBackendError(
+                f"{label}: Roller / Frictionless support requires planar faces. "
+                "Use Cylindrical support for cylindrical bores or pins."
+            )
+        d = surf.Plane().Axis().Direction()
+        vec = np.array([float(d.X()), float(d.Y()), float(d.Z())], dtype=float)
+        vec /= max(float(np.linalg.norm(vec)), 1e-30)
+        normals.append(vec)
+    if not normals:
+        raise SolverBackendError(f"{label}: select at least one planar CAD face.")
+    ref = normals[0]
+    for other in normals[1:]:
+        if abs(float(np.dot(ref, other))) < 1.0 - 1e-4:
+            raise SolverBackendError(
+                f"{label}: selected faces are not parallel. Create separate "
+                "Roller / Frictionless supports for faces with different orientations."
+            )
+    return ref
+
+
+def _cylindrical_face_axis(geoms: list[Any], label: str) -> tuple[np.ndarray, np.ndarray]:
+    """Return shared ``(origin, unit_axis)`` of coaxial cylindrical CAD face(s)."""
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.GeomAbs import GeomAbs_Cylinder
+
+    axes: list[tuple[np.ndarray, np.ndarray]] = []
+    for geom in geoms:
+        wrapped = getattr(geom, "wrapped", None)
+        if wrapped is None or getattr(geom, "ShapeType", lambda: None)() != "Face":
+            raise SolverBackendError(
+                f"{label}: Cylindrical support requires cylindrical CAD face selection(s)."
+            )
+        surf = BRepAdaptor_Surface(wrapped)
+        if surf.GetType() != GeomAbs_Cylinder:
+            raise SolverBackendError(
+                f"{label}: Cylindrical support requires cylindrical faces (e.g. bores or shafts)."
+            )
+        ax = surf.Cylinder().Axis()
+        loc = ax.Location()
+        d = ax.Direction()
+        origin = np.array([float(loc.X()), float(loc.Y()), float(loc.Z())], dtype=float)
+        direction = np.array([float(d.X()), float(d.Y()), float(d.Z())], dtype=float)
+        direction /= max(float(np.linalg.norm(direction)), 1e-30)
+        axes.append((origin, direction))
+    if not axes:
+        raise SolverBackendError(f"{label}: select at least one cylindrical CAD face.")
+    ref_origin, ref_dir = axes[0]
+    for origin, direction in axes[1:]:
+        if abs(float(np.dot(ref_dir, direction))) < 1.0 - 1e-4:
+            raise SolverBackendError(
+                f"{label}: selected cylindrical faces are not coaxial. Create separate "
+                "Cylindrical supports for each hole or shaft."
+            )
+        perp = float(np.linalg.norm(np.cross(origin - ref_origin, ref_dir)))
+        if perp > 1e-2:
+            raise SolverBackendError(
+                f"{label}: selected cylindrical faces do not share the same axis. "
+                "Create separate Cylindrical supports for each hole or shaft."
+            )
+    return ref_origin, ref_dir
+
+
+def _resolve_constraint_dofs_and_transform(
+    constraint: dict[str, Any],
+    geoms: list[Any],
+    set_name: str,
+    label: str,
+) -> tuple[list[int], list[str], bool]:
+    """Return ``(local_dofs_0based, transform_lines, uses_transform)``."""
+    raw_kind = str(
+        constraint.get("support_type") or constraint.get("type") or ""
+    ).strip().lower()
+    if raw_kind in {"roller / frictionless", "roller_/_frictionless", "frictionless", "roller"}:
+        normal = _planar_face_normal(geoms, label)
+        abs_n = np.abs(normal)
+        major = int(np.argmax(abs_n))
+        if abs_n[major] >= 1.0 - 1e-7:
+            return [major], [], False
+        e1, e2 = _orthonormal_basis_from_normal(normal)
+        lines = [
+            f"*TRANSFORM, NSET={set_name}, TYPE=R",
+            (
+                f"{e1[0]:.12g}, {e1[1]:.12g}, {e1[2]:.12g}, "
+                f"{e2[0]:.12g}, {e2[1]:.12g}, {e2[2]:.12g}"
+            ),
+        ]
+        return [0], lines, True
+    if raw_kind in {"cylindrical", "cylindrical_support", "pin"}:
+        origin, direction = _cylindrical_face_axis(geoms, label)
+        p2 = origin + direction * 100.0
+        lines = [
+            f"*TRANSFORM, NSET={set_name}, TYPE=C",
+            (
+                f"{origin[0]:.12g}, {origin[1]:.12g}, {origin[2]:.12g}, "
+                f"{p2[0]:.12g}, {p2[1]:.12g}, {p2[2]:.12g}"
+            ),
+        ]
+        axial = bool(constraint.get("cylindrical_axial_fixed", False))
+        # In CalculiX cylindrical *TRANSFORM: DOF 1 = radial, DOF 2 = tangential, DOF 3 = axial.
+        return ([0, 2] if axial else [0]), lines, True
+    try:
+        fixed_dofs = [
+            integer(value, label=f"{label} DOF")
+            for value in constraint.get("fixed_dofs", [0, 1, 2])
+        ]
+    except TypeError as exc:
+        raise SolverBackendError(f"{label} fixed_dofs must be a sequence.") from exc
+    if not set(fixed_dofs).issubset({0, 1, 2}):
+        raise SolverBackendError(f"{label} fixed_dofs may only contain 0, 1, or 2.")
+    return fixed_dofs, [], False
+
+
+def _moment_load_nodal_vectors(
+    mesh: Any,
+    node_ids_1based: np.ndarray,
+    geoms: list[Any],
+    moment: np.ndarray,
+    idx: int,
+    warnings: list[str] | None = None,
+) -> dict[int, np.ndarray]:
+    """Distribute a static moment ``M`` (N*mm) over selected nodes with zero net force.
+
+    Uses area-weighted linear traction ``f_i = w_i * (omega x r_i)`` around the
+    area centroid ``r_c`` with ``J @ omega = M``, where ``J`` is the geometric
+    inertia tensor of the tributary nodal area weights. This yields exact net
+    force ``sum(f_i) = 0`` and exact net moment ``sum(r_i x f_i) = M`` without
+    artificial rigid stiffening.
+    """
+    m_vec = np.asarray(moment, dtype=float).reshape(3)
+    m_mag = float(np.linalg.norm(m_vec))
+    if m_mag <= 1e-12:
+        raise SolverBackendError(f"Moment load {idx} magnitude is zero.")
+    area_weights = (
+        _consistent_surface_force_weights(mesh, node_ids_1based, geoms)
+        or _surface_area_weights_from_mesh_selection(geoms)
+    )
+    valid_nodes = set(int(v) for v in (node_ids_1based - 1).tolist())
+    # Use positive magnitude weights so centroid and inertia matrix remain SPD on curved Tri6.
+    pos_weights = {
+        node: abs(float(area))
+        for node, area in area_weights.items()
+        if node in valid_nodes and abs(float(area)) > 1e-16
+    }
+    if not pos_weights:
+        pos_weights = {int(nid) - 1: 1.0 for nid in node_ids_1based}
+    nodes0 = np.array(sorted(pos_weights.keys()), dtype=int)
+    weights = np.array([pos_weights[n] for n in nodes0], dtype=float)
+    w_sum = float(weights.sum())
+    if nodes0.size < 3 or w_sum <= 1e-16:
+        raise SolverBackendError(
+            f"Moment load {idx} requires at least three non-collinear mesh nodes (select a CAD face)."
+        )
+    coords = np.asarray(mesh.p, dtype=float).T[nodes0]
+    centroid = (weights[:, None] * coords).sum(axis=0) / w_sum
+    r = coords - centroid[None, :]
+    r_sq = np.einsum("ij,ij->i", r, r)
+    inertia = np.eye(3) * float(np.sum(weights * r_sq)) - (r * weights[:, None]).T @ r
+    eigvals = np.linalg.eigvalsh(inertia)
+    max_eig = float(np.max(eigvals))
+    if max_eig <= 1e-16 or float(np.min(eigvals)) <= 1e-10 * max_eig:
+        raise SolverBackendError(
+            f"Moment load {idx}: selected nodes are degenerate or collinear; "
+            "apply moments to a planar or cylindrical face."
+        )
+    omega = np.linalg.solve(inertia, m_vec)
+    nodal_f = weights[:, None] * np.cross(omega[None, :], r)
+    tol = 1e-14 * float(np.max(np.abs(nodal_f)))
+    nodal_f[np.abs(nodal_f) < tol] = 0.0
+    if warnings is not None:
+        warnings.append(
+            f"Moment load {idx} distributed statically over {len(nodes0)} nodes "
+            f"about centroid ({centroid[0]:.3g}, {centroid[1]:.3g}, {centroid[2]:.3g}) mm."
+        )
+    return {
+        int(nid0): nodal_f[k].copy()
+        for k, nid0 in enumerate(nodes0)
+        if np.any(nodal_f[k] != 0.0)
+    }
+
+
+def _aggregate_cload_lines(cload_totals: dict[tuple[int, int], float]) -> list[str]:
+    """Emit sorted, deduplicated ``*CLOAD`` records."""
+    lines: list[str] = []
+    for (node_id_1based, dof_1based), value in sorted(cload_totals.items()):
+        if abs(value) > 1e-16:
+            lines.append(f"{node_id_1based}, {dof_1based}, {value:.12g}")
+    return lines
+
+
+def _add_cload_map(
+    cload_totals: dict[tuple[int, int], float],
+    nodal_map: dict[int, np.ndarray],
+    node_offset: int = 0,
+) -> None:
+    for nid0, vec in nodal_map.items():
+        node_1based = int(nid0) + int(node_offset) + 1
+        for dof_1based, val in enumerate(vec, start=1):
+            fval = float(val)
+            if abs(fval) > 1e-16:
+                key = (node_1based, dof_1based)
+                cload_totals[key] = cload_totals.get(key, 0.0) + fval
+
+
+def _force_load_nodal_vectors(
+    mesh: Any,
+    node_ids_1based: np.ndarray,
+    geoms: list[Any],
+    force: np.ndarray,
+) -> tuple[dict[int, np.ndarray], bool]:
+    """Return 0-based ``{node: [fx, fy, fz]}`` and whether area weighting was used."""
+    area_weights = (
+        _consistent_surface_force_weights(mesh, node_ids_1based, geoms)
+        or _surface_area_weights_from_mesh_selection(geoms)
+    )
+    valid_nodes = set(int(v) for v in (node_ids_1based - 1).tolist())
+    area_weights = {node: area for node, area in area_weights.items() if node in valid_nodes}
+    if area_weights:
+        total_area = float(sum(area_weights.values()))
+        if total_area > 1e-16:
+            return (
+                {
+                    node_idx0: force * (float(area) / total_area)
+                    for node_idx0, area in sorted(area_weights.items())
+                },
+                True,
+            )
+    share = force / max(len(node_ids_1based), 1)
+    return {int(nid) - 1: share.copy() for nid in node_ids_1based}, False
+
+
+def _bearing_load_nodal_vectors(
+    mesh: Any,
+    node_ids_1based: np.ndarray,
+    geoms: list[Any],
+    force: np.ndarray,
+    idx: int,
+    warnings: list[str] | None = None,
+) -> dict[int, np.ndarray]:
+    """Consistent radial cosine bearing traction ``p(theta) = p_max cos(theta) n_in``.
+
+    On a cylindrical bore the normal pressure transmits the target resultant
+    along ``force`` while preserving the radial transverse splitting forces
+    (``+/- F / pi`` on the two loaded quadrants) that tension a lug.
+    """
+    force_mag = float(np.linalg.norm(force))
+    if force_mag <= 1e-12:
+        raise SolverBackendError(f"Bearing load {idx} force vector magnitude is zero.")
+    force_hat = force / force_mag
+    faces = tet_face_sets_for_geometries(mesh, geoms) if geoms else []
+    if not faces:
+        if geoms:
+            raise SolverBackendError(
+                f"Bearing load {idx}: no external mesh faces matched the selected geometry."
+            )
+        share = force / max(len(node_ids_1based), 1)
+        if warnings is not None:
+            warnings.append(
+                f"Bearing load {idx} has no oriented boundary face geometry; "
+                f"distributed uniformly across {len(node_ids_1based)} selected mesh nodes."
+            )
+        return {int(nid) - 1: share.copy() for nid in node_ids_1based}
+
+    from .tet10_geometry import inward_face_quadrature
+
+    nodes, shape_values, vectors = inward_face_quadrature(mesh, faces)
+    areas = np.linalg.norm(vectors, axis=2)
+    normals_in = np.divide(
+        vectors,
+        np.maximum(areas[..., None], 1e-30),
+    )
+    cos_theta = np.maximum(normals_in @ force_hat, 0.0)
+    cos_theta = np.where(cos_theta > 1e-6, cos_theta, 0.0)
+    # Normal traction vector weighted by quadrature area: cos(theta) * (n_in * dA).
+    traction_vec = cos_theta[..., None] * vectors
+    total_area = float(np.sum(areas))
+    proj_total = float(np.sum(traction_vec @ force_hat))
+    if proj_total <= max(1e-16, 1e-4 * total_area):
+        raise SolverBackendError(
+            f"Bearing load {idx}: force vector has no compressive component against "
+            "the selected boundary face(s). Reverse the force direction or select the "
+            "loaded bore surface."
+        )
+    scale = force_mag / proj_total
+    local_f = np.einsum("eqd,qa->ead", traction_vec, shape_values) * scale
+    n_points = int(mesh.p.shape[1])
+    nodal_f = np.zeros((n_points, 3), dtype=float)
+    np.add.at(nodal_f, nodes, local_f)
+
+    # Scalar weight for eliminating tiny mesh-asymmetry transverse resultant drift.
+    local_w = (cos_theta * areas) @ shape_values
+    nodal_w = np.zeros(n_points, dtype=float)
+    np.add.at(nodal_w, nodes, local_w)
+    active = np.flatnonzero(np.abs(nodal_w) > 1e-14 * max(float(np.abs(nodal_w).max()), 1e-30))
+    residual_perp = nodal_f.sum(axis=0) - force
+    residual_mag = float(np.linalg.norm(residual_perp))
+    if active.size and residual_mag > 1e-14 * force_mag:
+        total_w = float(nodal_w[active].sum())
+        if abs(total_w) > 1e-16:
+            nodal_f[active] -= residual_perp[None, :] * (nodal_w[active, None] / total_w)
+        if warnings is not None and residual_mag > 0.05 * force_mag:
+            warnings.append(
+                f"Bearing load {idx}: selected surface is asymmetric relative to the "
+                f"load direction ({residual_mag / force_mag * 100:.1f}% transverse normal "
+                "imbalance); applied a balancing correction to match the target resultant."
+            )
+
+    tol = 1e-14 * force_mag
+    nodal_f[np.abs(nodal_f) < tol] = 0.0
+    loaded = np.flatnonzero(np.any(nodal_f != 0.0, axis=1))
+    if warnings is not None:
+        warnings.append(
+            f"Bearing load {idx} applied as radial cosine compressive contact "
+            f"distribution over {len(loaded)} loaded nodes "
+            "(zero tension on back half)."
+        )
+    return {int(nid0): nodal_f[nid0].copy() for nid0 in loaded}
+
+
+def _equivalent_nodal_loads(
+    mesh: Any,
+    loads: list[dict] | None,
+    material: dict | None,
+    *,
+    deformed_coords: np.ndarray | None = None,
+) -> np.ndarray:
+    """Compute the consistent ``(n_points, 3)`` external nodal force array.
+
+    When ``deformed_coords`` (shape ``(n_points, 3)``) is supplied for a
+    geometric-nonlinear (``NLGEOM``) solve, follower-load pressures are
+    integrated on the deformed surface geometry to match CalculiX.
+    """
+    n_points = int(np.asarray(mesh.p).shape[1])
+    total = np.zeros((n_points, 3), dtype=float)
+    if not loads:
+        return total
+    quadratic = tet10_connectivity(mesh) is not None
+    points_cells: tuple[np.ndarray, np.ndarray] | None = None
+    for idx, load in enumerate(loads, start=1):
+        if not isinstance(load, dict):
+            raise SolverBackendError(f"Load {idx} must be a dictionary.")
+        ltype = str(load.get("type", "force") or "force").strip().lower()
+        if ltype == "force":
+            geoms = dict_geometries(load)
+            condition = str(load.get("condition", "") or "").strip()
+            if geoms:
+                node_ids = nodes_matching_geometries(mesh, geoms) + 1
+            elif condition:
+                node_ids = nodes_matching_condition(mesh, condition, None, label=f"Force load {idx}") + 1
+            else:
+                continue
+            if node_ids.size == 0:
+                continue
+            vector = load.get("vector")
+            if vector is None:
+                vector = [load.get(f"force_{axis}", 0.0) for axis in "xyz"]
+            force = load_vector({"vector": vector})
+            nodal_map, _ = _force_load_nodal_vectors(mesh, node_ids, geoms, force)
+            for nid0, vec in nodal_map.items():
+                total[nid0] += vec
+        elif ltype in ("bearing_load", "bearing"):
+            geoms = dict_geometries(load)
+            condition = str(load.get("condition", "") or "").strip()
+            if geoms:
+                node_ids = nodes_matching_geometries(mesh, geoms) + 1
+            elif condition:
+                node_ids = nodes_matching_condition(mesh, condition, None, label=f"Bearing load {idx}") + 1
+            else:
+                continue
+            if node_ids.size == 0:
+                continue
+            vector = load.get("vector")
+            if vector is None:
+                vector = [load.get(f"force_{axis}", 0.0) for axis in "xyz"]
+            force = load_vector({"vector": vector})
+            nodal_map = _bearing_load_nodal_vectors(mesh, node_ids, geoms, force, idx, warnings=None)
+            for nid0, vec in nodal_map.items():
+                total[nid0] += vec
+        elif ltype == "moment":
+            geoms = dict_geometries(load)
+            condition = str(load.get("condition", "") or "").strip()
+            if geoms:
+                node_ids = nodes_matching_geometries(mesh, geoms) + 1
+            elif condition:
+                node_ids = nodes_matching_condition(mesh, condition, None, label=f"Moment load {idx}") + 1
+            else:
+                continue
+            if node_ids.size == 0:
+                continue
+            vector = load.get("vector")
+            if vector is None:
+                vector = [load.get(f"moment_{axis}", 0.0) for axis in "xyz"]
+            moment = load_vector({"vector": vector})
+            nodal_map = _moment_load_nodal_vectors(mesh, node_ids, geoms, moment, idx, warnings=None)
+            for nid0, vec in nodal_map.items():
+                total[nid0] += vec
+        elif ltype == "gravity":
+            mat = material or {}
+            rho = positive_float(mat.get("rho", mat.get("density", 7.85e-9)), label="Material density")
+            accel = nonnegative_float(load.get("accel", 9810.0), label="Gravity acceleration")
+            direction = str(load.get("direction", "-Y") or "-Y").strip().upper()
+            if direction not in _GRAVITY_DIR_MAP:
+                raise SolverBackendError(f"Unsupported gravity direction: {direction!r}.")
+            if points_cells is None:
+                points_cells = mesh_to_tet10(mesh, []) if quadratic else mesh_to_tet4(mesh, [])
+            from .tet10_geometry import tet_nodal_volume_weights
+
+            nodal_vol = tet_nodal_volume_weights(*points_cells)
+            accel_vec = accel * np.asarray(_GRAVITY_DIR_MAP[direction], dtype=float)
+            total += (nodal_vol * rho)[:, None] * accel_vec[None, :]
+        elif ltype == "pressure":
+            pressure_val = finite_float(
+                load.get("pressure", load.get("magnitude", 0.0)),
+                label=f"Pressure load {idx} magnitude",
+            )
+            if abs(pressure_val) <= 1e-12:
+                continue
+            geoms = dict_geometries(load)
+            faces = tet_face_sets_for_geometries(mesh, geoms) if geoms else []
+            if not faces:
+                raise SolverBackendError(
+                    f"Pressure load {idx} has no matched external mesh faces."
+                )
+            from .tet10_geometry import inward_face_quadrature
+
+            nodes, shape_values, vectors = inward_face_quadrature(
+                mesh, faces, points_override=deformed_coords
+            )
+            local = np.einsum("eqd,qa->ead", vectors, shape_values) * pressure_val
+            np.add.at(total, nodes, local)
+    return total
+
+
+def _el_file_outputs(analysis_type: str) -> str:
+    return "S, E, PEEQ, ENER" if analysis_type == "Nonlinear (Plastic)" else "S, E, ENER"
 
 
 def _build_sets_and_step(
@@ -117,12 +592,14 @@ def _build_sets_and_step(
     loads: list[dict],
     warnings: list[str],
     analysis_type: str = "Linear",
+    step_controls: dict[str, Any] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Build CalculiX node sets, surface sets, and step records."""
     model_lines: list[str] = []
-    step_lines: list[str] = _step_header(analysis_type)
+    step_lines: list[str] = _step_header(analysis_type, step_controls=step_controls)
 
     boundary_lines: list[str] = []
+    transformed_nodes: set[int] = set()
     for idx, constraint in enumerate(constraints, start=1):
         geoms = dict_geometries(constraint)
         condition = str(constraint.get("condition", "") or "").strip()
@@ -149,19 +626,20 @@ def _build_sets_and_step(
         model_lines.append(f"*NSET, NSET={set_name}")
         model_lines.extend(id_lines(node_ids))
 
-        try:
-            fixed_dofs = [
-                integer(value, label=f"Constraint {idx} DOF")
-                for value in constraint.get("fixed_dofs", [0, 1, 2])
-            ]
-        except TypeError as exc:
-            raise SolverBackendError(
-                f"Constraint {idx} fixed_dofs must be a sequence."
-            ) from exc
-        if not set(fixed_dofs).issubset({0, 1, 2}):
-            raise SolverBackendError(
-                f"Constraint {idx} fixed_dofs may only contain 0, 1, or 2."
-            )
+        fixed_dofs, transform_lines, uses_transform = _resolve_constraint_dofs_and_transform(
+            constraint, geoms, set_name, f"Constraint {idx}"
+        )
+        if uses_transform:
+            overlap = transformed_nodes.intersection(int(n) for n in node_ids)
+            if overlap:
+                raise SolverBackendError(
+                    f"Constraint {idx} shares {len(overlap)} node(s) with another "
+                    "local-coordinate support (Roller / Frictionless or Cylindrical). "
+                    "CalculiX allows only one local coordinate system (*TRANSFORM) per node."
+                )
+            transformed_nodes.update(int(n) for n in node_ids)
+            model_lines.extend(transform_lines)
+
         disp = constraint.get("displacement", None)
         displacement: np.ndarray | None = None
         if disp is not None:
@@ -188,7 +666,7 @@ def _build_sets_and_step(
             "No boundary constraints were exported to the CalculiX deck."
         )
 
-    cload_lines: list[str] = []
+    cload_totals: dict[tuple[int, int], float] = {}
     dload_lines: list[str] = []
     for idx, load in enumerate(loads, start=1):
         ltype = str(load.get("type", "force") or "force").strip().lower()
@@ -214,34 +692,13 @@ def _build_sets_and_step(
                     "named selection and mesh tolerance before solving."
                 )
             force = load_vector(load)
-            area_weights = (_consistent_surface_force_weights(mesh, node_ids,geoms)
-                            or _surface_area_weights_from_mesh_selection(geoms))
-            valid_nodes = set(int(v) for v in (node_ids - 1).tolist())
-            area_weights = {node: area for node, area in area_weights.items() if node in valid_nodes}
-            if area_weights:
-                total_area = float(sum(area_weights.values()))
-                if total_area > 1e-16:
-                    for node_idx0, area in sorted(area_weights.items()):
-                        if node_idx0 not in valid_nodes:
-                            continue
-                        nodal_force = force * (float(area) / total_area)
-                        for dof_idx, value in enumerate(nodal_force, start=1):
-                            if abs(float(value)) > 1e-16:
-                                cload_lines.append(
-                                    f"{int(node_idx0) + 1}, {dof_idx}, {float(value):.12g}"
-                                )
-                    warnings.append(
-                        f"Force load {idx} distributed by tributary surface area "
-                        f"over {len(area_weights)} selected mesh nodes."
-                    )
-                    continue
-            nodal_force = force / max(len(node_ids), 1)
-            for node_id in node_ids:
-                for dof_idx, value in enumerate(nodal_force, start=1):
-                    if abs(float(value)) > 1e-16:
-                        cload_lines.append(
-                            f"{int(node_id)}, {dof_idx}, {float(value):.12g}"
-                        )
+            nodal_map, used_area = _force_load_nodal_vectors(mesh, node_ids, geoms, force)
+            _add_cload_map(cload_totals, nodal_map)
+            if used_area:
+                warnings.append(
+                    f"Force load {idx} distributed by tributary surface area "
+                    f"over {len(nodal_map)} selected mesh nodes."
+                )
         elif ltype in ("bearing_load", "bearing"):
             geoms = dict_geometries(load)
             condition = str(load.get("condition", "") or "").strip()
@@ -264,68 +721,36 @@ def _build_sets_and_step(
                     "named selection and mesh tolerance before solving."
                 )
             force = load_vector(load)
-            force_mag = float(np.linalg.norm(force))
-            if force_mag <= 1e-12:
+            nodal_map = _bearing_load_nodal_vectors(
+                mesh, node_ids, geoms, force, idx, warnings=warnings
+            )
+            _add_cload_map(cload_totals, nodal_map)
+        elif ltype == "moment":
+            geoms = dict_geometries(load)
+            condition = str(load.get("condition", "") or "").strip()
+            if geoms:
+                node_ids = nodes_matching_geometries(mesh, geoms) + 1
+            elif condition:
+                node_ids = (
+                    nodes_matching_condition(
+                        mesh, condition, warnings, label=f"Moment load {idx}"
+                    )
+                    + 1
+                )
+            else:
                 raise SolverBackendError(
-                    f"Bearing load {idx} force vector magnitude is zero."
+                    f"Moment load {idx} has no selected face geometry or condition."
                 )
-            force_hat = force / force_mag
-
-            # Identify external boundary faces on selected cylindrical geometry
-            faces = tet_face_sets_for_geometries(mesh, geoms) if geoms else []
-            node_weights: dict[int, float] = {}
-
-            if faces:
-                quadratic = tet10_connectivity(mesh) is not None
-                pts, cells = mesh_to_tet10(mesh, []) if quadratic else mesh_to_tet4(mesh, [])
-                local_faces = ((0, 1, 2), (0, 1, 3), (1, 2, 3), (0, 2, 3))
-                midpoint_faces = ((4, 5, 6), (4, 8, 7), (5, 9, 8), (6, 9, 7))
-                opp_nodes = (3, 2, 0, 1)
-                for elem_id, face_id in faces:
-                    cell = cells[elem_id - 1]
-                    f_idx = face_id - 1
-                    tri = cell[list(local_faces[f_idx])]
-                    popp = pts[cell[opp_nodes[f_idx]]]
-                    p0, p1, p2 = pts[tri]
-                    c_face = (p0 + p1 + p2) / 3.0
-                    n_cross = np.cross(p1 - p0, p2 - p0)
-                    area = 0.5 * float(np.linalg.norm(n_cross))
-                    if area <= 1e-16:
-                        continue
-                    n_unit = n_cross / np.linalg.norm(n_cross)
-                    # Inward normal pointing into solid element
-                    if np.dot(n_unit, popp - c_face) < 0.0:
-                        n_unit = -n_unit
-                    # Compressive cosine distribution: contact only where force pushes into solid
-                    cos_theta = float(np.dot(n_unit, force_hat))
-                    if cos_theta > 0.0:
-                        w_face = area * cos_theta
-                        share = w_face / 3.0
-                        traction_nodes = cell[list(midpoint_faces[f_idx])] if quadratic else tri
-                        for nid in traction_nodes:
-                            node_weights[int(nid)] = (
-                                node_weights.get(int(nid), 0.0) + share
-                            )
-
-            # Fallback if no faces had cos_theta > 0
-            if not node_weights or sum(node_weights.values()) <= 1e-16:
-                for nid in node_ids:
-                    node_weights[int(nid) - 1] = 1.0
-
-            total_w = float(sum(node_weights.values()))
-            if total_w > 1e-16:
-                for nid0, w in sorted(node_weights.items()):
-                    nodal_f = force * (float(w) / total_w)
-                    for dof_idx, value in enumerate(nodal_f, start=1):
-                        if abs(float(value)) > 1e-16:
-                            cload_lines.append(
-                                f"{int(nid0) + 1}, {dof_idx}, {float(value):.12g}"
-                            )
-                warnings.append(
-                    f"Bearing load {idx} applied as cosine compressive contact "
-                    f"distribution over {len(node_weights)} loaded nodes "
-                    f"(zero tension on back half)."
+            if len(node_ids) == 0:
+                raise SolverBackendError(
+                    f"Moment load {idx} did not match any mesh nodes. Review the "
+                    "named selection and mesh tolerance before solving."
                 )
+            moment = load_vector(load)
+            nodal_map = _moment_load_nodal_vectors(
+                mesh, node_ids, geoms, moment, idx, warnings=warnings
+            )
+            _add_cload_map(cload_totals, nodal_map)
         elif ltype == "gravity":
             direction = str(load.get("direction", "-Y") or "-Y").strip().upper()
             dir_map = {
@@ -372,6 +797,7 @@ def _build_sets_and_step(
         else:
             warnings.append(f"Unsupported CalculiX load type: {ltype}")
 
+    cload_lines = _aggregate_cload_lines(cload_totals)
     if cload_lines:
         step_lines.append("*CLOAD")
         step_lines.extend(cload_lines)
@@ -398,7 +824,7 @@ def _build_sets_and_step(
             "*NODE FILE",
             "U, RF",
             "*EL FILE",
-            "S, E, ENER",
+            _el_file_outputs(analysis_type),
             "*END STEP",
         ]
     )
@@ -415,15 +841,16 @@ def _material_block(
     """Write the material model selected explicitly by the solver study.
 
     Yield strength remains available as an allowable in a linear study.  When
-    ``include_plasticity`` is true, it instead defines this bilinear
-    isotropic-hardening *PLASTIC table:
+    ``include_plasticity`` is true, it emits a bilinear isotropic-hardening
+    ``*PLASTIC`` table versus **equivalent plastic strain** ``ε_p``:
 
-        σ_y at εp = 0      → ``yield_strength``
-        σ_y at εp = ``ε*`` → ``yield_strength + tangent_modulus · ε*``
+        H = E · E_t / (E - E_t)
+        σ_y(0)   = yield_strength
+        σ_y(ε*)  = yield_strength + H · ε*    (ε* = 10.0)
 
-    where ``ε* = 0.10`` is a representative plastic-strain anchor.  When
-    ``include_plasticity`` is false, only the elastic law is emitted,
-    irrespective of the allowable yield-strength value.
+    When ``tangent_modulus == 0``, ideal plasticity (single row at ``ε_p = 0``)
+    is emitted.  When ``include_plasticity`` is false, only the elastic law is
+    written, irrespective of the allowable yield-strength value.
     """
     validate_isotropic_material(material, require_yield=include_plasticity)
     e = positive_float(
@@ -459,15 +886,19 @@ def _material_block(
             raise SolverBackendError(
                 "Nonlinear (Plastic) requires Material.yield_strength greater than zero."
             )
-        eps_anchor = 0.10
-        sigma_anchor = sigma_y + et * eps_anchor
-        lines.extend(
-            [
-                "*PLASTIC, HARDENING=ISOTROPIC",
-                f"{sigma_y:.12g}, 0.0",
-                f"{sigma_anchor:.12g}, {eps_anchor:.6g}",
-            ]
-        )
+        if et >= e:
+            raise SolverBackendError(
+                "Material tangent modulus must be smaller than Young's modulus."
+            )
+        lines.append("*PLASTIC, HARDENING=ISOTROPIC")
+        lines.append(f"{sigma_y:.12g}, 0.0")
+        if et > 0.0:
+            # CalculiX *PLASTIC takes yield stress vs equivalent plastic strain,
+            # so convert total-strain tangent modulus E_t to plastic modulus H.
+            hardening_modulus = (e * et) / (e - et)
+            eps_anchor = 10.0
+            sigma_anchor = sigma_y + hardening_modulus * eps_anchor
+            lines.append(f"{sigma_anchor:.12g}, {eps_anchor:.6g}")
     lines.append(f"*SOLID SECTION, ELSET={element_set}, MATERIAL={material_name}")
     lines.append("")
     return lines
@@ -477,26 +908,54 @@ def _material_block(
 _EQUATION_SOLVER = "SPOOLES"
 
 
-def _step_header(analysis_type: str) -> list[str]:
+def _step_header(
+    analysis_type: str,
+    *,
+    step_controls: dict[str, Any] | None = None,
+    force_incremented: bool = False,
+) -> list[str]:
     """Return the *STEP / *STATIC header lines for the requested analysis.
 
     ``analysis_type``:
-      - ``'Linear'``                 → ``*STEP`` + single-increment ``*STATIC``
-      - ``'Nonlinear (Geometric)'``  → ``*STEP, NLGEOM`` + incremented ``*STATIC``
-      - ``'Nonlinear (Plastic)'``    → same as Geometric (CalculiX auto-enables
-                                       NLGEOM when *PLASTIC is present, but
-                                       writing it explicitly keeps intent
-                                       readable in the deck)
+      - ``'Linear'``                 -> ``*STEP`` + single-increment ``*STATIC``
+        (or stepped without ``NLGEOM`` when ``force_incremented`` is set for contact)
+      - ``'Nonlinear (Geometric)'``  -> ``*STEP, NLGEOM`` + incremented ``*STATIC``
+      - ``'Nonlinear (Plastic)'``    -> same as Geometric (CalculiX auto-enables
+                                       NLGEOM when *PLASTIC is present, and writing
+                                       it explicitly keeps intent readable in the deck)
     """
-    if analysis_type == "Linear":
+    ctrl = step_controls if isinstance(step_controls, dict) else {}
+    if analysis_type == "Linear" and not force_incremented:
         return ["*STEP", f"*STATIC, SOLVER={_EQUATION_SOLVER}"]
-    # Incremented static — 10 increments by default, with adaptive sub-stepping
-    # on convergence trouble.  Init/total/min/max increment lengths follow the
-    # *STATIC card spec: initial_inc, total_step, min_inc, max_inc.
+    max_inc = integer(
+        ctrl.get("max_increments", 200),
+        label="Maximum increments",
+        minimum=1,
+        maximum=100_000,
+    )
+    init_inc = positive_float(
+        ctrl.get("initial_increment", 0.1 if analysis_type != "Linear" else 0.25),
+        label="Initial increment",
+    )
+    min_inc = positive_float(
+        ctrl.get("min_increment", 1e-5),
+        label="Minimum increment",
+    )
+    max_step = positive_float(
+        ctrl.get("max_increment", 1.0),
+        label="Maximum increment",
+    )
+    if init_inc > 1.0:
+        raise SolverBackendError("Initial increment must not exceed total step time (1.0).")
+    if min_inc > init_inc:
+        raise SolverBackendError("Minimum increment must not exceed initial increment.")
+    if max_step < init_inc or max_step > 1.0:
+        raise SolverBackendError("Maximum increment must be between initial increment and 1.0.")
+    nlgeom = ", NLGEOM" if analysis_type != "Linear" else ""
     return [
-        "*STEP, NLGEOM, INC=200",
+        f"*STEP{nlgeom}, INC={max_inc}",
         f"*STATIC, SOLVER={_EQUATION_SOLVER}",
-        "0.1, 1.0, 1e-5, 1.0",
+        f"{init_inc:.12g}, 1.0, {min_inc:.12g}, {max_step:.12g}",
     ]
 
 
@@ -507,6 +966,7 @@ def _build_input_deck(
     loads: list[dict],
     warnings: list[str],
     analysis_type: str = "Linear",
+    step_controls: dict[str, Any] | None = None,
 ) -> str:
     """Create a CalculiX input deck.
 
@@ -519,13 +979,18 @@ def _build_input_deck(
     # orders to their corner nodes, preserving the prior behaviour).
     quadratic = tet10_connectivity(mesh) is not None
     if quadratic:
-        points, tets = mesh_to_tet10(mesh, warnings)
+        points, tets = mesh_to_tet10(mesh, warnings, check_jacobians=True)
         elem_type = "C3D10"
     else:
         points, tets = mesh_to_tet4(mesh, warnings)
         elem_type = "C3D4"
     model_lines, step_lines = _build_sets_and_step(
-        mesh, constraints, loads, warnings, analysis_type=analysis_type
+        mesh,
+        constraints,
+        loads,
+        warnings,
+        analysis_type=analysis_type,
+        step_controls=step_controls,
     )
 
     lines: list[str] = [

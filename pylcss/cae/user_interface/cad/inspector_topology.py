@@ -4,19 +4,20 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from pathlib import Path
 
 import numpy as np
 from PySide6 import QtCore, QtWidgets
-from .result_presentation import result_state_rows
 from pylcss.cae.design_studio.topology_optimization.geometry.lattice_cad import topopt_export_formats
 
 from pylcss.cae.design_studio.topology_optimization.manufacturing.lattice_families import (
     PUBLIC_LATTICE_FAMILY_NAMES,
+    family_for,
 )
-from pylcss.cae.design_studio.topology_optimization.integration.lattice_infill_node import (
+from pylcss.cae.design_studio.topology_optimization.integration.lattice_infill import (
     AUTOMATIC_FINENESS_FRACTIONS,
 )
 from pylcss.cae.design_studio.topology_optimization.configuration.presets import (
@@ -35,7 +36,7 @@ from .execution_workers import (
     TopOptMeshExportWorker,
     TopOptStepExportWorker,
 )
-from .inspector_controls import InspectorSection
+from .inspector_controls import InspectorSection, TrimmedDoubleSpinBox
 from .inspector_non_design import NonDesignInspectorMixin
 from .inspector_topopt_fea import TopOptFeaInspectorMixin
 from .result_fields import available_result_fields
@@ -162,11 +163,11 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
                     "on mesh resolution. Select a face when the physical "
                     "load/support acts over an area."
                 )
-            layout.addRow(label + ":", status)
+            layout.addRow(label, status)
 
         if node_class == "TopologySupportNode":
             layout.addRow(
-                "Constraint:",
+                "Constraint",
                 _combo(
                     "support_type",
                     [
@@ -191,7 +192,7 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
                 ("force_y", "Fy [N]"),
                 ("force_z", "Fz [N]"),
             ):
-                layout.addRow(label + ":", _number(prop, 0.0))
+                layout.addRow(label, _number(prop, 0.0))
             note = (
                 "Total force is distributed across the selected face. Use the "
                 "real load-introduction face; an edge or point is singular and "
@@ -294,13 +295,14 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
             return widget
 
         def _double(prop, default, lo, hi, decimals=3, step=0.1, suffix=""):
-            widget = QtWidgets.QDoubleSpinBox()
+            widget = TrimmedDoubleSpinBox()
             # A spin box formats through the system locale, so on a comma-
             # decimal machine "5.000" is drawn as "5,000" and reads as five
             # thousand. Millimetres and metres are three orders apart, which is
             # not a misreading anyone recovers from. Force the dot and state
             # the unit in the box itself.
             widget.setLocale(QtCore.QLocale(QtCore.QLocale.C))
+            widget.setKeyboardTracking(False)
             widget.setRange(float(lo), float(hi))
             widget.setDecimals(int(decimals))
             widget.setSingleStep(float(step))
@@ -315,6 +317,9 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
 
         def _int(prop, default, lo, hi):
             widget = QtWidgets.QSpinBox()
+            widget.setLocale(QtCore.QLocale(QtCore.QLocale.C))
+            widget.setKeyboardTracking(False)
+            widget.setGroupSeparatorShown(True)
             widget.setRange(int(lo), int(hi))
             widget.setValue(_get_int(prop, default))
             widget.valueChanged.connect(lambda v, p=prop: self.update_property(p, v))
@@ -390,19 +395,102 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
 
         intent_group = QtWidgets.QGroupBox("Design Intent")
         intent_layout = QtWidgets.QFormLayout()
-        design_goals = INDUSTRIAL_DESIGN_GOALS
-        intent_layout.addRow(
-            "Objective:",
-            _intent_combo(
-                "design_goal",
-                design_goals,
-                "Lightweight Stiffness",
-                {
-                    "Lightweight Stiffness": "Stiffness / Weight",
-                    "Minimum Mass Under Stress": "Stress-Limited Mass",
-                },
-            ),
+        from pylcss.cae.design_studio.topology_optimization.integration.lattice_optimization import (
+            LATTICE_OPTIMIZATION_FAMILIES,
         )
+
+        lattice_mode = str(node.get_property("optimization_type") or "Topology") == "Lattice"
+        optimization_type = _combo("optimization_type", ["Topology", "Lattice"], "Topology")
+
+        def _optimization_type_changed(value):
+            # Homogenized stress is not the stress inside a cell, so a lattice
+            # optimization minimizes compliance at the material budget.
+            if value == "Lattice":
+                if node.get_property("design_goal") == "Minimum Mass Under Stress":
+                    self.update_property("design_goal", "Lightweight Stiffness")
+                    _apply_guided_settings(industrial_topopt_defaults("Lightweight Stiffness"))
+                if node.has_property("stress_constraint") and bool(node.get_property("stress_constraint")):
+                    self.update_property("stress_constraint", False)
+                for name in ("symmetry_axes", "extrusion_axis", "draw_direction"):
+                    self.update_property(name, "None")
+            _refresh_topopt_later()
+
+        optimization_type.currentTextChanged.connect(_optimization_type_changed)
+        intent_layout.addRow("Optimization type", optimization_type)
+        if lattice_mode:
+            lattice_combo = _combo("lattice_type", LATTICE_OPTIMIZATION_FAMILIES)
+            lattice_combo.currentTextChanged.connect(lambda _v: _refresh_topopt_later())
+            intent_layout.addRow("Lattice type", lattice_combo)
+            intent_layout.addRow(
+                "Minimum relative cell density",
+                _double("lattice_min_density", 0.1, 0.01, 0.95, decimals=2, step=0.05),
+            )
+            intent_layout.addRow(
+                "Solid transition threshold",
+                _double("lattice_max_density", 0.7, 0.01, 0.95, decimals=2, step=0.05),
+            )
+        objective = _intent_combo(
+            "design_goal",
+            INDUSTRIAL_DESIGN_GOALS,
+            "Lightweight Stiffness",
+            {
+                "Lightweight Stiffness": "Maximize Stiffness",
+                "Minimum Mass Under Stress": "Minimize Mass with Stress Limit",
+            },
+        )
+        if lattice_mode:
+            stress_index = objective.findText("Minimize Mass with Stress Limit")
+            if stress_index >= 0:
+                objective.model().item(stress_index).setEnabled(False)
+                objective.setItemData(
+                    stress_index,
+                    "Not available for Lattice: the homogenized stress is not the stress "
+                    "inside a cell. Validate the generated cells with FEA instead.",
+                    QtCore.Qt.ToolTipRole,
+                )
+        intent_layout.addRow("Objective", objective)
+        study = getattr(self._get_main_app(), "study", None)
+        if study is not None and study.load_cases:
+            aggregation = _combo("load_aggregation", ["Weighted Sum", "Worst Case"], "Weighted Sum")
+            aggregation.setToolTip(
+                "Weighted Sum combines compliance across cases. Worst Case uses a smooth approximation of the largest case compliance."
+            )
+            intent_layout.addRow("Load case aggregation", aggregation)
+        else:
+            load_hint = QtWidgets.QLabel("Enabled loads act together in one load case.")
+            load_hint.setWordWrap(True)
+            intent_layout.addRow(load_hint)
+        stress_active = (
+            not lattice_mode
+            and (
+                str(node.get_property("design_goal") or "") == "Minimum Mass Under Stress"
+                or bool(node.get_property("stress_constraint"))
+            )
+        )
+        if stress_active:
+            yield_val = 0.0
+            mat_payload = node.get_cached_input_value("material") if hasattr(node, "get_cached_input_value") else None
+            if isinstance(mat_payload, dict):
+                try:
+                    yield_val = float(mat_payload.get("yield_strength") or mat_payload.get("yield_stress") or 0.0)
+                except (TypeError, ValueError):
+                    yield_val = 0.0
+            if yield_val <= 0.0:
+                app = self._get_main_app() if hasattr(self, "_get_main_app") else None
+                study_obj = getattr(app, "study", None)
+                parts = getattr(study_obj, "parts", None) or []
+                if parts:
+                    try:
+                        yield_val = float(parts[0].material.get_property("yield_strength") or 0.0)
+                    except (TypeError, ValueError, AttributeError):
+                        yield_val = 0.0
+            if yield_val <= 0.0:
+                yield_hint = QtWidgets.QLabel(
+                    "Set Yield strength (MPa) under Design Space → Material before running."
+                )
+                yield_hint.setWordWrap(True)
+                yield_hint.setStyleSheet("color: #d29922; font-size: 11px;")
+                intent_layout.addRow("", yield_hint)
 
         volfrac = max(0.01, min(0.99, _get_float("volfrac", 0.5)))
         material_container = QtWidgets.QWidget()
@@ -413,14 +501,15 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
         material_slider.setRange(1, 99)
         material_slider.setValue(int(round(volfrac * 100)))
         material_spin = QtWidgets.QSpinBox()
+        material_spin.setKeyboardTracking(False)
         material_spin.setRange(1, 99)
         material_spin.setSuffix("%")
         material_spin.setValue(int(round(volfrac * 100)))
         material_tooltip = (
             "Maximum optimized material volume as a percentage of the source "
             "design domain, including non-design material within that domain. "
-            "Both objectives enforce this budget. Stress-Limited Mass may use "
-            "less material; it must also satisfy the material's stress limit."
+            "Both objectives enforce this limit. Mass minimization may use less "
+            "material and must satisfy the material's stress limit."
         )
         material_slider.setToolTip(material_tooltip)
         material_spin.setToolTip(material_tooltip)
@@ -438,78 +527,75 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
         material_spin.valueChanged.connect(update_material_volfrac)
         material_layout.addWidget(material_slider, 1)
         material_layout.addWidget(material_spin)
-        intent_layout.addRow("Target Volume:", material_container)
+        intent_layout.addRow("Maximum Volume Fraction", material_container)
 
         intent_group.setLayout(intent_layout)
         self.props_layout.addWidget(intent_group)
         self._build_topopt_non_design_ui(node)
+        if not lattice_mode and node.has_property("symmetry_axes"):
+            controls = QtWidgets.QGroupBox("Manufacturing Controls")
+            control_form = QtWidgets.QFormLayout(controls)
+            definitions = (
+                ("symmetry_axes", "Mirror symmetry", ["None", "X", "Y", "Z", "XY", "XZ", "YZ", "XYZ"],
+                 "Axes normal to the central mirror planes. The design space and preserved regions must share this symmetry."),
+                ("extrusion_axis", "Extrusion axis", ["None", "X", "Y", "Z"],
+                 "Keeps the design density constant along this axis. Use a constant design and preserved cross-section."),
+                ("draw_direction", "Single draw direction", ["None", "+X", "-X", "+Y", "-Y", "+Z", "-Z"],
+                 "Makes material density increase toward the mold opening on each pull line. Check the recovered surface for undercuts."),
+            )
+            for name, label, options, tooltip in definitions:
+                control = _combo(name, options, "None")
+                control.setToolTip(tooltip)
+                control_form.addRow(label, control)
+            self.props_layout.addWidget(controls)
 
-        mesh_group = QtWidgets.QGroupBox("Voxel Meshing")
+        mesh_group = QtWidgets.QGroupBox("Mesh")
         mesh_layout = QtWidgets.QFormLayout(mesh_group)
-        automatic_grid = _check("automatic_grid")
         quality = _combo("voxel_mesh_quality", list(VOXEL_MESH_ELEMENT_BUDGETS), DEFAULT_VOXEL_MESH_QUALITY)
         quality.setToolTip(
-            "Element budgets for Coarse / Medium / Fine / Very Fine: "
+            "Automatic element size. Element budgets for Coarse / Medium / Fine / Very Fine: "
             + " / ".join(f"{budget:,}" for budget in VOXEL_MESH_ELEMENT_BUDGETS.values())
-            + ". Automatic sizing finds the finest cubic grid within the preset "
-            "budget, Maximum Elements and available RAM. The estimate reports "
-            "the effective budget, grid and voxel size."
+            + ". The finest cubic grid inside the budget, Maximum Elements and "
+            "available RAM is used. Coarse is a quick concept; Medium is the default."
         )
-        size = _double("voxel_size", 0.0, 0.0, 1e6, decimals=6, step=0.1, suffix=" mm")
+        size = _double("voxel_size", 0.0, 0.0, 1e6, decimals=4, step=0.1, suffix=" mm")
         size.setSpecialValueText("Automatic")
         size.setToolTip(
-            "0 uses the preset or manual element counts. A positive size "
-            "overrides both and sets the exact cubic voxel edge in mm, on X/Y/Z. "
-            "The grid box pads outward to retain that size; CAD geometry defines "
-            "the material. Requests over Maximum Elements are rejected."
+            "Edge length of the cubic voxel elements. Automatic uses one third of the "
+            "specified length scale or uses the Resolution setting. "
+            "The grid box pads outward to keep the exact size."
+        )
+        member = _double("topology_minimum_solid_size_mm", 0.0, 0.0, 1e6, decimals=4, step=0.5, suffix=" mm")
+        member.setSpecialValueText("Automatic")
+        member.setToolTip(
+            "Length scale for the density filter. The solver uses at least three "
+            "voxel edges and sets the filter radius to half this length. Check "
+            "member thickness on the recovered geometry."
         )
         limit = _int("max_voxel_elements", DEFAULT_MAX_VOXEL_ELEMENTS, 0, 100_000_000)
         limit.setSpecialValueText("Unlimited")
         limit.setToolTip(
-            "Default 1,000,000 grid elements. Automatic mode selects its pitch "
-            "within the preset budget, this limit and available RAM. Explicit voxel sizes and manual "
-            "counts are checked without changing them. 0 disables the element cap."
+            "Safety cap on the number of voxel elements (default 1,000,000). "
+            "An explicit element size or member size above it is rejected "
+            "instead of being coarsened. 0 disables the cap."
         )
         estimate = QtWidgets.QLabel()
         estimate.setWordWrap(True)
         estimate.setObjectName("TopOptVoxelMeshEstimate")
-        refinement = _check("automatic_mesh_refinement")
-        refinement.setToolTip(
-            "Optional coarse-to-fine optimization, with up to three short "
-            "warm-start stages before the final mesh. Each stage transfers "
-            "its density design; the final stage keeps the full convergence "
-            "budget. Small Coarse grids need only one solve."
-        )
         self.property_widgets.update({
-            "automatic_grid": automatic_grid, "voxel_mesh_quality": quality,
-            "voxel_size": size, "automatic_mesh_refinement": refinement,
-            "max_voxel_elements": limit,
+            "voxel_mesh_quality": quality, "voxel_size": size,
+            "topology_minimum_solid_size_mm": member, "max_voxel_elements": limit,
         })
-
-        manual_counts = {}
-        for prop, label, default in (
-            ("nelx", "Cells X:", 30),
-            ("nely", "Cells Y:", 20),
-            ("nelz", "Cells Z:", 10),
-        ):
-            widget = _int(prop, default, 1, 10000)
-            manual_counts[prop] = (label, widget)
-            self.property_widgets[prop] = widget
 
         def _mesh_controls():
             self._topopt_source_bounds = None
-            explicit_size = size.value() > 0
-            quality.setEnabled(automatic_grid.isChecked() and not explicit_size)
-            automatic_grid.setEnabled(not explicit_size)
-            manual = not automatic_grid.isChecked() and not explicit_size
-            for label, widget in manual_counts.values():
-                widget.setEnabled(manual)
-                mesh_layout.setRowVisible(widget, manual)
+            quality.setEnabled(size.value() <= 0 and member.value() <= 0)
+            from pylcss.cae.design_studio.topology_optimization.configuration.length_scale import resolve_physical_length_scale
             from pylcss.cae.design_studio.topology_optimization.integration.execution_setup import plan_topology_voxel_mesh
             from pylcss.cae.design_studio.topology_optimization.integration.geometry_mapping import _mesh_bounds
             try:
                 # Inspecting a node must not use lazy input resolution: an
-                # uncomputed Mesh/support/load can launch Netgen on the GUI
+                # uncomputed upstream node could launch meshing on the GUI
                 # thread. Native CAD bounds also avoid display tessellation.
                 source_bounds = _mesh_bounds(
                     node.get_cached_input_value("design_domain"),
@@ -517,53 +603,62 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
                 )
                 self._topopt_source_bounds = source_bounds
                 if source_bounds is None:
-                    estimate.setText("Run to estimate")
-                    estimate.setToolTip("Run the upstream geometry or mesh to update this estimate.")
-                    estimate.setStyleSheet("color:#8f98a5; font-size:10px;")
+                    estimate.setText("Preview the design space to estimate the mesh.")
+                    estimate.setToolTip("Preview the design space geometry to update this estimate.")
+                    estimate.setStyleSheet("")
                     return
                 plan = plan_topology_voxel_mesh(node, source_bounds)
+                scale = resolve_physical_length_scale(
+                    plan.bounds, plan.shape, member.value()
+                )
                 ram = plan.estimated_memory_bytes / (1024 ** 3)
-                pitch_text = f"{plan.pitch:.6g} mm · " if plan.pitch is not None else ""
                 estimate.setText(
-                    f"{pitch_text}{' × '.join(map(str, plan.shape))} · {plan.elements:,} elements · {ram:.2f} GiB planning allowance"
-                    + (f" · Budget {plan.automatic_element_budget:,}" if plan.automatic_element_budget is not None else "")
+                    f"{' × '.join(map(str, plan.shape))} · {plan.elements:,} voxels\n"
+                    f"{plan.pitch:.4g} mm pitch · {ram:.2f} GiB RAM\n"
+                    f"Target member size {scale.minimum_solid_size:.4g} mm"
                     + (" · Resource limited" if plan.resource_limited else "")
                     + (" · Over limit" if plan.resource_error() else "")
                 )
-                detail = "Estimated grid size and RAM."
+                detail = (
+                    f"Element size from {plan.mode.lower()}. Filter radius "
+                    f"{scale.filter_radius:.4g} mm."
+                )
                 if plan.automatic_element_budget is not None:
-                    detail = (f"{plan.quality} preset: {plan.preset_element_budget:,} elements; "
-                              f"effective budget: {plan.automatic_element_budget:,} elements "
-                              "after Maximum Elements and available RAM. "
-                              "Cubic grid counts are rounded for the solver, "
-                              "so the actual count can be below the budget.")
+                    detail += (
+                        f" {plan.quality}: {plan.preset_element_budget:,} element budget, "
+                        f"{plan.automatic_element_budget:,} after Maximum Elements and RAM."
+                    )
+                if scale.raised_to_mesh:
+                    detail += " The requested minimum member is below three elements and is raised."
                 estimate.setToolTip(plan.resource_error() or detail)
-                estimate.setStyleSheet("color:#ffb35c; font-size:10px;" if plan.resource_error() else "color:#8f98a5; font-size:10px;")
+                estimate.setStyleSheet(
+                    "font-weight: 600;"
+                    if plan.resource_error() or scale.raised_to_mesh
+                    else ""
+                )
             except (TypeError, ValueError, OverflowError) as exc:
                 estimate.setText(str(exc))
-                estimate.setStyleSheet("color:#ffb35c; font-size:10px;")
+                estimate.setStyleSheet("font-weight: 600;")
 
-        automatic_grid.toggled.connect(lambda _value: _mesh_controls())
         size.valueChanged.connect(lambda _value: _mesh_controls())
+        member.valueChanged.connect(lambda _value: _mesh_controls())
         quality.currentTextChanged.connect(lambda _value: _mesh_controls())
         limit.valueChanged.connect(lambda _value: _mesh_controls())
         self._topopt_mesh_estimate_refresh = _mesh_controls
-        mesh_layout.addRow("Automatic Grid:", automatic_grid)
-        mesh_layout.addRow("Final Resolution:", quality)
-        mesh_layout.addRow("Voxel Size:", size)
-        mesh_layout.addRow("Maximum Elements:", limit)
-        for label, widget in manual_counts.values():
-            mesh_layout.addRow(label, widget)
-            widget.valueChanged.connect(lambda _value: _mesh_controls())
-        mesh_layout.addRow("Estimate:", estimate)
-        mesh_layout.addRow("Automatic Refinement:", refinement)
+        mesh_layout.addRow("Resolution", quality)
+        mesh_layout.addRow("Element size", size)
+        mesh_layout.addRow("Optimization length scale" if lattice_mode else "Target Minimum Member Size", member)
+        mesh_layout.addRow("Maximum elements", limit)
+        mesh_layout.addRow("Estimate", estimate)
         _mesh_controls()
         previous_result = getattr(node, "_last_result", None)
         if isinstance(previous_result, dict) and previous_result.get("voxel_meshing"):
             solved_grid = previous_result.get("grid_shape") or previous_result["voxel_meshing"].get("grid")
             if solved_grid is not None:
-                mesh_layout.addRow("Last Solved Grid:", QtWidgets.QLabel(" × ".join(map(str, solved_grid))))
+                mesh_layout.addRow("Last solved grid", QtWidgets.QLabel(" × ".join(map(str, solved_grid))))
         self.props_layout.addWidget(mesh_group)
+        if lattice_mode:
+            self._build_lattice_geometry_ui(node, _combo, _double)
         self._build_topopt_advanced_ui(node)
 
         previous_result = getattr(node, "_last_result", None)
@@ -582,7 +677,7 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
             and last_result["recovered_shape"].get("faces") is not None
         )
         from .result_fields import topopt_view_mode
-        geometry_view = "Lattice" if is_lattice_structure else "STL Shape"
+        geometry_view = "Lattice" if is_lattice_structure else "Recovered Surface"
         visualization_modes = available_result_fields(last_result)
         if visualization_modes == ["Default View"]:
             visualization_modes = ["Density"]
@@ -606,12 +701,12 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
         )
         visualization.setToolTip(
             "Density: solved voxel field\n"
-            "STL Shape: preserved material boundary; shows the exported STL when available\n"
+            "Recovered Surface: preserved material boundary; shows the exported STL when available\n"
             "CAD: fitted CAD surfaces\n"
             "FEA: completed independent analysis\n"
             "Lattice: generated cells with preserved solid regions"
         )
-        view_layout.addRow("Mode:", visualization)
+        view_layout.addRow("Mode", visualization)
 
         # A recovered surface is useful while reconstruction runs, but is not
         # evidence that an editable CAD body has been built.
@@ -627,7 +722,7 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
             )
             preview_status.setWordWrap(True)
             preview_status.setStyleSheet("color:#ffb74d; font-size:10px;")
-            view_layout.addRow("Surface:", preview_status)
+            view_layout.addRow("Surface", preview_status)
 
         has_density = bool(
             isinstance(last_result, dict) and last_result.get("density") is not None
@@ -664,7 +759,7 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
         elif not (has_recovered_surface or has_density):
             cad_hint = "Run TopOpt first, then use Build CAD to create the CAD body."
         else:
-            cad_hint = "Build CAD creates the AMRTO CAD body for viewing and STEP export."
+            cad_hint = "Build CAD creates the CAD body for viewing and STEP export."
         build_cad.setToolTip(cad_hint)
         cad_hint_label = QtWidgets.QLabel(cad_hint)
         cad_hint_label.setObjectName("TopOptCadHint")
@@ -704,13 +799,12 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
                 if cad_report.get("valid") is True and not warnings and not incomplete
                 else "color:#ffb74d; font-size:10px;"
             )
-            view_layout.addRow("CAD:", cad_status)
+            view_layout.addRow("CAD", cad_status)
             if incomplete and notes:
-                view_layout.addRow("Solid construction:", reason_label)
+                view_layout.addRow("Solid construction", reason_label)
 
         view_group.setLayout(view_layout)
         self.props_layout.addWidget(view_group)
-        self._build_post_topopt_lattice_ui(node, _combo, _double)
         self._build_topopt_fea_ui(node)
         pipeline_group = self._build_export_group(
             node,
@@ -725,206 +819,182 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
 
     def _build_topopt_advanced_ui(self, node):
         """Expose structural study controls within the single default workflow."""
-        names = {
+        ordered_names = (
             "optimizer", "max_iter", "tol", "convergence_patience", "penal",
-            "automatic_filter_radius", "rmin", "density_cutoff", "stress_constraint",
+            "density_cutoff", "stress_constraint",
             "topology_convergence_enabled", "topology_convergence_levels",
-            "topology_minimum_solid_size_mm", "topology_minimum_void_size_mm",
-            "topology_objective_tolerance", "topology_overlap_tolerance", "voxel_ram_fraction",
-        }
-        names &= set(node.properties().get("custom", {}))
+            "topology_objective_tolerance", "topology_overlap_tolerance",
+        )
+        custom_props = set(node.properties().get("custom", {}))
+        names = set(ordered_names) & custom_props
         self._topopt_advanced_property_names = names
         content = QtWidgets.QGroupBox()
         content_layout = QtWidgets.QVBoxLayout(content)
         panel_layout = self.props_layout
         self.props_layout = content_layout
         try:
-            self._build_generic_ui(node, property_names=names)
+            fields = None
+            try:
+                from pylcss.cae.user_interface.study.forms import Field
+
+                is_topology = lambda b: str(b.get_property("optimization_type") or "Topology") != "Lattice"  # noqa: E731
+                conv_on = lambda b: bool(b.get_property("topology_convergence_enabled"))  # noqa: E731
+                specs = {
+                    "optimizer": Field("optimizer"),
+                    "max_iter": Field("max_iter", minimum=1, maximum=10000),
+                    "tol": Field("tol", minimum=1e-7, maximum=1.0),
+                    "convergence_patience": Field("convergence_patience", minimum=1, maximum=1000),
+                    "penal": Field("penal", minimum=1.0, maximum=10.0),
+                    "density_cutoff": Field("density_cutoff", minimum=0.01, maximum=0.95),
+                    "stress_constraint": Field("stress_constraint", visible=is_topology),
+                    "topology_convergence_enabled": Field("topology_convergence_enabled"),
+                    "topology_convergence_levels": Field("topology_convergence_levels", visible=conv_on, minimum=2, maximum=6),
+                    "topology_objective_tolerance": Field("topology_objective_tolerance", visible=conv_on, minimum=0.0, maximum=1.0),
+                    "topology_overlap_tolerance": Field("topology_overlap_tolerance", visible=conv_on, minimum=0.0, maximum=1.0),
+                }
+                fields = [specs[name] for name in ordered_names if name in names]
+            except Exception:
+                fields = None
+            if fields is not None:
+                try:
+                    self._build_generic_ui(node, property_names=names, fields=fields)
+                except TypeError:
+                    self._build_generic_ui(node, property_names=names)
+            else:
+                self._build_generic_ui(node, property_names=names)
+            overrides_raw = node.get_property("advanced_overrides") if node.has_property("advanced_overrides") else "[]"
+            try:
+                overrides = json.loads(overrides_raw or "[]")
+            except (TypeError, ValueError):
+                overrides = []
+            if overrides:
+                reset_btn = QtWidgets.QPushButton("Reset Defaults")
+                reset_btn.setToolTip("Clear manual advanced overrides and restore defaults for the current objective.")
+
+                def _reset_advanced():
+                    from pylcss.cae.design_studio.topology_optimization.configuration.presets import (
+                        industrial_topopt_defaults,
+                    )
+
+                    self._applying_topopt_defaults = True
+                    try:
+                        node.set_property("advanced_overrides", "[]")
+                        fresh = type(node)()
+                        defaults = {
+                            k: fresh.get_property(k)
+                            for k in names
+                            if fresh.has_property(k)
+                        }
+                        defaults.update(industrial_topopt_defaults(node.get_property("design_goal")))
+                        if str(node.get_property("optimization_type") or "Topology") == "Lattice":
+                            defaults["stress_constraint"] = False
+                        for key in names:
+                            if key in defaults and node.has_property(key):
+                                self.update_property(key, defaults[key])
+                    finally:
+                        self._applying_topopt_defaults = False
+                    QtCore.QTimer.singleShot(
+                        0,
+                        lambda n=node: self.display_node(n) if self.current_node is n else None,
+                    )
+
+                reset_btn.clicked.connect(_reset_advanced)
+                content_layout.addWidget(reset_btn)
         finally:
             self.props_layout = panel_layout
-        feature_estimate = QtWidgets.QLabel()
-        feature_estimate.setWordWrap(True)
-        feature_estimate.setObjectName("TopOptPhysicalLengthEstimate")
-        content_layout.addWidget(feature_estimate)
-        def _manual_controls():
-            from pylcss.input_values import as_bool
-            automatic = as_bool(node.get_property("automatic_filter_radius"))
-            self.property_widgets["rmin"].setEnabled(not automatic)
-            for name in ("topology_minimum_solid_size_mm", "topology_minimum_void_size_mm"):
-                self.property_widgets[name].setEnabled(automatic)
-            if not automatic:
-                feature_estimate.setText("Manual density filter; radius is stated in voxel units.")
-                return
-            bounds = getattr(self, "_topopt_source_bounds", None)
-            if bounds is None:
-                feature_estimate.setText("Run upstream geometry to estimate physical feature sizes.")
-                return
-            from pylcss.cae.design_studio.topology_optimization.configuration.length_scale import resolve_physical_length_scale
-            from pylcss.cae.design_studio.topology_optimization.integration.execution_setup import plan_topology_voxel_mesh
-            try:
-                plan = plan_topology_voxel_mesh(node, bounds)
-                scale = resolve_physical_length_scale(
-                    plan.bounds, plan.shape,
-                    node.get_property("topology_minimum_solid_size_mm"),
-                    node.get_property("topology_minimum_void_size_mm"),
-                )
-                feature_estimate.setText(f"Planning sizes: solid {scale.minimum_solid_size:.4g} mm · void {scale.minimum_void_size:.4g} mm · filter radius {scale.filter_radius:.4g} mm")
-            except (TypeError, ValueError) as exc:
-                feature_estimate.setText(str(exc))
-
-        self.property_widgets["automatic_filter_radius"].toggled.connect(lambda _value: _manual_controls())
-        for name in ("topology_minimum_solid_size_mm", "topology_minimum_void_size_mm", "voxel_ram_fraction"):
-            self.property_widgets[name].value_changed.connect(lambda _value: _manual_controls())
-        self.property_widgets["voxel_ram_fraction"].value_changed.connect(lambda _value: self._topopt_mesh_estimate_refresh())
-        _manual_controls()
+        section_states = getattr(self, "_section_states", None)
+        expanded = bool(section_states.get("Advanced Settings", False)) if isinstance(section_states, dict) else False
         section = InspectorSection(
-            "Advanced Settings", content, parent=self.props_widget,
+            "Advanced Settings", content, expanded=expanded, parent=self.props_widget,
         )
+        section._state_key = "Advanced Settings"
+        if isinstance(section_states, dict):
+            section.toggle.toggled.connect(
+                lambda checked: section_states.__setitem__("Advanced Settings", bool(checked))
+            )
         self.props_layout.addWidget(section)
 
-    def _build_post_topopt_lattice_ui(self, node, combo, number):
-        group = QtWidgets.QGroupBox("Generate Lattice")
-        layout = QtWidgets.QFormLayout(group)
-        selector = combo("post_lattice_type", PUBLIC_LATTICE_FAMILY_NAMES)
-        selector.setToolTip(
-            "Octet Truss: stretch-dominated structural reference. "
-            "BCC: compliant struts. Gyroid: continuous curved sheets. "
-            "Schwarz Primitive: straight channels. Honeycomb: directional cells. "
-            "Select a family for the intended loads and manufacturing process."
+    def _build_lattice_geometry_ui(self, node, combo, number):
+        """Set physical dimensions for geometry generated after optimization."""
+        from pylcss.cae.design_studio.topology_optimization.integration.lattice_optimization import (
+            lattice_generation_unavailable_reason, topology_source,
         )
-        layout.addRow("Lattice Type:", selector)
         from pylcss.cae.design_studio.topology_optimization.integration.lattice_fit import (
-            DEFAULT_POST_LATTICE_QUALITY, POST_LATTICE_QUALITY_BUDGETS,
+            DEFAULT_LATTICE_QUALITY, LATTICE_QUALITY_BUDGETS,
         )
-        quality = combo("post_lattice_quality", list(POST_LATTICE_QUALITY_BUDGETS), DEFAULT_POST_LATTICE_QUALITY)
+        from pylcss.cae.design_studio.topology_optimization.manufacturing import family_for
+
+        result = getattr(node, "_last_result", None)
+        source = topology_source(result) if isinstance(result, dict) else {}
+        optimized = source.get("lattice_optimization") or {}
+        group = QtWidgets.QGroupBox("Lattice Geometry")
+        layout = QtWidgets.QFormLayout(group)
+        family = family_for(str(optimized.get("family") or node.get_property("lattice_type") or ""))
+        member_label = "Minimum strut diameter" if family and family.kind == "strut" else "Minimum wall thickness"
+        quality = combo("lattice_quality", list(LATTICE_QUALITY_BUDGETS), DEFAULT_LATTICE_QUALITY)
         quality.setToolTip(
             "Sampling quality: Standard up to 8 million samples, High up to 64 million, "
             "Professional up to 128 million. Higher quality uses more memory. "
             "Cell size and minimum wall/strut are preserved. If they exceed the selected "
             "sampling budget, generation stops with an explanation."
         )
-        layout.addRow("Lattice Quality:", quality)
-        adaptive = QtWidgets.QCheckBox("Fit smaller cells near boundaries")
-        saved_adaptive = node.get_property("post_lattice_adaptive_cells")
-        adaptive.setChecked(True if saved_adaptive is None else bool(saved_adaptive))
-        adaptive.setToolTip("Keep the nominal cell size in broad interiors. Fit smaller cells near the "
-                            "CAD/STL boundary, joined through an overlapping transition. Minimum wall/strut "
-                            "thickness is retained. Auto fit reserves room for both cell sizes. "
-                            "This can require more sampling and time.")
-        adaptive.toggled.connect(lambda value: self.update_property("post_lattice_adaptive_cells", value))
-        layout.addRow("Boundary Cells:", adaptive)
-        guided = QtWidgets.QCheckBox('Adjust using lattice FEA')
-        guided.setChecked(bool(node.get_property('post_lattice_use_fea')))
-        guided.setToolTip('Generate and analyse the actual lattice using connected material, supports and loads. '
-                          'Try thicker members and smaller cells near stress hotspots within the chosen bounds. '
-                          'Uses the FEA mesh settings and verification limits below. Includes a convergence check; '
-                            'final checks use quadratic elements. Selected linear guidance is compared with quadratic FEA. '
-                          'buckling and fatigue are not analysed.')
-        guided.toggled.connect(lambda value: self.update_property('post_lattice_use_fea', value))
-        layout.addRow('Load-based sizing:', guided)
-        attempts = QtWidgets.QSpinBox()
-        attempts.setRange(1, 20)
-        saved_attempts = node.get_property('post_lattice_sizing_iterations')
-        attempts.setValue(3 if saved_attempts is None else int(saved_attempts))
-        attempts.setToolTip('Maximum generate-and-solve candidates. Stops without a pass if the limits or mesh budget are insufficient.')
-        attempts.valueChanged.connect(lambda value: self.update_property('post_lattice_sizing_iterations', value))
-        layout.addRow('Sizing candidates:', attempts)
+        layout.addRow("Surface sampling resolution", quality)
         for prop, label in (
-            ("post_lattice_cell_size_mm", "Cell Size:"),
-            ("post_lattice_min_thickness_mm", "Minimum Wall / Strut:"),
-            ("post_lattice_skin_thickness_mm", "Boundary Skin:"),
+            ("lattice_cell_size_mm", "Cell size"),
+            ("lattice_min_thickness_mm", member_label),
+            ("lattice_skin_thickness_mm", "Boundary skin"),
         ):
             widget = number(prop, 0.0, 0.0, 1e6, decimals=4, suffix=" mm")
-            widget.setSpecialValueText("Auto fit" if prop == "post_lattice_cell_size_mm" else "Automatic")
-            if prop == "post_lattice_skin_thickness_mm":
+            widget.setSpecialValueText("Auto fit" if prop == "lattice_cell_size_mm" else "Automatic")
+            if prop == "lattice_skin_thickness_mm":
                 widget.setSpecialValueText("None")
                 widget.setToolTip(
                     "Zero adds no boundary skin. A positive thickness adds the "
                     "requested skin inside the CAD/STL boundary."
                 )
-            if prop == "post_lattice_cell_size_mm":
+            if prop == "lattice_cell_size_mm":
                 widget.setToolTip(
-                    "Auto fit sizes cells in design material, excluding non-design "
-                    "pads, while honoring wall/strut thickness. All design features "
-                    "receive lattice cells, trimmed to the optimized CAD/STL boundary. "
-                    "A positive value sets the nominal interior pitch that quality settings never change. "
-                    "Boundary Cells can use smaller cells near the boundary."
+                    "Auto fit sizes cells in the optimized cell zone, no smaller than the pitch "
+                    "whose wall/strut at the minimum density is the minimum wall/strut, so the "
+                    "cells keep the optimized density. A positive value sets the pitch; "
+                    "generation stops if that pitch would make cells denser than optimized."
                 )
-            if prop == "post_lattice_min_thickness_mm":
+            if prop == "lattice_min_thickness_mm":
                 widget.setToolTip(
-                    "A positive value is the physical minimum wall/strut thickness. "
-                    "The graded cell-density range can produce thicker members. "
-                    "Sampling quality never changes this minimum."
+                    "A positive value is the physical minimum wall/strut thickness, reached "
+                    "at the minimum density. Higher optimized cell densities produce thicker "
+                    "members. Sampling quality never changes this minimum."
                 )
             layout.addRow(label, widget)
-        for prop, label, default in (
-            ("post_lattice_min_density", "Minimum Cell Density:", 0.15),
-            ("post_lattice_max_density", "Maximum Cell Density:", 0.60),
-        ):
-            widget = QtWidgets.QDoubleSpinBox()
-            widget.setRange(2.0, 80.0)
-            widget.setDecimals(1)
-            widget.setSuffix("%")
-            widget.setValue(100.0 * float(node.get_property(prop) or default))
-            widget.valueChanged.connect(lambda value, name=prop: self.update_property(name, value / 100.0))
-            layout.addRow(label, widget)
-        result = getattr(node, "_last_result", None)
-        from pylcss.cae.design_studio.topology_optimization.integration.post_lattice import topology_source
-        source = topology_source(result) if isinstance(result, dict) else {}
-        recovered = source.get("recovered_shape")
-        has_cad_base = source.get("cad_shape") is not None or source.get("shape") is not None
-        has_stl_base = bool(
-            isinstance(recovered, dict)
-            and recovered.get("vertices") is not None
-            and recovered.get("faces") is not None
-            and len(recovered["vertices"])
-            and len(recovered["faces"])
-        )
-        active = getattr(self, "_topopt_lattice_worker", None)
-        running = active is not None and active.isRunning()
-        button = QtWidgets.QPushButton("Generate Lattice")
-        button.setEnabled(
-            (source.get("density") is not None or source.get("recovery_density") is not None)
-            and (has_cad_base or has_stl_base) and not running
-        )
-        button.clicked.connect(lambda _checked=False: self._generate_topopt_lattice(node))
-        layout.addRow(button)
         mesh_note = QtWidgets.QLabel(
-            "Fills all design material inside the optimized CAD/STL boundary with "
-            "lattice. Explicit non-design regions remain solid. Boundary skin is "
-            "added only for a positive thickness. Creates a surface mesh for STL. "
-            "Basic sizing uses geometry and the saved density field. Load-based sizing "
-            "analyses each lattice candidate and tries reinforcement within these density "
-            "and thickness bounds. Its final linear-static checks include mesh convergence."
+            "These settings apply when generating the lattice from Results. Non-design solid regions are preserved."
         )
         mesh_note.setWordWrap(True)
         layout.addRow(mesh_note)
-        if not has_cad_base and not has_stl_base:
-            base_hint = QtWidgets.QLabel("Build an optimized CAD body or recover its STL surface before generating lattice.")
-            base_hint.setWordWrap(True)
-            layout.addRow("Base:", base_hint)
-        elif not (isinstance(result, dict) and result.get("generated_lattice")):
-            layout.addRow("Base:", QtWidgets.QLabel("Optimized CAD body" if has_cad_base else "Recovered STL surface"))
         if isinstance(result, dict) and result.get("generated_lattice"):
             report = result["generated_lattice"]
             label = QtWidgets.QLabel(f"{report['cell_family']} · {report['cell_size_mm']:.3g} mm cells")
             label.setWordWrap(True)
-            layout.addRow("Generated:", label)
-            feedback = result.get('lattice_optimization')
-            if isinstance(feedback, dict):
-                sizing_status = QtWidgets.QLabel(str(feedback.get('status', '')).replace('_', ' '))
-                sizing_status.setWordWrap(True)
-                layout.addRow('FEA sizing:', sizing_status)
+            layout.addRow("Generated", label)
+            volume_change = report.get("material_volume_change_pct")
+            if volume_change is not None:
+                volume_label = QtWidgets.QLabel(f"{float(volume_change):+.1f}% material volume")
+                volume_label.setToolTip("Volume of the generated cells and solid zones compared with "
+                                        "the material volume of the optimized density field.")
+                layout.addRow("Built vs optimized", volume_label)
             base = report.get("base_geometry") or {}
             if base:
                 base_label = QtWidgets.QLabel(str(base.get("name") or base.get("kind") or "CAD/STL"))
                 base_label.setWordWrap(True)
-                base_label.setToolTip("Lattice cells are trimmed to this physical geometry. Density controls local thickness.")
-                layout.addRow("Base:", base_label)
-            restore = QtWidgets.QPushButton("Show Solid TopOpt Result")
-            restore.setEnabled(not running)
-            restore.clicked.connect(lambda _checked=False: self._restore_topopt_solid(node))
-            layout.addRow(restore)
+                base_label.setToolTip("Lattice cells are trimmed to this physical geometry.")
+                layout.addRow("Base", base_label)
+            active = getattr(self, "_topopt_lattice_worker", None)
+            regenerate = QtWidgets.QPushButton("Regenerate Lattice")
+            reason = lattice_generation_unavailable_reason(result)
+            regenerate.setEnabled(not reason and not (active is not None and active.isRunning()))
+            regenerate.setToolTip(reason)
+            regenerate.clicked.connect(lambda _checked=False: self._generate_topopt_lattice(node))
+            layout.addRow(regenerate)
         self.props_layout.addWidget(group)
 
     def _show_post_topopt_result(self, node, result):
@@ -933,7 +1003,7 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
         node._last_member_plan = None
         node._last_cad_reconstruction_report = result.get("cad_reconstruction")
         from .result_fields import topopt_view_mode
-        mode = "Lattice" if result.get("generated_lattice") else topopt_view_mode(result, result.get("visualization_mode") or "STL Shape")
+        mode = "Lattice" if result.get("generated_lattice") else topopt_view_mode(result, result.get("visualization_mode") or "Recovered Surface")
         node.set_property("visualization", mode)
         result["visualization_mode"] = mode
         if result.get("generated_lattice"):
@@ -942,6 +1012,12 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
             node.set_property("cad_export_filename", str(Path(filename).with_suffix(".stl")))
         window = self.window()
         window = getattr(window, "cad_widget", window)
+        study_result = getattr(window, "result", None)
+        results_map = getattr(study_result, "results", None)
+        if isinstance(results_map, dict) and results_map:
+            active_key = getattr(window, "active_case", None)
+            target_key = active_key if active_key in results_map else next(iter(results_map))
+            results_map[target_key] = result
         window._last_render_data = result
         window._last_rendered_node = node
         window._last_rendered_geom = None
@@ -954,16 +1030,18 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
         results_panel = getattr(window, "results", None)
         if results_panel is not None:
             results_panel.show_result(result)
+        header = getattr(window, "_results_header", None)
+        if header is not None and hasattr(header, "update_summary"):
+            try:
+                header.update_summary(result)
+            except RuntimeError:
+                pass
         QtCore.QTimer.singleShot(0, lambda: self.display_node(node) if self.current_node is node else None)
 
-    def _restore_topopt_solid(self, node):
-        from pylcss.cae.design_studio.topology_optimization.integration.post_lattice import topology_source
-        result = getattr(node, "_last_result", None)
-        if isinstance(result, dict):
-            self._show_post_topopt_result(node, topology_source(result))
-
     def _generate_topopt_lattice(self, node):
-        from pylcss.cae.design_studio.topology_optimization.integration.post_lattice import POST_LATTICE_DEFAULTS
+        from pylcss.cae.design_studio.topology_optimization.integration.lattice_optimization import (
+            LATTICE_GEOMETRY_DEFAULTS, lattice_generation_unavailable_reason,
+        )
         window = self.window()
         window = getattr(window, "cad_widget", window)
         if callable(getattr(window, "_execution_is_active", None)) and window._execution_is_active():
@@ -975,16 +1053,12 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
         result = getattr(node, "_last_result", None)
         if not isinstance(result, dict):
             return
-        settings = {key: (POST_LATTICE_DEFAULTS[key] if node.get_property(key) is None else node.get_property(key))
-                    for key in POST_LATTICE_DEFAULTS}
-        if settings['post_lattice_use_fea']:
-            from pylcss.cae.design_studio.topology_optimization.configuration.fea_meshing import fea_mesh_options_from_node
-            settings['_mechanical_inputs'] = {
-                'material': node.get_input_value('material'), 'supports': node.get_input_list('supports'),
-                'loads': node.get_input_list('loads'), 'mesh_options': fea_mesh_options_from_node(node),
-                'safety_factor': node.get_property('validation_yield_safety_factor') or 1.,
-                'displacement_limit': node.get_property('validation_displacement_limit_mm') or 0.,
-            }
+        reason = lattice_generation_unavailable_reason(result)
+        if reason:
+            QtWidgets.QMessageBox.information(self, "Generate Lattice", reason)
+            return
+        settings = {key: (LATTICE_GEOMETRY_DEFAULTS[key] if node.get_property(key) is None else node.get_property(key))
+                    for key in LATTICE_GEOMETRY_DEFAULTS}
         worker = TopOptLatticeWorker(result, settings, parent=self)
         self._topopt_lattice_worker = worker
         status_bar = window.statusBar() if callable(getattr(window, "statusBar", None)) else None
@@ -1006,6 +1080,9 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
             self._topopt_lattice_worker = None
             if callable(clear_progress):
                 clear_progress()
+            update_actions = getattr(window, "_update_actions", None)
+            if callable(update_actions):
+                update_actions()
             if status_bar is not None:
                 status_bar.showMessage(outcome["message"])
             QtCore.QTimer.singleShot(0, lambda: self.display_node(node) if self.current_node is node else None)
@@ -1050,6 +1127,9 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
         worker.finished.connect(finish, queued)
         worker.finished.connect(worker.deleteLater)
         worker.start()
+        update_actions = getattr(window, "_update_actions", None)
+        if callable(update_actions):
+            update_actions()
         dialog.show()
 
     def _build_topopt_surface_quality_ui(self, result):
@@ -1057,290 +1137,151 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
         return
 
     def _build_lattice_infill_ui(self, node):
-        """Build the dedicated Inspector UI for the LatticeInfillNode."""
-        def _get_int(prop, default):
-            val = node.get_property(prop)
-            try:
-                return int(val) if val is not None else int(default)
-            except (ValueError, TypeError):
-                return int(default)
+        """Set up a periodic unit cell, shell, and build resolution."""
+        from PySide6 import QtGui
+        from pylcss.input_values import as_bool
+        from pylcss.cae.design_studio.topology_optimization.geometry.geometry_lattice import (
+            lattice_unit_cell_section,
+        )
 
-        def _get_float(prop, default):
-            val = node.get_property(prop)
-            try:
-                return float(val) if val is not None else float(default)
-            except (ValueError, TypeError):
-                return float(default)
+        preview = QtWidgets.QLabel()
+        preview.setFixedSize(72, 72)
+        preview.setAccessibleName("Unit-cell preview")
+        preview.setToolTip("Central XY section of one untrimmed unit cell at the target density.")
+        plan = QtWidgets.QLabel()
+        plan.setWordWrap(True)
+        preview_key = None
 
-        def _combo(prop, items, default=None):
+        def refresh():
+            nonlocal preview_key
+            target = float(node.get_property("lattice_target_relative_density"))
+            pattern = node.get_property("structure_mode")
+            key = pattern, target
+            if key != preview_key:
+                preview_key = key
+                try:
+                    mask = lattice_unit_cell_section(pattern, target, samples=preview.width())
+                except ValueError:
+                    preview.clear()
+                else:
+                    pixels = np.ascontiguousarray(np.where(mask.T, 210, 45), dtype=np.uint8)
+                    height, width = pixels.shape
+                    image = QtGui.QImage(pixels.data, width, height, pixels.strides[0],
+                                         QtGui.QImage.Format.Format_Grayscale8)
+                    preview.setPixmap(QtGui.QPixmap.fromImage(image))
+            geometry = node.get_input_value("design_domain", None)
+            if geometry is None:
+                plan.setText("Add a closed source body to calculate the cell size and grid.")
+                return
+            try:
+                estimate = node.estimate_infill(geometry)
+            except ValueError as exc:
+                plan.setText(str(exc))
+                return
+
+            pitch = estimate["pitch"]
+            lines = []
+            if estimate["coarsened"]:
+                lines.append(
+                    f"Cell size increased from {estimate['requested_pitch']:.3g} mm "
+                    f"to {pitch:.3g} mm to fit the grid."
+                )
+            elif node.get_property("infill_cell_size_mode") == "Automatic":
+                lines.append(f"Cell size: {pitch:.3g} mm")
+            spacing = max(estimate["surface"]["sampling_spacing_mm"])
+            lines.append(f"Surface sampling: {spacing:.3g} mm")
+            if node.get_property("infill_skin_mode") == "Automatic":
+                lines.append(f"Outer shell: {estimate['skin']:.3g} mm")
+            minimum = estimate["minimum_skin_fraction"]
+            if minimum is not None and minimum > target + 1e-9:
+                lines.append(
+                    f"The outer shell alone occupies at least {minimum:.1%} of the "
+                    f"source body, above the {target:.1%} target."
+                )
+            plan.setText("\n".join(lines))
+
+        def update(prop, value, rebuild=False):
+            self.update_property(prop, value)
+            if rebuild:
+                QtCore.QTimer.singleShot(0, self, lambda: self.display_node(node)
+                                         if self.current_node is node else None)
+            else:
+                refresh()
+
+        def combo(prop, options, *, rebuild=False):
             widget = QtWidgets.QComboBox()
-            widget.setMinimumWidth(0)
+            widget.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
             widget.setMinimumContentsLength(1)
-            widget.setSizeAdjustPolicy(
-                QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon
+            for value, label in options:
+                widget.addItem(label, value)
+            current = node.get_property(prop)
+            if prop == "structure_mode" and (family := family_for(current)) is not None:
+                current = family.display_name
+            widget.setCurrentIndex(max(0, widget.findData(current)))
+            widget.currentIndexChanged.connect(
+                lambda _index: update(prop, widget.currentData(), rebuild)
             )
-            widget.setSizePolicy(
-                QtWidgets.QSizePolicy.Expanding,
-                QtWidgets.QSizePolicy.Fixed,
-            )
-            widget.addItems(list(items))
-            current = str(node.get_property(prop) or default or (items[0] if items else ""))
-            if current in items:
-                widget.setCurrentText(current)
-            elif items:
-                widget.setCurrentText(items[0])
-            widget.currentTextChanged.connect(
-                lambda val, p=prop: self.update_property(p, str(val))
-            )
-            tooltip = self._PROPERTY_TOOLTIPS.get(prop)
-            if tooltip:
-                widget.setToolTip(str(tooltip))
+            widget.setToolTip(self._PROPERTY_TOOLTIPS.get(prop, ""))
             return widget
 
-        def _double(prop, default, lo, hi, decimals=3, step=0.1, suffix=""):
-            widget = QtWidgets.QDoubleSpinBox()
+        def number(prop, lo, hi, decimals, step, suffix, *, scale=1.):
+            widget = TrimmedDoubleSpinBox()
             widget.setLocale(QtCore.QLocale(QtCore.QLocale.C))
             widget.setDecimals(decimals)
             widget.setRange(lo, hi)
             widget.setSingleStep(step)
-            if suffix:
-                widget.setSuffix(suffix)
-            widget.setMinimumWidth(0)
-            widget.setSizePolicy(
-                QtWidgets.QSizePolicy.Expanding,
-                QtWidgets.QSizePolicy.Fixed,
-            )
-            widget.setValue(_get_float(prop, default))
-            widget.valueChanged.connect(
-                lambda val, p=prop: self.update_property(p, float(val))
-            )
-            tooltip = self._PROPERTY_TOOLTIPS.get(prop)
-            if tooltip:
-                widget.setToolTip(str(tooltip))
+            widget.setSuffix(suffix)
+            widget.setKeyboardTracking(False)
+            widget.setValue(scale * float(node.get_property(prop)))
+            widget.valueChanged.connect(lambda value: update(prop, value / scale))
+            widget.setToolTip(self._PROPERTY_TOOLTIPS.get(prop, ""))
             return widget
 
-        def _int(prop, default, lo, hi):
-            widget = QtWidgets.QSpinBox()
-            widget.setRange(lo, hi)
-            widget.setMinimumWidth(0)
-            widget.setSizePolicy(
-                QtWidgets.QSizePolicy.Expanding,
-                QtWidgets.QSizePolicy.Fixed,
-            )
-            widget.setValue(_get_int(prop, default))
-            widget.valueChanged.connect(
-                lambda val, p=prop: self.update_property(p, int(val))
-            )
-            tooltip = self._PROPERTY_TOOLTIPS.get(prop)
-            if tooltip:
-                widget.setToolTip(str(tooltip))
+        def checkbox(prop, label, *, needs_refresh=True):
+            widget = QtWidgets.QCheckBox(label)
+            widget.setChecked(as_bool(node.get_property(prop)))
+            if needs_refresh:
+                widget.toggled.connect(lambda value: update(prop, value))
+            else:
+                widget.toggled.connect(lambda value: self.update_property(prop, value))
+            widget.setToolTip(self._PROPERTY_TOOLTIPS.get(prop, ""))
             return widget
 
-        def _text(prop, default):
-            widget = QtWidgets.QLineEdit(str(node.get_property(prop) or default))
-            widget.setMinimumWidth(0)
-            widget.setSizePolicy(
-                QtWidgets.QSizePolicy.Expanding,
-                QtWidgets.QSizePolicy.Fixed,
-            )
-            widget.editingFinished.connect(
-                lambda w=widget, p=prop: self.update_property(p, w.text())
-            )
-            tooltip = self._PROPERTY_TOOLTIPS.get(prop)
-            if tooltip:
-                widget.setToolTip(str(tooltip))
-            return widget
-
-        def _rebuild_later():
-            QtCore.QTimer.singleShot(
-                0,
-                lambda n=node: self.display_node(n)
-                if self.current_node is n
-                else None,
-            )
-
-        infill_group = QtWidgets.QGroupBox("Lattice Infill Settings")
-        infill_layout = QtWidgets.QFormLayout()
-        infill_layout.addRow("Lattice Pattern", _combo("structure_mode", list(PUBLIC_LATTICE_FAMILY_NAMES), "Gyroid Lattice"))
-        infill_layout.addRow("Relative Density", _double("lattice_target_relative_density", 0.25, 0.0001, 1.0, decimals=4, step=0.05))
-        infill_layout.addRow("Build Quality", _combo("infill_build_quality", ["Standard", "High", "Professional"], "High"))
-        # Swapping the mode swaps the control below it, so the panel has to be
-        # rebuilt; without this the fineness picker stayed on screen in Manual
-        # mode and the pitch field never appeared.
-        cell_mode = _combo("infill_cell_size_mode", ["Automatic", "Manual"], "Automatic")
-        cell_mode.currentTextChanged.connect(lambda _value: _rebuild_later())
-        infill_layout.addRow("Cell Size Mode", cell_mode)
-        if str(node.get_property("infill_cell_size_mode") or "Automatic") == "Automatic":
-            infill_layout.addRow("Cell Fineness", _combo("infill_fineness", list(AUTOMATIC_FINENESS_FRACTIONS.keys()), "Medium"))
+        unit_cell = QtWidgets.QGroupBox("Unit Cell and Shell")
+        form = QtWidgets.QFormLayout(unit_cell)
+        form.addRow("Unit cell", combo("structure_mode", [(name, name) for name in PUBLIC_LATTICE_FAMILY_NAMES]))
+        form.addRow("Unit-cell section", preview)
+        form.addRow("Target relative density", number(
+            "lattice_target_relative_density", .01, 100., 2, 5., "%", scale=100.,
+        ))
+        manual = str(node.get_property("infill_cell_size_mode")).strip().lower() == "manual"
+        form.addRow("Sizing", combo(
+            "infill_cell_size_mode", [("Automatic", "Automatic"), ("Manual", "Manual")], rebuild=True,
+        ))
+        if manual:
+            form.addRow("Cell size", number("infill_cell_size_mm", .1, 10000., 2, 1., " mm"))
         else:
-            infill_layout.addRow("Cell Size (mm)", _double("infill_cell_size_mm", 10.0, 0.1, 10000.0, decimals=2, step=1.0, suffix=" mm"))
-        if str(node.get_property("infill_cell_size_mode")) == "Manual":
-            coarsening = QtWidgets.QCheckBox("Allow Larger Cells")
-            coarsening.setObjectName("infill_allow_pitch_coarsening")
-            coarsening.setChecked(bool(node.get_property("infill_allow_pitch_coarsening")))
-            coarsening.setToolTip("Allow the build budget to increase the requested pitch. Otherwise preserve it and report insufficient resolution.")
-            coarsening.toggled.connect(lambda value: self.update_property("infill_allow_pitch_coarsening", value))
-            infill_layout.addRow(coarsening)
-        skin_mode = _combo("infill_skin_mode", ["None", "Automatic", "Manual"], "None")
-        skin_mode.currentTextChanged.connect(lambda _value: _rebuild_later())
-        infill_layout.addRow("Outer Skin", skin_mode)
-        if str(node.get_property("infill_skin_mode")) == "Manual":
-            outer_skin = _double("infill_skin_thickness_mm", 0.0, 0.0, 10000.0, decimals=3, step=0.1, suffix=" mm")
-            outer_skin.setToolTip("Requested thickness is preserved. The remaining lattice core depends on the part's local thickness.")
-            infill_layout.addRow("Skin Thickness", outer_skin)
-        repair = QtWidgets.QCheckBox("Repair Trimmed Connections")
-        repair.setChecked(bool(node.get_property("repair_lattice_connections")))
-        repair.toggled.connect(lambda value: self.update_property("repair_lattice_connections", value))
-        infill_layout.addRow(repair)
-        infill_group.setLayout(infill_layout)
-        self.props_layout.addWidget(infill_group)
+            form.addRow("Automatic cell size", combo("infill_fineness", [
+                (name, name) for name in AUTOMATIC_FINENESS_FRACTIONS
+            ]))
+        form.addRow("Outer shell", combo(
+            "infill_skin_mode", [(name, name) for name in ("None", "Automatic", "Manual")], rebuild=True,
+        ))
+        if node.get_property("infill_skin_mode") == "Manual":
+            form.addRow("Shell thickness", number("infill_skin_thickness_mm", 0., 10000., 3, .1, " mm"))
+        form.addRow(plan)
+        self.props_layout.addWidget(unit_cell)
 
-        self._build_lattice_infill_results(node)
-        self._build_lattice_infill_export(node, _text)
-
-    def _build_lattice_infill_results(self, node):
-        """Report the delivered lattice, not the optimizer's study report.
-
-        A lattice infill has no objective, no load case and no iteration, so
-        the topology result rows -- material budget, compliance, objective
-        improvement, iterations used, convergence -- are all undefined for it.
-        What it does have is a requested relative density and a built one, and
-        those were the two numbers with nowhere to appear.
-        """
-        result = getattr(node, "_last_result", None)
-        summary = (
-            result.get("lattice_infill") if isinstance(result, dict) else None
-        )
-        if not isinstance(summary, dict):
-            return
-
-        group = QtWidgets.QGroupBox("Result")
-        layout = QtWidgets.QFormLayout()
-
-        requested = float(summary.get("requested_relative_density") or 0.0)
-        achieved = summary.get("achieved_relative_density")
-        if achieved is not None:
-            achieved_value = float(achieved)
-            density_label = QtWidgets.QLabel(
-                f"{achieved_value:.1%} built · {requested:.0%} requested"
-            )
-            # A search that lands outside a point of the request means the
-            # thickness hit the raster floor or the cell ceiling, and the part
-            # is not the mass that was asked for.
-            on_target = abs(achieved_value - requested) <= 0.01
-            density_label.setStyleSheet(
-                "color:#66d17a; font-size:11px;"
-                if on_target
-                else "color:#ffb74d; font-size:11px;"
-            )
-            layout.addRow("Relative density", density_label)
-
-        member = summary.get("member_thickness_model_units")
-        if member is not None:
-            layout.addRow(
-                "Wall / strut", QtWidgets.QLabel(f"{float(member):.3g} mm")
-            )
-        built_pitch = summary.get("cell_size")
-        requested_pitch = summary.get("requested_cell_size")
-        if built_pitch:
-            coarsened = bool(summary.get("pitch_coarsened")) and requested_pitch
-            pitch_label = QtWidgets.QLabel(
-                f"{float(built_pitch):.3g} mm "
-                f"(asked {float(requested_pitch):.3g} mm)"
-                if coarsened
-                else f"{float(built_pitch):.3g} mm"
-            )
-            pitch_label.setWordWrap(True)
-            if coarsened:
-                pitch_label.setToolTip(
-                    "The requested pitch needs a finer grid than this build "
-                    "quality allows. A larger cell was built so the relative "
-                    "density is still the one requested; raise Build Quality "
-                    "for the pitch you asked for."
-                )
-                pitch_label.setStyleSheet("color:#ffb74d; font-size:11px;")
-            layout.addRow("Cell pitch", pitch_label)
-        reach = summary.get("envelope_reach")
-        if reach is not None:
-            reach_label = QtWidgets.QLabel(f"{float(reach):.0%} of the body")
-            reach_label.setStyleSheet(
-                "color:#8f98a5; font-size:10px;"
-                if float(reach) >= 0.99
-                else "color:#ffb74d; font-size:11px;"
-            )
-            layout.addRow("Filled", reach_label)
-
-        manufacturing = (
-            result.get("manufacturing") if isinstance(result, dict) else None
-        )
-        surface = (
-            (manufacturing or {}).get("surface_quality")
-            if isinstance(manufacturing, dict)
-            else None
-        )
-        if isinstance(surface, dict):
-            watertight = surface.get("is_watertight", surface.get("watertight"))
-            faces = surface.get("faces")
-            bodies = surface.get("connected_components")
-            parts = []
-            if faces:
-                parts.append(f"{int(faces):,} triangles")
-            if bodies:
-                parts.append(f"{int(bodies)} body" if int(bodies) == 1 else f"{int(bodies)} bodies")
-            if watertight is not None:
-                parts.append("watertight" if watertight else "not watertight")
-            if parts:
-                mesh_label = QtWidgets.QLabel(" · ".join(parts))
-                mesh_label.setWordWrap(True)
-                mesh_label.setStyleSheet(
-                    "color:#8f98a5; font-size:10px;"
-                    if watertight is not False
-                    else "color:#ff8a80; font-size:10px;"
-                )
-                layout.addRow("Mesh", mesh_label)
-
-        grid_shape = [
-            int(node.get_property(name) or 0) for name in ("nelx", "nely", "nelz")
-        ]
-        if all(value > 0 for value in grid_shape):
-            grid_label = QtWidgets.QLabel(
-                "{} × {} × {} voxels".format(*grid_shape)
-            )
-            grid_label.setStyleSheet("color:#8f98a5; font-size:10px;")
-            layout.addRow("Build grid", grid_label)
-
-        for label, value in result_state_rows(result):
-            layout.addRow(label, QtWidgets.QLabel(value))
-
-        case_compliances = (result or {}).get("case_compliances")
-        if isinstance(case_compliances, dict) and len(case_compliances) > 1:
-            cases_grp = QtWidgets.QGroupBox("Load Cases Performance")
-            cases_lay = QtWidgets.QFormLayout(cases_grp)
-            disps = (result or {}).get("case_max_displacements") or {}
-            for cname, ccomp in case_compliances.items():
-                cdisp = disps.get(cname)
-                disp_str = f" · Max disp {cdisp:.4f} mm" if cdisp is not None else ""
-                lbl = QtWidgets.QLabel(f"{float(ccomp):.3e} N·mm{disp_str}")
-                lbl.setStyleSheet("font-size: 11px;")
-                cases_lay.addRow(f"Case {cname}:", lbl)
-            self.props_layout.addWidget(cases_grp)
-
-        group.setLayout(layout)
-        self.props_layout.addWidget(group)
-
-    def _build_lattice_infill_export(self, node, _text):
-        """Offer the same export routes the lattice study does.
-
-        Nothing about export is specific to how the density field was produced,
-        so an infill releases through exactly the same workers: an exact B-rep
-        for the strut families, native 3MF Beam Lattice for their centrelines,
-        and STL for the minimal-surface and honeycomb cells that have no
-        compact boundary representation.
-        """
-        group = self._build_export_group(
-            node, default_filename="lattice_infill.step", is_lattice=True
-        )
-        self.props_layout.addWidget(group)
+        advanced = QtWidgets.QGroupBox("Advanced")
+        advanced_form = QtWidgets.QFormLayout(advanced)
+        advanced_form.addRow("Grid resolution", combo("infill_build_quality", [
+            ("Standard", "Standard"), ("High", "High"), ("Professional", "Very high"),
+        ]))
+        if manual:
+            advanced_form.addRow(checkbox("infill_allow_pitch_coarsening", "Allow larger cells"))
+        advanced_form.addRow(checkbox("repair_lattice_connections", "Join trimmed fragments", needs_refresh=False))
+        self.props_layout.addWidget(advanced)
+        refresh()
 
     def _set_topopt_visualization(self, node, mode):
         """Switch between computed views without starting another operation."""
@@ -1391,16 +1332,28 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
         }
 
     def _preview_topopt_cad(self, node):
-        """Build and display the AMRTO CAD body used by STEP export."""
+        """Build and display the CAD body used by STEP export."""
         if "STEP" not in self._topopt_available_formats(node):
             return
         window = self.window()
         window = getattr(window, "cad_widget", window)
-        worker = getattr(self, "_topopt_cad_preview_worker", None)
-        if worker is not None and worker.isRunning():
-            if hasattr(window, "statusBar") and window.statusBar():
-                window.statusBar().showMessage("CAD build already running.")
-            return
+        for active_attr, active_obj in (
+            ("worker", getattr(window, "worker", None)),
+            ("_topopt_cad_preview_worker", getattr(self, "_topopt_cad_preview_worker", None)),
+            ("_topopt_fea_worker", getattr(self, "_topopt_fea_worker", None)),
+            ("_topopt_lattice_worker", getattr(self, "_topopt_lattice_worker", None)),
+            ("_topopt_mesh_export_worker", getattr(self, "_topopt_mesh_export_worker", None)),
+            ("_topopt_step_export_worker", getattr(self, "_topopt_step_export_worker", None)),
+        ):
+            if active_obj is not None and active_obj.isRunning():
+                if hasattr(window, "statusBar") and window.statusBar():
+                    msg = (
+                        "CAD build already running."
+                        if active_attr == "_topopt_cad_preview_worker"
+                        else "Wait for the current background job to finish before building CAD."
+                    )
+                    window.statusBar().showMessage(msg)
+                return
 
         result = getattr(node, "_last_result", None)
         from pylcss.cae.design_studio.topology_optimization.geometry.cad_config import cached_cad_shape
@@ -1450,11 +1403,11 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
 
         def _refresh_cad_inspector():
             from pylcss.cae.design_studio.topology_optimization.integration.study_identity import (
-                is_density_study_node,
+                is_density_study,
             )
 
             current = self.current_node
-            if current is not None and is_density_study_node(current):
+            if current is not None and is_density_study(current):
                 self.display_node(current)
 
         def _finish(shape, report):
@@ -1485,6 +1438,7 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
             node._last_result = result
             node._last_cad_reconstruction_report = report
 
+            previous_mode = node.get_property("visualization")
             if self.current_node is node:
                 self.update_property(
                     "visualization",
@@ -1499,9 +1453,13 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
             clear_progress = getattr(window, "_clear_solve_progress", None)
             if callable(clear_progress):
                 clear_progress()
-            viewer = getattr(window, "viewer", None)
-            if viewer is not None:
-                viewer.render_simulation(result)
+            update_actions = getattr(window, "_update_actions", None)
+            if callable(update_actions):
+                update_actions()
+            if self.current_node is not node or previous_mode == "CAD":
+                viewer = getattr(window, "viewer", None)
+                if viewer is not None:
+                    viewer.render_simulation(result)
             results_panel = getattr(window, "results", None)
             if results_panel is not None:
                 try:
@@ -1511,6 +1469,12 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
                         "Could not refresh TopOpt CAD result summary.",
                         exc_info=True,
                     )
+            header = getattr(window, "_results_header", None)
+            if header is not None and hasattr(header, "update_summary"):
+                try:
+                    header.update_summary(result)
+                except RuntimeError:
+                    pass
 
             face_count = report.get(
                 "cad_face_count", report.get("cad_face_count_after_feature_healing")
@@ -1537,7 +1501,7 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
                 "method": "CAD reconstruction failed", "failed": True,
                 "editable": False, "error": message,
             }
-            mode = "Lattice" if result.get("generated_lattice") else "STL Shape"
+            mode = "Lattice" if result.get("generated_lattice") else "Recovered Surface"
             if mode not in available_result_fields(result):
                 mode = "Density"
             result["visualization_mode"] = mode
@@ -1548,6 +1512,12 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
             clear_progress = getattr(window, "_clear_solve_progress", None)
             if callable(clear_progress):
                 clear_progress()
+            update_actions = getattr(window, "_update_actions", None)
+            if callable(update_actions):
+                update_actions()
+            header = getattr(window, "_results_header", None)
+            if header is not None:
+                header.update_summary(result)
             QtWidgets.QMessageBox.critical(
                 self,
                 "CAD Error",
@@ -1559,7 +1529,7 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
             self._topopt_cad_preview_worker = None
             if getattr(node, "_last_result", None) is not result:
                 return
-            mode = "Lattice" if result.get("generated_lattice") else "STL Shape"
+            mode = "Lattice" if result.get("generated_lattice") else "Recovered Surface"
             if mode not in available_result_fields(result):
                 mode = "Density"
             result["visualization_mode"] = mode
@@ -1570,20 +1540,32 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
             clear_progress = getattr(window, "_clear_solve_progress", None)
             if callable(clear_progress):
                 clear_progress()
+            update_actions = getattr(window, "_update_actions", None)
+            if callable(update_actions):
+                update_actions()
             if hasattr(window, "statusBar") and window.statusBar():
                 window.statusBar().showMessage("CAD reconstruction cancelled.")
             QtCore.QTimer.singleShot(0, _refresh_cad_inspector)
 
-        worker.preview_finished.connect(_finish)
-        worker.preview_error.connect(_fail)
-        worker.preview_cancelled.connect(_cancelled)
+        queued = QtCore.Qt.ConnectionType.QueuedConnection
+        worker.preview_finished.connect(_finish, queued)
+        worker.preview_error.connect(_fail, queued)
+        worker.preview_cancelled.connect(_cancelled, queued)
         worker.finished.connect(worker.deleteLater)
-        progress_slot = getattr(window, "_on_optimization_step", None)
+        progress_slot = getattr(window, "_on_optimization_step", None) or getattr(
+            window, "_on_progress", None
+        )
         if callable(progress_slot):
-            worker.preview_progress.connect(progress_slot)
+            worker.preview_progress.connect(progress_slot, queued)
+        set_progress = getattr(window, "_set_solve_progress", None)
+        if callable(set_progress):
+            set_progress("Building CAD...")
         if hasattr(window, "statusBar") and window.statusBar():
             window.statusBar().showMessage("Building CAD...")
         worker.start()
+        update_actions = getattr(window, "_update_actions", None)
+        if callable(update_actions):
+            update_actions()
 
     def _refresh_topopt_recovered_shape(self, node, result):
         """Rebuild recovered_shape from the current density before export."""
@@ -1694,7 +1676,7 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
         btn_browse.setToolTip("Choose destination directory and filename.")
         file_layout.addWidget(btn_browse, 0)
 
-        layout.addRow("File Name:", file_container)
+        layout.addRow("File name", file_container)
 
         # 2) Export As combo box
         format_combo = QtWidgets.QComboBox()
@@ -1721,7 +1703,7 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
                 self.update_property("cad_export_filename", updated)
 
         format_combo.currentIndexChanged.connect(_on_format_changed)
-        layout.addRow("Export As:", format_combo)
+        layout.addRow("Export as", format_combo)
 
         # Browse handler
         def _on_browse():
@@ -1796,7 +1778,9 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
             logging.getLogger(__name__).warning("Auto surface recovery on export failed: %s", exc)
         return None
 
-    def _export_topopt_unified(self, node, format_combo=None, file_edit=None):
+    def _export_topopt_unified(
+        self, node, format_combo=None, file_edit=None, *, export_format=None, prompt=False,
+    ):
         """Export geometry to the user's chosen file and format without failure."""
         result = getattr(node, "_last_result", None)
         if not isinstance(result, dict) or result.get("type") != "topopt_voxel":
@@ -1807,8 +1791,9 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
             )
             return
 
-        fmt = "STEP"
-        if format_combo is not None:
+        if export_format is not None:
+            fmt = export_format
+        elif format_combo is not None:
             fmt = str(format_combo.currentData() or "STEP").upper()
         else:
             fmt = str(node.get_property("cad_export_format") or "STEP").upper()
@@ -1823,7 +1808,7 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
         req_ext = ext_map.get(fmt, ".step")
 
         # If user did not specify an absolute path, prompt with file chooser
-        if not path or not os.path.isabs(path):
+        if prompt or not path or not os.path.isabs(path):
             filters = {
                 "STEP": "STEP Files (*.step *.stp)",
                 "STL": "STL Files (*.stl)",
@@ -1849,6 +1834,19 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
         elif fmt == "3MF":
             self._execute_export_3mf(node, path)
 
+    def _status_window(self):
+        """Resolve the hosted study workbench so CAEMainWindow never spawns a second status bar."""
+        window = self.window()
+        return getattr(window, "cad_widget", window)
+
+    def _show_status_message(self, message: str, *, tooltip: str | None = None) -> None:
+        window = self._status_window()
+        bar = window.statusBar() if hasattr(window, "statusBar") else None
+        if bar is not None:
+            if tooltip is not None:
+                bar.setToolTip(tooltip)
+            bar.showMessage(message)
+
     def _execute_export_step(self, node, export_path: str):
         if "STEP" not in self._topopt_available_formats(node):
             QtWidgets.QMessageBox.information(self, "STL Geometry", "Export this complete lattice body as STL. Member-only STEP would omit its outer skin.")
@@ -1860,8 +1858,7 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
 
         worker = getattr(self, "_topopt_step_export_worker", None)
         if worker is not None and worker.isRunning():
-            if hasattr(self.window(), "statusBar") and self.window().statusBar():
-                self.window().statusBar().showMessage("STEP export already running.")
+            self._show_status_message("STEP export already running.")
             return
 
         from pylcss.cae.design_studio.topology_optimization.geometry.cad_config import cached_cad_shape
@@ -1880,6 +1877,12 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
         )
         self._topopt_step_export_worker = worker
 
+        def _update_window_actions():
+            win = self._status_window()
+            upd = getattr(win, "_update_actions", None)
+            if callable(upd):
+                upd()
+
         def _finish(out_path):
             self._topopt_step_export_worker = None
             # Only attach to the result this export used: a newer solve must
@@ -1890,19 +1893,27 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
                 result["cad_reconstruction"] = worker.reconstruction_report
                 result["cad_preview_mesh"] = worker.preview_mesh
                 node._last_cad_reconstruction_report = worker.reconstruction_report
-            if hasattr(self.window(), "statusBar") and self.window().statusBar():
-                self.window().statusBar().showMessage(f"STEP exported: {out_path}")
+            _update_window_actions()
+            self._show_status_message(f"STEP exported: {out_path}")
 
         def _fail(msg):
             self._topopt_step_export_worker = None
+            _update_window_actions()
             QtWidgets.QMessageBox.critical(self, "Export Error", msg)
 
-        worker.export_finished.connect(_finish)
-        worker.export_error.connect(_fail)
+        def _cancelled():
+            self._topopt_step_export_worker = None
+            _update_window_actions()
+            self._show_status_message("STEP export cancelled.")
+
+        queued = QtCore.Qt.ConnectionType.QueuedConnection
+        worker.export_finished.connect(_finish, queued)
+        worker.export_error.connect(_fail, queued)
+        worker.export_cancelled.connect(_cancelled, queued)
         worker.finished.connect(worker.deleteLater)
-        if hasattr(self.window(), "statusBar") and self.window().statusBar():
-            self.window().statusBar().showMessage("Exporting CAD body as STEP...")
+        self._show_status_message("Exporting CAD body as STEP...")
         worker.start()
+        _update_window_actions()
 
     def _execute_export_stl(self, node, export_path: str):
         result = getattr(node, "_last_result", None)
@@ -1912,8 +1923,7 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
 
         active_worker = getattr(self, "_topopt_mesh_export_worker", None)
         if active_worker is not None and active_worker.isRunning():
-            if hasattr(self.window(), "statusBar") and self.window().statusBar():
-                self.window().statusBar().showMessage("A mesh export is already running.")
+            self._show_status_message("A mesh export is already running.")
             return
 
         from pylcss.cae.design_studio.topology_optimization.geometry.cad_config import cached_cad_shape
@@ -1947,6 +1957,12 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
         )
         self._topopt_mesh_export_worker = worker
 
+        def _update_window_actions():
+            win = self._status_window()
+            upd = getattr(win, "_update_actions", None)
+            if callable(upd):
+                upd()
+
         def _finish(details):
             self._topopt_mesh_export_worker = None
             source_unchanged = result.get("recovered_shape") is recovered
@@ -1965,33 +1981,40 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
                     result["stl_shape"] = mesh
                 result["stl_export"] = {key: value for key, value in details.items()
                                         if key not in {"recovered_shape", "stl_shape"}}
-                window = self.window()
-                window = getattr(window, "cad_widget", window)
+                window = self._status_window()
                 if (getattr(window, "_last_rendered_geom", None) is result
-                        and result.get("visualization_mode") in {"STL Shape", "Lattice"}
+                        and result.get("visualization_mode") in {"Recovered Surface", "Lattice"}
                         and getattr(window, "viewer", None) is not None):
                     window.viewer.render_simulation(result)
             triangle_count = int(details.get("triangles", 0))
             source = str(details.get("source") or "")
             suffix = f" from {source}" if source else ""
             warnings = "\n".join(str(value) for value in details.get("warnings", []))
-            if hasattr(self.window(), "statusBar") and self.window().statusBar():
-                self.window().statusBar().setToolTip(warnings)
-                self.window().statusBar().showMessage(
-                    f"Exported {triangle_count} STL triangles{suffix} to {details['path']}"
-                    + (f". {warnings}" if warnings else "")
-                )
+            _update_window_actions()
+            self._show_status_message(
+                f"Exported {triangle_count} STL triangles{suffix} to {details['path']}"
+                + (f". {warnings}" if warnings else ""),
+                tooltip=warnings,
+            )
 
         def _fail(message):
             self._topopt_mesh_export_worker = None
+            _update_window_actions()
             QtWidgets.QMessageBox.critical(self, "Export Error", message)
 
-        worker.export_finished.connect(_finish)
-        worker.export_error.connect(_fail)
+        def _cancelled():
+            self._topopt_mesh_export_worker = None
+            _update_window_actions()
+            self._show_status_message("STL export cancelled.")
+
+        queued = QtCore.Qt.ConnectionType.QueuedConnection
+        worker.export_finished.connect(_finish, queued)
+        worker.export_error.connect(_fail, queued)
+        worker.export_cancelled.connect(_cancelled, queued)
         worker.finished.connect(worker.deleteLater)
-        if hasattr(self.window(), "statusBar") and self.window().statusBar():
-            self.window().statusBar().showMessage("Exporting topology as STL...")
+        self._show_status_message("Exporting topology as STL...")
         worker.start()
+        _update_window_actions()
 
     def _execute_export_3mf(self, node, export_path: str):
         result = getattr(node, "_last_result", None)
@@ -2001,8 +2024,7 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
 
         active_worker = getattr(self, "_topopt_mesh_export_worker", None)
         if active_worker is not None and active_worker.isRunning():
-            if hasattr(self.window(), "statusBar") and self.window().statusBar():
-                self.window().statusBar().showMessage("An export is already running.")
+            self._show_status_message("An export is already running.")
             return
 
         structure_options = result.get("structure_options")
@@ -2027,24 +2049,38 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
         )
         self._topopt_mesh_export_worker = worker
 
+        def _update_window_actions():
+            win = self._status_window()
+            upd = getattr(win, "_update_actions", None)
+            if callable(upd):
+                upd()
+
         def _finish(details):
             self._topopt_mesh_export_worker = None
             beam_count = int(details.get("beams", 0))
-            if hasattr(self.window(), "statusBar") and self.window().statusBar():
-                self.window().statusBar().showMessage(
-                    f"Exported {beam_count} 3MF beams to {details['path']}"
-                )
+            _update_window_actions()
+            self._show_status_message(
+                f"Exported {beam_count} 3MF beams to {details['path']}"
+            )
 
         def _fail(message):
             self._topopt_mesh_export_worker = None
+            _update_window_actions()
             QtWidgets.QMessageBox.critical(self, "Export Error", message)
 
-        worker.export_finished.connect(_finish)
-        worker.export_error.connect(_fail)
+        def _cancelled():
+            self._topopt_mesh_export_worker = None
+            _update_window_actions()
+            self._show_status_message("3MF export cancelled.")
+
+        queued = QtCore.Qt.ConnectionType.QueuedConnection
+        worker.export_finished.connect(_finish, queued)
+        worker.export_error.connect(_fail, queued)
+        worker.export_cancelled.connect(_cancelled, queued)
         worker.finished.connect(worker.deleteLater)
-        if hasattr(self.window(), "statusBar") and self.window().statusBar():
-            self.window().statusBar().showMessage("Exporting beam lattice as 3MF...")
+        self._show_status_message("Exporting beam lattice as 3MF...")
         worker.start()
+        _update_window_actions()
 
     def _export_topopt_step(self, node):
         """Legacy helper: exports STEP."""

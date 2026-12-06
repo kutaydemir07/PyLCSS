@@ -335,7 +335,9 @@ LIGHT_WORKSPACE_PALETTES = (
 # Kept as one mutable object because several modules import COLORS directly.
 COLORS = dict(THEMES["dark"])
 _current_theme = "dark"
+_applied_theme: str | None = None
 _event_filter = None
+_SHOW_EVENT_TYPE = QtCore.QEvent.Show
 _native_set_widget_stylesheet = QtWidgets.QWidget.setStyleSheet
 _stylesheet_hook_installed = False
 _node_groupbox_hook_installed = False
@@ -347,6 +349,20 @@ def current_theme() -> str:
 
 def is_dark_theme() -> bool:
     return _current_theme == "dark"
+
+
+def is_theme_applied(theme: str | None = None) -> bool:
+    """Return True when *theme* (or the active theme) is already installed on QApplication."""
+    app = QtWidgets.QApplication.instance()
+    if app is None or _applied_theme is None or _event_filter is None:
+        return False
+    chosen = _current_theme if theme is None else str(theme).strip().lower()
+    if _applied_theme != chosen:
+        return False
+    try:
+        return _event_filter.parent() is app and bool(app.styleSheet())
+    except RuntimeError:
+        return False
 
 
 def set_filled_button_icon(
@@ -401,7 +417,7 @@ QMainWindow, QDialog {{
 }}
 QWidget {{
     color: {c["text_main"]};
-    font-family: "Segoe UI", "Segoe UI Variable Text", "Inter", "Roboto", -apple-system, sans-serif;
+    font-family: "Segoe UI";
     font-size: 9.5pt;
 }}
 
@@ -665,38 +681,57 @@ _LIGHT_QSS_MAP.update(
 )
 
 
+_LIGHT_RGBA_MAP = {
+    "rgba(15, 20, 35, 230)": "rgba(255, 255, 255, 245)",
+    "rgba(28, 32, 40, 245)": "rgba(255, 255, 255, 245)",
+    "rgba(30, 30, 30, 180)": "rgba(255, 255, 255, 220)",
+    "rgba(35, 43, 58, 235)": "rgba(244, 246, 248, 245)",
+    "rgba(58, 78, 110, 245)": "rgba(238, 242, 246, 245)",
+    "rgba(80, 80, 80, 200)": "rgba(213, 220, 229, 230)",
+    "rgba(255, 255, 255, 18)": "rgba(52, 64, 84, 18)",
+    "rgba(255, 255, 255, 28)": "rgba(52, 64, 84, 28)",
+}
+_LIGHT_COLOR_PATTERN = re.compile(
+    "(?:"
+    + "|".join(
+        re.escape(color) for color in sorted(_LIGHT_QSS_MAP, key=len, reverse=True)
+    )
+    + r")(?![0-9a-f])",
+    flags=re.IGNORECASE,
+)
+_LIGHT_RGBA_PATTERN = re.compile(
+    "|".join(re.escape(value) for value in _LIGHT_RGBA_MAP),
+    flags=re.IGNORECASE,
+)
+_LIGHT_BLOCK_PATTERN = re.compile(r"([^{}]+)\{([^{}]*)\}")
+_LIGHT_BG_PATTERN = re.compile(
+    r"background(?:-color)?\s*:\s*(?:"
+    r"#(?:fff(?:fff)?|f3f4f6|eef0f3|f4f6f8|eef2f6|ffffff)"
+    r"|rgba\(\s*2(?:[0-4]\d|5[0-5])\s*,|transparent)",
+    flags=re.IGNORECASE,
+)
+_HAS_BG_PATTERN = re.compile(r"background(?:-color)?\s*:", flags=re.IGNORECASE)
+_WHITE_COLOR_PATTERN = re.compile(
+    r"(?<![-\w])color\s*:\s*(?:white|#fff(?:fff)?)",
+    flags=re.IGNORECASE,
+)
+_DECL_LIGHT_BG_PATTERN = re.compile(
+    r"background(?:-color)?\s*:\s*#(?:"
+    r"fff(?:fff)?|f3f4f6|eef0f3|f4f6f8|eef2f6|ffffff)",
+    flags=re.IGNORECASE,
+)
+
+
 def _lighten_local_qss(qss: str) -> str:
     # Translate against the original text in one pass. Sequential replacement
     # avoids translating a replacement again if the mapping grows to contain
     # overlapping source and target colours.
-    color_pattern = re.compile(
-        "(?:"
-        + "|".join(
-            re.escape(color) for color in sorted(_LIGHT_QSS_MAP, key=len, reverse=True)
-        )
-        + r")(?![0-9a-f])",
-        flags=re.IGNORECASE,
-    )
-    output = color_pattern.sub(
+    output = _LIGHT_COLOR_PATTERN.sub(
         lambda match: _LIGHT_QSS_MAP[match.group(0).lower()],
         str(qss),
     )
-    rgba_map = {
-        "rgba(15, 20, 35, 230)": "rgba(255, 255, 255, 245)",
-        "rgba(28, 32, 40, 245)": "rgba(255, 255, 255, 245)",
-        "rgba(30, 30, 30, 180)": "rgba(255, 255, 255, 220)",
-        "rgba(35, 43, 58, 235)": "rgba(244, 246, 248, 245)",
-        "rgba(58, 78, 110, 245)": "rgba(238, 242, 246, 245)",
-        "rgba(80, 80, 80, 200)": "rgba(213, 220, 229, 230)",
-        "rgba(255, 255, 255, 18)": "rgba(52, 64, 84, 18)",
-        "rgba(255, 255, 255, 28)": "rgba(52, 64, 84, 28)",
-    }
-    rgba_pattern = re.compile(
-        "|".join(re.escape(value) for value in rgba_map),
-        flags=re.IGNORECASE,
-    )
-    output = rgba_pattern.sub(
-        lambda match: rgba_map[match.group(0).lower()],
+    output = _LIGHT_RGBA_PATTERN.sub(
+        lambda match: _LIGHT_RGBA_MAP[match.group(0).lower()],
         output,
     )
 
@@ -704,46 +739,23 @@ def _lighten_local_qss(qss: str) -> str:
     # Once its background is translated to light, translate only that block's
     # neutral white foreground. White text on coloured action buttons remains
     # white and readable.
+    light_text = f"color: {THEMES['light']['text_main']}"
+
     def _fix_light_block(match):
         selector, body = match.group(1), match.group(2)
-        has_light_background = re.search(
-            r"background(?:-color)?\s*:\s*(?:"
-            r"#(?:fff(?:fff)?|f3f4f6|eef0f3|f4f6f8|eef2f6|ffffff)"
-            r"|rgba\(\s*2(?:[0-4]\d|5[0-5])\s*,|transparent)",
-            body,
-            flags=re.IGNORECASE,
-        )
-        has_background = re.search(
-            r"background(?:-color)?\s*:", body, flags=re.IGNORECASE
-        )
         # Text-only local styles inherit the light parent background.  Keep
         # white text only when the same block deliberately supplies a
         # coloured (for example red/green action) background.
-        if has_light_background or not has_background:
-            body = re.sub(
-                r"(?<![-\w])color\s*:\s*(?:white|#fff(?:fff)?)",
-                f"color: {THEMES['light']['text_main']}",
-                body,
-                flags=re.IGNORECASE,
-            )
+        if _LIGHT_BG_PATTERN.search(body) or not _HAS_BG_PATTERN.search(body):
+            body = _WHITE_COLOR_PATTERN.sub(light_text, body)
         return f"{selector}{{{body}}}"
 
-    output = re.sub(r"([^{}]+)\{([^{}]*)\}", _fix_light_block, output)
+    output = _LIGHT_BLOCK_PATTERN.sub(_fix_light_block, output)
     # QWidget.setStyleSheet also accepts declaration-only strings such as
     # ``background:#333; color:white``. They have no selector block for the
     # callback above, and were the source of white status text on white panels.
-    if "{" not in output and re.search(
-        r"background(?:-color)?\s*:\s*#(?:"
-        r"fff(?:fff)?|f3f4f6|eef0f3|f4f6f8|eef2f6|ffffff)",
-        output,
-        flags=re.IGNORECASE,
-    ):
-        output = re.sub(
-            r"(?<![-\w])color\s*:\s*(?:white|#fff(?:fff)?)",
-            f"color: {THEMES['light']['text_main']}",
-            output,
-            flags=re.IGNORECASE,
-        )
+    if "{" not in output and _DECL_LIGHT_BG_PATTERN.search(output):
+        output = _WHITE_COLOR_PATTERN.sub(light_text, output)
     return output
 
 
@@ -780,7 +792,7 @@ def retheme_widget_styles(root, theme: str | None = None) -> None:
 
     for widget in widgets:
         try:
-            widget.setProperty("_pylcss_theme_ready", True)
+            widget.setProperty("_pylcss_theme_ready", chosen)
             qss = widget.styleSheet()
         except (AttributeError, RuntimeError):
             continue
@@ -827,7 +839,7 @@ QGroupBox, _NodeGroupBox {
   margin-bottom: 2px;
   padding: 0px;
   color: #0f172a;
-  font-family: -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-family: "Segoe UI";
 }
 QGroupBox::title, _NodeGroupBox::title {
   subcontrol-origin: margin;
@@ -915,7 +927,7 @@ QGroupBox, _NodeGroupBox {
   margin-bottom: 2px;
   padding: 0px;
   color: #f0f6fc;
-  font-family: -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-family: "Segoe UI";
 }
 QGroupBox::title, _NodeGroupBox::title {
   subcontrol-origin: margin;
@@ -1193,24 +1205,39 @@ class _ThemeEventFilter(QtCore.QObject):
         # construction; asking PySide for the object at that point can
         # permanently cache only its QWidget base wrapper. QShow arrives after
         # construction and safely marks newly-created dialogs/panels.
-        if event.type() == QtCore.QEvent.Show:
-            if isinstance(watched, QtWidgets.QWidget):
-                watched.setProperty("_pylcss_theme_ready", True)
+        if event.type() == _SHOW_EVENT_TYPE and isinstance(watched, QtWidgets.QWidget):
+            if watched.property("_pylcss_theme_ready") != _current_theme:
+                if not watched.isWindow():
+                    top = watched.window()
+                    if (
+                        top is not None
+                        and top.property("_pylcss_theme_ready") == _current_theme
+                        and not watched.styleSheet()
+                        and not callable(getattr(watched, "apply_theme", None))
+                    ):
+                        watched.setProperty("_pylcss_theme_ready", _current_theme)
+                        return False
+                watched.setProperty("_pylcss_theme_ready", _current_theme)
+                expected = _current_theme
                 QtCore.QTimer.singleShot(
-                    0, lambda w=watched: _retheme_visible_widget(w)
+                    0,
+                    lambda w=watched, theme=expected: _retheme_visible_widget(w, theme),
                 )
         return False
 
 
-def _retheme_visible_widget(widget) -> None:
+def _retheme_visible_widget(widget, expected_theme: str | None = None) -> None:
     """Retheme a fully-constructed visible widget, if it still exists."""
+    theme = expected_theme or _current_theme
+    if theme != _current_theme:
+        return
     try:
         if isinstance(widget, QtWidgets.QWidget) and widget.isVisible():
-            retheme_widget_styles(widget)
+            retheme_widget_styles(widget, theme)
             apply_fn = getattr(widget, "apply_theme", None)
             if callable(apply_fn):
                 try:
-                    apply_fn(_current_theme)
+                    apply_fn(theme)
                 except Exception:
                     pass
     except RuntimeError:
@@ -1219,7 +1246,7 @@ def _retheme_visible_widget(widget) -> None:
 
 def apply_theme(theme: str, *, persist: bool = True) -> str:
     """Apply ``dark`` or ``light`` consistently to the QApplication."""
-    global _current_theme, _event_filter
+    global _current_theme, _applied_theme, _event_filter
     chosen = str(theme or "").strip().lower()
     if chosen not in THEMES:
         raise ValueError("Theme must be 'dark' or 'light'.")
@@ -1231,6 +1258,14 @@ def apply_theme(theme: str, *, persist: bool = True) -> str:
     COLORS.clear()
     COLORS.update(THEMES[chosen])
     _install_stylesheet_hook()
+    # Temporarily detach the event filter during bulk app restyling so
+    # StyleChange/Polish cascades stay in C++ instead of crossing into Python.
+    if _event_filter is not None:
+        try:
+            if _event_filter.parent() is app:
+                app.removeEventFilter(_event_filter)
+        except RuntimeError:
+            pass
     c = COLORS
     app.setStyle("Fusion")
     # Clear the previous application QSS before changing the palette.  Qt
@@ -1282,14 +1317,9 @@ def apply_theme(theme: str, *, persist: bool = True) -> str:
     # libraries can install application filters that consume widget events;
     # merely reinstalling the same QObject does not reliably restore ordering
     # on every Qt binding/platform combination.
-    if _event_filter is not None:
-        try:
-            if _event_filter.parent() is app:
-                app.removeEventFilter(_event_filter)
-        except RuntimeError:
-            pass
     _event_filter = _ThemeEventFilter(app)
     app.installEventFilter(_event_filter)
+    _applied_theme = chosen
     if persist:
         QtCore.QSettings("PyLCSS", "PyLCSS").setValue("ui/theme", chosen)
 

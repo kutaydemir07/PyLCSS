@@ -124,7 +124,7 @@ def _mesh_bounds(
         if pts.ndim == 2 and pts.shape[0] >= 3 and pts.shape[1] > 0:
             return pts[:3].min(axis=1), pts[:3].max(axis=1)
 
-    arrays = _surface_mesh_arrays(mesh, allow_tessellation=allow_tessellation)
+    arrays = _surface_mesh_arrays(mesh, allow_tessellation=False)
     if arrays is not None:
         points = arrays[0]
         if len(points):
@@ -141,6 +141,31 @@ def _mesh_bounds(
             shape = shape.val()
         except Exception:
             pass
+    if hasattr(shape, "wrapped"):
+        cached_bounds = getattr(shape, "_pylcss_optimal_bounds", None)
+        if cached_bounds is not None:
+            return cached_bounds[0].copy(), cached_bounds[1].copy()
+        from OCP.Bnd import Bnd_Box
+        from OCP.BRepBndLib import BRepBndLib
+
+        box = Bnd_Box()
+        try:
+            BRepBndLib.AddOptimal_s(shape.wrapped, box, False, False)
+            if not box.IsVoid():
+                coordinates = np.asarray(box.Get(), dtype=float)
+                if np.all(np.isfinite(coordinates)):
+                    lo, hi = coordinates[:3], coordinates[3:]
+                    try:
+                        shape._pylcss_optimal_bounds = (lo.copy(), hi.copy())
+                    except Exception:
+                        pass
+                    return lo, hi
+        except (RuntimeError, TypeError, ValueError):
+            pass
+    if allow_tessellation:
+        arrays = _surface_mesh_arrays(shape)
+        if arrays is not None and len(arrays[0]):
+            return arrays[0].min(axis=0), arrays[0].max(axis=0)
     try:
         bb = shape.BoundingBox()
         return (

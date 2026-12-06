@@ -75,6 +75,9 @@ data_freecad/
 # Local documentation
 /docs/
 
+# Local tests
+/tests/
+
 # Solver downloads and generated path configuration
 external_solvers/
 

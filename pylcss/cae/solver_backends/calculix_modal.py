@@ -20,6 +20,10 @@ from pylcss.cae.solver_backends.calculix import (
     _collect_calculix_failure_context,
     resolve_calculix_executable,
 )
+from pylcss.cae.solver_backends.calculix_deck import (
+    _EQUATION_SOLVER,
+    _resolve_constraint_dofs_and_transform,
+)
 from pylcss.cae.solver_backends.calculix_results import _resolve_deformation_scale
 from pylcss.cae.solver_backends.calculix_runtime import calculix_thread_environment
 from pylcss.cae.solver_backends.execution import make_work_dir, run_process, tail
@@ -65,7 +69,7 @@ def _build_modal_deck(
     # Mesh nodes and elements
     is_quadratic = tet10_connectivity(mesh) is not None
     if is_quadratic:
-        pts, cells = mesh_to_tet10(mesh, warnings)
+        pts, cells = mesh_to_tet10(mesh, warnings, check_jacobians=True)
         elem_type = "C3D10"
     else:
         pts, cells = mesh_to_tet4(mesh, warnings)
@@ -101,6 +105,7 @@ def _build_modal_deck(
 
     # Boundary conditions
     boundary_lines: list[str] = []
+    transformed_nodes: set[int] = set()
     for idx, constraint in enumerate(constraints, start=1):
         geoms = dict_geometries(constraint)
         condition = str(constraint.get("condition", "") or "").strip()
@@ -124,18 +129,25 @@ def _build_modal_deck(
         lines.append(f"*NSET, NSET={set_name}")
         lines.extend(id_lines(node_ids))
 
-        fixed_dofs = [
-            integer(value, label=f"Constraint {idx} DOF")
-            for value in constraint.get("fixed_dofs", [0, 1, 2])
-        ]
+        fixed_dofs, transform_lines, uses_transform = _resolve_constraint_dofs_and_transform(
+            constraint, geoms, set_name, f"Constraint {idx}"
+        )
+        if uses_transform:
+            overlap = transformed_nodes.intersection(int(n) for n in node_ids)
+            if overlap:
+                raise SolverBackendError(
+                    f"Constraint {idx} shares {len(overlap)} node(s) with another "
+                    "local-coordinate support (*TRANSFORM)."
+                )
+            transformed_nodes.update(int(n) for n in node_ids)
+            lines.extend(transform_lines)
         for dof_idx in fixed_dofs:
-            if dof_idx not in (0, 1, 2):
-                raise SolverBackendError(f"Constraint {idx} DOF must be 0, 1, or 2.")
             ccx_dof = dof_idx + 1
             boundary_lines.append(f"{set_name}, {ccx_dof}, {ccx_dof}, 0.0")
 
-    # Analysis step
-    lines.extend(["*STEP", "*FREQUENCY", str(max(1, int(num_modes)))])
+    # Analysis step (match static backend: SPOOLES avoids spurious negative
+    # eigenvalues from the default solver on singular free-free models).
+    lines.extend(["*STEP", f"*FREQUENCY, SOLVER={_EQUATION_SOLVER}", str(max(1, int(num_modes)))])
     if boundary_lines:
         lines.append("*BOUNDARY")
         lines.extend(boundary_lines)
@@ -202,6 +214,112 @@ def _parse_modal_dat(dat_path: Path) -> list[dict[str, Any]]:
                     pass
 
     return modes
+
+
+def _parse_modal_dat_details(
+    dat_path: Path,
+) -> tuple[list[dict[str, Any]], list[float] | None, list[float] | None]:
+    """Parse eigenvalues, participation factors, and effective modal mass from ``.dat``."""
+    modes = _parse_modal_dat(dat_path)
+    if not modes or not dat_path.is_file():
+        return modes, None, None
+
+    def _f(tok: str) -> float:
+        return float(tok.replace("D", "E").replace("d", "e"))
+
+    lines = dat_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    by_mode = {m["mode"]: m for m in modes}
+    section: str | None = None
+    total_eff_mass: list[float] | None = None
+    total_mass_ref: list[float] | None = None
+    fractions: list[float] | None = None
+    for line in lines:
+        stripped = line.strip()
+        norm = stripped.replace(" ", "").upper()
+        if "PARTICIPATIONFACTORS" in norm:
+            section = "participation"
+            continue
+        if "EFFECTIVEMODALMASS" in norm:
+            section = "eff_mass"
+            continue
+        if "TOTALEFFECTIVEMASS" in norm:
+            section = "total_ref"
+            continue
+        if "FRACTIONOFTOTALS" in norm:
+            section = "fractions"
+            continue
+        if not stripped or norm.startswith("MODENO") or norm.startswith("X-COMPONENT"):
+            continue
+        tokens = stripped.split()
+        if section == "participation" and len(tokens) >= 7 and tokens[0].isdigit():
+            try:
+                m_no = int(tokens[0])
+                if m_no in by_mode:
+                    by_mode[m_no]["participation"] = [_f(t) for t in tokens[1:7]]
+            except ValueError:
+                pass
+        elif section == "eff_mass":
+            if tokens[0].upper() == "TOTAL" and len(tokens) >= 7:
+                try:
+                    total_eff_mass = [_f(t) for t in tokens[1:7]]
+                except ValueError:
+                    pass
+            elif len(tokens) >= 7 and tokens[0].isdigit():
+                try:
+                    m_no = int(tokens[0])
+                    if m_no in by_mode:
+                        by_mode[m_no]["effective_mass"] = [_f(t) for t in tokens[1:7]]
+                except ValueError:
+                    pass
+        elif section == "total_ref" and len(tokens) >= 6:
+            try:
+                total_mass_ref = [_f(t) for t in tokens[:6]]
+                section = None
+            except ValueError:
+                pass
+        elif section == "fractions" and len(tokens) >= 6:
+            try:
+                fractions = [_f(t) for t in tokens[:6]]
+                section = None
+            except ValueError:
+                pass
+
+    ref = total_mass_ref or total_eff_mass
+    if ref is not None:
+        for mode in modes:
+            em = mode.get("effective_mass")
+            if em and len(em) >= 6:
+                mode["effective_mass_pct"] = [
+                    (100.0 * em[k] / ref[k]) if abs(ref[k]) > 1e-30 else 0.0
+                    for k in range(6)
+                ]
+    return modes, total_mass_ref or total_eff_mass, fractions
+
+
+def _reject_negative_eigenvalues(modes: list[dict[str, Any]], work_dir: Path) -> None:
+    """Refuse an extraction that contains a negative eigenvalue beyond round-off.
+
+    K and M are positive semi-definite, so every eigenvalue is >= 0 up to
+    round-off; the rigid-body modes of an unsupported part land near
+    1e-4 rad^2/s^2. CalculiX prints a negative eigenvalue with a zero real
+    frequency, which would otherwise reach the results as a "0 Hz" mode.
+    The tolerance is an imaginary frequency of 0.1 Hz or 0.1 % of the highest
+    extracted frequency, whichever is larger.
+    """
+    highest_hz = max(math.sqrt(abs(m["eigenvalue"])) for m in modes) / (2.0 * math.pi)
+    tolerance_hz = max(0.1, 1e-3 * highest_hz)
+    for mode in modes:
+        eigenvalue = mode["eigenvalue"]
+        imaginary_hz = math.sqrt(-eigenvalue) / (2.0 * math.pi) if eigenvalue < 0.0 else 0.0
+        if imaginary_hz > tolerance_hz:
+            raise SolverBackendError(
+                f"CalculiX returned a negative eigenvalue for mode {mode['mode']} "
+                f"({eigenvalue:.4g} rad^2/s^2, an imaginary frequency of "
+                f"{imaginary_hz:.4g} Hz). Stiffness and mass are positive, so the "
+                "extraction is invalid and no frequencies are reported. Check the "
+                "mesh for inverted or collapsed elements and inspect the solver files in "
+                + str(work_dir)
+            )
 
 
 def _parse_modal_frd(frd_path: Path, n_points: int) -> dict[int, np.ndarray]:
@@ -309,16 +427,21 @@ def run_calculix_modal(
     mode_displacements_flat: dict[int, np.ndarray] = {}
     solver_elapsed_s: float | None = None
     solver_threads: int | None = None
+    equation_solver_threads: int | None = None
+    solver_log = ""
+    modal_mass_totals: list[float] | None = None
+    modal_mass_fractions: list[float] | None = None
 
     if config.run_solver:
         if executable is None:
             raise SolverBackendError(
-                "CalculiX executable not found. Set the node path, add ccx to PATH, "
-                "or run scripts/install_solvers.py."
+                "CalculiX executable not found. Set the solver path in Solver settings, "
+                "add ccx to PATH, or run scripts/install_solvers.py."
             )
         exe_dir = str(Path(executable).resolve().parent)
-        thread_env = calculix_thread_environment(warnings)
+        thread_env = calculix_thread_environment(warnings, serial_equation_solver=True)
         solver_threads = int(thread_env["OMP_NUM_THREADS"])
+        equation_solver_threads = int(thread_env["CCX_NPROC_EQUATION_SOLVER"])
         started = time.perf_counter()
         proc = run_process(
             [executable, job_name],
@@ -345,7 +468,7 @@ def run_calculix_modal(
         dat_path = work_dir / f"{job_name}.dat"
         frd_path = work_dir / f"{job_name}.frd"
 
-        modes = _parse_modal_dat(dat_path)
+        modes, modal_mass_totals, modal_mass_fractions = _parse_modal_dat_details(dat_path)
         n_points = int(np.asarray(mesh.p).shape[1])
         mode_shapes = _parse_modal_frd(frd_path, n_points)
         if not modes:
@@ -353,7 +476,8 @@ def run_calculix_modal(
                 "CalculiX returned no natural frequencies. Inspect the solver files in "
                 + str(work_dir)
             )
-        missing = [m["mode"] for m in modes if m["mode"] not in mode_shapes]
+        _reject_negative_eigenvalues(modes, work_dir)
+        missing =[m["mode"] for m in modes if m["mode"] not in mode_shapes]
         if missing:
             warnings.append(
                 f"Mode shapes unavailable for modes {missing}; frequencies remain available."
@@ -403,10 +527,14 @@ def run_calculix_modal(
         "external_status": status,
         "work_dir": str(work_dir),
         "solver_executable": executable,
+        "solver_log": solver_log,
         "solver_elapsed_s": solver_elapsed_s,
         "solver_threads": solver_threads,
+        "equation_solver_threads": equation_solver_threads,
         "num_modes": len(modes),
         "modes": modes,
+        "modal_mass_totals": modal_mass_totals,
+        "modal_mass_fractions": modal_mass_fractions,
         "frequencies_hz": [m["frequency_hz"] for m in modes],
         "frequencies_rad": [m["frequency_rad_s"] for m in modes],
         "active_mode": active_m,

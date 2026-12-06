@@ -38,7 +38,7 @@ def surface_recovery_constraints(payload: dict[str, Any]) -> dict[str, Any]:
         source_mask = payload.get("design_domain")
     lattice_geometry = payload.get("source_lattice_geometry")
     if lattice_geometry is None and payload.get("generated_lattice"):
-        from ..integration.post_lattice import lattice_base_geometry, topology_source
+        from ..integration.lattice_optimization import lattice_base_geometry, topology_source
 
         lattice_geometry, _ = lattice_base_geometry(topology_source(payload))
     if lattice_geometry is None and payload.get("study_kind") == "lattice_infill":
@@ -54,4 +54,10 @@ def surface_recovery_constraints(payload: dict[str, Any]) -> dict[str, Any]:
         cad_features=payload.get("cad_features"),
         passive_cad_features=payload.get("passive_cad_features"),
     )
+    if payload.get("study_kind") == "lattice_infill":
+        from ..integration.lattice_infill import DEFAULT_BUILD_QUALITY
+
+        constraints["surface_quality"] = (
+            (payload.get("lattice_infill") or {}).get("build_quality") or DEFAULT_BUILD_QUALITY
+        )
     return constraints

@@ -72,18 +72,22 @@ def _topopt_cad_display_mesh(data, shape):
     return mesh
 
 
+from pylcss.cae.design_studio.topology_optimization.geometry.lattice_display import (  # noqa: E402
+    lattice_cell_result as _lattice_cell_result,
+)
+
+
 def _topopt_lattice_display_mesh(data):
     """Validate bounded prepared arrays without running native geometry filters."""
     from pylcss.cae.design_studio.topology_optimization.geometry.lattice_display import (
-        MAX_LATTICE_DISPLAY_FACES, LATTICE_DISPLAY_REVISION, lattice_display_quality,
+        MAX_LATTICE_DISPLAY_FACES, lattice_display_quality,
     )
     mesh = data.get('lattice_preview_mesh')
     if not isinstance(mesh, dict):
         return None
     try:
         report = mesh.get('report') or {}
-        if (report.get('revision') != LATTICE_DISPLAY_REVISION
-                or report.get('quality') != lattice_display_quality(data)):
+        if report.get('quality') != lattice_display_quality(data):
             return None
         vertices, faces = np.asarray(mesh['vertices']), np.asarray(mesh['faces'])
         normals = np.asarray(mesh['point_normals'])
@@ -157,8 +161,9 @@ def _stress_display_range(values, stress_location=""):
 
     minimum = float(np.min(finite))
     maximum = float(np.max(finite))
+    location = str(stress_location or "").strip().lower()
     if (
-        str(stress_location or "").strip().lower() == "nodal_extrapolated"
+        (location == "nodal_extrapolated" or "element-nodal" in location)
         and finite.size >= 200
     ):
         robust_maximum = float(
@@ -603,7 +608,10 @@ class SimulationRenderingMixin:
         scalars.SetName("Density")
         image.GetCellData().SetScalars(scalars)
 
-        cutoff = float(np.clip(data.get("density_cutoff", 0.30), 0.01, 0.95))
+        # A lattice result shows its material fraction, which is below the
+        # body cutoff inside graded cells; it carries its own display level.
+        level = data.get("_density_preview_cutoff", data.get("display_density_cutoff", data.get("density_cutoff", 0.30)))
+        cutoff = float(np.float32(np.clip(level, 1e-3, 0.95)))
         # Hide voxels below cutoff threshold so void space is empty and carved out
         threshold = vtk.vtkThreshold()
         threshold.SetInputData(image)
@@ -617,6 +625,9 @@ class SimulationRenderingMixin:
         )
         threshold.Update()
         if threshold.GetOutput().GetNumberOfCells() == 0:
+            if "_density_preview_cutoff" in data:
+                self._request_render()
+                return True
             return False
 
         lut = vtk.vtkLookupTable()
@@ -671,22 +682,25 @@ class SimulationRenderingMixin:
         nelx, nely, nelz = density.shape
         origin, cell = self._topopt_grid_geometry(data, density)
 
-        cutoff = float(np.clip(data.get("density_cutoff", 0.30), 0.01, 0.95))
+        # A lattice result shows its material fraction, which is below the
+        # body cutoff inside graded cells; it carries its own display level.
+        cutoff = float(np.clip(data.get("display_density_cutoff", data.get("density_cutoff", 0.30)), 1e-3, 0.95))
         mask = density >= cutoff
         if not np.any(mask) and density.size:
             mask = density >= float(np.percentile(density, 90))
 
-        points = vtk.vtkPoints()
-        scalars = vtk.vtkFloatArray()
-        scalars.SetName("Density")
-
-        for ix, iy, iz in np.argwhere(mask):
-            points.InsertNextPoint(
-                origin[0] + (ix + 0.5) * cell[0],
-                origin[1] + (iy + 0.5) * cell[1],
-                origin[2] + (iz + 0.5) * cell[2],
+        indices = np.argwhere(mask)
+        if indices.size:
+            centers = origin + (indices.astype(np.float64) + 0.5) * cell
+            points = vtk_points_from_array(centers.T)
+            scalars = vtk_scalar_array(
+                density[indices[:, 0], indices[:, 1], indices[:, 2]].astype(np.float32, copy=False),
+                "Density",
             )
-            scalars.InsertNextValue(float(density[ix, iy, iz]))
+        else:
+            points = vtk.vtkPoints()
+            scalars = vtk.vtkFloatArray()
+            scalars.SetName("Density")
 
         poly_data = vtk.vtkPolyData()
         poly_data.SetPoints(points)
@@ -1065,9 +1079,10 @@ class SimulationRenderingMixin:
             if jobs.get(key) is worker:
                 jobs.pop(key, None)
 
-        worker.display_finished.connect(_finish)
-        worker.display_error.connect(_fail)
-        worker.finished.connect(_cleanup)
+        queued = QtCore.Qt.ConnectionType.QueuedConnection
+        worker.display_finished.connect(_finish, queued)
+        worker.display_error.connect(_fail, queued)
+        worker.finished.connect(_cleanup, queued)
         worker.finished.connect(worker.deleteLater)
         worker.start()
 
@@ -1122,9 +1137,10 @@ class SimulationRenderingMixin:
             if jobs.get(key) is worker:
                 jobs.pop(key, None)
 
-        worker.display_finished.connect(completed)
-        worker.display_error.connect(failed)
-        worker.finished.connect(cleanup)
+        queued = QtCore.Qt.ConnectionType.QueuedConnection
+        worker.display_finished.connect(completed, queued)
+        worker.display_error.connect(failed, queued)
+        worker.finished.connect(cleanup, queued)
         worker.finished.connect(worker.deleteLater)
         worker.start()
 
@@ -1160,11 +1176,11 @@ class SimulationRenderingMixin:
 
         if isinstance(data, dict) and data.get("type") == "topopt_voxel":
             from .result_fields import topopt_view_mode, topopt_view_result
-            mode = topopt_view_mode(data, data.get("visualization_mode") or "STL Shape")
+            mode = topopt_view_mode(data, data.get("visualization_mode") or "Recovered Surface")
             source_result = topopt_view_result(data, mode)
             if mode == "CAD":
                 self._topopt_cad_display_view = data
-            if source_result.get('generated_lattice'):
+            if _lattice_cell_result(source_result):
                 self._topopt_lattice_display_result = source_result
                 self._topopt_lattice_display_view = data
             data = dict(source_result)
@@ -1254,7 +1270,7 @@ class SimulationRenderingMixin:
                     # original OCC face mapping for picking.
                     smooth_reconstruction = (
                         reconstruction_method == "smooth freeform"
-                        or reconstruction_method in {"compact cubic spline", "compact tpms spline", "recovered analytic surfaces", "amrto pipeline (ren et al., 2025)"}
+                        or reconstruction_method in {"compact cubic spline", "compact tpms spline", "recovered analytic surfaces", "catmull-clark subdivision surface"}
                     )
                     cad_preview = _topopt_cad_display_mesh(data, cad_shape)
                     if cad_preview is None:
@@ -1290,7 +1306,7 @@ class SimulationRenderingMixin:
             and data.get("visualization_mode")
             in {
                 "CAD",
-                "STL Shape",
+                "Recovered Surface",
                 "Lattice",
                 "Surface",
                 "Manufactured Mesh",
@@ -1298,14 +1314,17 @@ class SimulationRenderingMixin:
                 "Recovered Surface (Mesh)",
             }
         ):
+            # Lattice cells always show their bounded prepared preview; their
+            # exported STL is the full manufacturing mesh.
+            lattice_cells = _lattice_cell_result(data)
             exported_stl = (_topopt_exported_stl_mesh(data)
-                            if data.get("visualization_mode") in {"STL Shape", "Lattice"}
+                            if data.get("visualization_mode") in {"Recovered Surface", "Lattice"} and not lattice_cells
                             else None)
             rec = exported_stl if exported_stl is not None else data.get("recovered_shape")
             prepared_lattice = None
-            if data.get('generated_lattice') and isinstance(rec, dict) and exported_stl is None:
+            if lattice_cells and isinstance(rec, dict):
                 prepared_lattice = _topopt_lattice_display_mesh(data)
-                if prepared_lattice is None and exported_stl is None:
+                if prepared_lattice is None:
                     original = getattr(self, '_topopt_lattice_display_result', None)
                     self._prepare_topopt_lattice_display(original if original is not None else data, rec)
                     return
@@ -1322,12 +1341,12 @@ class SimulationRenderingMixin:
                 cad_surface_preview = bool(
                     data.get("_cad_preview")
                     or data.get("visualization_mode") == "CAD"
-                    or data.get("visualization_mode") in {"STL Shape", "Lattice"}
+                    or data.get("visualization_mode") in {"Recovered Surface", "Lattice"}
                     or data.get("generated_lattice")
                 )
                 layout = None
                 if prepared_lattice is None:
-                    from pylcss.cae.design_studio.topology_optimization.geometry.amrto_surface import cached_surface_layout
+                    from pylcss.cae.design_studio.topology_optimization.geometry.surface_layout import cached_surface_layout
                     layout = cached_surface_layout(data)
                 if isinstance(layout, dict) and len(layout.get('source_group_ids', ())) == poly_data.GetNumberOfCells():
                     from vtk.util.numpy_support import numpy_to_vtk
@@ -1472,26 +1491,13 @@ class SimulationRenderingMixin:
             if "stress" in data:
                 stress = data["stress"]
             stress_location = str(data.get("stress_location") or "")
-            if "visualization_mode" in data:
-                visualization_mode = data["visualization_mode"]
+            from .result_fields import PLASTIC_STRAIN_FIELD, result_deformation_scale, result_field_name
+            visualization_mode = result_field_name(data, str(data.get("visualization_mode") or visualization_mode))
             if "density_cutoff" in data:
                 density_cutoff = float(data["density_cutoff"])
             if "_scalar_range" in data:
                 locked_scalar_range = data["_scalar_range"]
-            if "deformation_scale" in data:
-                raw_scale = data["deformation_scale"]
-                try:
-                    if isinstance(raw_scale, str):
-                        text_scale = raw_scale.strip().lower()
-                        _def_scale = (
-                            1.0
-                            if text_scale == "auto"
-                            else float(text_scale.rstrip("x"))
-                        )
-                    else:
-                        _def_scale = float(raw_scale)
-                except Exception:
-                    _def_scale = 1.0
+            _def_scale = result_deformation_scale(data)
             tensor = np.asarray(data.get("stress_tensor", []), dtype=float)
             component_fields = {
                 "Stress XX": (0, "StressXX", "Normal Stress XX (MPa)"),
@@ -1546,6 +1552,14 @@ class SimulationRenderingMixin:
                     stress = np.asarray(sf_arr, dtype=float)
                     scalar_name = "SafetyFactor"
                     scalar_title = "Factor of Safety"
+            elif visualization_mode in {PLASTIC_STRAIN_FIELD, "Plastic Strain"} and mesh is not None:
+                peeq_arr = data.get("plastic_strain")
+                if peeq_arr is not None:
+                    peeq_np = np.asarray(peeq_arr, dtype=float)
+                    if peeq_np.ndim == 1 and peeq_np.size == np.asarray(mesh.p).shape[1]:
+                        stress = peeq_np
+                        scalar_name = "PlasticStrain"
+                        scalar_title = "Equivalent Plastic Strain"
 
         if mesh is None:
             return
@@ -1559,7 +1573,7 @@ class SimulationRenderingMixin:
         n_points = pts.shape[1]
 
         # Apply displacement if available (scaled for visualisation)
-        if displacement is not None:
+        if displacement is not None and _def_scale:
             if len(displacement) == 3 * n_points:
                 disp_3n = displacement.reshape((3, n_points), order="F")
                 pts = pts + disp_3n * _def_scale
@@ -1598,6 +1612,17 @@ class SimulationRenderingMixin:
                 if visualization_mode == "Displacement" or data.get("type") == "modal":
                     grid.GetPointData().SetActiveScalars("Displacement")
 
+        hide_failed_mask = None
+        # A bare mesh (the pre-run part preview) carries no result fields.
+        if visualization_mode != "Failed Elements" and isinstance(data, dict):
+            raw_failed = data.get("failed_cell")
+            if raw_failed is not None:
+                failed_arr = np.asarray(raw_failed, dtype=float).reshape(-1)
+                if failed_arr.size and np.any(failed_arr >= 0.5):
+                    alive_arr = failed_arr < 0.5
+                    if np.any(alive_arr):
+                        hide_failed_mask = alive_arr
+
         if cell_blocks:
             vtk_cell_types = {
                 "vertex": (vtk.VTK_VERTEX, 1),
@@ -1611,32 +1636,56 @@ class SimulationRenderingMixin:
                 "pyramid": (vtk.VTK_PYRAMID, 5),
             }
             blocks = []
+            offset = 0
             for cell_type, connectivity in cell_blocks:
+                connectivity = np.asarray(connectivity, dtype=np.int64)
+                n_blk = connectivity.shape[0] if connectivity.ndim == 2 else 0
                 cell_spec = vtk_cell_types.get(str(cell_type))
-                if cell_spec is None:
+                if cell_spec is None or n_blk == 0 or connectivity.shape[1] < cell_spec[1]:
+                    offset += n_blk
                     continue
                 vtk_type, node_count = cell_spec
-                connectivity = np.asarray(connectivity, dtype=np.int64)
-                if connectivity.ndim != 2 or connectivity.shape[1] < node_count:
-                    continue
-                blocks.append((vtk_type, connectivity[:, :node_count]))
+                conn_slice = connectivity[:, :node_count]
+                if hide_failed_mask is not None and offset + n_blk <= hide_failed_mask.size:
+                    conn_slice = conn_slice[hide_failed_mask[offset : offset + n_blk]]
+                offset += n_blk
+                if conn_slice.shape[0] > 0:
+                    blocks.append((vtk_type, conn_slice))
             set_mixed_cells(grid, blocks, n_points)
         elif is_shell_mesh:
-            set_uniform_cells(
-                grid, tets[:3].T, vtk.VTK_TRIANGLE, n_points, cache_owner=mesh
-            )
+            tri_conn = tets[:3].T
+            if hide_failed_mask is not None and hide_failed_mask.size == tri_conn.shape[0]:
+                set_uniform_cells(
+                    grid, tri_conn[hide_failed_mask], vtk.VTK_TRIANGLE, n_points
+                )
+            else:
+                set_uniform_cells(
+                    grid, tri_conn, vtk.VTK_TRIANGLE, n_points, cache_owner=mesh
+                )
         elif is_quadratic_tet:
-            set_uniform_cells(
-                grid,
-                tets[:10].T,
-                vtk.VTK_QUADRATIC_TETRA,
-                n_points,
-                cache_owner=mesh,
-            )
+            tet10_conn = tets[:10].T
+            if hide_failed_mask is not None and hide_failed_mask.size == tet10_conn.shape[0]:
+                set_uniform_cells(
+                    grid, tet10_conn[hide_failed_mask], vtk.VTK_QUADRATIC_TETRA, n_points
+                )
+            else:
+                set_uniform_cells(
+                    grid,
+                    tet10_conn,
+                    vtk.VTK_QUADRATIC_TETRA,
+                    n_points,
+                    cache_owner=mesh,
+                )
         else:
-            set_uniform_cells(
-                grid, tets[:4].T, vtk.VTK_TETRA, n_points, cache_owner=mesh
-            )
+            tet4_conn = tets[:4].T
+            if hide_failed_mask is not None and hide_failed_mask.size == tet4_conn.shape[0]:
+                set_uniform_cells(
+                    grid, tet4_conn[hide_failed_mask], vtk.VTK_TETRA, n_points
+                )
+            else:
+                set_uniform_cells(
+                    grid, tet4_conn, vtk.VTK_TETRA, n_points, cache_owner=mesh
+                )
 
         # 3. Mapper and Actor
         mapper = vtk.vtkDataSetMapper()
@@ -1720,12 +1769,12 @@ class SimulationRenderingMixin:
                 mapper.SetLookupTable(lut)
 
                 scalar_name = scalars.GetName()
-                if scalar_name == "VonMises":
-                    if visualization_mode == "Plastic Strain":
-                        self._update_scalar_bar(
-                            "Equivalent Plastic Strain", min_val, max_val, lut
-                        )
-                    elif visualization_mode == "Failed Elements":
+                if scalar_name == "PlasticStrain":
+                    self._update_scalar_bar(
+                        "Equivalent Plastic Strain", min_val, max_val, lut
+                    )
+                elif scalar_name == "VonMises":
+                    if visualization_mode == "Failed Elements":
                         self._update_scalar_bar(
                             "Element Failure (0=intact, 1=failed)",
                             min_val,
@@ -1743,12 +1792,16 @@ class SimulationRenderingMixin:
                     if data.get("type") == "modal":
                         freq_hz = float(data.get("frequency_hz", 0.0) or 0.0)
                         act_m = data.get("active_mode", 1)
-                        _disp_title = f"Mode {act_m} Shape ({freq_hz:.1f} Hz)"
+                        # A mode shape has no absolute amplitude; the legend
+                        # compares points of the shape with each other.
+                        _disp_title = (
+                            f"Mode {act_m} \u00b7 {freq_hz:.1f} Hz\nRelative mode shape\namplitude"
+                        )
                     else:
                         _disp_title = (
-                            f"Displacement mm  [scale: {_def_scale:.0f}\u00d7]"
+                            f"Displacement (mm)\nDeformation \u00d7{_def_scale:.3g}"
                             if _def_scale != 1.0
-                            else "Displacement mm"
+                            else "Displacement (mm)"
                         )
                     self._update_scalar_bar(_disp_title, min_val, max_val, lut)
                 elif scalar_name == "SafetyFactor":
@@ -1891,8 +1944,11 @@ class SimulationRenderingMixin:
         if self._section_enabled:
             self._update_section_cut()
         self._capture_result_extrema(mapper, visualization_mode)
-        self._last_simulation_mesh = mesh if displacement is not None else None
-        if displacement is not None and self._show_undeformed:
+        show_displacement = displacement is not None and not (
+            isinstance(data, dict) and data.get("is_envelope")
+        )
+        self._last_simulation_mesh = mesh if show_displacement else None
+        if show_displacement and self._show_undeformed:
             self._render_undeformed_overlay(mesh)
 
         # 4. Debug Visualization (Loads/Constraints after solve)
@@ -1995,7 +2051,7 @@ class SimulationRenderingMixin:
         if isinstance(data, dict) and data.get("type") == "crash_frame":
             should_reset = bool(data.get("_reset_camera", False))
         if should_reset:
-            self.renderer.ResetCamera()
+            self._fit_visible_geometry()
         self._request_render()
 
     def _clear_result_extrema(self):
@@ -2023,11 +2079,11 @@ class SimulationRenderingMixin:
             if scalars is None or scalars.GetNumberOfTuples() == 0:
                 return
 
+            from vtk.util.numpy_support import vtk_to_numpy
+
+            raw_values = vtk_to_numpy(scalars)
             values = np.asarray(
-                [
-                    float(scalars.GetComponent(index, 0))
-                    for index in range(scalars.GetNumberOfTuples())
-                ],
+                raw_values[:, 0] if raw_values.ndim > 1 else raw_values,
                 dtype=float,
             )
             finite = np.flatnonzero(np.isfinite(values))
@@ -2191,33 +2247,41 @@ class SimulationRenderingMixin:
         """Build a neutral wireframe of the original analysis coordinates."""
         if mesh is None or not hasattr(mesh, "p") or not hasattr(mesh, "t"):
             return
-        points_array = np.asarray(mesh.p, dtype=float)
-        connectivity = np.asarray(mesh.t, dtype=int)
-        if points_array.ndim != 2 or connectivity.ndim != 2:
-            return
+        cached_surface = getattr(mesh, "_pylcss_undeformed_surface_pd", None)
+        if cached_surface is None:
+            points_array = np.asarray(mesh.p, dtype=float)
+            connectivity = np.asarray(mesh.t, dtype=int)
+            if points_array.ndim != 2 or connectivity.ndim != 2:
+                return
 
-        # This overlay is rebuilt alongside the deformed result, so it carries
-        # the same per-element cost and must use the vectorized path too.
-        grid = vtk.vtkUnstructuredGrid()
-        grid.SetPoints(vtk_points_from_array(points_array))
-        n_points = points_array.shape[1]
-        if connectivity.shape[0] == 3:
-            cell_type, width = vtk.VTK_TRIANGLE, 3
-        elif connectivity.shape[0] >= 10:
-            cell_type, width = vtk.VTK_QUADRATIC_TETRA, 10
-        elif connectivity.shape[0] >= 4:
-            cell_type, width = vtk.VTK_TETRA, 4
-        else:
-            return
-        if not set_uniform_cells(
-            grid, connectivity[:width].T, cell_type, n_points
-        ):
-            return
+            grid = vtk.vtkUnstructuredGrid()
+            grid.SetPoints(vtk_points_from_array(points_array))
+            n_points = points_array.shape[1]
+            if connectivity.shape[0] == 3:
+                cell_type, width = vtk.VTK_TRIANGLE, 3
+            elif connectivity.shape[0] >= 10:
+                cell_type, width = vtk.VTK_QUADRATIC_TETRA, 10
+            elif connectivity.shape[0] >= 4:
+                cell_type, width = vtk.VTK_TETRA, 4
+            else:
+                return
+            if not set_uniform_cells(
+                grid, connectivity[:width].T, cell_type, n_points, cache_owner=mesh
+            ):
+                return
 
-        surface = vtk.vtkDataSetSurfaceFilter()
-        surface.SetInputData(grid)
+            surface = vtk.vtkDataSetSurfaceFilter()
+            surface.SetInputData(grid)
+            surface.Update()
+            cached_surface = vtk.vtkPolyData()
+            cached_surface.DeepCopy(surface.GetOutput())
+            try:
+                mesh._pylcss_undeformed_surface_pd = cached_surface
+            except Exception:
+                pass
+
         mapper = vtk.vtkPolyDataMapper()
-        mapper.SetInputConnection(surface.GetOutputPort())
+        mapper.SetInputData(cached_surface)
         actor = vtk.vtkActor()
         actor.SetMapper(mapper)
         actor.GetProperty().SetRepresentationToWireframe()

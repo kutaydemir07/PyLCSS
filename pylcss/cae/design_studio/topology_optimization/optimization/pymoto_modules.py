@@ -36,6 +36,81 @@ def _make_passive_clamp_module() -> type[object]:
     return _PassiveClamp
 
 
+def _make_manufacturing_module() -> type[object]:
+    """Apply grid shape controls with the corresponding adjoint sensitivities."""
+    pym = import_pymoto()
+
+    class _Manufacturing(pym.Module):
+        def __init__(self, elements, source, active, fixed, problem):
+            super().__init__()
+            self.elements = elements
+            self.active = active[elements]
+            occupied = source[elements]
+            state = np.where(self.active, 1, np.where(fixed[elements] > .5, 2, 0))
+            self.fixed = fixed[elements]
+            self.mirrors = [i for i, axis in enumerate("XYZ") if axis in problem.symmetry_axes]
+            for axis in self.mirrors:
+                if not np.array_equal(state, np.flip(state, axis)):
+                    raise ValueError(f"Design space and preserved regions must be symmetric about the {'XYZ'[axis]} mid-plane.")
+            self.extrusion = None if problem.extrusion_axis == "NONE" else "XYZ".index(problem.extrusion_axis)
+            if self.extrusion is not None:
+                oriented = np.moveaxis(state, self.extrusion, 0)
+                occupied_sections = np.moveaxis(occupied, self.extrusion, 0).any(axis=(1, 2))
+                sections = oriented[occupied_sections]
+                if len(sections) and not np.all(sections == sections[0]):
+                    raise ValueError("Extrusion requires a constant design and preserved cross-section along its axis.")
+            direction = problem.draw_direction
+            self.draw_axis = None if direction == "NONE" else "XYZ".index(direction[-1])
+            self.reverse = direction.startswith("-")
+            if self.draw_axis is not None:
+                draw_state = self._orient(np.where(occupied, state, -1))
+                material = draw_state >= 0
+                before = np.maximum.accumulate(material, axis=0)
+                after = np.maximum.accumulate(material[::-1], axis=0)[::-1]
+                if np.any(before & after & ~material):
+                    raise ValueError("Single draw requires a continuous design space along each pull line.")
+                if np.any(material & (np.maximum.accumulate(draw_state, axis=0) > draw_state)):
+                    raise ValueError("A preserved region obstructs the selected draw direction.")
+
+        def _orient(self, array):
+            oriented = np.moveaxis(array, self.draw_axis, 0)
+            return oriented[::-1] if self.reverse else oriented
+
+        def _linear_controls(self, array):
+            for axis in self.mirrors:
+                array = .5 * (array + np.flip(array, axis))
+            if self.extrusion is not None:
+                count = self.active.sum(axis=self.extrusion, keepdims=True)
+                total = np.sum(np.where(self.active, array, 0.), axis=self.extrusion, keepdims=True)
+                array = np.where(self.active, total / np.maximum(count, 1), array)
+            return array
+
+        def __call__(self, density):
+            array = self._linear_controls(np.asarray(density)[self.elements])
+            if self.draw_axis is not None:
+                axis_density = self._orient(np.where(self.active, array, self.fixed))
+                envelope = np.maximum.accumulate(axis_density, axis=0)
+                indices = np.arange(len(axis_density))[:, None, None]
+                latest = np.maximum.accumulate(np.where(axis_density == envelope, indices, 0), axis=0)
+                self.draw_sources = np.take_along_axis(self._orient(self.elements), latest, axis=0)
+                array = np.moveaxis(envelope[::-1] if self.reverse else envelope, 0, self.draw_axis)
+            projected = np.empty_like(density)
+            projected[self.elements] = array
+            return projected
+
+        def _sensitivity(self, derivative):
+            gradient = np.asarray(derivative)[self.elements]
+            if self.draw_axis is not None:
+                gradient = np.bincount(self.draw_sources.ravel(), weights=self._orient(gradient).ravel(),
+                                       minlength=self.elements.size)[self.elements]
+                gradient[~self.active] = 0.
+            result = np.empty_like(derivative)
+            result[self.elements] = self._linear_controls(gradient)
+            return [result]
+
+    return _Manufacturing
+
+
 def _make_volume_constraint_module() -> type[object]:
     """Build a mutable mean-density constraint for robust volume adaptation."""
     pym = import_pymoto()
@@ -167,6 +242,70 @@ def _make_simp_module() -> type[object]:
             return [np.asarray(dy, dtype=float) * derivative]
 
     return _SimpInterpolation
+
+
+def _make_lattice_interpolation_module() -> type[object]:
+    """Homogenized cell stiffness where a projected existence field puts material.
+
+    Two fields describe a lattice design. The existence ``t`` is filtered and
+    projected like a topology density, so it ends at void or material; the
+    relative density ``rho`` of the cell family, bounded by the study's minimum
+    and maximum, grades the cells inside the material. Each cubic constant
+    (C11, C12, C44) is ``floor + t^p * law(rho)``: SIMP on the existence makes
+    partial material inefficient, while the family's homogenized law makes
+    every density in the bounds a real periodic cell without penalty.
+    ``floor`` keeps empty elements from making K singular. The output has one
+    row per constant and one column per element.
+    """
+    pym = import_pymoto()
+
+    class _LatticeInterpolation(pym.Module):
+        def __init__(self, law, penal: float, young: float, floor: float) -> None:
+            super().__init__()
+            self.law = law
+            self.penal = float(penal)
+            self.young = float(young)
+            solid = law.evaluate(np.array([1.0]), young=self.young)
+            self.floor = float(floor) * np.array([float(value[0]) for value in solid])
+
+        def constants(self, existence: object, density: object):
+            """Constants and their derivatives with respect to existence and cell density."""
+            t = np.clip(np.asarray(existence, dtype=float), 0.0, 1.0)
+            rho = np.clip(np.asarray(density, dtype=float), 0.0, 1.0)
+            cell, cell_gradient = self.law.evaluate_with_gradient(rho, young=self.young)
+            cell = np.asarray(cell, dtype=float)
+            weight = t ** self.penal
+            values = self.floor[:, None] + weight * cell
+            d_existence = self.penal * t ** (self.penal - 1.0) * cell
+            d_density = weight * np.asarray(cell_gradient, dtype=float)
+            return values, d_existence, d_density
+
+        def __call__(self, existence: object, density: object) -> np.ndarray:
+            values, self._d_existence, self._d_density = self.constants(existence, density)
+            return values
+
+        def _sensitivity(self, dy: object) -> list[np.ndarray]:
+            dy = np.asarray(dy, dtype=float)
+            return [np.sum(dy * self._d_existence, axis=0), np.sum(dy * self._d_density, axis=0)]
+
+    return _LatticeInterpolation
+
+
+def _make_element_product_module() -> type[object]:
+    """Element-wise product of two fields, e.g. existence times cell density."""
+    pym = import_pymoto()
+
+    class _ElementProduct(pym.Module):
+        def __call__(self, first: object, second: object) -> np.ndarray:
+            self._first = np.asarray(first, dtype=float)
+            self._second = np.asarray(second, dtype=float)
+            return self._first * self._second
+
+        def _sensitivity(self, dy: object) -> list[np.ndarray]:
+            dy = np.asarray(dy, dtype=float)
+            return [dy * self._second, dy * self._first]
+
+    return _ElementProduct
 
 
 def _make_sparse_to_csc_module() -> type[object]:

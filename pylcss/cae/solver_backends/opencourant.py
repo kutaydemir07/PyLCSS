@@ -4,15 +4,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import logging
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+from pylcss.process_utils import windows_io_path
 
 from pylcss.cae.solver_backends.base import ExternalRunConfig, SolverBackendError
 from pylcss.cae.solver_backends.execution import make_work_dir, tail
+from pylcss.cae.solver_backends.mesh import compact_tet4_mesh
 from pylcss.cae.solver_backends.opencourant_deck import (
     _build_engine_deck,
     _build_keyword_deck,
@@ -25,6 +27,7 @@ from pylcss.cae.solver_backends.opencourant_results import (
     wrap_deck_result,
 )
 from pylcss.cae.solver_backends.opencourant_runtime import (
+    native_run_directory,
     read_courant_diagnostics,
     resolve_opencourant_executables,
     run_engine,
@@ -111,7 +114,7 @@ def _find_engine_deck(work_dir: Path, job_name: str) -> Path:
 
 def _write_text(path: Path, content: str, *, label: str) -> None:
     try:
-        path.write_text(content, encoding="utf-8")
+        windows_io_path(path).write_text(content, encoding="utf-8")
     except OSError as exc:
         raise SolverBackendError(f"Could not write {label} {path}: {exc}") from exc
 
@@ -227,7 +230,7 @@ def run_opencourant_existing_deck(
                 f"OpenCourant Engine deck file not found: {source_engine}"
             )
 
-    work_dir = make_work_dir("pylcss_courant_deck_", config.work_dir)
+    work_dir = make_work_dir("pylcss_courant_deck_", config.work_dir, isolate=True)
     staged_deck = stage_file(source_deck, work_dir)
     starter, engine = resolve_opencourant_executables(
         config.executable,
@@ -256,46 +259,47 @@ def run_opencourant_existing_deck(
             "PYLCSS_OPENCOURANT_STARTER."
         )
     job_name = _model_job_name(staged_deck)
-    starter_log = run_starter(
-        starter,
-        staged_deck,
-        work_dir=work_dir,
-        timeout_s=timeout_s,
-        cancel_callback=config.cancel_callback,
-        job_name=job_name,
-        user_supplied=True,
-    )
-    status = "starter_completed"
-    staged_engine = (
-        stage_file(source_engine, work_dir)
-        if source_engine is not None
-        else _find_engine_deck(work_dir, job_name)
-    )
-    if engine is None:
-        raise SolverBackendError(
-            "OpenCourant Engine executable not found. Run "
-            "scripts/install_solvers.py --only opencourant or set "
-            "PYLCSS_OPENCOURANT_ENGINE."
+    with native_run_directory(work_dir, job_name) as native_dir:
+        starter_log = run_starter(
+            starter,
+            native_dir / staged_deck.name,
+            work_dir=native_dir,
+            timeout_s=timeout_s,
+            cancel_callback=config.cancel_callback,
+            job_name=job_name,
+            user_supplied=True,
         )
-    engine_log = run_engine(
-        engine,
-        staged_engine,
-        work_dir=work_dir,
-        timeout_s=timeout_s,
-        cancel_callback=config.cancel_callback,
-        job_name=_model_job_name(staged_engine),
-        user_supplied=True,
-    )
+        native_engine = (
+            stage_file(source_engine, native_dir)
+            if source_engine is not None
+            else _find_engine_deck(native_dir, job_name)
+        )
+        if engine is None:
+            raise SolverBackendError(
+                "OpenCourant Engine executable not found. Run "
+                "scripts/install_solvers.py --only opencourant or set "
+                "PYLCSS_OPENCOURANT_ENGINE."
+            )
+        engine_job_name = _model_job_name(native_engine)
+        engine_log = run_engine(
+            engine,
+            native_engine,
+            work_dir=native_dir,
+            timeout_s=timeout_s,
+            cancel_callback=config.cancel_callback,
+            job_name=engine_job_name,
+            user_supplied=True,
+        )
+        frames, animation_warnings = read_animation_frames(
+            native_dir,
+            engine_job_name,
+            converter=resolve_anim_to_vtk(),
+            timeout_s=timeout_s,
+            end_time=end_time,
+        )
+    staged_engine = work_dir / native_engine.name
     solver_log = tail(engine_log + "\n" + starter_log)
     status = "engine_completed"
-
-    frames, animation_warnings = read_animation_frames(
-        work_dir,
-        _model_job_name(staged_engine),
-        converter=resolve_anim_to_vtk(),
-        timeout_s=timeout_s,
-        end_time=end_time,
-    )
     warnings = display_warnings + list(animation_warnings)
     _scale_frame_stress(frames, stress_scale_to_mpa)
     if not frames:
@@ -460,8 +464,13 @@ def run_opencourant_crash(
     hourglass_coefficient: float = 0.10,
     acceleration_cfc: int = 60,
     force_cfc: int = 600,
+    progress_callback: Callable[[str, float | None], None] | None = None,
 ) -> dict[str, Any]:
     """Generate a crash deck, optionally solve it, and import animations."""
+    def report(stage: str, simulated_time: float | None = None) -> None:
+        if progress_callback is not None:
+            progress_callback(stage, simulated_time)
+
     submitted_disp_scale = disp_scale
     (
         constraints,
@@ -501,12 +510,35 @@ def run_opencourant_crash(
     acceleration_cfc = int(acceleration_cfc)
     force_cfc = int(force_cfc)
     warnings: list[str] = []
+    mesh, node_index_map = compact_tet4_mesh(mesh, warnings)
+    if node_index_map is not None:
+        def _remap_entities(items: Any) -> Any:
+            if isinstance(items, Mapping):
+                copied = dict(items)
+                if copied.get("node_ids") is not None:
+                    copied["node_ids"] = [
+                        node_index_map[int(i)]
+                        for i in np.asarray(copied["node_ids"], dtype=int).reshape(-1)
+                        if int(i) in node_index_map
+                    ]
+                if "geometries" in copied and isinstance(copied["geometries"], list):
+                    copied["geometries"] = [_remap_entities(g) for g in copied["geometries"]]
+                if "face_list" in copied and isinstance(copied["face_list"], list):
+                    copied["face_list"] = [_remap_entities(g) for g in copied["face_list"]]
+                if copied.get("mesh") is not None:
+                    copied["mesh"] = mesh
+                return copied
+            return items
+
+        constraints = [_remap_entities(c) for c in constraints]
+        impact = _remap_entities(impact)
     _display_scale(submitted_disp_scale, warnings)
     job_name = config.validated_job_name(default="pylcss_opencourant")
-    work_dir = make_work_dir("pylcss_opencourant_", config.work_dir)
+    work_dir = make_work_dir("pylcss_opencourant_", config.work_dir, isolate=True)
     deck_path = work_dir / f"{job_name}.k"
     engine_deck_path = work_dir / f"{job_name}_0001.rad"
     deck_metadata: dict[str, Any] = {}
+    report("Writing OpenCourant input")
     _write_text(
         deck_path,
         _build_keyword_deck(
@@ -548,67 +580,75 @@ def run_opencourant_crash(
     if config.run_solver:
         if starter is None:
             raise SolverBackendError(
-                "OpenCourant Starter executable not found. Set the node path, "
-                "add starter_* to PATH, define PYLCSS_OPENCOURANT_STARTER, or "
-                "run scripts/install_solvers.py."
+                "OpenCourant Starter executable not found. Set the Starter program in Advanced settings "
+                "or run scripts/install_solvers.py --only opencourant."
             )
-        starter_log = run_starter(
-            starter,
-            deck_path,
-            work_dir=work_dir,
-            timeout_s=timeout_s,
-            cancel_callback=config.cancel_callback,
-            job_name=job_name,
-            user_supplied=False,
-        )
-        status = "starter_completed"
-        if engine is None:
-            raise SolverBackendError(
-                "Starter completed but no Engine executable was found; set "
-                "the node Engine path or reinstall OpenCourant."
+        with native_run_directory(work_dir, job_name) as native_dir:
+            report("OpenCourant Starter · Checking model")
+            starter_log = run_starter(
+                starter,
+                native_dir / deck_path.name,
+                work_dir=native_dir,
+                timeout_s=timeout_s,
+                cancel_callback=config.cancel_callback,
+                job_name=job_name,
+                user_supplied=False,
             )
+            if engine is None:
+                raise SolverBackendError(
+                    "Starter completed but no Engine executable was found. Set the Engine program in Advanced settings."
+                )
 
-        # Starter rewrites this file, so restore the requested Engine controls.
-        _write_engine_deck(
-            engine_deck_path,
-            job_name=job_name,
-            end_time=end_time,
-            output_dt=output_dt,
-            history_dt=history_dt,
-            mass_scaling_dt=mass_scaling_dt,
-            mass_scaling_scale=mass_scaling_scale,
-            time_step_scale=time_step_scale,
-        )
-        engine_log = run_engine(
-            engine,
-            engine_deck_path,
-            work_dir=work_dir,
-            timeout_s=timeout_s,
-            cancel_callback=config.cancel_callback,
-            job_name=job_name,
-            user_supplied=False,
-            element_count=_mesh_element_count(mesh),
-        )
+            # Starter rewrites this file, so restore the requested Engine controls.
+            native_engine = native_dir / engine_deck_path.name
+            _write_engine_deck(
+                native_engine,
+                job_name=job_name,
+                end_time=end_time,
+                output_dt=output_dt,
+                history_dt=history_dt,
+                mass_scaling_dt=mass_scaling_dt,
+                mass_scaling_scale=mass_scaling_scale,
+                time_step_scale=time_step_scale,
+            )
+            report("OpenCourant Engine", 0.0)
+            engine_log = run_engine(
+                engine,
+                native_engine,
+                work_dir=native_dir,
+                timeout_s=timeout_s,
+                cancel_callback=config.cancel_callback,
+                job_name=job_name,
+                user_supplied=False,
+                element_count=_mesh_element_count(mesh),
+                on_time=(lambda time_ms: report("OpenCourant Engine", time_ms)) if progress_callback is not None else None,
+            )
+            report("Importing animation frames")
+            frames = _import_generated_frames(
+                mesh,
+                work_dir=native_dir,
+                job_name=job_name,
+                timeout_s=timeout_s,
+                end_time=end_time,
+                warnings=warnings,
+            )
+            report("Importing time histories")
+            try:
+                solver_history = read_opencourant_time_history(
+                    native_dir,
+                    job_name,
+                    solver_executable=engine,
+                    timeout_s=min(timeout_s, 120.0),
+                )
+                warnings.extend(str(item) for item in solver_history.get("warnings", []))
+            except (OSError, RuntimeError, ValueError) as exc:
+                warnings.append(f"OpenCourant T01 history could not be imported: {exc}")
+        if native_dir != work_dir:
+            for key in ("source_file", "source_csv"):
+                if solver_history.get(key):
+                    solver_history[key] = str(work_dir / Path(solver_history[key]).name)
         solver_log = tail(engine_log + "\n" + starter_log)
         status = "engine_completed"
-        frames = _import_generated_frames(
-            mesh,
-            work_dir=work_dir,
-            job_name=job_name,
-            timeout_s=timeout_s,
-            end_time=end_time,
-            warnings=warnings,
-        )
-        try:
-            solver_history = read_opencourant_time_history(
-                work_dir,
-                job_name,
-                solver_executable=engine,
-                timeout_s=min(timeout_s, 120.0),
-            )
-            warnings.extend(str(item) for item in solver_history.get("warnings", []))
-        except (OSError, RuntimeError, ValueError) as exc:
-            warnings.append(f"OpenCourant T01 history could not be imported: {exc}")
 
     measurement = dict(deck_metadata.get("measurement") or {})
     measurement["solver_diagnostics"] = read_courant_diagnostics(
@@ -628,6 +668,8 @@ def run_opencourant_crash(
         "force_cfc": force_cfc,
     }
 
+    if config.run_solver:
+        report("Checking crash results")
     if frames:
         return build_generated_crash_result(
             mesh=mesh,

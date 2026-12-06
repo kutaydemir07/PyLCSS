@@ -1,0 +1,75 @@
+{
+  "format": "pylcss-study",
+  "version": 1,
+  "kind": "topopt",
+  "name": "Quick Start: Cantilever Block",
+  "description": "Small, fast cantilever: a first check that topology optimisation works.",
+  "parts": [
+    {
+      "name": "Block",
+      "geometry": {
+        "description": "100 x 40 x 20 mm block."
+      },
+      "material": {
+        "name": "Structural Steel",
+        "settings": {}
+      }
+    }
+  ],
+  "solver": {
+    "cad_export_filename": "quick_cantilever_optimized.step",
+    "non_design_enabled": true,
+    "non_design_regions": "[{\"name\": \"Clamp pad\", \"face_indices\": [0], \"thickness_mm\": 5.0, \"face_signatures\": [{\"type\": \"PLANE\", \"area\": 800.0, \"center\": [-50.0, 0.0, 0.0]}]}, {\"name\": \"Load pad\", \"face_indices\": [1], \"thickness_mm\": 5.0, \"face_signatures\": [{\"type\": \"PLANE\", \"area\": 800.0, \"center\": [50.0, 0.0, 0.0]}]}]",
+    "topology_minimum_solid_size_mm": 5.0,
+    "volfrac": 0.4
+  },
+  "supports": [
+    {
+      "name": "Clamped End",
+      "settings": {},
+      "selection": {
+        "description": "Face at x = -50 mm",
+        "part": "Block",
+        "selector_type": "Direction",
+        "direction": "<X"
+      }
+    }
+  ],
+  "loads": [
+    {
+      "name": "Tip Load 1 kN Down",
+      "settings": {},
+      "selection": {
+        "description": "Face at x = +50 mm",
+        "part": "Block",
+        "selector_type": "Direction",
+        "direction": ">X"
+      }
+    }
+  ],
+  "info": {
+    "copyright": "Copyright (c) 2026 Kutay Demir.",
+    "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+    "title": "Quick Start: Cantilever Block",
+    "purpose": "A cantilever block clamped at one end and loaded at the other; the fastest TopOpt example.",
+    "engineering_decision": "Confirm the TopOpt workflow end to end before larger studies.",
+    "baseline": "One face is clamped, 1 kN acts on the opposite face, and both end pads are preserved. The volume limit is 40%.",
+    "design_variables": [
+      "Material fraction (40 %)",
+      "Minimum member size (5 mm, giving 1.67 mm voxels)"
+    ],
+    "load_cases": [
+      "Left end face fixed; 1 kN downward on the right end face."
+    ],
+    "fidelity": "Linear-elastic SIMP compliance optimisation on about 17,000 voxels of 1.67 mm.",
+    "visual_target": "A connected bending load path between the preserved end pads.",
+    "workflow": [
+      "Run the optimisation.",
+      "Review the recovered surface, build CAD, and run independent FEA before exporting STEP."
+    ],
+    "acceptance_criteria": [
+      "One connected part from the clamped face to the loaded face.",
+      "Final material fraction within 1 % of 40 %."
+    ]
+  }
+}

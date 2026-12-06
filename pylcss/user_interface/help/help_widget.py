@@ -107,11 +107,11 @@ pip install -e ".[mdao,cae]"</pre>
 <h2>MDAO Project Folder</h2>
 <p>In MDAO, select <b>File &rarr; Save Project</b>. This creates a folder named after the product and saves Modeling, Surrogates, Solution Space, Optimization, and Sensitivity state. Select <b>File &rarr; Load Project</b> to restore the project folder.</p>
 <h2>CAE Study Files</h2>
-<p>The CAE workbench stores the node graph and settings in a <code>.cad</code> file. Computed FEA, modal, impact, and topology results are stored beside it in a companion <code>.cad.results.h5</code> file. Always keep the study file and its companion HDF5 file together when moving projects.</p>
+<p>A CAE study (FEA, crash, topology optimization or lattice infill) is saved as one <code>.study</code> file holding its parts, mesh, supports, loads and solver settings. Geometry files it references are stored relative to the study file, so keep them together when moving a project. Results are not saved in the study; run it again or use <b>File &rarr; Export Results</b>.</p>
 <h2>Combined Workflows</h2>
-<p>Load the project folder in MDAO. To open linked CAD models in CAE, select <b>Open</b> on the CAE toolbar and choose <code>design_studio.cad</code> from that project folder.</p>
+<p>Load the project folder in MDAO. MDAO models call CAE studies by their <code>.study</code> path; select <b>Open</b> on the CAE toolbar and choose that file to edit the study.</p>
 <h2>Computed Results Export</h2>
-<p>Click <b>Save Results</b> in CAE to export computed results to JSON or HDF5. To export geometry, use the STEP, IGES, or STL actions.</p>
+<p>Select <b>File &rarr; Export Results</b> in CAE, or <b>Export Results</b> under the study's Results item, to write computed results to JSON or HDF5.</p>
 """, "Getting Started"),
 
     "Interface": _page("""
@@ -120,10 +120,10 @@ pip install -e ".[mdao,cae]"</pre>
 <p>Use the top navigation row to switch pages: <b>Modeling</b>, <b>Surrogates</b>, <b>Solution Space</b>, <b>Optimization</b>, <b>Sensitivity</b>, and <b>Help</b>. Click a name to open its page. An underline marks the active page.</p>
 <h2>CAE Workbench Layout</h2>
 <ul>
-<li><b>Page Navigation:</b> Top navigation row to switch between <b>Setup</b> (CAD modeling, node graph, and physics solvers) and <b>Results</b> (comprehensive data tables, convergence curves, and mechanical KPIs).</li>
-<li><b>Left Panel:</b> Dual-tab dock featuring the hierarchical <b>Study Tree</b> outliner and searchable <b>Library</b> catalog.</li>
-<li><b>Center Area:</b> Flexible workspace with <b>3D Focus</b>, <b>Split View</b> (Side-by-Side or Stacked), and <b>Graph Focus</b> layout modes.</li>
-<li><b>Right Panel:</b> Collapsible Inspector dock with node <b>Properties</b> and simulation <b>Results</b>.</li>
+<li><b>Study outline (left, top):</b> the study's parts, mesh, supports, loads, load cases, solver and results. <b>Add</b> creates parts, supports and loads.</li>
+<li><b>Details (left, below the outline):</b> the settings of the selected item. A support or load lists the faces it applies to under <b>Applies To</b>: <b>Pick in Viewer</b> (click selects, Ctrl+click adds or removes, Shift+click removes, then <b>Done</b>) or a <b>Rule</b> (direction, position, tag or a mesh expression) that follows geometry changes. The panel says how many faces are selected.</li>
+<li><b>3D view (centre):</b> the geometry with support and load symbols, the mesh, or the selected result.</li>
+<li><b>Results:</b> select the <b>Results</b> item after a run to choose the load case and the result quantity. <b>Tables &amp; Graphs</b> opens the full-width tables and trends; <b>Back to Study</b> returns.</li>
 </ul>
 <h2>Keyboard Shortcuts</h2>
 <table>
@@ -178,7 +178,7 @@ pip install -e ".[mdao,cae]"</pre>
 
     "Meshing": _page("""
 <h1>Meshing</h1>
-<p>The <b>Mesh</b> node uses Netgen through OpenCASCADE to create solid tetrahedral or shell meshes. Local sizing is supported on selected CAD faces.</p>
+<p>PyLCSS uses Gmsh to create solid tetrahedral and triangular shell meshes. You can apply local sizing to selected CAD faces.</p>
 <table>
 <tr><th>Mesh Type</th><th>Element Type</th><th>Recommended Application</th></tr>
 <tr><td><b>Tet (Linear)</b></td><td>C3D4</td><td>Fast preliminary checks and coarse screening.</td></tr>
@@ -237,32 +237,32 @@ pip install -e ".[mdao,cae]"</pre>
 
     "Impact": _page("""
 <h1>Impact and Crashworthiness</h1>
-<p>The <b>Impact Solver</b> node runs dynamic transient impact simulations with OpenCourant.</p>
+<p>A <b>Crash</b> study uses OpenCourant to run explicit dynamics for one deformable component.</p>
 <h2>Scenario Setup</h2>
 <ul>
-<li><b>Fixed specimen + moving impactor:</b> Requires impact face selection and rear support.</li>
-<li><b>Moving body + fixed wall:</b> Specify body velocity; supports are not required.</li>
-<li><b>Prescribed moving wall:</b> Requires impact face selection; rear support is not required.</li>
+<li><b>Fixed specimen + moving impactor:</b> Select the impact face and mount the specimen with a support. Positive impactor mass allows deceleration. Zero mass imposes constant wall velocity.</li>
+<li><b>Moving body + fixed wall:</b> Set the body's initial velocity. The body is free to move and can carry optional ballast at its trailing end.</li>
+<li><b>Prescribed moving wall:</b> Select the impact face and set the constant wall velocity. Include external work when interpreting the energy balance.</li>
 </ul>
-<p>Velocity uses mm/ms (numerically equivalent to m/s); mass is defined on Impact Setup; End Time uses ms.</p>
+<p>Velocity is entered in m/s, mass in kg, and End time in ms. The Solver panel shows output controls. Advanced settings contains CFC filtering, time-step controls, and the run output folder.</p>
 <h2>Crash Performance Indicators (KPIs)</h2>
-<p>The Results panel computes standard vehicle crashworthiness metrics:</p>
+<p>The Results panel reports component crashworthiness metrics.</p>
 <ul>
-<li><b>Crash Force Efficiency (CFE):</b> Ratio of mean crushing force to peak force ($F_{\\text{mean}} / F_{\\text{peak}}$). Displays qualitative status: &ge;70% Excellent (Progressive Buckling), &ge;50% Good, &lt;50% Low Efficiency.</li>
+<li><b>Crush force efficiency (CFE).</b> Mean crush force divided by peak crush force using the same signal.</li>
 <li><b>Specific Energy Absorption (SEA):</b> Absorbed energy per unit mass in kJ/kg ($E_{\\text{abs}} / \\text{mass}$).</li>
 <li><b>Peak Crushing Force ($F_{\\text{peak}}$) & Mean Force ($F_{\\text{mean}}$):</b> Displayed in kN.</li>
-<li><b>Useful Crush Stroke & Absorbed Energy:</b> Total deformation distance (mm) and energy (kJ).</li>
+<li><b>Crush stroke and internal energy.</b> Maximum reported crush stroke in mm and internal energy at the end of the run in kJ. Review plastic work separately when the solver reports it.</li>
 <li><b>Eroded Elements:</b> Number of failed elements removed by constitutive criteria.</li>
 </ul>
 <h2>Solution Quality and Energy Gates</h2>
-<p>The solver qualifies the explicit solution through automated physical checks:</p>
+<p>Results lists solver completion, numerical quality, and physical validation. Numerical checks screen the run. Physical validation requires correlation with a test.</p>
 <ul>
 <li><b>Energy Balance Error:</b> Must remain &le; 5% for a qualified solution.</li>
 <li><b>Hourglass Energy Ratio:</b> Must remain &le; 10% of total energy.</li>
 <li><b>Hourglass + Contact Energy:</b> Combined artificial dissipation must remain &le; 15%.</li>
-<li><b>Added Mass Ratio:</b> Mass scaling added mass must remain &le; 1%.</li>
+<li><b>Added mass.</b> The check uses the peak solver-reported percentage relative to the original system mass, including mass added at startup. Up to 1% passes, up to 3% requires review, and values above 3% fail the check.</li>
 </ul>
-<div class="tip"><b>Interactive curves:</b> Click <b>View Time-History Curves</b> to open the interactive chart dialog for force-displacement ($F$-$d$), energy components, and deceleration pulses.</div>
+<div class="tip">Open <b>Checks &amp; Tables</b> for diagnostics and <b>Crash Curves</b> for force, energy, velocity, and deceleration histories. Click a curve to inspect the nearest saved animation frame. Use <b>Scale</b> in the playback bar to change displayed deformation.</div>
 """, "CAE — CAD and Simulation"),
 
     "Topology Optimization": _page("""
@@ -280,23 +280,23 @@ pip install -e ".[mdao,cae]"</pre>
 <li><b>Validation:</b> Sampled geometric error, orientation, material volume, cavity preservation, and STEP reimport.</li>
 </ol>
 <p>CAD conversion checks material volume, cavities, sampled surface deviation, and STEP reimport. If conversion cannot preserve the shape, the recovered surface remains available for STL export. Conversion progress shows preparation stages.</p>
-<p><b>Density</b> shows the solved voxels and <b>STL Shape</b> shows the recovered solid surface mesh. <b>CAD</b> appears after a CAD body has been built, and <b>FEA</b> fields appear after independent analysis. After solving TopOpt, <b>Generate Lattice</b> creates graded cells within the optimized envelope and adds the <b>Lattice</b> view. Preserved interfaces remain solid. <b>Lattice Infill</b> fills an existing body with uniform cells.</p>
+<p><b>Density</b> shows the solved voxels and <b>STL Shape</b> shows the recovered solid surface mesh. <b>CAD</b> appears after a CAD body has been built, and <b>FEA</b> fields appear after independent analysis. After a <b>Lattice</b> optimization, <b>Generate Lattice</b> builds the optimized graded cells and adds the <b>Lattice</b> view. Preserved interfaces remain solid. <b>Lattice Infill</b> fills an existing body with uniform cells.</p>
 <p>Use <b>Volume Remesh</b> to create a solid tetrahedral mesh for downstream CalculiX validation.</p>
 """, "CAE — CAD and Simulation"),
 
-    "Generate Lattice": _page("""
-<h1>Generate Lattice after TopOpt</h1>
-<p>Run the <b>Topology Solver</b>, then open <b>Generate Lattice</b> in its inspector. Choose the lattice type, cell size, minimum printable wall or strut thickness, boundary skin, and minimum/maximum cell density. Zero cell size selects <b>Auto fit</b>: local design thickness controls pitch, non-design pads are excluded, and features too small for printable cells stay solid. Boundary cells are trimmed and joined to the skin. Zero wall and skin dimensions use automatic sizing.</p>
-<p>Generation maps the smoothed optimized density field to local cell thickness inside the retained topology envelope. It preserves solid non-design interfaces and voids. Changing a cell family and generating again uses the saved original solve; <b>Show Solid TopOpt Result</b> restores its geometry.</p>
+    "Lattice Optimization": _page("""
+<h1>Lattice Optimization</h1>
+<p>Set <b>Optimization type</b> to <b>Lattice</b> in the TopOpt inspector and choose the <b>Lattice type</b>, <b>Minimum density</b> and <b>Maximum density</b>. The solver then optimizes the relative density of that cell, using its homogenized cubic stiffness, under the same supports, loads and target volume. Elements below the minimum density become void, elements between the bounds become cells of that relative density, and elements above the maximum density become solid. Lattice optimization minimizes compliance; Stress-Limited Mass is unavailable because homogenized stress is not the stress inside a cell.</p>
+<p>After the solve, the inspector reports the share of void, cells and solid, and a zoning check: the change in compliance when the design is rounded to these three zones and analysed again. For a single load case, a solid/void Topology result is generally stiffer at the same material volume; lattices are chosen for additive manufacturing, energy absorption or several load directions.</p>
+<p><b>Generate Lattice</b> builds the optimized cells inside the optimized boundary. Choose cell size, minimum printable wall or strut thickness, boundary skin and lattice quality. Zero cell size selects <b>Auto fit</b>. Non-design interfaces stay solid. <b>Show Optimization Result</b> restores the optimized density and boundary.</p>
 <ul>
 <li><b>Octet Truss:</b> Stretch-dominated reference for structural stiffness.</li>
 <li><b>BCC:</b> Compliant strut cells.</li>
 <li><b>Gyroid:</b> Continuous curved sheets.</li>
 <li><b>Schwarz Primitive:</b> Sheet cells with straight channels.</li>
-<li><b>Honeycomb:</b> Directional prismatic cells.</li>
 </ul>
-<p>No cell is best for all loads and manufacturing processes. Density mapping creates a candidate lattice; the original solid solve does not verify its stiffness, stress, buckling or fatigue. Remesh the generated geometry and validate it under the original loads. The original Density, STL Shape, completed CAD and solid FEA views remain accessible; solid FEA is labelled separately from lattice FEA.</p>
-<p>Generation displays the complete lattice mesh and defaults to <b>STL</b>, without building CAD. Original non-design bodies are retained and sampled on the finer manufacturing grid, including their voids. Supported strut representations may also export STEP or 3MF; exports that would omit a skin or protected solid are excluded. <b>Lattice Infill</b> remains available for uniform geometric filling of other solids.</p>
+<p>The optimization uses homogenized properties; it does not resolve stress, buckling or fatigue in the cells. Remesh the generated geometry and validate it under the original loads.</p>
+<p>Generation displays the complete lattice mesh and defaults to <b>STL</b>, without building CAD. Supported strut representations may also export STEP or 3MF; exports that would omit a skin or protected solid are excluded. <b>Lattice Infill</b> remains available for uniform geometric filling of other solids.</p>
 """, "CAE — CAD and Simulation"),
 
     "Units and Solvers": _page("""
@@ -481,7 +481,7 @@ _NAV = [
             "Modal Analysis",
             "Impact",
             "Topology Optimization",
-            "Generate Lattice",
+            "Lattice Optimization",
             "Units and Solvers",
         ],
     ),
@@ -558,6 +558,9 @@ class HelpWidget(QtWidgets.QWidget):
         self._tree.setIndentation(14)
         self._tree.setUniformRowHeights(True)
         self._tree.itemClicked.connect(self._on_tree_click)
+        self._tree.currentItemChanged.connect(
+            lambda current, _prev: self._on_tree_click(current, 0) if current is not None else None
+        )
         side_layout.addWidget(self._tree, 1)
 
         self._browser = QtWidgets.QTextBrowser()
@@ -595,6 +598,17 @@ class HelpWidget(QtWidgets.QWidget):
 
     def _filter_tree(self, query: str) -> None:
         query = query.strip().casefold()
+        plain_index = getattr(self, "_plain_page_index", None)
+        if plain_index is None:
+            import html as _html
+            import re as _re
+
+            tag_re = _re.compile(r"<[^>]+>")
+            plain_index = {
+                key: _html.unescape(tag_re.sub(" ", body)).casefold()
+                for key, body in _PAGES.items()
+            }
+            self._plain_page_index = plain_index
         for index in range(self._tree.topLevelItemCount()):
             parent = self._tree.topLevelItem(index)
             visible_children = 0
@@ -602,7 +616,9 @@ class HelpWidget(QtWidgets.QWidget):
                 child = parent.child(child_index)
                 key = str(child.data(0, QtCore.Qt.UserRole) or "")
                 visible = (
-                    not query or query in (key + " " + _PAGES.get(key, "")).casefold()
+                    not query
+                    or query in key.casefold()
+                    or query in plain_index.get(key, "")
                 )
                 child.setHidden(not visible)
                 visible_children += int(visible)

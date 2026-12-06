@@ -17,11 +17,21 @@ from scipy import ndimage as ndi
 from skimage.measure import marching_cubes
 
 from ..manufacturing import lattice_families as families
-from ..manufacturing.structures import ManufacturingStructureOptions, _tpms_band_for_relative_density
+from ..manufacturing.structures import (
+    ManufacturingStructureOptions,
+    _connect_lattice_components,
+    _tpms_band_for_relative_density,
+)
 from .analytic_shapes import _convert_legacy_to_physical_shapes, _voxel_origin_cell
 
 
 _STRUT_RADIUS_CURVES: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+
+
+def _drop_collapsed_faces(mesh: trimesh.Trimesh) -> None:
+    faces = np.asarray(mesh.faces)
+    mesh.update_faces((faces[:, 0] != faces[:, 1]) & (faces[:, 1] != faces[:, 2]) & (faces[:, 0] != faces[:, 2]))
+    mesh.remove_unreferenced_vertices()
 
 
 def geometry_triangle_mesh(geometry: Any, tolerance: float) -> trimesh.Trimesh:
@@ -47,16 +57,17 @@ def geometry_triangle_mesh(geometry: Any, tolerance: float) -> trimesh.Trimesh:
         from .cad_tessellation import tessellate_cad_absolute
         points, triangles = tessellate_cad_absolute(shape, float(tolerance), 0.15)
         mesh = trimesh.Trimesh(points, triangles, process=True)
-    # OCC poles/seams can contain a zero-area triangle after duplicate seam
-    # vertices merge. Remove those faces without reorienting cavity shells.
-    mesh.update_faces(mesh.nondegenerate_faces())
-    mesh.remove_unreferenced_vertices()
+    # OCC poles/seams, and recovered vertices snapped onto a boundary plane,
+    # leave triangles whose corners merge into one vertex. Remove exactly those
+    # collapsed faces, without reorienting cavity shells. A thin triangle with
+    # three distinct corners still closes the surface and must stay.
+    mesh.merge_vertices()
+    _drop_collapsed_faces(mesh)
     if not mesh.is_watertight:
         trimesh.repair.fill_holes(mesh)
     if not mesh.is_winding_consistent:
         trimesh.repair.fix_winding(mesh)
-    mesh.update_faces(mesh.nondegenerate_faces())
-    mesh.remove_unreferenced_vertices()
+    _drop_collapsed_faces(mesh)
     if not len(mesh.faces) or not mesh.is_winding_consistent or not mesh.is_watertight:
         raise ValueError("The CAD/STL lattice envelope must be a closed, consistently oriented surface.")
     # Preserve inward cavity shells. Fixing every component independently would
@@ -67,59 +78,107 @@ def geometry_triangle_mesh(geometry: Any, tolerance: float) -> trimesh.Trimesh:
     return mesh
 
 
-def _direct_mesh_signed_distance_grid(mesh: trimesh.Trimesh, axes: tuple[np.ndarray, ...], *,
-                                      max_chunk_points=1_000_000,
-                                      progress_callback=None, report=None) -> np.ndarray:
-    from vtkmodules.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray, vtk_to_numpy
-    from vtkmodules.vtkCommonCore import vtkPoints
-    from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
-    from vtkmodules.vtkFiltersCore import vtkImplicitPolyDataDistance
-    from vtkmodules.vtkImagingHybrid import vtkSampleFunction
+class _BoundaryDistance:
+    """Native signed distance to one closed mesh, sampled slab by slab.
 
-    points = vtkPoints()
-    points.SetData(numpy_to_vtk(np.asarray(mesh.vertices, dtype=np.float64), deep=True))
-    faces = np.asarray(mesh.faces, dtype=np.int64)
-    cells = vtkCellArray()
-    cells.SetCells(len(faces), numpy_to_vtkIdTypeArray(
-        np.column_stack((np.full(len(faces), 3, dtype=np.int64), faces)).ravel(), deep=True))
-    poly = vtkPolyData()
-    poly.SetPoints(points)
-    poly.SetPolys(cells)
-    distance = vtkImplicitPolyDataDistance()
-    distance.SetInput(poly)
-    # Reuse one native triangle locator across bounded slabs. Coarsening each
-    # axis to an arbitrary node count erases bores and thin protected regions,
-    # even when the subsequent lattice grid has adequate physical resolution.
-    dims = tuple(len(axis) for axis in axes)
-    field = np.empty(dims, dtype=np.float32)
-    from itertools import product
-    chunk_dims = np.asarray(dims, dtype=int)
-    while np.prod(np.maximum(chunk_dims, 2), dtype=np.int64) > max_chunk_points:
-        dimension = int(np.argmax(chunk_dims))
-        chunk_dims[dimension] = max(1, (int(chunk_dims[dimension]) + 1) // 2)
-    starts = tuple(range(0, dims[index], int(chunk_dims[index])) for index in range(3))
-    slab_count = int(np.prod([len(values) for values in starts]))
-    largest_native_chunk = 0
-    for number, start in enumerate(product(*starts)):
-        if callable(progress_callback):
-            progress_callback(f"Sampling geometric boundary {number + 1}/{slab_count}")
-        end = tuple(min(start[index] + int(chunk_dims[index]), dims[index]) for index in range(3))
-        slices = tuple(slice(start[index], end[index]) for index in range(3))
-        slab_axes = tuple(axis[selection] for axis, selection in zip(axes, slices))
+    Built from plain arrays, so worker processes rebuild the same triangle
+    locator and sample disjoint slabs with exactly the serial code.
+    """
+
+    def __init__(self, vertices, faces):
+        from vtkmodules.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray
+        from vtkmodules.vtkCommonCore import vtkPoints
+        from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
+        from vtkmodules.vtkFiltersCore import vtkImplicitPolyDataDistance
+
+        points = vtkPoints()
+        points.SetData(numpy_to_vtk(np.asarray(vertices, dtype=np.float64), deep=True))
+        faces = np.asarray(faces, dtype=np.int64)
+        cells = vtkCellArray()
+        cells.SetCells(len(faces), numpy_to_vtkIdTypeArray(
+            np.column_stack((np.full(len(faces), 3, dtype=np.int64), faces)).ravel(), deep=True))
+        self._poly = vtkPolyData()
+        self._poly.SetPoints(points)
+        self._poly.SetPolys(cells)
+        self._distance = vtkImplicitPolyDataDistance()
+        self._distance.SetInput(self._poly)
+
+    def sample(self, slab_axes):
+        """Signed distance, negative outside, at every node of one slab; and the native node count."""
+        from vtkmodules.util.numpy_support import vtk_to_numpy
+        from vtkmodules.vtkImagingHybrid import vtkSampleFunction
+
         sampler = vtkSampleFunction()
-        sampler.SetImplicitFunction(distance)
+        sampler.SetImplicitFunction(self._distance)
         sampler.SetModelBounds(*(float(value) for axis in slab_axes for value in (axis[0], axis[-1])))
         # A final one-plane slab uses two coincident native planes; publish
         # only its first plane. vtkSampleFunction requires at least two.
         native_dims = tuple(max(2, len(axis)) for axis in slab_axes)
-        largest_native_chunk = max(largest_native_chunk, int(np.prod(native_dims)))
         sampler.SetSampleDimensions(*native_dims)
         sampler.ComputeNormalsOff()
         sampler.SetOutputScalarTypeToFloat()
         sampler.Update()
         values = vtk_to_numpy(sampler.GetOutput().GetPointData().GetScalars())
         native = values.reshape(native_dims, order="F")
-        field[slices] = -native[tuple(slice(0, end[index]-start[index]) for index in range(3))]
+        return -native[tuple(slice(0, len(axis)) for axis in slab_axes)], int(np.prod(native_dims))
+
+
+_WORKER_DISTANCE = None
+
+
+def _start_distance_worker(vertices, faces):
+    global _WORKER_DISTANCE
+    _WORKER_DISTANCE = _BoundaryDistance(vertices, faces)
+
+
+def _distance_in_worker(slab_axes):
+    return _WORKER_DISTANCE.sample(slab_axes)
+
+
+def _direct_mesh_signed_distance_grid(mesh: trimesh.Trimesh, axes: tuple[np.ndarray, ...], *,
+                                      max_chunk_points=1_000_000,
+                                      progress_callback=None, report=None) -> np.ndarray:
+    from itertools import product
+    from pylcss.process_utils import worker_process_count, worker_process_pool
+
+    vertices = np.asarray(mesh.vertices, dtype=np.float64)
+    faces = np.asarray(mesh.faces, dtype=np.int64)
+    # Sample bounded slabs with one native triangle locator per process.
+    # Coarsening each axis to an arbitrary node count erases bores and thin
+    # protected regions, even when the subsequent lattice grid has adequate
+    # physical resolution.
+    dims = tuple(len(axis) for axis in axes)
+    field = np.empty(dims, dtype=np.float32)
+    chunk_dims = np.asarray(dims, dtype=int)
+    while np.prod(np.maximum(chunk_dims, 2), dtype=np.int64) > max_chunk_points:
+        dimension = int(np.argmax(chunk_dims))
+        chunk_dims[dimension] = max(1, (int(chunk_dims[dimension]) + 1) // 2)
+    starts = tuple(range(0, dims[index], int(chunk_dims[index])) for index in range(3))
+    slabs = [tuple(slice(start[index], min(start[index] + int(chunk_dims[index]), dims[index]))
+                   for index in range(3)) for start in product(*starts)]
+    slab_axes = [tuple(axis[selection] for axis, selection in zip(axes, slices)) for slices in slabs]
+    slab_count = len(slabs)
+    largest_native_chunk = 0
+
+    def store(number, slices, sampled):
+        nonlocal largest_native_chunk
+        values, native_points = sampled
+        field[slices] = values
+        largest_native_chunk = max(largest_native_chunk, native_points)
+        if callable(progress_callback):
+            progress_callback(f"Measuring distance to the part surface ({number + 1} of {slab_count})")
+
+    if callable(progress_callback):
+        progress_callback(f"Measuring distance to the part surface (0 of {slab_count})")
+    workers = worker_process_count(slab_count)
+    if workers > 1:
+        with worker_process_pool(workers, _start_distance_worker, (vertices, faces)) as pool:
+            for number, (slices, sampled) in enumerate(zip(slabs, pool.map(_distance_in_worker, slab_axes))):
+                store(number, slices, sampled)
+    else:
+        distance = _BoundaryDistance(vertices, faces)
+        for number, (slices, axes_of_slab) in enumerate(zip(slabs, slab_axes)):
+            store(number, slices, distance.sample(axes_of_slab))
     if report is not None:
         steps = [float(axis[1] - axis[0]) if len(axis) > 1 else 0. for axis in axes]
         report.update(method="Native triangle signed distance at every requested node",
@@ -239,6 +298,61 @@ def _radius_for_density(mode, density):
     return np.interp(np.clip(density, .001, .95), fractions, radii).astype(np.float32)
 
 
+def _tpms_member_band(options, pitch, thickness, relative):
+    family = options.family
+    fraction = families.tpms_specific_surface_area(options.mode) * thickness / pitch
+    if family.wall_mode == "skeletal":
+        fraction *= .5
+    floor = _tpms_band_for_relative_density(np.asarray(np.clip(fraction, .02, .8)), options.mode)
+    if relative is None:
+        return floor
+    return np.maximum(floor, _tpms_band_for_relative_density(relative, options.mode))
+
+
+def _built_member(options, pitch, thickness, level_shift, contour_level):
+    """Dimensions of the fitted periodic cell away from clips and ligaments."""
+    relative = options.target_relative_density or None
+    if options.variable_density or relative == 1.0:
+        return {}
+    shift = level_shift - contour_level
+    family = options.family
+    if family.is_strut:
+        radius = thickness / 2.
+        if relative is not None:
+            calibrated = float(_radius_for_density(options.mode, relative))
+            radius = max(radius, pitch * calibrated * options.member_scale)
+        fitted = max(radius + shift, thickness / 2. - contour_level)
+        return {"label": "Strut diameter", "value": 2. * fitted}
+    if family.is_tpms:
+        if family.wall_mode == "skeletal":
+            return {}
+        scale = 2. * np.pi / pitch
+        floor = _tpms_member_band(options, pitch, thickness, None) - contour_level * scale
+        band = max(floor, _tpms_member_band(options, pitch, thickness, relative) + shift * scale)
+        unit_field = families.tpms_unit_cell_field(options.mode, 64)
+        fraction = float(np.mean(np.abs(unit_field) <= band))
+        equivalent = fraction * pitch / families.tpms_specific_surface_area(options.mode)
+        return {
+            "label": "Equivalent TPMS wall thickness",
+            "value": equivalent,
+            "description": "Fitted cell material volume divided by its midsurface area. Local thickness varies.",
+        }
+    return {"label": "Wall thickness", "value": max(thickness + 2. * shift, thickness - 2. * contour_level)}
+
+
+def lattice_unit_cell_section(family, relative_density, samples=48):
+    """Return a central section of the selected periodic pattern for setup."""
+    options = ManufacturingStructureOptions(mode=family, target_relative_density=relative_density)
+    if options.family is None:
+        raise ValueError("Choose a supported lattice family.")
+    if relative_density == 1.0:
+        return np.ones((samples, samples), dtype=bool)
+    axis = (np.arange(samples) + .5) / samples
+    level = _lattice_level((axis, axis, np.array([.5])), np.zeros(3), 1.,
+                           1. / 24., options, float(relative_density), None, np.ones(3))
+    return level[:, :, 0] > 0.
+
+
 def _lattice_level(axes, lower, pitch, thickness, options, relative, member_plan, analysis_cell):
     shape = tuple(len(axis) for axis in axes)
     coordinates = tuple(((axis - lower[dimension]) / pitch).reshape(
@@ -260,12 +374,7 @@ def _lattice_level(axes, lower, pitch, thickness, options, relative, member_plan
     if family is not None and family.is_tpms:
         phase = tuple(coordinate * (2.0 * np.pi) for coordinate in coordinates)
         implicit = np.broadcast_to(family.implicit(*phase), shape)
-        fraction = families.tpms_specific_surface_area(options.mode) * thickness / pitch
-        if family.wall_mode == "skeletal":
-            fraction *= .5
-        floor = _tpms_band_for_relative_density(np.asarray(np.clip(fraction, .02, .8)), options.mode, samples=64)
-        band = floor if relative is None else np.maximum(
-            floor, _tpms_band_for_relative_density(relative, options.mode, samples=64))
+        band = _tpms_member_band(options, pitch, thickness, relative)
         level = band - (implicit if family.wall_mode == "skeletal" else np.abs(implicit))
         return (level * (pitch / (2.0 * np.pi))).astype(np.float32)
     if family is not None and family.is_strut:
@@ -435,7 +544,7 @@ def recover_geometry_lattice(density, bounds, cutoff, options: ManufacturingStru
         details['boundary'] = name
         distance_reports.append(details)
         return result
-    stage("Trimming lattice against CAD/STL geometry")
+    stage("Trimming the lattice to the part")
     envelope_mesh = triangles(source_geometry)
     envelope = sample_boundary(envelope_mesh, "Optimized CAD/STL envelope")
     original_boundary = None
@@ -458,7 +567,7 @@ def recover_geometry_lattice(density, bounds, cutoff, options: ManufacturingStru
         bore_records = source_bore_records(source_geometry)
     bore_allowances = []
     if bore_records:
-        stage("Preserving original bore clearance before surface extraction")
+        stage("Keeping hole clearances")
         void_level, bore_allowances = conservative_bore_void_field(axes, bore_records, spacing)
     region_meshes = {}
     prescribed_region_samples = []
@@ -499,7 +608,7 @@ def recover_geometry_lattice(density, bounds, cutoff, options: ManufacturingStru
                     analytic_counts[number] += np.count_nonzero(sampled > contour_level)
                     analytic_masks[number].append((selection, np.packbits(sampled > contour_level)))
                 np.maximum(result[selection], sampled, out=result[selection])
-            stage("Sampling prescribed analytic regions")
+            stage("Locating kept solid regions")
         for number, region in enumerate(analytic):
             if region.is_solid:
                 if not analytic_counts[number]:
@@ -533,7 +642,7 @@ def recover_geometry_lattice(density, bounds, cutoff, options: ManufacturingStru
     np.maximum(envelope, solid_level, out=envelope)
     if original_boundary is not None:
         np.minimum(envelope, original_boundary, out=envelope)
-    stage("Generating continuous lattice cells")
+    stage("Generating lattice cells")
     relative = None
     if options.variable_density:
         relative = np.clip(_sample_analysis(density, axes, lower, cell),
@@ -542,7 +651,7 @@ def recover_geometry_lattice(density, bounds, cutoff, options: ManufacturingStru
         relative = np.full(dims, options.target_relative_density, dtype=np.float32)
     lattice = _lattice_level(axes, lower, pitch, thickness, options, relative, member_plan, cell)
     if adaptation is not None:
-        stage("Applying boundary and load-based cell refinement")
+        stage("Refining cells near boundaries and loads")
         from .lattice_adaptation import blend_boundary_lattice_fields
         refined = _lattice_level(axes, lower, adaptation["refined_pitch_mm"], thickness,
                                  options, relative, None, cell)
@@ -565,19 +674,26 @@ def recover_geometry_lattice(density, bounds, cutoff, options: ManufacturingStru
                 refinement_basis='Resolved lattice FEA utilization; candidate still requires its own reanalysis')
         del refined
     level_shift = 0.
+    domain = (envelope > 0) & (void_level < 0)
+    envelope_count = int(np.count_nonzero(envelope > 0))
+    skin_thickness = options.skin_thickness_voxels * float(np.mean(cell))
+    fixed_count = 0
     if options.target_relative_density > 0 and member_plan is None:
         # Fit a continuous offset of the cell level set against the actual
         # clipped geometry, excluding material prescribed by non-design and
         # skin constraints. One quantile replaces repeated raster builds.
-        domain = (envelope > 0) & (void_level < 0)
         prescribed = solid_level > 0
-        if options.skin_thickness_voxels > 0:
-            prescribed |= envelope < options.skin_thickness_voxels * float(np.mean(cell))
+        if skin_thickness > 0:
+            prescribed |= envelope < skin_thickness
         adjustable = domain & ~prescribed
-        desired = options.target_relative_density * int(np.count_nonzero(envelope > 0))
-        required = desired - int(np.count_nonzero(domain & prescribed))
+        desired = options.target_relative_density * envelope_count
+        fixed_count = int(np.count_nonzero(domain & prescribed))
+        required = desired - fixed_count
         available = int(np.count_nonzero(adjustable))
-        if available:
+        if available and required >= available:
+            # At full occupancy the clipped envelope is the limiting surface.
+            np.maximum(lattice, envelope, out=lattice)
+        elif available:
             fraction = float(np.clip(required / available, 0., 1.))
             values = lattice[adjustable]
             level_shift = -float(np.quantile(values, 1. - fraction))
@@ -591,8 +707,8 @@ def recover_geometry_lattice(density, bounds, cutoff, options: ManufacturingStru
                 lattice += level_shift
     # Only prescribed non-design geometry becomes fully solid. In particular,
     # density == 1 is a cell-sizing request, not an extra protected region.
-    if options.skin_thickness_voxels > 0:
-        skin = options.skin_thickness_voxels * float(np.mean(cell)) - envelope
+    if skin_thickness > 0:
+        skin = skin_thickness - envelope
         np.maximum(lattice, skin, out=lattice)
     np.maximum(lattice, solid_level, out=lattice)
     np.minimum(lattice, -void_level, out=lattice)
@@ -614,15 +730,32 @@ def recover_geometry_lattice(density, bounds, cutoff, options: ManufacturingStru
                              "Resolve the conflicting preserved regions; no region was silently discarded.")
     del prescribed_masks
 
-    stage("Checking lattice material connectivity")
+    stage("Checking lattice connectivity")
+    repair_attempts = 0
+    addition = None
+    if options.repair_connections:
+        stage("Joining trimmed lattice fragments")
+        occupied = lattice > contour_level
+        repaired, repair_attempts = _connect_lattice_components(
+            (envelope > contour_level) & (void_level < -contour_level),
+            occupied, thickness / float(np.min(spacing)), require_face_connection=True,
+        )
+        addition = repaired & ~occupied
+        # Blend the new material into the existing sampled surface and retain
+        # the same CAD and void boundaries used by the unmodified cells.
+        lattice[addition] = np.minimum(
+            float(np.min(spacing)) * .5, np.minimum(envelope[addition], -void_level[addition])
+        )
+        del occupied, repaired
     from .lattice_connectivity import filter_anchored_lattice_material
     connectivity = filter_anchored_lattice_material(lattice, envelope, solid_level, void_level,
         threshold=contour_level, spacing=spacing, progress_callback=stage)
     occupied = lattice > contour_level
-    envelope_count = int(np.count_nonzero(envelope > 0))
+    repaired_samples = int(np.count_nonzero(addition & occupied)) if addition is not None else 0
+    del addition
     built_count = int(np.count_nonzero(occupied))
     achieved = built_count / max(envelope_count, 1)
-    stage("Meshing the continuous lattice surface")
+    stage("Meshing the lattice surface")
     # Internal CAD faces can also coincide with sample planes. A microscopic
     # positive level breaks exactly-zero contour ties without a voxel step or
     # a measurable change to the prescribed boundary.
@@ -642,7 +775,7 @@ def recover_geometry_lattice(density, bounds, cutoff, options: ManufacturingStru
         mesh = trimesh.util.concatenate(bodies)
     if not mesh.is_watertight or not mesh.is_winding_consistent:
         raise ValueError("Bore and preserved-geometry constraints produced an invalid lattice boundary.")
-    stage("Checking lattice surface")
+    stage("Checking the lattice surface for intersections")
     from .mesh_screening import screen_mesh_intersections
     screening = screen_mesh_intersections(mesh.vertices, mesh.faces)
     if screening.get('screening_scope') != 'full' or screening.get('self_intersecting_faces') != 0:
@@ -660,13 +793,20 @@ def recover_geometry_lattice(density, bounds, cutoff, options: ManufacturingStru
     positive_shells = int(np.sum(shell_volumes > 1e-10))
     negative_shells = int(np.sum(shell_volumes < -1e-10))
     volume = abs(float(mesh.volume))
-    # Restoring exact protected bodies can change the supplied STL envelope.
-    # Measure the resulting CSG domain rather than the pre-restoration mesh.
-    envelope_volume = envelope_count * float(np.prod(spacing))
-    reference_volume = built_count * float(np.prod(spacing))
+    sample_volume = float(np.prod(spacing))
+    source_volume = abs(float(envelope_mesh.volume))
+    # Use the closed source boundary when clipping and prescribed geometry
+    # have not replaced part of the envelope. Measure modified domains on
+    # the composed grid.
+    original_envelope = (source_cad_shape is None or source_cad_shape is source_geometry) and not prescribed_region_samples
+    envelope_volume = source_volume if original_envelope else envelope_count * sample_volume
+    reference_volume = built_count * sample_volume
     sizing = {"achieved_relative_density": achieved, "mesh_relative_density": volume / max(envelope_volume, 1e-30),
               "boundary_adaptation": adaptation,
               "target_relative_density": options.target_relative_density,
+              "fixed_material_fraction": fixed_count / max(envelope_count, 1),
+              "built_member": _built_member(options, pitch, thickness, level_shift, contour_level)
+              if member_plan is None and adaptation is None else {},
               "member_thickness_voxels": options.member_thickness_voxels,
               "member_thickness_model_units": thickness, "member_scale": options.member_scale,
               "cell_level_offset_model_units": level_shift}
@@ -683,7 +823,7 @@ def recover_geometry_lattice(density, bounds, cutoff, options: ManufacturingStru
               "bore_clearance": bore_report, "precontour_bore_allowances": bore_allowances,
               "density_solid_transition_used": False,
               "reference_volume_method": "Sampled continuous CAD/STL CSG domain",
-              "source_envelope_mesh_volume": abs(float(envelope_mesh.volume)),
+               "source_envelope_mesh_volume": source_volume,
               "contour_tie_offset_model_units": contour_level}
     result = {"vertices": np.asarray(mesh.vertices), "faces": np.asarray(mesh.faces, dtype=np.int64),
               "source_lattice_geometry": {"vertices": np.asarray(envelope_mesh.vertices),
@@ -701,7 +841,9 @@ def recover_geometry_lattice(density, bounds, cutoff, options: ManufacturingStru
               "analyzed_reference_volume": envelope_volume, "recovery_target_volume": reference_volume,
               "lattice_sizing": sizing,
               "lattice_connectivity": {**connectivity, "component_count": positive_shells,
-                                       "connecting_ligaments": 0, "repaired_fraction": 0.,
+                                        "repair_attempts": repair_attempts,
+                                        "repaired_samples": repaired_samples,
+                                        "repaired_fraction": repaired_samples / max(built_count, 1),
                                        "prescribed_region_samples": prescribed_region_samples},
               "resolved_structure_options": asdict(options), "effective_recovery_cutoff": .5,
               "structure_resolution_scale": float(np.mean(cell) / np.mean(spacing)),
@@ -712,6 +854,7 @@ def recover_geometry_lattice(density, bounds, cutoff, options: ManufacturingStru
                                      "mask_only_void_sample_count": int(np.count_nonzero(residual_void)) if residual_void is not None else 0},
               "mesh_reduction": {"reduced": False, "reason": "Continuous geometry contour retained"},
               "surface_quality": {**screening,
+                                   "faces": len(mesh.faces),
                                   "connected_components": shell_count, "boundary_shell_count": shell_count,
                                   "positive_outer_shell_count": positive_shells,
                                   "negative_cavity_shell_count": negative_shells,

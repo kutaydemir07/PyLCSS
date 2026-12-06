@@ -261,35 +261,20 @@ def restore_preserved_surface(vertices, faces, payload: dict[str, Any], *,
     original_hardware = [solid for tool in hardware for solid in tool.Solids()]
     operands = {'solids': original_solids, 'voids': original_voids,
                 'hardware': original_hardware, 'source': [] if source is None else [source]}
-    frozen = {'revision': 2, 'tessellation_tolerance': tolerance,
-              'tessellation_angular_tolerance': .15}
+    frozen = {'tessellation_tolerance': tolerance, 'tessellation_angular_tolerance': .15}
     bind_provenance = sampling_cache is None
     if sampling_cache is not None:
         if (not isinstance(sampling_cache, dict)
-                or sampling_cache.get('revision') not in (1, 2)
-                or any(sampling_cache.get(key) != value for key, value in frozen.items() if key != 'revision')
+                or any(sampling_cache.get(key) != value for key, value in frozen.items())
                 or any(not isinstance(sampling_cache.get(key), list)
                        or len(sampling_cache[key]) != len(items) for key, items in operands.items())):
             raise ValueError('Preserved surface sampling cache does not match current CAD constraints or tolerance')
-        if sampling_cache['revision'] == 1:
-            # Upgrade older retained samples only after their original strict
-            # raw-CAD checks succeed for every current derived tool. A v1
-            # angled bore whose imported coefficients differ still requires
-            # regeneration; no rounded identity is introduced for migration.
-            for role, items in operands.items():
-                for shape, entry in zip(items, sampling_cache[role]):
-                    if not isinstance(entry, PreservedSurfaceOperand):
-                        raise ValueError('Preserved surface sampling cache contains an invalid operand')
-                    entry.validated_mesh(shape)
-            provenance = PreservedSurfaceProvenance(normalized)
-            bind_provenance = True
-        else:
-            # Check the actual inputs, not newly regenerated derived bore BREP:
-            # importing an unchanged direction can renormalize its last bits.
-            provenance = sampling_cache.get('input_provenance')
-            if not isinstance(provenance, PreservedSurfaceProvenance):
-                raise ValueError('Preserved surface sampling cache has no input provenance')
-            provenance.validate(normalized, sampling_cache)
+        # Check the actual inputs, not newly regenerated derived bore BREP:
+        # importing an unchanged direction can renormalize its last bits.
+        provenance = sampling_cache.get('input_provenance')
+        if not isinstance(provenance, PreservedSurfaceProvenance):
+            raise ValueError('Preserved surface sampling cache has no input provenance')
+        provenance.validate(normalized, sampling_cache)
     else:
         provenance = PreservedSurfaceProvenance(normalized)
     report = {'applied': bool(source is not None or solids or cuts or hardware),
@@ -446,7 +431,10 @@ def restore_preserved_surface(vertices, faces, payload: dict[str, Any], *,
         result = _mesh(body, 'Final preserved surface')
     report['hardware_certificates'] = [_assert_contained(mesh, result, f'Assembly hardware {index}')
                                        for index, mesh in enumerate(hardware_meshes)]
-    screening = screen_mesh_intersections(result.vertices, result.faces, include_boundary_contacts=False)
+    # Validation delivers the supplied surface itself, already screened above
+    # (its identity is verified below); a restored surface is screened anew.
+    screening = (input_screening if validate_only else
+                 screen_mesh_intersections(result.vertices, result.faces, include_boundary_contacts=False))
     if screening.get('screening_scope') != 'full' or screening.get('self_intersecting_faces') != 0:
         raise RuntimeError('Preserved surface has unresolved triangle intersections')
     if validate_only:

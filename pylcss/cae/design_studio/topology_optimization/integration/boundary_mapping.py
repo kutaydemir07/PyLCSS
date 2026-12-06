@@ -106,7 +106,8 @@ def _bbox_pressure_resultant(
         dtype=float,
     )
     midpoint = 0.5 * (mins[:3] + maxs[:3])
-    sign = 1.0 if center[axis] >= midpoint[axis] else -1.0
+    # Positive pressure pushes inward into the domain, opposite the outward face normal.
+    sign = -1.0 if center[axis] >= midpoint[axis] else 1.0
     force = np.zeros(3, dtype=float)
     force[axis] = float(pressure) * area * sign
     return float(force[0]), float(force[1]), float(force[2])

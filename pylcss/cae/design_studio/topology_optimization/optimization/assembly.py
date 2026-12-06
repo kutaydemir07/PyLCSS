@@ -201,8 +201,11 @@ class _SolverAssemblyMixin:
         for lc in bc.load_cases:
             f = np.zeros(ndof)
             self._apply_load_case_to_force(domain, lc, f)
+            had_load = bool(np.any(f))
+            case_dofs = self._assemble_case_supports(domain, lc, base_dofs)
+            if case_dofs.size:
+                f[case_dofs] = 0.0
             if np.any(f):
-                case_dofs = self._assemble_case_supports(domain, lc, base_dofs)
                 joint_defs = (
                     list(lc.joints) if lc.replace_joints else [*bc.joints, *lc.joints]
                 )
@@ -217,6 +220,13 @@ class _SolverAssemblyMixin:
                         ),
                     )
                 )
+            elif had_load:
+                raise ValueError(
+                    f"Load case {lc.name or 'LC'!r} acts solely on fixed support DOFs. "
+                    "Move the load off the constrained surface or release the loaded DOF."
+                )
+            else:
+                raise ValueError(f"Load case {lc.name!r} has no net force on the voxel grid.")
 
         if not cases:
             single_case = LoadCase(
@@ -229,6 +239,9 @@ class _SolverAssemblyMixin:
             )
             f = np.zeros(ndof)
             self._apply_load_case_to_force(domain, single_case, f)
+            had_load = bool(np.any(f))
+            if base_dofs.size:
+                f[base_dofs] = 0.0
             if np.any(f):
                 cases.append(
                     _StructuralCase(
@@ -240,6 +253,11 @@ class _SolverAssemblyMixin:
                             domain, bc.joints, base_dofs
                         ),
                     )
+                )
+            elif had_load:
+                raise ValueError(
+                    "Applied loads act solely on fixed support DOFs. "
+                    "Move the load off the constrained surface or release the loaded DOF."
                 )
 
         return cases
@@ -514,7 +532,7 @@ class _SolverAssemblyMixin:
                     passive_density[~source_active] = 1e-3
                 else:
                     logger.warning(
-                        "TopologyOptVoxelNode: ignoring design-domain mask "
+                        "Topology optimization: ignoring design-domain mask "
                         "with shape %s; expected (%d, %d, %d).",
                         source_grid.shape,
                         p.nelx,
@@ -523,7 +541,7 @@ class _SolverAssemblyMixin:
                     )
             except Exception:
                 logger.warning(
-                    "TopologyOptVoxelNode: failed to apply design-domain mask.",
+                    "Topology optimization: failed to apply design-domain mask.",
                     exc_info=True,
                 )
 

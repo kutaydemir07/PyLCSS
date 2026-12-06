@@ -146,7 +146,6 @@ class SimulationConfig:
     """Configuration for FEA and simulation operations."""
     
     # Verbosity settings
-    SUPPRESS_EXTERNAL_LIBRARY_OUTPUT: bool = True
     SHOW_TOPOLOGY_OPTIMIZATION_PROGRESS: bool = True
     
     # Default mesh settings
@@ -263,7 +262,6 @@ def setup_logging(level: int = DEFAULT_LOG_LEVEL,
     logging.getLogger('skfem.assembly.basis').setLevel(logging.WARNING)
     logging.getLogger('skfem.assembly.form').setLevel(logging.WARNING)
     logging.getLogger('skfem.utils').setLevel(logging.WARNING)
-    logging.getLogger('netgen').setLevel(logging.WARNING)
     logging.getLogger('ngsolve').setLevel(logging.WARNING)
 
     logger = logging.getLogger(__name__)

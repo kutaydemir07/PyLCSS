@@ -11,7 +11,21 @@ try:
 except ImportError:
     simple_eval = None
 
-__all__ = ["ExpressionEdit", "InspectorSection"]
+__all__ = ["ExpressionEdit", "InspectorSection", "TrimmedDoubleSpinBox"]
+
+
+class TrimmedDoubleSpinBox(QtWidgets.QDoubleSpinBox):
+    """A spin box that shows 7.5 mm rather than 7.5000 mm.
+
+    The decimals still set the precision a value is kept and stepped at;
+    only the trailing zeros are left out of the text.
+    """
+
+    def textFromValue(self, value: float) -> str:  # noqa: N802 - Qt naming
+        text = f"{value:.{self.decimals()}f}"
+        if "." in text:
+            text = text.rstrip("0").rstrip(".")
+        return text
 
 
 class ExpressionEdit(QtWidgets.QLineEdit):

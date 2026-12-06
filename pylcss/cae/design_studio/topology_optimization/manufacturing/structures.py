@@ -478,6 +478,7 @@ def _connect_lattice_components(
     *,
     maximum_components: int = 20_000,
     maximum_rounds: int = 4,
+    require_face_connection: bool = False,
 ) -> tuple[np.ndarray, int]:
     """Attempt to join voxel fragments within each envelope body.
 
@@ -488,7 +489,7 @@ def _connect_lattice_components(
     """
     from scipy import ndimage as ndi
 
-    connectivity = ndi.generate_binary_structure(3, 3)
+    connectivity = ndi.generate_binary_structure(3, 1 if require_face_connection else 3)
     allowed = np.asarray(envelope, dtype=bool)
     # A copy, because the ligaments below are OR-ed in place and `np.asarray`
     # hands back the caller's own array when it is already boolean.
@@ -536,6 +537,8 @@ def _connect_lattice_components(
                     np.zeros(3, dtype=int),
                     np.asarray(result.shape, dtype=int) - 1,
                 )
+                if require_face_connection and not np.all(body[tuple(samples.T)]):
+                    continue
                 addition[tuple(samples.T)] = True
                 bridges += 1
             if not np.any(addition):

@@ -24,7 +24,12 @@ from ..configuration.voxel_meshing import (
     available_voxel_memory_bytes,
 )
 from ..models.study import VoxelBC
-from ..optimization.problem import TopologyOptVoxelProblem
+from ..optimization.problem import (
+    DEFAULT_CONVERGENCE_PATIENCE,
+    DEFAULT_MAX_ITERATIONS,
+    DEFAULT_OBJECTIVE_TOLERANCE,
+    TopologyOptVoxelProblem,
+)
 from .boundary_mapping import (
     _bc_has_nonzero_load,
     _bc_has_support,
@@ -35,6 +40,7 @@ from .geometry_mapping import (
     _mesh_bounds,
 )
 from .voxelization import (
+    _effective_density_cutoff,
     _mesh_design_domain_grid,
     _non_design_region_masks,
     voxel_size_from_bounds,
@@ -93,9 +99,6 @@ class TopologyDomainContext:
     rmin: float
     filter_radius_is_physical: bool
     minimum_solid_size: float
-    minimum_void_size: float
-    eta_eroded: float
-    eta_dilated: float
     design_domain: np.ndarray
     design_goal: str
     minimum_mass_goal: bool
@@ -147,15 +150,23 @@ def _collect_graph_inputs(node: Any) -> TopologyGraphInputs | None:
         bc.box_forces = []
         bc.distributed_forces = []
         bc.boundary_forces = []
-    # One scenario per study. Anything a saved project carried in separate
-    # operating cases or joints is dropped rather than silently reinterpreted:
-    # folding several independent cases into one simultaneous load set is a
-    # different structural problem, not the same one written differently.
+    case_inputs = node.get_input_value("load_cases", None) or []
     bc.joints = []
     bc.load_cases = []
     try:
         if not is_infill_study:
-            node._merge_graph_bcs(bc, design_domain_input, constraint_list, load_list)
+            node._merge_graph_bcs(bc, design_domain_input, constraint_list, [] if case_inputs else load_list)
+            if case_inputs:
+                from ..models.study import LoadCase, VoxelBC
+
+                for case_input in case_inputs:
+                    case = VoxelBC()
+                    node._merge_graph_bcs(case, design_domain_input, [], case_input["loads"])
+                    bc.load_cases.append(LoadCase(
+                        name=case_input["name"], point_forces=case.point_forces,
+                        box_forces=case.box_forces, distributed_forces=case.distributed_forces,
+                        boundary_forces=case.boundary_forces,
+                    ))
     except (TypeError, ValueError) as exc:
         node.set_error(f"Invalid connected TopOpt boundary condition: {exc}")
         return None
@@ -176,8 +187,8 @@ def _collect_graph_inputs(node: Any) -> TopologyGraphInputs | None:
 
     if bounds is None:
         node.set_error(
-            "Topology Opt could not read a 3-D design volume. Connect a CAD "
-            "solid or watertight imported surface directly to design_domain."
+            "Topology optimization could not read a 3-D design volume. Provide a "
+            "valid CAD solid in Design Space."
         )
         return None
 
@@ -197,7 +208,7 @@ def plan_topology_voxel_mesh(node: Any, bounds: Bounds) -> VoxelMeshPlan:
     if callable(getattr(node, "resolve_infill_cell_size", None)):
         pitch = float(node._resolved_infill_voxel_size)
         shape = tuple(int(node.get_property(key)) for key in ("nelx", "nely", "nelz"))
-        from .lattice_infill_node import BUILD_VOXEL_BUDGET, DEFAULT_BUILD_QUALITY
+        from .lattice_infill import BUILD_VOXEL_BUDGET, DEFAULT_BUILD_QUALITY
 
         quality = str(
             node.get_property("infill_build_quality") or DEFAULT_BUILD_QUALITY
@@ -211,21 +222,23 @@ def plan_topology_voxel_mesh(node: Any, bounds: Bounds) -> VoxelMeshPlan:
             "Lattice build",
             BUILD_VOXEL_BUDGET[quality],
         )
-    automatic = node.get_property("automatic_grid")
-    available_memory = available_voxel_memory_bytes()
-    return voxel_mesh_plan(
+    plan = voxel_mesh_plan(
         bounds,
         node.get_property("voxel_mesh_quality"),
         voxel_size=float(node.get_property("voxel_size") or 0),
-        automatic=automatic is None or as_bool(automatic),
-        manual_shape=tuple(
-            node.get_property(key) or default
-            for key, default in zip(("nelx", "nely", "nelz"), (30, 20, 10))
+        minimum_member_size=float(
+            node.get_property("topology_minimum_solid_size_mm") or 0
         ),
         max_elements=node.get_property("max_voxel_elements"),
-        available_memory_bytes=available_memory,
-        memory_fraction=node.get_property("voxel_ram_fraction"),
+        available_memory_bytes=available_voxel_memory_bytes(),
     )
+    symmetry = str(node.get_property("symmetry_axes") or "None").upper()
+    if symmetry == "NONE":
+        return plan
+    move = np.asarray([axis in symmetry for axis in "XYZ"])
+    padding = np.maximum(0.0, plan.bounds[1] - plan.source_bounds[1])
+    offset = 0.5 * padding * move
+    return replace(plan, bounds=(plan.bounds[0] - offset, plan.bounds[1] - offset))
 
 
 def _prepare_domain(
@@ -256,7 +269,6 @@ def _prepare_domain(
         "estimated_memory_bytes": plan.estimated_memory_bytes,
         "source_bounds": [value.tolist() for value in plan.source_bounds],
         "grid_bounds": [value.tolist() for value in plan.bounds],
-        "automatic_refinement": as_bool(node.get_property("automatic_mesh_refinement")),
         "preset_element_budget": plan.preset_element_budget,
         "automatic_element_budget": plan.automatic_element_budget,
         "resource_limited": plan.resource_limited,
@@ -268,37 +280,35 @@ def _prepare_domain(
         bc = rebase_voxel_boundary_conditions(bc, graph.bounds, plan.bounds)
         bounds = plan.bounds
         graph = replace(graph, bounds=bounds, bc=bc)
-    rmin_effective = 1.5 if is_infill_study else float(node.get_property("rmin") or 1.5)
+    # Infill recovery reuses the grid only; it never solves, so its filter is
+    # the fixed 1.5-element default. A structural study derives its filter
+    # from the minimum member size (half of it, three elements by default).
+    length_scale = LengthScale(filter_radius=1.5, minimum_solid_size=0.0)
     filter_radius_is_physical = False
-    length_scale = LengthScale(
-        filter_radius=rmin_effective,
-        minimum_solid_size=0.0,
-        minimum_void_size=0.0,
-    )
-    automatic_filter = node.get_property("automatic_filter_radius")
-    if not is_infill_study and (automatic_filter is None or as_bool(automatic_filter)):
+    if not is_infill_study:
         try:
             length_scale = resolve_physical_length_scale(
                 bounds,
                 (nelx, nely, nelz),
                 node.get_property("topology_minimum_solid_size_mm"),
-                node.get_property("topology_minimum_void_size_mm"),
             )
         except ValueError as exc:
-            node.set_error(f"Invalid topology length scale: {exc}")
+            node.set_error(f"Invalid minimum member size: {exc}")
             return None
-        rmin_effective = float(length_scale.filter_radius)
         filter_radius_is_physical = True
+        if length_scale.raised_to_mesh:
+            logger.warning(
+                "Minimum member size %.4g is below three elements on this mesh; "
+                "it was raised to %.4g. Reduce the element size to keep it.",
+                length_scale.requested_minimum_solid_size,
+                length_scale.minimum_solid_size,
+            )
         setattr(
             node,
             "_resolved_minimum_member_size",
             float(length_scale.minimum_solid_size),
         )
-        setattr(
-            node,
-            "_resolved_minimum_void_size",
-            float(length_scale.minimum_void_size),
-        )
+    rmin_effective = float(length_scale.filter_radius)
     design_domain = _mesh_design_domain_grid(
         design_domain_input,
         bounds,
@@ -331,7 +341,7 @@ def _prepare_domain(
     physics_mode = "structural"
     is_infill_study = callable(getattr(node, "resolve_infill_cell_size", None))
     if not is_infill_study and not _bc_has_support(bc):
-        node.set_error("Structural TopOpt needs a connected Topology Support.")
+        node.set_error("Topology optimization requires at least one support.")
         return None
     try:
         (
@@ -348,7 +358,7 @@ def _prepare_domain(
         node.set_error(f"Invalid non-design region: {exc}")
         return None
     if not is_infill_study and not _bc_has_nonzero_load(bc):
-        node.set_error("Structural TopOpt needs a connected Topology Force.")
+        node.set_error("Topology optimization requires at least one non-zero load.")
         return None
     unitx = unity = unitz = 1.0
     if bounds is not None:
@@ -377,9 +387,6 @@ def _prepare_domain(
         rmin=rmin_effective,
         filter_radius_is_physical=filter_radius_is_physical,
         minimum_solid_size=float(length_scale.minimum_solid_size),
-        minimum_void_size=float(length_scale.minimum_void_size),
-        eta_eroded=float(length_scale.eta_eroded),
-        eta_dilated=float(length_scale.eta_dilated),
         design_domain=design_domain,
         design_goal=design_goal,
         minimum_mass_goal=minimum_mass_goal,
@@ -449,13 +456,17 @@ def _build_problem(
             float(node.get_property("Emin") or 1e-9),
             youngs_modulus * 1e-9,
         )
-        # Cellular geometry is generated afterwards; every actual solve uses
-        # the solid SIMP material and its projection.
+        # Topology solves a solid SIMP material with projection. Lattice
+        # analyses every density as a cell of the chosen family, with that
+        # cell's homogenized stiffness.
+        lattice = str(node.get_property("optimization_type") or "Topology") == "Lattice"
         material_penal = float(node.get_property("penal") or 3.0)
         study_poisson = float(material.get("nu", node.get_property("nu") or 0.3))
-        solver_max_iter = int(node.get_property("max_iter") or 120)
-        solver_tol = float(node.get_property("tol") or 0.0035)
-        solver_patience = int(node.get_property("convergence_patience") or 6)
+        solver_max_iter = int(node.get_property("max_iter") or DEFAULT_MAX_ITERATIONS)
+        solver_tol = float(node.get_property("tol") or DEFAULT_OBJECTIVE_TOLERANCE)
+        solver_patience = int(
+            node.get_property("convergence_patience") or DEFAULT_CONVERGENCE_PATIENCE
+        )
         problem = TopologyOptVoxelProblem(
             nelx=nelx,
             nely=nely,
@@ -471,12 +482,9 @@ def _build_problem(
             rmin=rmin_effective,
             filter_radius_is_physical=domain.filter_radius_is_physical,
             minimum_solid_size=domain.minimum_solid_size,
-            minimum_void_size=domain.minimum_void_size,
-            # The requested sizes only bind through the robust formulation, so
-            # a study that resolved a physical length scale is solved with it.
-            robust_length_scale=bool(domain.filter_radius_is_physical),
-            eta_eroded=domain.eta_eroded,
-            eta_dilated=domain.eta_dilated,
+            symmetry_axes=node.get_property("symmetry_axes"),
+            extrusion_axis=node.get_property("extrusion_axis"),
+            draw_direction=node.get_property("draw_direction"),
             unitx=unitx,
             unity=unity,
             unitz=unitz,
@@ -495,13 +503,16 @@ def _build_problem(
             load_pnorm_p=float(node.get_property("load_pnorm_p") or 8.0),
             stress_constraint_enabled=stress_enabled,
             yield_stress=yield_stress,
-            # The solid SIMP study uses a projected material boundary.
+            # A projected material boundary, also for a lattice's existence.
             heaviside_enabled=True,
-            # Numerical hyperparameters use the dataclass defaults (industrial
-            # values: q=0.5 Bruggi qp-approach, p=8.0 PNorm aggregation,
-            # Heaviside three-field SIMP on with β: 1 → 16 and physically
-            # calibrated dilated/nominal/eroded thresholds. These are not
-            # fragile numerical knobs in the guided workflow.
+            material_model="lattice" if lattice else "solid",
+            lattice_family=str(node.get_property("lattice_type") or ""),
+            lattice_min_density=float(node.get_property("lattice_min_density")),
+            lattice_max_density=float(node.get_property("lattice_max_density")),
+            lattice_existence_cutoff=_effective_density_cutoff(node.get_property("density_cutoff")),
+            # Numerical hyperparameters use the dataclass defaults: q=0.5
+            # qp stress relaxation, p=8 P-norm aggregation and three-field
+            # SIMP with a short beta continuation.
         )
     except (TypeError, ValueError) as exc:
         node.set_error(f"Invalid TopOpt solver settings: {exc}")

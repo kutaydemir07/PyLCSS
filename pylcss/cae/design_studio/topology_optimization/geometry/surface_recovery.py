@@ -179,7 +179,7 @@ def _recover_voxel_shape(
             for shape in explicit_solids:
                 bore_records.extend(source_bore_records(shape))
         if explicit_solids or explicit_voids or source_cad is not None:
-            stage("Preserving original non-design geometry")
+            stage("Keeping non-design regions")
             from .preserved_mesh import refined_preserved_masks
             solid_field, void_field, cad_domain, coarse_solids, preservation_report = refined_preserved_masks(
                 bounds, tuple(analysis_shape.astype(int)), tuple(grid.shape), solid_field, void_field,
@@ -396,7 +396,7 @@ def _recover_voxel_shape(
             verts, faces, tolerance=float(np.min(spacing))*0.2)
         if restore_solid_geometry:
             from .preserved_surface import restore_preserved_surface
-            from .amrto_surface import geometry_fingerprint
+            from .surface_layout import geometry_fingerprint
             # Fit the smoothed design isosurface; restore engineering features
             # analytically after fitting. Re-quadrangulating the Boolean STL
             # seams introduces sliver triangles and rounds those features again.
@@ -405,7 +405,7 @@ def _recover_voxel_shape(
             if preservation_bounds is None:
                 lower, pitch = _voxel_origin_cell(tuple(grid.shape), None)
                 preservation_bounds = (lower, lower + np.asarray(grid.shape) * pitch)
-            stage("Restoring original CAD boundaries on the solid surface")
+            stage("Restoring CAD faces on the surface")
             verts, faces, restoration = restore_preserved_surface(verts, faces, {
                 "bounds": preservation_bounds,
                 "source_cad_shape": source_cad,

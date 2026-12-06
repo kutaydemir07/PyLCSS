@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE.
-"""Results and node-library panels for Design Studio."""
+"""Result summary panel and event log of the CAE workbench."""
 
 from __future__ import annotations
 
@@ -12,10 +12,8 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
-from PySide6.QtCore import QMimeData
-from PySide6.QtGui import QDrag
 
-__all__ = ["EventLog", "LibraryPanel", "ResultsPanel"]
+__all__ = ["EventLog", "ResultsPanel"]
 
 
 class EventLog:
@@ -187,28 +185,21 @@ class ResultsPanel(QtWidgets.QWidget):
         self._undeformed_checked = False
         self._extrema_checked = False
 
-        # Header action bar with single full-width 3D view popup menu button
+        # Display settings of the shown result, laid out like the setup forms.
         self._header_bar = QtWidgets.QWidget()
-        h_layout = QtWidgets.QHBoxLayout(self._header_bar)
-        h_layout.setContentsMargins(0, 0, 0, 0)
-        h_layout.setSpacing(0)
+        h_layout = QtWidgets.QFormLayout(self._header_bar)
+        h_layout.setContentsMargins(4, 4, 4, 4)
+        h_layout.setHorizontalSpacing(8)
+        h_layout.setVerticalSpacing(5)
+        h_layout.setFieldGrowthPolicy(QtWidgets.QFormLayout.AllNonFixedFieldsGrow)
 
-        self._btn_3d_mode = QtWidgets.QToolButton()
-        self._btn_3d_mode.setObjectName("Results3DModeButton")
-        self._btn_3d_mode.setText("3D View")
-        self._btn_3d_mode.setPopupMode(QtWidgets.QToolButton.InstantPopup)
-        self._btn_3d_mode.setToolTip("Select 3D simulation field to show in VTK viewer")
-        self._btn_3d_mode.setSizePolicy(
-            QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed
-        )
-        self._btn_3d_mode.setStyleSheet(
-            "QToolButton { padding: 5px 10px; font-weight: 600; font-size: 11px; text-align: left; }"
-        )
-        try:
-            import qtawesome as qta
-            self._btn_3d_mode.setIcon(qta.icon("fa5s.cube", color="#8b949e"))
-        except Exception:
-            pass
+        self._field_combo = QtWidgets.QComboBox()
+        self._field_combo.setToolTip("Result quantity drawn on the model.")
+        self._field_combo.textActivated.connect(self._on_mode_selected)
+        self._undeformed_box = QtWidgets.QCheckBox("Undeformed outline")
+        self._undeformed_box.toggled.connect(self._on_undeformed_toggled)
+        self._extrema_box = QtWidgets.QCheckBox("Min / max markers")
+        self._extrema_box.toggled.connect(self._on_extrema_toggled)
 
         self._btn_tables_graphs = QtWidgets.QPushButton("Tables & Graphs")
         self._btn_tables_graphs.setObjectName("ResultsTablesGraphsButton")
@@ -217,7 +208,9 @@ class ResultsPanel(QtWidgets.QWidget):
             lambda: self.open_detailed_results("tables")
         )
 
-        h_layout.addWidget(self._btn_3d_mode)
+        h_layout.addRow("Result", self._field_combo)
+        h_layout.addRow("", self._undeformed_box)
+        h_layout.addRow("", self._extrema_box)
         self._header_bar.setVisible(False)
         outer.addWidget(self._header_bar)
 
@@ -269,73 +262,36 @@ class ResultsPanel(QtWidgets.QWidget):
     def _update_3d_menu(self):
         data = self._last_data or {}
         modes = self._get_available_3d_modes(data)
-        current = str(data.get("visualization_mode") or modes[0])
+        from .result_fields import result_field_name
+        current = result_field_name(data, str(data.get("visualization_mode") or modes[0]))
         if data.get("type") == "topopt_voxel":
             from .result_fields import topopt_view_mode
             current = topopt_view_mode(data, current)
         if current not in modes:
             current = modes[0]
-        self._btn_3d_mode.setText(f"3D View: {current}")
-
-        menu = QtWidgets.QMenu(self)
-        from pylcss.user_interface.common.theme_manager import THEMES
-        colors = THEMES[getattr(self, "_theme_name", "dark")]
-        menu.setStyleSheet(
-            "QMenu { background-color: #21242b; border: 1px solid #383e4a; color: #e0e4ea; padding: 4px; }"
-            "QMenu::item { padding: 6px 20px 6px 24px; font-size: 11px; border-radius: 3px; }"
-            "QMenu::item:selected { background-color: #2d3748; color: #d29922; }"
-            "QMenu::item:disabled { color: #64748b; font-weight: bold; background: transparent; }"
-            "QMenu::separator { height: 1px; background-color: #2e3440; margin: 4px 6px; }"
-        )
-        menu.setStyleSheet(
-            f"QMenu {{ background: {colors['bg_panel']}; color: {colors['text_main']}; border: 1px solid {colors['border']}; padding: 4px; }}"
-            "QMenu::item { padding: 6px 20px; }"
-            f"QMenu::item:selected {{ background: {colors['bg_input']}; color: {colors['primary']}; }}"
-            f"QMenu::item:disabled {{ color: {colors['text_dim']}; }}"
-        )
-
-        header = menu.addAction("3D Display Mode")
-        header.setEnabled(False)
-
-        for mode in modes:
-            act = menu.addAction(mode)
-            act.setCheckable(True)
-            if mode == current:
-                act.setChecked(True)
-            act.triggered.connect(
-                lambda checked=False, m=mode: self._on_mode_selected(m)
-            )
-
-        menu.addSeparator()
-
-        act_undef = menu.addAction("Undeformed Wireframe")
-        act_undef.setCheckable(True)
-        act_undef.setEnabled(data.get("displacement") is not None or bool(data.get("frames")))
-        act_undef.setChecked(self._undeformed_checked)
-        act_undef.toggled.connect(self._on_undeformed_toggled)
-
-        act_extrema = menu.addAction("Min / Max Extrema Markers")
-        act_extrema.setCheckable(True)
-        act_extrema.setEnabled(modes != ["Default View"] and current not in {"CAD", "STL Shape", "Lattice", "Manufactured Mesh", "Deformed Animation"})
-        act_extrema.setChecked(self._extrema_checked)
-        act_extrema.toggled.connect(self._on_extrema_toggled)
-
-        menu.addSeparator()
-
-        act_tables = menu.addAction("Data Tables...")
-        act_tables.triggered.connect(
-            lambda: self.open_detailed_results("tables")
-        )
-
-        act_graphs = menu.addAction("Graph Results...")
-        act_graphs.triggered.connect(
-            lambda: self.open_detailed_results("graphs")
-        )
-
-        self._btn_3d_mode.setMenu(menu)
+        combo = self._field_combo
+        blocker = QtCore.QSignalBlocker(combo)
+        combo.clear()
+        combo.addItems(modes)
+        combo.setCurrentText(current)
+        del blocker
+        for box, checked, enabled in (
+            (self._undeformed_box, self._undeformed_checked,
+             not data.get("is_envelope") and (data.get("displacement") is not None or bool(data.get("frames")))),
+            (self._extrema_box, self._extrema_checked,
+             modes != ["Default View"] and current not in {
+                 "CAD", "Recovered Surface", "Lattice", "Manufactured Mesh", "Deformed Animation"}),
+        ):
+            blocker = QtCore.QSignalBlocker(box)
+            box.setChecked(checked)
+            box.setEnabled(bool(enabled))
+            del blocker
 
     def _on_mode_selected(self, mode: str):
-        self._btn_3d_mode.setText(f"3D View: {mode}")
+        if self._field_combo.currentText() != mode:
+            blocker = QtCore.QSignalBlocker(self._field_combo)
+            self._field_combo.setCurrentText(mode)
+            del blocker
         if self._last_data is not None:
             self._last_data["visualization_mode"] = mode
         self.view_mode_requested.emit(mode)
@@ -349,7 +305,7 @@ class ResultsPanel(QtWidgets.QWidget):
         self.extrema_requested.emit(bool(checked))
 
     def open_detailed_results(self, initial_tab: str = "tables"):
-        """Switch to the Results tab in the main CAE window without popping up a dialog."""
+        """Open the full-width Tables & Graphs page of the CAE window."""
         self.open_results_page_requested.emit(str(initial_tab))
 
     @staticmethod
@@ -533,7 +489,7 @@ class ResultsPanel(QtWidgets.QWidget):
         return values
 
     def _add_crash_history_plots(self, data):
-        """Plot the SAE J211 crash channels the solver already recorded.
+        """Plot the available crash time histories.
 
         The backend stores both unfiltered and CFC-filtered traces, so the
         crush curve and pulse show the filtered signal used for peak reporting
@@ -643,7 +599,7 @@ class ResultsPanel(QtWidgets.QWidget):
 
         if not plots:
             return
-        group = QtWidgets.QGroupBox("Impact time histories (SAE J211)")
+        group = QtWidgets.QGroupBox("Impact time histories")
         layout = QtWidgets.QVBoxLayout(group)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(10)
@@ -735,8 +691,13 @@ class ResultsPanel(QtWidgets.QWidget):
         ]
         self.show_result(self._last_data)
 
-    def show_result(self, data):
-        """Populate from a solver result dict.  Safe to call with None."""
+    def show_result(self, data, *, notify: bool = True):
+        """Populate from a solver result dict.  Safe to call with None.
+
+        Pass ``notify=False`` when syncing the header combo in response to a
+        viewer-initiated field change or threshold preview so downstream
+        detail pages are not rebuilt and re-rendered redundantly.
+        """
         solver_data = (
             data
             if isinstance(data, dict)
@@ -757,469 +718,9 @@ class ResultsPanel(QtWidgets.QWidget):
             self.setVisible(True)
             self._header_bar.setVisible(True)
             self._update_3d_menu()
-            self.result_received.emit(self._last_data, self._measurements)
+            if notify:
+                self.result_received.emit(self._last_data, self._measurements)
         else:
             self.setVisible(False)
             self._header_bar.setVisible(False)
         return
-
-
-
-class LibraryPanel(QtWidgets.QWidget):
-    """Component library with categorized nodes."""
-
-    _CATEGORY_ICONS = {
-        "Geometry":       ("fa5s.cube",           "#7a9bbf"),  # Muted slate blue
-        "Selection":      ("fa5s.mouse-pointer",  "#6e9e7a"),  # Muted sage
-        "Analysis Setup": ("fa5s.sliders-h",      "#8b949e"),  # Neutral text-dim
-        "Solvers":        ("fa5s.play-circle",    "#d29922"),  # MDAO amber (primary action)
-        "Measure":        ("fa5s.ruler-combined", "#9e8ac9"),  # Muted plum
-        "Data":           ("fa5s.file-export",    "#8b949e"),  # Neutral text-dim
-    }
-    # Glyph only. The colour always comes from the category the node is listed
-    # under, with no per-node exceptions, so a category cannot end up half one
-    # colour and half another — which is what happened when each entry carried
-    # its own hex value and Combine CAD Bodies, Import STEP and Import Mesh
-    # kept the colour of the category they were originally filed in. Port and
-    # wire colours are a separate, per-connection palette; the library groups
-    # by discipline, so it is the discipline that colours it.
-    _NODE_ICONS = (
-        ("com.cad.geometry.box", "fa5s.cube"),
-        ("com.cad.geometry.cylinder", "fa5s.database"),
-        ("com.cad.geometry.boolean", "fa5s.object-group"),
-        ("com.cad.geometry.transform", "fa5s.arrows-alt"),
-        ("com.cad.geometry.linear_pattern", "fa5s.grip-horizontal"),
-        ("com.cad.code_part", "fa5s.code"),
-        ("com.cad.freecad_part", "fa5s.drafting-compass"),
-        ("com.cad.import_step", "fa5s.file-import"),
-        ("com.cad.import_stl", "fa5s.file-import"),
-        ("com.cad.select_face_interactive", "fa5s.mouse-pointer"),
-        ("com.cad.select_face", "fa5s.hand-pointer"),
-        ("com.cad.sim.mesh", "fa5s.project-diagram"),
-        ("com.cad.sim.material", "fa5s.layer-group"),
-        ("com.cad.sim.component", "fa5s.puzzle-piece"),
-        ("com.cad.sim.constraint", "fa5s.anchor"),
-        ("com.cad.sim.load", "fa5s.arrow-down"),
-        ("com.cad.sim.gravity", "fa5s.globe"),
-        ("com.cad.sim.pressure_load", "fa5s.compress-arrows-alt"),
-        ("com.cad.sim.solver", "fa5s.play-circle"),
-        ("com.cad.sim.modal_solver", "fa5s.wave-square"),
-        ("com.cad.topopt.support", "fa5s.anchor"),
-        ("com.cad.topopt.load", "fa5s.arrow-down"),
-        ("com.cad.sim.topopt_voxel", "fa5s.project-diagram"),
-        ("com.cad.sim.lattice_infill", "fa5s.border-all"),
-        ("com.cad.sim.impact", "fa5s.car-crash"),
-        ("com.cad.sim.crash_solver", "fa5s.play-circle"),
-        ("com.cad.assembly", "fa5s.cubes"),
-        ("com.cad.mass_properties", "fa5s.weight"),
-        ("com.cad.bounding_box", "fa5s.vector-square"),
-        ("com.cad.measure_distance", "fa5s.ruler"),
-        ("com.cad.surface_area", "fa5s.draw-polygon"),
-        ("com.cad.number", "fa5s.hashtag"),
-        ("com.cad.math_expression", "fa5s.square-root-alt"),
-        ("com.cad.export_step", "fa5s.file-export"),
-        ("com.cad.export_stl", "fa5s.file-export"),
-    )
-    _DEFAULT_CATEGORY_COLOR = "#8b949e"
-
-    @classmethod
-    def _category_color(cls, category: str) -> str:
-        spec = cls._CATEGORY_ICONS.get(category)
-        return spec[1] if spec else cls._DEFAULT_CATEGORY_COLOR
-
-    @staticmethod
-    def _icon_for(label: str):
-        try:
-            import qtawesome as qta
-        except Exception:
-            qta = None
-        icon_spec = LibraryPanel._CATEGORY_ICONS.get(label)
-        if qta is not None and icon_spec is not None:
-            try:
-                return qta.icon(icon_spec[0], color=icon_spec[1])
-            except Exception:
-                logging.getLogger(__name__).debug(
-                    "Optional UI operation failed.", exc_info=True
-                )
-        return QtWidgets.QApplication.style().standardIcon(
-            QtWidgets.QStyle.SP_DirClosedIcon
-        )
-
-    @classmethod
-    def _icon_for_node(cls, node_id: str, category: str = ""):
-        """Glyph for one library entry, tinted with its category colour.
-
-        A node with no glyph of its own falls back to the category's own icon
-        rather than the platform "blank document", which is how Code Part,
-        Select Geometry, FEA Component and Math Expression ended up looking
-        like unrecognised files instead of tools.
-        """
-        try:
-            import qtawesome as qta
-        except Exception:
-            return QtWidgets.QApplication.style().standardIcon(
-                QtWidgets.QStyle.SP_FileIcon
-            )
-
-        color = cls._category_color(category)
-        glyph = None
-        for prefix, icon_name in cls._NODE_ICONS:
-            if node_id == prefix or node_id.startswith(prefix + "."):
-                glyph = icon_name
-                break
-        if glyph is None:
-            category_spec = cls._CATEGORY_ICONS.get(category)
-            glyph = category_spec[0] if category_spec else "fa5s.shapes"
-        try:
-            return qta.icon(glyph, color=color)
-        except Exception:
-            logging.getLogger(__name__).debug(
-                "Optional UI operation failed.", exc_info=True
-            )
-        return QtWidgets.QApplication.style().standardIcon(QtWidgets.QStyle.SP_FileIcon)
-
-    @staticmethod
-    def _calculix_status():
-        """Return a concise, non-launching CalculiX availability check."""
-        try:
-            from pylcss.cae.solver_backends.calculix import resolve_calculix_executable
-
-            executable = resolve_calculix_executable()
-        except Exception as exc:
-            return False, f"CalculiX availability check failed: {exc}"
-        if not executable:
-            return False, (
-                "CalculiX unavailable. Deck-only generation remains available; "
-                "install with `python scripts/install_solvers.py --only ccx`."
-            )
-        return True, f"CalculiX ready: {executable}"
-
-    @staticmethod
-    def _opencourant_status():
-        """Return a concise, non-launching availability check for the palette."""
-        try:
-            from pylcss.cae.solver_backends.execution import resolve_executable
-            from pylcss.cae.solver_backends.courant_reader import resolve_anim_to_vtk
-
-            starter = resolve_executable(
-                None,
-                ("PYLCSS_OPENCOURANT_STARTER", "OPENCOURANT_STARTER"),
-                ("starter_win64.exe", "starter_win64", "starter_linux64_gf"),
-            )
-            engine = resolve_executable(
-                None,
-                ("PYLCSS_OPENCOURANT_ENGINE", "OPENCOURANT_ENGINE"),
-                ("engine_win64.exe", "engine_win64", "engine_linux64_gf"),
-            )
-            converter = resolve_anim_to_vtk()
-        except Exception as exc:
-            return False, f"Availability check failed: {exc}"
-
-        missing = [
-            label
-            for label, value in (
-                ("Starter", starter),
-                ("Engine", engine),
-                ("anim_to_vtk", converter),
-            )
-            if not value
-        ]
-        if missing:
-            return False, (
-                "OpenCourant unavailable: missing " + ", ".join(missing) + ".\n"
-                "Deck-only generation remains available; install with "
-                "`python scripts/install_solvers.py --only opencourant`."
-            )
-        return True, "OpenCourant ready: Starter, Engine, and anim_to_vtk detected."
-
-    def __init__(self, spawn_callback):
-        super().__init__()
-        self.spawn_callback = spawn_callback
-        self.layout = QtWidgets.QVBoxLayout(self)
-        self.layout.setContentsMargins(6, 6, 6, 6)
-        self.layout.setSpacing(4)
-        courant_ready, courant_status = self._opencourant_status()
-        calculix_ready, calculix_status = self._calculix_status()
-
-        # Search box — title was redundant with the dock title, dropped.
-        self.search = QtWidgets.QLineEdit()
-        self.search.setPlaceholderText("Search tools")
-        self.search.setClearButtonEnabled(True)
-        self.search.textChanged.connect(self._filter_tree)
-        self.layout.addWidget(self.search)
-
-        # Tree view for categories
-        self.tree = QtWidgets.QTreeWidget()
-        self.tree.setHeaderHidden(True)
-        self.tree.setIndentation(16)
-        self.tree.setIconSize(QtCore.QSize(16, 16))
-        self.tree.setUniformRowHeights(True)
-        self.tree.setAnimated(True)
-        self.tree.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
-        self.tree.setTextElideMode(QtCore.Qt.ElideRight)
-        self.tree.setStyleSheet(
-            """
-            QTreeWidget {
-                border: none;
-                background: transparent;
-                outline: none;
-            }
-            QTreeView::item {
-                padding: 4px 2px;
-                border: 0;
-            }
-            QTreeView::item:hover {
-                background: rgba(255, 255, 255, 18);
-            }
-            QTreeView::item:selected {
-                background: rgba(210, 153, 34, 55);
-                color: white;
-            }
-            """
-        )
-        # enable dragging from the library into the graph
-        self.tree.setDragEnabled(True)
-        self.tree.itemPressed.connect(self._start_drag)
-
-        # Compact public palette. Legacy/script nodes remain registered so old
-        # studies load, but they do not duplicate the native interactive tools.
-        # Format: (Label, node_id, tooltip_description)
-        categories = {
-            "Geometry": [
-                (
-                    "Box",
-                    "com.cad.geometry.box",
-                    "Create a box.",
-                ),
-                (
-                    "Cylinder",
-                    "com.cad.geometry.cylinder",
-                    "Create a cylinder.",
-                ),
-                (
-                    "Boolean",
-                    "com.cad.geometry.boolean",
-                    "Join, cut, or intersect solids.",
-                ),
-                (
-                    "Transform",
-                    "com.cad.geometry.transform",
-                    "Move or rotate geometry.",
-                ),
-                (
-                    "Linear Pattern",
-                    "com.cad.geometry.linear_pattern",
-                    "Repeat geometry in a line.",
-                ),
-                (
-                    "Group Bodies",
-                    "com.cad.assembly",
-                    "Group bodies without fusing them.",
-                ),
-                (
-                    "Import CAD",
-                    "com.cad.import_step",
-                    "Import STEP, IGES, or BREP.",
-                ),
-                (
-                    "Import Mesh",
-                    "com.cad.import_stl",
-                    "Import STL, OBJ, or 3MF.",
-                ),
-                (
-                    "FreeCAD Part",
-                    "com.cad.freecad_part",
-                    "Edit a linked part in FreeCAD.",
-                ),
-                (
-                    "Code Part",
-                    "com.cad.code_part",
-                    "Build geometry with CadQuery.",
-                ),
-            ],
-            "Selection": [
-                (
-                    "Select Geometry",
-                    "com.cad.select_face",
-                    "Select geometry by rule.",
-                ),
-                (
-                    "Pick Geometry",
-                    "com.cad.select_face_interactive",
-                    "Pick geometry in the 3D view.",
-                ),
-            ],
-            "Analysis Setup": [
-                (
-                    "Material",
-                    "com.cad.sim.material",
-                    "Shared material for static FEA and topology optimization.",
-                ),
-                (
-                    "Mesh",
-                    "com.cad.sim.mesh",
-                    "Create the FE mesh used by static FEA.",
-                ),
-                (
-                    "Assembly Component",
-                    "com.cad.sim.component",
-                    "Optional: pair a mesh and material for multi-body assemblies.",
-                ),
-                (
-                    "Support",
-                    "com.cad.sim.constraint",
-                    "Shared support for static FEA and topology optimization. "
-                    "Connect FE Mesh for FEA; Topology maps the selection internally.",
-                ),
-                (
-                    "Load",
-                    "com.cad.sim.load",
-                    "Shared load (force, pressure, or body acceleration) for static FEA and topology optimization.",
-                ),
-                (
-                    "Impact Condition",
-                    "com.cad.sim.impact",
-                    "For crash analysis: set impact velocity, barrier, and platen mass.",
-                ),
-            ],
-            "Solvers": [
-                (
-                    "Static FEA",
-                    "com.cad.sim.solver",
-                    "Run CalculiX.",
-                ),
-                (
-                    "Modal Solver",
-                    "com.cad.sim.modal_solver",
-                    "Run CalculiX modal analysis to extract natural frequencies and mode shapes.",
-                ),
-                (
-                    "Topology Optimization",
-                    "com.cad.sim.topopt_voxel",
-                    "Optimize material for the selected objective and constraints. "
-                    "Produces a solid envelope.",
-                ),
-                (
-                    "Lattice Infill",
-                    "com.cad.sim.lattice_infill",
-                    "Fill an existing solid with a lattice at a chosen cell "
-                    "size and relative density. No loads, no supports, no "
-                    "optimization.",
-                ),
-                (
-                    "Impact Solver",
-                    "com.cad.sim.crash_solver",
-                    "Run OpenCourant.",
-                ),
-            ],
-            "Measure": [
-                ("Mass Properties", "com.cad.mass_properties", "Measure mass and volume."),
-                ("Bounding Box", "com.cad.bounding_box", "Measure overall size."),
-                (
-                    "Measure Distance",
-                    "com.cad.measure_distance",
-                    "Measure the closest distance.",
-                ),
-                (
-                    "Surface Area",
-                    "com.cad.surface_area",
-                    "Measure surface area.",
-                ),
-            ],
-            "Data": [
-                (
-                    "Parameter",
-                    "com.cad.number",
-                    "Add a numeric input.",
-                ),
-                (
-                    "Math Expression",
-                    "com.cad.math_expression",
-                    "Calculate a value.",
-                ),
-                (
-                    "Export STEP",
-                    "com.cad.export_step",
-                    "Export STEP.",
-                ),
-                (
-                    "Export STL",
-                    "com.cad.export_stl",
-                    "Export STL.",
-                ),
-            ],
-        }
-
-        cat_font = QtGui.QFont()
-        cat_font.setBold(True)
-        for category, items in categories.items():
-            cat_item = QtWidgets.QTreeWidgetItem([category])
-            cat_item.setFont(0, cat_font)
-            icon = self._icon_for(category)
-            if icon is not None:
-                cat_item.setIcon(0, icon)
-            # Category rows are not draggable / not selectable as a target.
-            cat_item.setFlags(cat_item.flags() & ~QtCore.Qt.ItemIsSelectable)
-
-            for item_data in items:
-                label, node_id, tooltip = item_data
-                item = QtWidgets.QTreeWidgetItem([label])
-                item.setData(0, QtCore.Qt.UserRole, node_id)
-                item.setIcon(0, self._icon_for_node(node_id, category))
-                if node_id in ("com.cad.sim.solver", "com.cad.sim.modal_solver"):
-                    tooltip += "\n\n" + calculix_status
-                    item.setData(0, QtCore.Qt.UserRole + 1, calculix_ready)
-                    if not calculix_ready:
-                        item.setForeground(0, QtGui.QColor("#e3b341"))
-                elif node_id in (
-                    "com.cad.sim.crash_solver",
-                ):
-                    tooltip += "\n\n" + courant_status
-                    item.setData(0, QtCore.Qt.UserRole + 1, courant_ready)
-                    if not courant_ready:
-                        item.setForeground(0, QtGui.QColor("#e3b341"))
-                item.setToolTip(0, tooltip)  # Show description on hover
-                cat_item.addChild(item)
-
-            self.tree.addTopLevelItem(cat_item)
-
-        # A compact category overview fits the default panel. Searching
-        # expands only matching groups; clearing the search closes them again.
-        self.tree.collapseAll()
-        self.tree.itemDoubleClicked.connect(self._on_component_selected)
-        self.layout.addWidget(self.tree)
-
-    def _filter_tree(self, text):
-        """Filter tree items based on search text."""
-        text = text.lower().strip()
-        for i in range(self.tree.topLevelItemCount()):
-            category = self.tree.topLevelItem(i)
-            visible_children = 0
-            for j in range(category.childCount()):
-                item = category.child(j)
-                matches = text in item.text(0).lower() if text else True
-                item.setHidden(not matches)
-                if matches:
-                    visible_children += 1
-            # Show category if any children match, or if search is empty
-            category.setHidden(visible_children == 0 and bool(text))
-            if visible_children > 0 or not text:
-                category.setExpanded(bool(text))  # Auto-expand when searching
-
-    def _on_component_selected(self, item, column):
-        """Handle component selection from library."""
-        node_id = item.data(0, QtCore.Qt.UserRole)
-        if node_id:
-            self.spawn_callback(node_id, item.text(0))
-
-    def _start_drag(self, item, column):
-        """Start a drag operation carrying the node identifier."""
-        node_id = item.data(0, QtCore.Qt.UserRole)
-        if not node_id:
-            return
-        drag = QDrag(self.tree)
-        mime = QMimeData()
-        mime.setData("application/x-node-id", str(node_id).encode("utf-8"))
-        mime.setText(item.text(0))
-        drag.setMimeData(mime)
-        drag.exec(QtCore.Qt.CopyAction)

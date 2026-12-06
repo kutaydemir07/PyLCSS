@@ -11,7 +11,7 @@ from typing import Any
 import numpy as np
 
 from pylcss.cae.solver_backends.base import SolverBackendError
-from pylcss.cae.solver_backends.mesh import id_lines
+from pylcss.cae.solver_backends.mesh import id_lines, is_shell_mesh
 from pylcss.cae.solver_backends.selection import (
     dict_geometries,
     nodes_matching_condition,
@@ -108,10 +108,10 @@ def _impact_state(impact: dict[str, Any]) -> _ImpactState:
     direction = velocity / speed if speed > 0.0 else np.array([1.0, 0.0, 0.0])
     scenario = _normalise_crash_scenario(impact.get("application_scope"))
     moving_body = scenario == "moving_body_fixed_wall"
-    try:
-        wall_gap = max(float(impact.get("wall_gap_mm", 0.0) or 0.0), 0.0)
-    except (TypeError, ValueError):
-        wall_gap = 0.0
+    wall_gap = nonnegative_float(
+        impact.get("wall_gap_mm", 0.0) or 0.0,
+        label="Wall gap",
+    )
 
     return _ImpactState(
         velocity=velocity,
@@ -139,12 +139,23 @@ def _append_constraints(
     if moving_body:
         if constraints:
             raise SolverBackendError(
-                "Moving body + fixed wall requires a free body. Disconnect the "
+                "Moving body + fixed wall requires a free body. Remove the "
                 "support constraints or choose Fixed specimen + moving impactor."
             )
         return next_set_id, constrained_node_ids
 
+    shell_mesh = is_shell_mesh(mesh)
     for idx, constraint in enumerate(constraints, start=1):
+        support_kind = str(
+            constraint.get("support_type") or constraint.get("type") or ""
+        ).strip().lower()
+        disp_spec = constraint.get("displacement")
+        if support_kind == "displacement" or disp_spec is not None:
+            raise SolverBackendError(
+                f"Crash constraint {idx} uses a prescribed Displacement support, "
+                "which is not supported in OpenCourant crash studies. Use a "
+                "Fixed/axis-blocking support or a moving rigid wall instead."
+            )
         geometries = dict_geometries(constraint)
         condition = str(constraint.get("condition") or "").strip()
         if geometries:
@@ -181,13 +192,15 @@ def _append_constraints(
             raise SolverBackendError(
                 f"Crash constraint {idx} fixed_dofs may only contain 0, 1, or 2."
             )
+        clamp_rot = int(shell_mesh and fixed_dofs == {0, 1, 2})
         lines.extend(
             [
                 "*BOUNDARY_SPC_SET",
                 "$#     nsid       cid      dofx      dofy      dofz     dofrx     dofry     dofrz",
                 (
                     f"{set_id}, 0, {int(0 in fixed_dofs)}, "
-                    f"{int(1 in fixed_dofs)}, {int(2 in fixed_dofs)}, 0, 0, 0"
+                    f"{int(1 in fixed_dofs)}, {int(2 in fixed_dofs)}, "
+                    f"{clamp_rot}, {clamp_rot}, {clamp_rot}"
                 ),
             ]
         )
@@ -214,6 +227,7 @@ def _impact_nodes(
                     impact.get("node_tolerance", 2.0),
                     label="Impact surface search tolerance",
                 ),
+                cap_to_mesh_tolerance=False,
             )
             + 1
         )
@@ -222,6 +236,30 @@ def _impact_nodes(
     if not state.moving_body and len(node_ids) == 0:
         raise SolverBackendError("The selected impact face did not match any mesh nodes.")
     return impact_faces, node_ids
+
+
+def _validate_wall_approach(body_projection: np.ndarray, face_projection: np.ndarray) -> None:
+    span = float(np.ptp(body_projection))
+    if span <= 1.0e-6 or face_projection.size >= body_projection.size:
+        return
+    tolerance = max(1.0e-4 * span, 1.0e-6)
+    fraction_behind = float(np.mean(body_projection < float(np.min(face_projection)) - tolerance))
+    if float(np.mean(body_projection) - np.mean(face_projection)) < -tolerance and fraction_behind > 0.5:
+        raise SolverBackendError(
+            "Impact velocity points away from the specimen for the selected impact face. "
+            "Reverse the velocity or select the opposite face."
+        )
+
+
+def validate_crash_impact(mesh: Any, impact: dict[str, Any]) -> None:
+    """Check whether a scoped moving wall starts on the approach side of the mesh."""
+    state = _impact_state(impact)
+    if state.moving_body or state.speed <= 0.0:
+        return
+    points = np.asarray(mesh.p, dtype=float).T
+    _faces, nodes = _impact_nodes(mesh, points, impact, state)
+    projections = points @ state.direction
+    _validate_wall_approach(projections, projections[nodes - 1])
 
 
 def _warn_about_requested_travel(
@@ -459,7 +497,12 @@ def _append_moving_wall(
     automatic_gap = max(bbox_diagonal * 0.003, 0.05)
     gap = state.wall_gap if state.wall_gap > 0.0 else automatic_gap
     face_centroid = np.mean(face_positions, axis=0)
-    wall_projection = float(np.min(face_positions @ state.direction)) - gap
+    body_projections = points @ state.direction
+    face_projections = face_positions @ state.direction
+    _validate_wall_approach(body_projections, face_projections)
+    face_min = float(np.min(face_projections))
+    face_centroid_proj = float(face_centroid @ state.direction)
+    wall_projection = face_min - gap
     wall_point = face_centroid + state.direction * (
         wall_projection - float(face_centroid @ state.direction)
     )
@@ -511,16 +554,17 @@ def _append_moving_wall(
         )
     if not constrained_node_ids and not state.prescribed_wall:
         warnings.append(
-            "Fixed specimen + moving impactor has no active constraints. "
-            "The specimen can translate after contact; add a Constraint node "
+            "Fixed specimen + moving impactor has no active supports. "
+            "The specimen can translate after contact; add a Support "
             "for a fixed-rear crush test or use Moving body + fixed wall."
         )
+    effective_prescribed = state.prescribed_wall or wall_mass <= 0.0
     if wall_mass <= 0.0 and not state.prescribed_wall:
         warnings.append(
-            "Fixed specimen + moving impactor uses a moving rigid wall with "
-            "Mass=0. OpenCourant treats V0 as imposed velocity, not an "
-            "initial velocity of a finite-mass impactor. Set "
-            "impactor_mass_kg on Impact Setup for an inertial sled impact."
+            "Fixed specimen + moving impactor has Impactor mass = 0 kg. "
+            "OpenCourant treats V0 as an imposed constant velocity (prescribed wall), "
+            "not a decelerating finite-mass impactor. Set Impactor mass > 0 kg "
+            "in Impact for an inertial sled impact."
         )
     logger.info(
         "OpenCourant deck: moving planar wall point=%s normal=%s "
@@ -535,7 +579,7 @@ def _append_moving_wall(
     )
     if out_meta is not None:
         out_meta["wall"] = {
-            "type": "prescribed" if state.prescribed_wall else "moving",
+            "type": "prescribed" if effective_prescribed else "moving",
             "pt": [float(value) for value in wall_point],
             "normal": [float(value) for value in wall_normal],
             "half_extent": float(0.6 * bbox_diagonal),
@@ -563,14 +607,17 @@ def _append_gravity(
     if not gravity or acceleration == 0.0:
         return next_set_id
 
+    # Convert gravity acceleration from mm/s^2 (study convention: 9810) to
+    # deck units mm/ms^2 (1 s^2 = 1e6 ms^2).
+    acceleration_mm_ms2 = acceleration * 1.0e-6
     direction = str(gravity.get("direction", "-Y") or "-Y").strip().upper()
     direction_map = {
-        "-X": ("X", +acceleration),
-        "+X": ("X", -acceleration),
-        "-Y": ("Y", +acceleration),
-        "+Y": ("Y", -acceleration),
-        "-Z": ("Z", +acceleration),
-        "+Z": ("Z", -acceleration),
+        "-X": ("X", +acceleration_mm_ms2),
+        "+X": ("X", -acceleration_mm_ms2),
+        "-Y": ("Y", +acceleration_mm_ms2),
+        "+Y": ("Y", -acceleration_mm_ms2),
+        "-Z": ("Z", +acceleration_mm_ms2),
+        "+Z": ("Z", -acceleration_mm_ms2),
     }
     if direction not in direction_map:
         raise SolverBackendError(f"Unsupported gravity direction: {direction!r}.")
@@ -603,7 +650,11 @@ def _append_impactor_mass(
     if state.speed > 0.0:
         projections = points @ state.direction
         minimum_projection = float(np.min(projections))
-        mass_nodes = np.where(projections < minimum_projection + 5.0)[0] + 1
+        span = float(np.max(projections) - minimum_projection)
+        # Scale rear sled-mass band with part length (capped at 5 mm) so small
+        # parts do not receive ballast across their entire length / impact face.
+        band = min(5.0, max(0.05 * span, 1.0e-3)) if span > 0.0 else 1.0e-3
+        mass_nodes = np.where(projections <= minimum_projection + band)[0] + 1
         mass_label = "trailing node(s)"
     else:
         mass_nodes = np.arange(1, points.shape[0] + 1, dtype=int)
@@ -612,10 +663,11 @@ def _append_impactor_mass(
         return
 
     mass_per_node = added_mass_tonnes / len(mass_nodes)
-    lines.extend(["*ELEMENT_MASS", "$#   eid     nid    mass"])
+    # Match the Starter's Keyword971 card widths for this keyword.
+    lines.extend(["*ELEMENT_MASS", "$    EID      ID            MASS     PID"])
     start_element_id = points.shape[0] * 10 + 1000000
     for offset, node_id in enumerate(mass_nodes):
-        lines.append(f"{start_element_id + offset}, {node_id}, {mass_per_node:.12g}")
+        lines.append(f"{start_element_id + offset:8d}{node_id:8d}{mass_per_node:16.9g}")
     logger.info(
         "OpenCourant deck: distributed %.1f kg sled mass over %d %s",
         float(impactor_mass),
@@ -713,19 +765,23 @@ def append_crash_event_cards(
         impactor_mass=impactor_mass,
     )
     if out_meta is not None:
+        effective_prescribed = state.prescribed_wall or (
+            moving_rigid_wall and float(impactor_mass) <= 0.0
+        )
         reference_nodes = (
-            constrained_node_ids if state.prescribed_wall else impact_nodes
+            constrained_node_ids if effective_prescribed else impact_nodes
         )
         out_meta["measurement"] = {
             "scenario": state.scenario,
             "scenario_label": state.scenario_label,
+            "effective_prescribed_wall": bool(effective_prescribed),
             "impact_axis": [float(value) for value in state.direction],
             "initial_speed_m_s": float(state.speed),
             "impactor_mass_kg": float(impactor_mass),
             "self_contact_enabled": as_bool(impact.get("self_contact_enabled")),
             "self_contact_friction": float(impact.get("self_contact_friction") or 0.0),
             "reference_name": (
-                "constrained support" if state.prescribed_wall else "impact face"
+                "constrained support" if effective_prescribed else "impact face"
             ),
             "reference_node_ids": [int(value) for value in reference_nodes],
             "support_node_ids": [int(value) for value in constrained_node_ids],

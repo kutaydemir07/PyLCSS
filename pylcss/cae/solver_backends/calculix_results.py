@@ -15,7 +15,6 @@ from pylcss.cae.solver_backends.frd_reader import read_frd
 from pylcss.cae.solver_backends.base import SolverBackendError
 from pylcss.cae.solver_backends.mesh import (
     load_vector,
-    mesh_to_tet4,
     tet10_connectivity,
     straight_sided_tetrahedra,
 )
@@ -89,23 +88,10 @@ def _compute_applied_forces(
                 raise SolverBackendError(
                     f"Pressure load {index} has no matched external mesh faces."
                 )
-            pts, cells = mesh_to_tet4(mesh, [])
-            local_faces = ((0, 1, 2), (0, 1, 3), (1, 2, 3), (0, 2, 3))
-            opp_nodes = (3, 2, 0, 1)
-            for elem_id, face_id in faces:
-                cell = cells[elem_id - 1]
-                f_idx = face_id - 1
-                tri = cell[list(local_faces[f_idx])]
-                p0, p1, p2 = pts[tri]
-                popp = pts[cell[opp_nodes[f_idx]]]
-                c_face = (p0 + p1 + p2) / 3.0
-                n_cross = np.cross(p1 - p0, p2 - p0)
-                area = 0.5 * float(np.linalg.norm(n_cross))
-                if area > 1e-16:
-                    n_unit = n_cross / np.linalg.norm(n_cross)
-                    if np.dot(n_unit, popp - c_face) < 0.0:
-                        n_unit = -n_unit
-                    applied_force += pressure_val * area * n_unit
+            from .tet10_geometry import inward_face_quadrature
+
+            _, _, vectors = inward_face_quadrature(mesh, faces)
+            applied_force += pressure_val * vectors.sum(axis=(0, 1))
     return applied_force
 
 
@@ -135,6 +121,147 @@ def _resolve_deformation_scale(
     return value
 
 
+def parse_calculix_sta(sta_path: Path) -> list[dict[str, Any]]:
+    """Parse CalculiX ``.sta`` increment status lines."""
+    if not sta_path.is_file():
+        return []
+    rows: list[dict[str, Any]] = []
+    for line in sta_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        tokens = line.strip().split()
+        if len(tokens) < 7 or not tokens[0].isdigit() or not tokens[1].isdigit():
+            continue
+        attempt_tok = tokens[2]
+        converged = not attempt_tok.upper().endswith("U")
+        try:
+            rows.append(
+                {
+                    "step": int(tokens[0]),
+                    "increment": int(tokens[1]),
+                    "attempt": attempt_tok,
+                    "converged": converged,
+                    "iterations": int(tokens[3]),
+                    "total_time": float(tokens[4].replace("D", "E").replace("d", "e")),
+                    "step_time": float(tokens[5].replace("D", "E").replace("d", "e")),
+                    "increment_size": float(tokens[6].replace("D", "E").replace("d", "e")),
+                }
+            )
+        except ValueError:
+            continue
+    return rows
+
+
+def parse_calculix_cvg(cvg_path: Path) -> list[dict[str, Any]]:
+    """Parse CalculiX ``.cvg`` Newton-Raphson convergence history lines."""
+    if not cvg_path.is_file():
+        return []
+    rows: list[dict[str, Any]] = []
+    for line in cvg_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        tokens = line.strip().split()
+        if len(tokens) < 7 or not tokens[0].isdigit() or not tokens[1].isdigit():
+            continue
+        try:
+            rows.append(
+                {
+                    "step": int(tokens[0]),
+                    "increment": int(tokens[1]),
+                    "attempt": int(tokens[2]),
+                    "iteration": int(tokens[3]),
+                    "contact_elements": int(tokens[4]),
+                    "resid_force_pct": float(tokens[5].replace("D", "E").replace("d", "e")),
+                    "corr_disp_pct": float(tokens[6].replace("D", "E").replace("d", "e")),
+                }
+            )
+        except ValueError:
+            continue
+    return rows
+
+
+def _is_transformed_constraint(constraint: dict[str, Any]) -> bool:
+    raw = str(constraint.get("support_type") or constraint.get("type") or "").strip().lower()
+    return raw in {
+        "roller / frictionless",
+        "roller_/_frictionless",
+        "frictionless",
+        "roller",
+        "cylindrical",
+        "cylindrical_support",
+        "pin",
+    }
+
+
+def compute_support_reactions(
+    coords: np.ndarray,
+    nodal_force: np.ndarray,
+    external_nodal_force: np.ndarray | None,
+    support_masks: list[tuple[str, str, np.ndarray]],
+) -> tuple[list[dict[str, Any]], np.ndarray, np.ndarray, np.ndarray]:
+    """Return ``(per_support_rows, total_force, total_moment, combined_mask)``."""
+    n_points = int(coords.shape[0])
+    combined = np.zeros((n_points, 3), dtype=bool)
+    dof_owner_count = np.zeros((n_points, 3), dtype=int)
+    for _name, _stype, mask in support_masks:
+        combined |= mask
+        dof_owner_count += mask.astype(int)
+
+    ext = (
+        external_nodal_force
+        if external_nodal_force is not None and external_nodal_force.shape == (n_points, 3)
+        else np.zeros((n_points, 3), dtype=float)
+    )
+    net_nodal_rx = np.where(combined, nodal_force - ext, 0.0)
+    total_force = net_nodal_rx.sum(axis=0)
+    total_moment = np.cross(coords, net_nodal_rx).sum(axis=0)
+
+    rows: list[dict[str, Any]] = []
+    for name, stype, mask in support_masks:
+        if not mask.any():
+            continue
+        shared = bool(np.any(mask & (dof_owner_count > 1)))
+        local_rx = np.where(mask, nodal_force - ext, 0.0)
+        f_vec = local_rx.sum(axis=0)
+        m_vec = np.cross(coords, local_rx).sum(axis=0)
+        rows.append(
+            {
+                "name": str(name or "Support"),
+                "support_type": str(stype or "Fixed"),
+                "node_count": int(np.count_nonzero(mask.any(axis=1))),
+                "fx": float(f_vec[0]),
+                "fy": float(f_vec[1]),
+                "fz": float(f_vec[2]),
+                "resultant_n": float(np.linalg.norm(f_vec)),
+                "mx": float(m_vec[0]),
+                "my": float(m_vec[1]),
+                "mz": float(m_vec[2]),
+                "resultant_moment_nmm": float(np.linalg.norm(m_vec)),
+                "shared_dofs": shared,
+            }
+        )
+    return rows, total_force, total_moment, combined
+
+
+def compute_moment_equilibrium(
+    coords: np.ndarray,
+    external_nodal_force: np.ndarray | None,
+    reaction_moment: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, float | None]:
+    """Return moment balance about the global origin.
+
+    The sum of applied nodal moment magnitudes provides a load scale even
+    when opposing moments cancel. With no applied moment scale, report only
+    the absolute residual.
+    """
+    reference = 0.0
+    if external_nodal_force is None or external_nodal_force.shape != coords.shape:
+        applied_moment = np.zeros(3, dtype=float)
+    else:
+        nodal_moments = np.cross(coords, external_nodal_force)
+        applied_moment = nodal_moments.sum(axis=0)
+        reference = float(np.linalg.norm(nodal_moments, axis=1).sum())
+    residual_moment = applied_moment + reaction_moment
+    err_pct = float(np.linalg.norm(residual_moment) / reference * 100.0) if reference > 1e-6 else None
+    return applied_moment, residual_moment, err_pct
+
+
 def _ingest_frd_into_result(
     mesh: Any,
     frd_path: Path,
@@ -148,68 +275,56 @@ def _ingest_frd_into_result(
 ) -> dict:
     """Read CalculiX ``.frd`` output and shape it into the viewer's result dict.
 
-    The deck writes mesh nodes in order with 1-based ids (``i`` → ``i+1``).
-    CCX's FRD preserves those ids, so we scatter the parsed displacement and
-    stress back into the mesh's original ``[0..n_points-1]`` slot by
-    ``id - 1``.  This is robust even if CCX drops or re-orders nodes.
+    The deck writes 1-based node IDs and the reader sorts by ID. Every source
+    mesh node must have results before fields are passed to the viewer.
     """
-    parsed = read_frd(frd_path)
+    required_fields = ("DISP", "STRESS", "FORC", "ENER", "STRAIN")
+    if analysis_type == "Nonlinear (Plastic)":
+        required_fields += ("PEEQ",)
+    parsed = read_frd(frd_path, required_fields=required_fields)
 
     n_points = int(np.asarray(mesh.p).shape[1])
     frd_node_ids = np.asarray(parsed["node_ids"], dtype=int)
+    if not np.array_equal(frd_node_ids, np.arange(1, n_points + 1)):
+        raise ValueError("CalculiX FRD node IDs do not match the analysis mesh.")
     disp_xyz_frd = np.asarray(parsed["displacement"], dtype=float)
     vm_frd = np.asarray(parsed["von_mises"], dtype=float)
     stress_tensor_frd = np.asarray(parsed.get("stress", np.zeros((0, 6))), dtype=float)
+    strain_tensor_frd = np.asarray(parsed.get("strain", np.zeros((0, 6))), dtype=float)
+    equiv_strain_frd = np.asarray(parsed.get("equiv_strain", np.zeros(0)), dtype=float)
+    stress_err_frd = np.asarray(parsed.get("stress_error_pct", np.zeros(0)), dtype=float)
     ener_frd = np.asarray(parsed.get("ener", np.zeros(0)), dtype=float)
+    peeq_frd = np.asarray(parsed.get("peeq", np.zeros(0)), dtype=float)
     force_frd = np.asarray(parsed.get("nodal_force", np.zeros((0, 3))), dtype=float)
     for field_name, values in (
         ("node coordinates", parsed["nodes"]),
         ("displacement", disp_xyz_frd),
         ("stress", stress_tensor_frd),
-        ("Von Mises stress", vm_frd),
+        ("von Mises stress", vm_frd),
+        ("strain", strain_tensor_frd),
+        ("equivalent strain", equiv_strain_frd),
+        ("stress error estimate", stress_err_frd),
         ("strain-energy density", ener_frd),
+        ("equivalent plastic strain", peeq_frd),
         ("nodal force", force_frd),
     ):
         if not np.all(np.isfinite(np.asarray(values, dtype=float))):
             raise ValueError(f"CalculiX FRD contains non-finite {field_name} values.")
-    n_frd = frd_node_ids.size
+    disp_xyz = disp_xyz_frd
+    vm = vm_frd
+    stress_tensor = stress_tensor_frd
+    strain_tensor = strain_tensor_frd if strain_tensor_frd.size else None
+    equiv_strain = equiv_strain_frd if equiv_strain_frd.size else None
+    stress_error_pct = stress_err_frd if stress_err_frd.size else None
+    ener_nodal = ener_frd
+    peeq_nodal = peeq_frd if peeq_frd.size else None
+    nodal_force = force_frd
 
-    if n_frd != n_points:
-        warnings.append(
-            f"CalculiX FRD reports {n_frd} nodes; PyLCSS source mesh has "
-            f"{n_points}.  Scattering by node id; any missing ids will render "
-            "with zero displacement / zero stress."
-        )
+    coords = np.asarray(mesh.p, dtype=float).T
+    eq_coords = (coords + disp_xyz) if analysis_type != "Linear" else coords
 
-    # Scatter by id (CCX writes 1-based ids; mesh array is 0-based).
-    disp_xyz: np.ndarray = np.zeros((n_points, 3), dtype=float)
-    vm: np.ndarray = np.zeros(n_points, dtype=float)
-    stress_tensor: np.ndarray = np.zeros((n_points, 6), dtype=float)
-    ener_nodal: np.ndarray = np.zeros(n_points, dtype=float)
-    nodal_force: np.ndarray = np.zeros((n_points, 3), dtype=float)
-    if n_frd > 0:
-        mesh_idx = frd_node_ids - 1
-        valid = (mesh_idx >= 0) & (mesh_idx < n_points)
-        if not valid.all():
-            n_invalid = int((~valid).sum())
-            warnings.append(
-                f"{n_invalid} FRD node id(s) fall outside the source-mesh range; ignored."
-            )
-        idx_in = mesh_idx[valid]
-        valid_src = np.where(valid)[0]
-        if disp_xyz_frd.shape[0] >= valid.size:
-            disp_xyz[idx_in] = disp_xyz_frd[valid_src]
-        if vm_frd.size >= valid.size:
-            vm[idx_in] = vm_frd[valid_src]
-        if stress_tensor_frd.shape[0] >= valid.size:
-            stress_tensor[idx_in] = stress_tensor_frd[valid_src]
-        if ener_frd.size >= valid.size:
-            ener_nodal[idx_in] = ener_frd[valid_src]
-        if force_frd.shape[0] >= valid.size:
-            nodal_force[idx_in] = force_frd[valid_src]
-
-    constrained_nodes: set[int] = set()
-    for constraint in constraints or []:
+    support_masks: list[tuple[str, str, np.ndarray]] = []
+    for idx_c, constraint in enumerate(constraints or [], start=1):
         geoms = dict_geometries(constraint)
         condition = str(constraint.get("condition", "") or "").strip()
         if geoms:
@@ -220,12 +335,40 @@ def _ingest_frd_into_result(
             )
         else:
             continue
-        constrained_nodes.update(int(v) for v in selected)
-    constrained_node_ids = np.asarray(sorted(constrained_nodes), dtype=int)
-    if constrained_node_ids.size:
-        reaction_force = np.sum(nodal_force[constrained_node_ids], axis=0)
-    else:
-        reaction_force = np.zeros(3, dtype=float)
+        mask = np.zeros((n_points, 3), dtype=bool)
+        if _is_transformed_constraint(constraint):
+            # Local-frame (*TRANSFORM) reactions appear across all 3 global components in FRD.
+            dofs = np.array([0, 1, 2], dtype=int)
+        else:
+            dofs = np.asarray(constraint.get("fixed_dofs", [0, 1, 2]), dtype=int)
+        if np.asarray(selected).size and dofs.size:
+            mask[np.ix_(np.asarray(selected, dtype=int), dofs)] = True
+        support_masks.append(
+            (
+                str(constraint.get("name") or f"Support {idx_c}"),
+                str(constraint.get("support_type") or constraint.get("type") or "Fixed"),
+                mask,
+            )
+        )
+    # CalculiX FRD FORC holds internal nodal force f_int = K*u; subtracting
+    # equivalent external loads applied directly to constrained DOFs recovers
+    # the true total support reaction R = f_int - f_ext.
+    external_nodal_force: np.ndarray | None = None
+    if loads:
+        from pylcss.cae.solver_backends.calculix_deck import _equivalent_nodal_loads
+
+        external_nodal_force = _equivalent_nodal_loads(
+            mesh,
+            loads,
+            material,
+            deformed_coords=eq_coords if analysis_type != "Linear" else None,
+        )
+    support_reactions, reaction_force, reaction_moment, constrained_dofs = (
+        compute_support_reactions(
+            eq_coords, nodal_force, external_nodal_force, support_masks
+        )
+    )
+    constrained_node_ids = np.flatnonzero(constrained_dofs.any(axis=1))
 
     # Viewer expects flat (3*N,) reshaping to (3, N) with order='F'.
     flat_disp: np.ndarray = np.zeros(3 * n_points, dtype=float)
@@ -244,12 +387,12 @@ def _ingest_frd_into_result(
     ).astype(int)
     tets = energy_conn[:, :4]
     coords = np.asarray(mesh.p).T
-    v0 = coords[tets[:, 0]]
-    edges = np.stack(
-        [coords[tets[:, 1]] - v0, coords[tets[:, 2]] - v0, coords[tets[:, 3]] - v0],
-        axis=-1,
-    )
-    elem_vol = np.abs(np.linalg.det(edges)) / 6.0
+    if quadratic_conn is None:
+        corners = coords[tets]
+        elem_vol = np.abs(np.linalg.det(corners[:, 1:] - corners[:, :1])) / 6.
+    else:
+        from .tet10_geometry import tet10_volumes
+        elem_vol = tet10_volumes(coords, energy_conn)
 
     # Average every element node (4 for C3D4, 10 for C3D10).
     elem_ener = (
@@ -264,13 +407,27 @@ def _ingest_frd_into_result(
     # The 2*SE identity is valid only for a linear elastic load path.
     compliance = 2.0 * total_strain_energy if analysis_type == "Linear" else None
     compliance_method = 'Approximate integration of extrapolated nodal energy'
-    if analysis_type == 'Linear' and constraints and loads and straight_sided_tetrahedra(mesh):
+    has_prescribed_nonzero = any(
+        constraint.get("displacement") is not None
+        and any(
+            abs(float(constraint["displacement"][dof])) > 1e-15
+            for dof in constraint.get("fixed_dofs", (0, 1, 2))
+        )
+        for constraint in (constraints or [])
+    )
+    if analysis_type == "Linear" and external_nodal_force is not None and not has_prescribed_nonzero:
+        # Exact discrete external force work C = f^T u for Force, Bearing, Moment, Gravity, and Pressure.
+        compliance = float(np.sum(external_nodal_force * disp_xyz))
+        total_strain_energy = 0.5 * compliance
+        compliance_method = "Discrete external force work with homogeneous Dirichlet values"
+    elif analysis_type == 'Linear' and constraints and loads and (
+        all(str(load.get('type') or 'force').lower() in {'force', 'bearing_load', 'bearing'} for load in loads)
+        or straight_sided_tetrahedra(mesh)
+    ):
         try:
             from .sparse_static import _boundary_vectors
             nodal_load, _, prescribed = _boundary_vectors(mesh, material or {}, constraints, loads, [])
             if not np.any(prescribed):
-                # External work is exact for this discrete linear system.
-                # Averaging Tet10 nodal ENER is not a Gauss integration rule.
                 compliance = float(nodal_load@flat_disp)
                 total_strain_energy = .5*compliance
                 compliance_method = 'Discrete external force work with homogeneous Dirichlet values'
@@ -280,7 +437,7 @@ def _ingest_frd_into_result(
     logger.debug(
         "FEA Solver (external): FRD ingest frd_nodes=%d, mesh_nodes=%d, "
         "max|u|=%.4e, peak VM=%.4e, compliance=%.4e",
-        n_frd,
+        frd_node_ids.size,
         n_points,
         max_disp,
         peak_vm,
@@ -297,7 +454,11 @@ def _ingest_frd_into_result(
     total_volume = float(np.sum(elem_vol))
 
     # Static equilibrium verification
-    applied_force = _compute_applied_forces(mesh, loads, material, total_volume)
+    applied_force = (
+        external_nodal_force.sum(axis=0)
+        if external_nodal_force is not None
+        else _compute_applied_forces(mesh, loads, material, total_volume)
+    )
     applied_magnitude = float(np.linalg.norm(applied_force))
     reaction_magnitude = float(np.linalg.norm(reaction_force))
     residual_force = applied_force + reaction_force
@@ -307,6 +468,9 @@ def _ingest_frd_into_result(
         float((residual_magnitude / ref_mag) * 100.0) if ref_mag > 1e-9 else 0.0
     )
     equilibrium_balanced = bool(equilibrium_error_pct < 1.0)
+    applied_moment, residual_moment, moment_equilibrium_error_pct = (
+        compute_moment_equilibrium(eq_coords, external_nodal_force, reaction_moment)
+    )
 
     # Factor of Safety calculation
     yield_strength = 0.0
@@ -326,7 +490,21 @@ def _ingest_frd_into_result(
             np.clip(yield_strength / np.maximum(vm, 1e-12), 0.01, 100.0),
             100.0,
         )
-        min_safety_factor = float(np.min(safety_factor))
+        # Keep the reported scalar unclipped so severe overstress (< 0.01) or
+        # large reserve (> 100) matches multi-part assembly summaries honestly.
+        min_safety_factor = float(yield_strength / peak_vm) if peak_vm > 1e-12 else None
+
+    peak_plastic_strain = (
+        float(np.max(peeq_nodal)) if (peeq_nodal is not None and peeq_nodal.size) else None
+    )
+    peak_equiv_strain = (
+        float(np.max(equiv_strain)) if (equiv_strain is not None and equiv_strain.size) else None
+    )
+    peak_stress_error_pct = (
+        float(np.max(stress_error_pct))
+        if (stress_error_pct is not None and stress_error_pct.size)
+        else None
+    )
 
     return {
         "type": "fea",
@@ -335,6 +513,13 @@ def _ingest_frd_into_result(
         "displacement": flat_disp,
         "stress": vm,
         "stress_tensor": stress_tensor,
+        "strain_tensor": strain_tensor,
+        "equiv_strain": equiv_strain,
+        "peak_equiv_strain": peak_equiv_strain,
+        "stress_error_pct": stress_error_pct,
+        "peak_stress_error_pct": peak_stress_error_pct,
+        "plastic_strain": peeq_nodal,
+        "peak_plastic_strain": peak_plastic_strain,
         "safety_factor": safety_factor,
         "min_safety_factor": min_safety_factor,
         "yield_strength": yield_strength,
@@ -346,6 +531,12 @@ def _ingest_frd_into_result(
         "residual_magnitude": residual_magnitude,
         "equilibrium_error_pct": equilibrium_error_pct,
         "equilibrium_balanced": equilibrium_balanced,
+        "applied_moment": applied_moment,
+        "reaction_moment": reaction_moment,
+        "residual_moment": residual_moment,
+        "moment_residual_nmm": float(np.linalg.norm(residual_moment)),
+        "moment_equilibrium_error_pct": moment_equilibrium_error_pct,
+        "support_reactions": support_reactions,
         "ener_nodal": ener_nodal,
         "nodal_force": nodal_force,
         "reaction_node_ids": constrained_node_ids,

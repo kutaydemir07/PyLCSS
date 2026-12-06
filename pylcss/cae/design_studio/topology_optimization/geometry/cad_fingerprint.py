@@ -11,7 +11,7 @@ if TYPE_CHECKING:
     import cadquery as cq
 
 
-def cad_shape_fingerprint(shape: cq.Shape) -> str:
+def cad_shape_fingerprint(shape: cq.Shape | cq.Workplane) -> str:
     """Hash current geometry, topology, placement, orientation, and tolerances.
 
     OCC's shape hash identifies its TShape and location, so an in-place pole
@@ -24,10 +24,14 @@ def cad_shape_fingerprint(shape: cq.Shape) -> str:
     from OCP.TopExp import TopExp
     from OCP.TopTools import TopTools_FormatVersion_VERSION_1, TopTools_IndexedMapOfShape
 
+    shape = shape.val() if callable(getattr(shape, "val", None)) else shape
+    native = getattr(shape, "wrapped", None)
+    if native is None:
+        raise TypeError("CAD fingerprint requires a native shape.")
     # Tessellation clears OCC's transient Checked flag even when geometry and
     # tolerances are unchanged. Normalize it on private topology; sharing the
     # read-only geometry avoids copying surfaces or touching the input owner.
-    isolated = BRepBuilderAPI_Copy(shape.wrapped, False, False).Shape()
+    isolated = BRepBuilderAPI_Copy(native, False, False).Shape()
     parts = TopTools_IndexedMapOfShape()
     TopExp.MapShapes_s(isolated, parts)
     for index in range(1, parts.Extent() + 1):

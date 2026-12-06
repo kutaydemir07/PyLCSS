@@ -1,0 +1,81 @@
+{
+  "format": "pylcss-study",
+  "version": 1,
+  "kind": "fea",
+  "name": "Pressure Cover Plate with Fixed Bolt Holes",
+  "description": "Annular cover loaded by 4 MPa on the wetted underside. The four bolt-hole walls are fully fixed as an idealized restraint. This model estimates the cover response. Bolt preload, flange contact, and gasket response require a joint model.",
+  "parts": [
+    {
+      "name": "Cover",
+      "geometry": {
+        "description": "Cover with a central port and four bolt holes.",
+        "source": "CadQuery Script",
+        "code": "# Annular cover: outside diameter 160 mm, central port radius big_R,\n# four bolt holes on a 120 mm pitch circle. The gasket seals at r = 50 mm;\n# the underside is split there so the pressure acts only inside the seal.\nseal_r = 50.0\ninner = cq.Workplane('XY').circle(seal_r).circle(big_R).extrude(H)\nouter = cq.Workplane('XY').circle(80.0).circle(seal_r).extrude(H)\nbody = inner.union(outer, clean=False)\nresult = (body.faces('>Z').workplane()\n          .pushPoints([(60, 0), (-60, 0), (0, 60), (0, -60)])\n          .hole(bolt_d, clean=False))\n# The wetted face is the smaller of the two underside faces.\nwetted = min(result.faces('<Z').vals(), key=lambda face: face.Area())\nresult.newObject([wetted]).tag('wetted')\n",
+        "parameters": "H = 12\nbig_R = 25\nbolt_d = 10.5"
+      },
+      "material": {
+        "name": "Structural Steel",
+        "settings": {
+          "yield_strength": 330.0
+        }
+      }
+    }
+  ],
+  "solver": {},
+  "mesh": {},
+  "supports": [
+    {
+      "name": "Fixed Bolt-Hole Walls",
+      "settings": {},
+      "selection": {
+        "description": "Walls of the four bolt holes",
+        "part": "Cover",
+        "selector_type": "Coordinate Range",
+        "range_expr": "((x*x + y*y) > 3599.9) & ((x*x + y*y) < 3600.1)"
+      }
+    }
+  ],
+  "loads": [
+    {
+      "name": "Pressure 4 MPa",
+      "settings": {
+        "load_type": "Pressure",
+        "pressure": 4.0
+      },
+      "selection": {
+        "description": "Underside inside the gasket circle (r < 50 mm)",
+        "part": "Cover",
+        "selector_type": "Tag",
+        "tag": "wetted"
+      }
+    }
+  ],
+  "info": {
+    "copyright": "Copyright (c) 2026 Kutay Demir.",
+    "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+    "title": "Pressure Cover Plate with Fixed Bolt Holes",
+    "purpose": "Estimate stress and deflection of a cover with a central port and fixed bolt-hole walls under 4 MPa pressure. The MDAO model varies H, big_R and bolt_d.",
+    "engineering_decision": "Find the cover sizes that keep peak stress below 220 MPa and deflection below 0.03 mm, so the gasket stays compressed.",
+    "baseline": "H = 12 mm, big_R = 25 mm, bolt_d = 10.5 mm. At 5 mm target size with Tet10 elements, the reference run gave 209 MPa peak nodal von Mises stress and 0.0253 mm peak displacement.",
+    "design_variables": [
+      "H: plate thickness (10-16 mm in the MDAO model)",
+      "big_R: port radius (20-30 mm)",
+      "bolt_d: bolt hole diameter (9-13 mm)"
+    ],
+    "load_cases": [
+      "4 MPa inside the gasket circle (r = 50 mm) on the underside.",
+      "Bolt hole walls fixed."
+    ],
+    "fidelity": "Linear-elastic Tet10 CalculiX model; units mm, N, MPa. The pressure acts inside the r = 50 mm gasket line. Bolts, preload, gasket stiffness and contact are not modelled; fixed hole walls make the stress at the holes mesh-dependent.",
+    "visual_target": "Pressure force: 4 MPa x pi x (50^2 - 25^2) mm^2 = 23.6 kN at the baseline size, so each bolt hole reacts about 5.9 kN. Stress peaks at the bolt holes.",
+    "workflow": [
+      "Run the study and check the reaction total against 23.6 kN.",
+      "Open the MDAO example FEA Plate Solution Space to sweep H, big_R and bolt_d."
+    ],
+    "acceptance_criteria": [
+      "The resultant reaction balances the analytical pressure force of 23.6 kN.",
+      "Check displacement against the 0.03 mm design target and verify it with mesh refinement.",
+      "Assess stress away from the fixed hole edges against the 220 MPa allowable (330 MPa / 1.5). A joint model is needed for stresses at the bolt holes."
+    ]
+  }
+}

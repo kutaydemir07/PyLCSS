@@ -80,7 +80,7 @@ def validate_isotropic_material(
     """Validate the material values required by both external backends."""
     if not isinstance(material, Mapping):
         raise SolverBackendError("Material must be a dictionary.")
-    positive_float(
+    youngs_modulus = positive_float(
         material.get("E", 210000.0),
         label="Material Young's modulus",
     )
@@ -100,10 +100,14 @@ def validate_isotropic_material(
         material.get("yield_strength", 0.0) or 0.0,
         label="Material yield strength",
     )
-    nonnegative_float(
+    tangent_modulus = nonnegative_float(
         material.get("tangent_modulus", 0.0) or 0.0,
         label="Material tangent modulus",
     )
+    if require_yield and tangent_modulus >= youngs_modulus:
+        raise SolverBackendError(
+            "Material tangent modulus must be smaller than Young's modulus."
+        )
     nonnegative_float(
         material.get("failure_strain", 0.0) or 0.0,
         label="Material failure strain",

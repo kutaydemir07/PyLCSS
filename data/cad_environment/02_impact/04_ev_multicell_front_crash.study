@@ -1,0 +1,101 @@
+{
+  "format": "pylcss-study",
+  "version": 1,
+  "kind": "crash",
+  "name": "Six-Cell Crash Absorber, 500 kg at 56 km/h",
+  "description": "A 500 kg rigid impactor strikes a rear-clamped six-cell DP780 crash absorber at 56 km/h. Assess progressive folding, impactor deceleration, and crush stroke.",
+  "parts": [
+    {
+      "name": "Crash Module",
+      "geometry": {
+        "description": "650 mm long, 360 x 240 mm section, 3 x 2 cells of 120 mm, with crush-trigger bands.",
+        "source": "Shell Mesh (NPZ)",
+        "filepath": "data/impact_cases/ev_multicell_front_crash/ev_multicell_front_crash_mesh.npz"
+      },
+      "material": {
+        "name": "DP780 Steel",
+        "settings": {
+          "preset": "DP780 Saturating Curve (Concept)",
+          "poissons_ratio": 0.28,
+          "density": 7.83e-09,
+          "yield_strength": 560.0,
+          "tangent_modulus": 1800.0,
+          "failure_strain": 0.22,
+          "strain_rate_sensitive": false
+        }
+      }
+    }
+  ],
+  "solver": {
+    "end_time": 60.0,
+    "n_frames": 60,
+    "history_samples": 2001,
+    "visualization": "Plastic Strain",
+    "enable_mass_scaling": false,
+    "external_timeout_s": 3600.0
+  },
+  "mesh": {
+    "mesh_type": "Shell",
+    "shell_thickness": 0.9
+  },
+  "supports": [
+    {
+      "name": "Rear Mounting",
+      "settings": {},
+      "selection": {
+        "description": "Rear edge at x = 650 mm",
+        "part": "Crash Module",
+        "selector_type": "Direction",
+        "direction": ">X"
+      }
+    }
+  ],
+  "impact": {
+    "name": "Impact",
+    "settings": {
+      "velocity_x": 15.555555555555555,
+      "velocity_z": 0.0,
+      "impactor_mass_kg": 500.0,
+      "node_tolerance": 0.5,
+      "wall_friction": 0.1,
+      "wall_gap_mm": 0.5,
+      "self_contact_enabled": true,
+      "self_contact_friction": 0.1
+    },
+    "selection": {
+      "description": "Front edge at x = 0",
+      "part": "Crash Module",
+      "selector_type": "Direction",
+      "direction": "<X"
+    }
+  },
+  "info": {
+    "copyright": "Copyright (c) 2026 Kutay Demir.",
+    "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+    "title": "Six-Cell Crash Absorber, 500 kg at 56 km/h",
+    "purpose": "A 500 kg planar rigid impactor with 60.5 kJ of initial kinetic energy strikes a six-cell module with 0.9 mm DP780 shell walls, clamped at the rear.",
+    "engineering_decision": "Does the impactor reach zero velocity within the available crush stroke, and does the module fold progressively?",
+    "baseline": "Ready to run: mesh, material, rear mounting, sled mass and speed are set; 60 ms event.",
+    "design_variables": [
+      "Shell thickness (0.9 mm)",
+      "Sled mass and speed",
+      "Material preset"
+    ],
+    "load_cases": [
+      "500 kg rigid wall at 15.56 m/s along +X; rear edge fixed."
+    ],
+    "fidelity": "Explicit OpenCourant shell model with a concept DP780 flow curve and a friction coefficient of 0.1 at the wall and in self-contact. Strain-rate effects, fracture, and mass scaling are disabled. The model has no physical test correlation.",
+    "visual_target": "Check for progressive folding from the front towards the clamp. Read the stroke and time at the first zero crossing on the impactor velocity curve, and review any rebound separately.",
+    "workflow": [
+      "Run the study (several minutes).",
+      "Play the animation and check that folds start at the front and move rearward.",
+      "Open Crash Curves for force, energy, and impactor velocity.",
+      "Open Checks & Tables to review energy balance, hourglass energy, and added mass."
+    ],
+    "acceptance_criteria": [
+      "Wall velocity reaches zero before 455 mm of crush (70 % of the length).",
+      "After the initial contact spike and before the first zero crossing of velocity, review the force history for a stable crush plateau.",
+      "Review the peak hourglass-to-internal-energy ratio and confirm that the baseline has no added mass from time-step control."
+    ]
+  }
+}

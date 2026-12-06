@@ -127,6 +127,71 @@ def mesh_to_tet4(
     return points, cells
 
 
+def compact_tet4_mesh(
+    mesh: Any,
+    warnings: list[str],
+) -> tuple[Any, dict[int, int] | None]:
+    """Return a corner-only linear tetrahedron mesh free of orphan midside nodes.
+
+    Returns ``(mesh, None)`` unchanged for shells or already-compact Tet4 meshes.
+    For higher-order tetrahedral meshes (e.g. Tet10) whose midside nodes are
+    unused by linear elements, returns a new ``skfem.MeshTet`` containing only
+    referenced corner vertices along with the ``old_index -> new_index`` map.
+    """
+    if is_shell_mesh(mesh):
+        return mesh, None
+    points = _points(mesh, label="Tetrahedral mesh")
+    connectivity = _connectivity(mesh, rows=4, label="Tetrahedral mesh")
+    corners = connectivity[:4]
+    used = np.unique(corners)
+    if connectivity.shape[0] == 4 and used.size == points.shape[0]:
+        return mesh, None
+
+    if connectivity.shape[0] > 4 or tet10_connectivity(mesh) is not None:
+        warnings.append(
+            "Higher-order tetrahedra (Tet10) are not supported by OpenCourant "
+            "explicit solid elements; downgraded to linear Tet4 corner nodes "
+            f"({points.shape[0] - used.size} unused midside node(s) removed)."
+        )
+    elif used.size < points.shape[0]:
+        warnings.append(
+            f"Removed {points.shape[0] - used.size} unused orphan node(s) before "
+            "building the OpenCourant deck."
+        )
+
+    remap = np.full(points.shape[0], -1, dtype=int)
+    remap[used] = np.arange(used.size, dtype=int)
+    compact_points = np.ascontiguousarray(points[used].T)
+    compact_cells = np.ascontiguousarray(remap[corners])
+
+    try:
+        from skfem import MeshTet
+
+        compact_mesh: Any = MeshTet(compact_points, compact_cells)
+    except Exception:
+        class _CompactTetMesh:
+            def __init__(self, p: FloatArray, t: IntArray) -> None:
+                self.p = p
+                self.t = t
+
+        compact_mesh = _CompactTetMesh(compact_points, compact_cells)
+
+    for attr in (
+        "geometry_selection_tolerance_mm",
+        "element_size_mm",
+        "quality_report",
+        "cad_source",
+    ):
+        if hasattr(mesh, attr):
+            try:
+                setattr(compact_mesh, attr, getattr(mesh, attr))
+            except Exception:
+                pass
+
+    index_map = {int(old): int(new) for old, new in zip(used.tolist(), range(used.size))}
+    return compact_mesh, index_map
+
+
 def tet10_connectivity(mesh: Any) -> IntArray | None:
     """Return ``(10, N)`` quadratic tetrahedron connectivity when available."""
     if mesh is None or not hasattr(mesh, "t"):
@@ -146,6 +211,7 @@ def tet10_connectivity(mesh: Any) -> IntArray | None:
 def mesh_to_tet10(
     mesh: Any,
     warnings: list[str],
+    *, check_jacobians: bool = False,
 ) -> tuple[FloatArray, IntArray]:
     """Return validated, positively oriented ten-node C3D10 tetrahedra."""
     del warnings  # Kept for API symmetry with the linear converter.
@@ -174,6 +240,15 @@ def mesh_to_tet10(
             "degenerate element(s); repair or remesh before solving."
         )
 
+    if check_jacobians:
+        from .tet10_geometry import jacobian_ratio_bounds, valid_jacobians
+
+        valid = valid_jacobians(jacobian_ratio_bounds(points, cells))
+        if not valid.all():
+            raise SolverBackendError(
+                f"C3D10 mesh has {np.count_nonzero(~valid)} element(s) without a positive "
+                "Jacobian throughout the element. Refine the mesh or repair the CAD."
+            )
     flipped = signed_six_volume < 0.0
     if np.any(flipped):
         cells[flipped, 0], cells[flipped, 1] = (

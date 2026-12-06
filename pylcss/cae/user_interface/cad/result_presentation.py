@@ -15,11 +15,15 @@ def _mapping(value: Any) -> dict:
 
 def analysis_label(data: dict[str, Any]) -> str:
     kind = str(data.get("type") or "").lower()
+    if str(data.get("backend") or "").lower() == "opencourant":
+        return "Crash / Impact"
     if kind == "topopt_voxel":
         if data.get("study_kind") == "lattice_infill":
             return "Lattice Infill"
         if data.get("generated_lattice"):
             return "Generated Lattice"
+        if data.get("lattice_optimization"):
+            return "Lattice Optimization"
         return "Topology Optimization"
     return {"fea": "Structural FEA", "external_solver": "Structural FEA",
             "modal": "Modal Analysis", "crash": "Crash / Impact"}.get(kind, "Results")
@@ -46,8 +50,31 @@ def run_status(data: dict[str, Any]) -> str:
     return "Completed"
 
 
+def fea_context_rows(data: dict[str, Any], *, include_case: bool = True) -> list[tuple[str, str]]:
+    rows = []
+    if data.get("study_name"):
+        rows.append(("Study", str(data["study_name"])))
+    if include_case and data.get("load_case"):
+        rows.append(("Load case", str(data["load_case"])))
+    if data.get("is_envelope"):
+        rows.append(("Shape", "Undeformed. Envelope values can come from different load cases."))
+        if data.get("peak_stress_case"):
+            rows.append(("Case with peak stress", data["peak_stress_case"]))
+        if data.get("peak_displacement_case"):
+            rows.append(("Case with peak displacement", data["peak_displacement_case"]))
+    if data.get("stress_location") == "nodal_extrapolated":
+        rows.append(("Stress recovery", "Extrapolated to nodes"))
+    if data.get("type") == "modal" and data.get("modes"):
+        rows.append(("Mode shape amplitude", "Relative"))
+    return rows
+
+
 def result_state_rows(data: dict[str, Any]) -> list[tuple[str, str]]:
+    if data.get("type") == "crash" or str(data.get("backend") or "").lower() == "opencourant":
+        return crash_status_rows(data)
     rows = [("Status", run_status(data))]
+    if data.get("type") in {"fea", "external_solver", "modal"}:
+        rows.extend(fea_context_rows(data))
     if data.get("type") == "topopt_voxel":
         status = str(data.get("fea_analysis_status") or "").lower()
         analysis = fea_result(data)
@@ -94,6 +121,23 @@ def result_state_rows(data: dict[str, Any]) -> list[tuple[str, str]]:
     return rows
 
 
+def crash_status_rows(data: dict[str, Any]) -> list[tuple[str, str]]:
+    quality = _mapping(data.get("quality"))
+    checks = {row.get("id"): row.get("status") for row in quality.get("checks", [])}
+    labels = {
+        "pass": "Passed", "warning": "Review", "fail": "Failed",
+        "unverified": "Unverified", "not_evaluated": "Not evaluated",
+    }
+    completion = run_status(data)
+    if checks.get("analysis_duration") == "fail" or checks.get("solver_model_check") == "fail":
+        completion = "Incomplete"
+    return [
+        ("Solver completion", completion),
+        ("Numerical quality", labels.get(quality.get("numerical_status"), "Not evaluated")),
+        ("Physical validation", labels.get(quality.get("physical_validation_status"), "Unverified")),
+    ]
+
+
 def fea_result(data: dict[str, Any]) -> dict[str, Any]:
     """Keep the optimization solve and the independent FEA payload distinct."""
     if data.get("type") == "topopt_voxel":
@@ -122,8 +166,40 @@ def metric_value(value: Any, unit: str = "", scale: float = 1.0) -> str:
     if not np.isfinite(number):
         return "—"
     if unit == "%":
+        if 0 < abs(number) < 0.05:
+            return f"{number:.3g}%"
         return f"{number:.1f}%"
     return f"{number:.4g} {unit}".strip()
+
+
+def lattice_material_rows(data: dict[str, Any]) -> list[tuple[str, str, str]]:
+    """Comparable material fractions at each stage of the lattice study."""
+    from pylcss.cae.design_studio.topology_optimization.verification.quality_gate import volume_limit_met
+
+    generated = bool(data.get("generated_lattice"))
+    source = _mapping(data.get("topology_source")) if generated else data
+    requested = source.get("target_vol_frac", data.get("target_vol_frac"))
+    optimized = source.get("final_vol_frac")
+    built = data.get("final_vol_frac")
+    fraction = built if generated else optimized
+    status = volume_limit_met(fraction, requested, allow_solver_tolerance=not generated)
+    if status is True:
+        check = "Passed within tolerance" if float(fraction) > float(requested) else "Passed"
+    else:
+        check = "Failed" if status is False else "Unavailable"
+    rows = [
+        ("Volume limit", metric_value(requested, "%", 100), "Maximum material fraction in the original design space."),
+        ("Optimized material fraction", metric_value(optimized, "%", 100), "Material fraction of the homogenized optimization model."),
+    ]
+    if generated:
+        rows.append(("Generated material fraction", metric_value(built, "%", 100), "Material fraction measured from the generated geometry."))
+    rows.append((
+        "Volume limit check",
+        check,
+        "The generated material fraction must meet the requested limit." if generated else
+        "Solver tolerance is 1% of the requested limit, with a minimum of 0.01 percentage points.",
+    ))
+    return rows
 
 
 def _peak(data: dict, key: str, *scalar_keys: str, vector: bool = False):
@@ -140,6 +216,52 @@ def _peak(data: dict, key: str, *scalar_keys: str, vector: bool = False):
     return float(np.max(array)) if array.size else None
 
 
+def lattice_infill_metrics(data: dict[str, Any]) -> list[tuple[str, str, str]]:
+    """Values shared by the infill summary and detailed result views."""
+    infill = _mapping(data.get("lattice_infill"))
+    recovered = _mapping(data.get("recovered_shape"))
+    manufacturing = _mapping(data.get("manufacturing"))
+    surface = _mapping(recovered.get("surface_quality") or manufacturing.get("surface_quality"))
+    sizing = _mapping(recovered.get("lattice_sizing") or manufacturing.get("lattice_sizing"))
+    member = _mapping(infill.get("built_member"))
+    gate = _mapping(data.get("quality_gate"))
+    check_status = "Review required" if gate.get("failed_checks") else "Passed"
+    if "base_failed_checks" not in gate:
+        check_status = "Unavailable"
+    rows = [("Geometry checks", check_status, "Mesh geometry checks for the generated lattice.")]
+
+    def add(label, value, unit="", meaning="", scale=1.):
+        if value is not None:
+            rows.append((label, metric_value(value, unit, scale), meaning))
+
+    add("Unit cell", infill.get("pattern"))
+    target = infill.get("requested_relative_density")
+    achieved = sizing.get("mesh_relative_density", infill.get("achieved_relative_density"))
+    add("Target relative density", target, "%",
+        "Target solid volume divided by source body volume, including any shell.", 100)
+    add("Achieved relative density", achieved, "%",
+        "Material volume of the generated mesh divided by source envelope volume.", 100)
+    if achieved is not None and target is not None and abs(achieved - target) > .01:
+        add("Density difference", f"{100 * (achieved - target):+.1f} percentage points")
+    add("Cell size", infill.get("cell_size"), "mm")
+    if infill.get("pitch_coarsened"):
+        add("Requested cell size", infill.get("requested_cell_size"), "mm")
+    add("Solid material volume", recovered.get("volume", infill.get("solid_volume")), "mm³",
+        "Volume enclosed by the mesh, with cavities subtracted.")
+    if manufacturing.get("mass"):
+        add("Estimated mass", manufacturing["mass"], "kg", scale=1000.)
+    if member:
+        add(member.get("label", "Member size"), member.get("value"), "mm",
+            member.get("description", "Dimension of the fitted periodic cell away from clipped ends."))
+    if infill.get("skin_thickness"):
+        add("Outer shell thickness", infill["skin_thickness"], "mm")
+    add("Connected bodies", surface.get("positive_outer_shell_count", infill.get("connected_bodies")))
+    add("Enclosed cavities", surface.get("negative_cavity_shell_count", infill.get("enclosed_cavities")))
+    if infill.get("watertight", surface.get("is_watertight")) is not None:
+        add("Watertight mesh", "Yes" if infill.get("watertight", surface.get("is_watertight")) else "No")
+    return rows
+
+
 def result_metric_sections(data: dict[str, Any]) -> list[tuple[str, list[tuple[str, str, str]]]]:
     """Outcome metrics with units and provenance for overview, tables and copy."""
     sections = []
@@ -149,34 +271,48 @@ def result_metric_sections(data: dict[str, Any]) -> list[tuple[str, list[tuple[s
             rows.append((label, metric_value(value, unit, scale), meaning))
 
     topology = data.get("type") == "topopt_voxel"
+    if topology and data.get("study_kind") == "lattice_infill":
+        return [("Lattice geometry", lattice_infill_metrics(data))]
     lattice = is_lattice_result(data)
-    optimization = topology and data.get("study_kind") != "lattice_infill" and not data.get("generated_lattice")
+    lattice_solve = bool(data.get("lattice_optimization") or data.get("generated_lattice"))
+    source = _mapping(data.get("topology_source")) or data
+    optimization = topology and bool(source.get("lattice_optimization") or not data.get("generated_lattice"))
     if topology:
         material = []
         manufacturing = _mapping(data.get("manufacturing"))
         fraction = data.get("final_vol_frac")
-        add(material, "Material retained", fraction, "%", "Fraction of the original design domain occupied by material.", 100)
-        add(material, "Material removed", 1 - float(fraction) if fraction is not None else None, "%", "Compared with a fully solid design domain.", 100)
-        add(material, "Target material", data.get("target_vol_frac") if optimization else None, "%", "Requested material budget for the optimization.", 100)
+        if lattice_solve:
+            material.extend(lattice_material_rows(data))
+        else:
+            add(material, "Material retained", fraction, "%", "Fraction of the original design domain occupied by material.", 100)
+            add(material, "Material removed", 1 - float(fraction) if fraction is not None else None, "%", "Compared with a fully solid design domain.", 100)
+            add(material, "Volume limit", data.get("target_vol_frac"), "%", "Maximum density-equivalent material fraction in the source design space.", 100)
         volume = manufacturing.get("volume") if lattice else None
         mass = manufacturing.get("mass") if lattice else None
         add(material, "Lattice volume" if lattice else "Simulated material volume", volume if volume is not None else data.get("volume"), "mm³", "Built lattice geometry." if lattice else "Density-equivalent volume used by the optimization.")
         add(material, "Lattice mass" if lattice else "Simulated material mass", mass if mass is not None else data.get("mass"), "kg", "Built lattice geometry." if lattice else "Density-equivalent mass used by the optimization.", 1000)
         if material:
             sections.append(("Material use", material))
+        if optimization and not lattice and not lattice_solve:
+            rows = []
+            add(rows, "Recovered geometry volume", data.get("recovered_design_volume"), "mm³", "Volume of the recovered design surface, excluding assembly hardware.")
+            add(rows, "Recovered geometry mass", data.get("recovered_design_mass"), "kg", scale=1000)
+            add(rows, "Volume change after recovery", data.get("recovery_volume_delta_pct"), "%", "Difference from the simulated density-equivalent volume.")
+            if rows:
+                sections.append(("Recovered geometry", rows))
 
     if optimization:
         rows = []
-        cases = [c for c in data.get("structural_cases") or [] if isinstance(c, dict)]
+        cases = [c for c in source.get("structural_cases") or [] if isinstance(c, dict)]
         displacements = [c["maximum_displacement"] for c in cases if c.get("maximum_displacement") is not None]
-        add(rows, "Peak displacement", max(displacements) if displacements else data.get("peak_displacement"), "mm", "Response of the optimized density model; maximum across structural cases.")
-        add(rows, "Structural compliance", data.get("compliance"), "N mm", "Work done by the applied loads; lower means a stiffer design for the same loads.")
-        add(rows, "Aggregated stress", data.get("stress_pnorm"), "MPa", "Optimization stress constraint measure; this is not the peak CAD FEA stress.")
-        add(rows, "Allowable aggregated stress", _mapping(data.get("stress_aggregation")).get("allowable_stress"), "MPa", "Limit applied to the optimizer's stress measure.")
-        add(rows, "Objective improvement", data.get("objective_reduction_pct"), "%", "Reduction within the final continuation stage; negative means an increase.")
-        add(rows, "Iterations", data.get("iterations"), meaning="Number of optimization iterations completed.")
-        if data.get("converged") is not None:
-            rows.append(("Optimization convergence", "Converged" if data["converged"] else "Not converged", "Whether the optimizer met its stopping criteria."))
+        add(rows, "Optimized peak displacement" if lattice_solve else "Peak displacement", max(displacements) if displacements else source.get("peak_displacement"), "mm", "Peak response of the optimized density model across structural cases.")
+        add(rows, "Optimized compliance" if lattice_solve else "Structural compliance", source.get("compliance"), "N mm", "Work done by the applied loads. Lower compliance means greater stiffness under the same loads.")
+        add(rows, "Aggregated stress", source.get("stress_pnorm"), "MPa", "Optimization stress constraint measure.")
+        add(rows, "Allowable aggregated stress", _mapping(source.get("stress_aggregation")).get("allowable_stress"), "MPa", "Limit applied to the optimizer's stress measure.")
+        add(rows, "Objective improvement", source.get("objective_reduction_pct"), "%", "Reduction within the final continuation stage; negative means an increase.")
+        add(rows, "Iterations", source.get("iterations"), meaning="Number of optimization iterations completed.")
+        if source.get("converged") is not None:
+            rows.append(("Optimization convergence", "Converged" if source["converged"] else "Not converged", "Whether the optimizer met its stopping criteria."))
         if rows:
             sections.append(("Optimization performance", rows))
 
@@ -196,16 +332,27 @@ def result_metric_sections(data: dict[str, Any]) -> list[tuple[str, list[tuple[s
         add(rows, "Built relative density", sizing.get("achieved_relative_density", infill.get("achieved_relative_density")), "%", "Material fraction inside the lattice envelope; distinct from the whole design domain.", 100)
         add(rows, "Envelope filled", connectivity.get("envelope_reach", infill.get("envelope_reach")), "%", "How much of the intended envelope the lattice reaches.", 100)
         surface = _mapping(manufacturing.get("surface_quality") or recovered.get("surface_quality"))
-        add(rows, "Connected bodies", surface.get("connected_components", manufacturing.get("meaningful_component_count")), meaning="Separate connected bodies in the delivered geometry.")
+        add(rows, "Connected bodies", surface.get("positive_outer_shell_count", surface.get(
+            "connected_components", manufacturing.get("meaningful_component_count"))),
+            meaning="Separate connected bodies in the delivered geometry.")
         if rows:
             sections.append(("Lattice geometry", rows))
 
     analysis = fea_result(data)
     if analysis:
         rows = []
+        if topology:
+            add(rows, "Displayed load case", analysis.get("load_case"), meaning="The stress contour comes from the case with the highest peak stress.")
         add(rows, "Peak von Mises stress", _peak(analysis, "stress", "peak_stress_nodal", "max_stress_gauss"), "MPa", "Peak nodal stress from the FEA solve.")
         add(rows, "Peak displacement", _peak(analysis, "displacement", "peak_displacement", vector=True), "mm", "Maximum displacement magnitude from the FEA solve.")
-        add(rows, "Minimum yield safety factor", analysis.get("minimum_yield_safety_factor", analysis.get("min_safety_factor")), meaning="Yield strength divided by stress; values below 1 exceed yield.")
+        add(rows, "Peak equivalent plastic strain", analysis.get("peak_plastic_strain"), meaning="Maximum nodal equivalent plastic strain (PEEQ) from a plastic solve.")
+        add(rows, "Minimum yield safety factor", analysis.get("minimum_yield_safety_factor", analysis.get("min_safety_factor")), meaning="Yield strength divided by peak stress; values below 1 exceed yield.")
+        if analysis.get("equilibrium_error_pct") is not None:
+            add(rows, "Force equilibrium error", analysis.get("equilibrium_error_pct"), "%", "Net resultant imbalance relative to applied/reaction force magnitude.")
+        add(rows, "Moment residual", analysis.get("moment_residual_nmm"), "N·mm",
+            "Magnitude of the moment imbalance about the global origin.")
+        add(rows, "Moment equilibrium error", analysis.get("moment_equilibrium_error_pct"), "%",
+            "Residual relative to the sum of applied nodal moment magnitudes about the global origin.")
         add(rows, "Structural compliance", analysis.get("compliance"), "N mm", "Work done by the applied loads in the FEA model.")
         add(rows, "Strain energy", analysis.get("strain_energy"), "N mm")
         if not topology:
@@ -222,13 +369,6 @@ def result_metric_sections(data: dict[str, Any]) -> list[tuple[str, list[tuple[s
         if rows:
             sections.append(("FEA analysis" if topology else "Structural results", rows))
 
-    if topology and not lattice:
-        rows = []
-        add(rows, "Recovered geometry volume", data.get("recovered_design_volume"), "mm³", "Volume of the recovered design surface, excluding assembly hardware.")
-        add(rows, "Recovered geometry mass", data.get("recovered_design_mass"), "kg", scale=1000)
-        add(rows, "Volume change after recovery", data.get("recovery_volume_delta_pct"), "%", "Difference from the simulated density-equivalent volume.")
-        if rows:
-            sections.append(("Recovered geometry", rows))
     return sections
 
 
@@ -237,6 +377,8 @@ def result_notices(data: dict[str, Any]) -> list[str]:
     if data.get("type") == "topopt_voxel":
         if is_lattice_result(data) and not fea_result(data):
             notices.append("Lattice geometry is available. Stress, displacement and stiffness require a separate FEA of the generated lattice.")
+        elif data.get("lattice_optimization") and not data.get("generated_lattice"):
+            notices.append("These responses use homogenized lattice properties. Generate the lattice to verify the resolved geometry with FEA.")
         elif not fea_result(data):
             notices.append("Optimization responses describe the density model. Use Analyse FEA in Setup to check the recovered CAD solid.")
         error = data.get("fea_analysis_error") or data.get("validation_error")

@@ -30,6 +30,12 @@ def industrial_topopt_defaults(
     design_goal: object = "Lightweight Stiffness",
 ) -> dict[str, Any]:
     """Return solver and recovery defaults without changing mesh, filter, or result-view controls."""
+    from ..optimization.problem import (
+        DEFAULT_CONVERGENCE_PATIENCE,
+        DEFAULT_MAX_ITERATIONS,
+        DEFAULT_OBJECTIVE_TOLERANCE,
+    )
+
     goal = normalize_design_goal(design_goal)
     settings: dict[str, Any] = {
         "penal": 3.0,
@@ -37,8 +43,9 @@ def industrial_topopt_defaults(
         "optimizer": "Auto",
         "physics_mode": "Structural",
         "stress_constraint": False,
-        "max_iter": 120,
-        "tol": 0.0035,
+        "max_iter": DEFAULT_MAX_ITERATIONS,
+        "tol": DEFAULT_OBJECTIVE_TOLERANCE,
+        "convergence_patience": DEFAULT_CONVERGENCE_PATIENCE,
         "density_cutoff": 0.30,
     }
     if goal == "Minimum Mass Under Stress":

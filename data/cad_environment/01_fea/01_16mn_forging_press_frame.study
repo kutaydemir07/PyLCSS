@@ -1,0 +1,295 @@
+{
+  "format": "pylcss-study",
+  "version": 1,
+  "kind": "fea",
+  "name": "16 MN Four-Pillar Hydraulic Press Frame",
+  "description": "Continuous solid frame of a 16 MN press with two cylinders and two die stations. The undersides of all four feet are fully fixed, representing a rigid foundation. Compare the rated, off-centre and overload cases.",
+  "parts": [
+    {
+      "name": "Press Frame",
+      "geometry": {
+        "description": "Solid bed and crown joined by four round pillars, standing on four feet.",
+        "source": "CadQuery Script",
+        "code": "if min(L, D, BED_H, CROWN_H, DAYLIGHT, PILLAR_D) <= 0:\n    raise ValueError('All frame dimensions must be positive.')\ncrown_z = BED_H + DAYLIGHT\n\ndef block(lx, ly, lz, x=0.0, y=0.0, z=0.0):\n    return cq.Workplane('XY').box(lx, ly, lz, centered=(True, True, False)).translate((x, y, z))\n\nframe = block(L, D, BED_H).union(block(L, D, CROWN_H, z=crown_z))\nfor x in (-PILLAR_X, PILLAR_X):\n    for y in (-PILLAR_Y, PILLAR_Y):\n        pillar = cq.Workplane('XY').circle(PILLAR_D / 2).extrude(DAYLIGHT).translate((x, y, BED_H))\n        frame = frame.union(pillar).union(block(FOOT, FOOT, FOOT_H, x, y, -FOOT_H))\n\n# Bolster with two die seats on the bed, two cylinder seats under the crown.\nframe = frame.union(block(BOLSTER_L, BOLSTER_W, BOLSTER_H, z=BED_H))\nfor x in (-STATION_X, STATION_X):\n    die_seat = block(DIE_SEAT, DIE_SEAT, SEAT_H, x, 0.0, BED_H + BOLSTER_H)\n    cylinder_seat = cq.Workplane('XY').circle(CYL_SEAT_D / 2).extrude(SEAT_H).translate((x, 0.0, crown_z - SEAT_H))\n    frame = frame.union(die_seat).union(cylinder_seat)\n\nresult = frame.clean()\n",
+        "parameters": "L = 3000\nD = 1800\nBED_H = 600\nCROWN_H = 700\nDAYLIGHT = 2200\nPILLAR_D = 280\nPILLAR_X = 1100\nPILLAR_Y = 600\nFOOT = 500\nFOOT_H = 100\nBOLSTER_L = 1800\nBOLSTER_W = 1000\nBOLSTER_H = 150\nSTATION_X = 500\nDIE_SEAT = 600\nCYL_SEAT_D = 700\nSEAT_H = 60"
+      },
+      "material": {
+        "name": "S355 Steel",
+        "settings": {
+          "yield_strength": 355.0
+        }
+      }
+    }
+  ],
+  "solver": {},
+  "mesh": {
+    "element_size": 120.0
+  },
+  "supports": [
+    {
+      "name": "Fixed Foot Undersides",
+      "settings": {},
+      "selection": {
+        "description": "Undersides of the four feet",
+        "part": "Press Frame",
+        "selector_type": "Direction",
+        "direction": "<Z"
+      }
+    }
+  ],
+  "loads": [
+    {
+      "name": "Self-Weight",
+      "settings": {
+        "description": "Weight of the frame.",
+        "load_type": "Gravity",
+        "gravity_direction": "-Z"
+      },
+      "selection": {}
+    },
+    {
+      "name": "LC1 Left Cylinder 8 MN",
+      "settings": {
+        "description": "Cylinder reaction pushing the crown up.",
+        "force_y": 0.0,
+        "force_z": 8000000.0
+      },
+      "selection": {
+        "description": "Left cylinder seat under the crown",
+        "part": "Press Frame",
+        "selector_type": "NearestToPoint",
+        "near_x": -500.0,
+        "near_z": 2740.0
+      }
+    },
+    {
+      "name": "LC1 Left Die 8 MN",
+      "settings": {
+        "description": "Forging force pushing the bed down.",
+        "force_y": 0.0,
+        "force_z": -8000000.0
+      },
+      "selection": {
+        "description": "Left die seat on the bolster",
+        "part": "Press Frame",
+        "selector_type": "NearestToPoint",
+        "near_x": -500.0,
+        "near_z": 810.0
+      }
+    },
+    {
+      "name": "LC1 Right Cylinder 8 MN",
+      "settings": {
+        "description": "Cylinder reaction pushing the crown up.",
+        "force_y": 0.0,
+        "force_z": 8000000.0
+      },
+      "selection": {
+        "description": "Right cylinder seat under the crown",
+        "part": "Press Frame",
+        "selector_type": "NearestToPoint",
+        "near_x": 500.0,
+        "near_z": 2740.0
+      }
+    },
+    {
+      "name": "LC1 Right Die 8 MN",
+      "settings": {
+        "description": "Forging force pushing the bed down.",
+        "force_y": 0.0,
+        "force_z": -8000000.0
+      },
+      "selection": {
+        "description": "Right die seat on the bolster",
+        "part": "Press Frame",
+        "selector_type": "NearestToPoint",
+        "near_x": 500.0,
+        "near_z": 810.0
+      }
+    },
+    {
+      "name": "LC2 Left Cylinder 11.2 MN",
+      "settings": {
+        "description": "Cylinder reaction pushing the crown up.",
+        "force_y": 0.0,
+        "force_z": 11200000.0
+      },
+      "selection": {
+        "description": "Left cylinder seat under the crown",
+        "part": "Press Frame",
+        "selector_type": "NearestToPoint",
+        "near_x": -500.0,
+        "near_z": 2740.0
+      }
+    },
+    {
+      "name": "LC2 Left Die 11.2 MN",
+      "settings": {
+        "description": "Forging force pushing the bed down.",
+        "force_y": 0.0,
+        "force_z": -11200000.0
+      },
+      "selection": {
+        "description": "Left die seat on the bolster",
+        "part": "Press Frame",
+        "selector_type": "NearestToPoint",
+        "near_x": -500.0,
+        "near_z": 810.0
+      }
+    },
+    {
+      "name": "LC2 Right Cylinder 4.8 MN",
+      "settings": {
+        "description": "Cylinder reaction pushing the crown up.",
+        "force_y": 0.0,
+        "force_z": 4800000.0
+      },
+      "selection": {
+        "description": "Right cylinder seat under the crown",
+        "part": "Press Frame",
+        "selector_type": "NearestToPoint",
+        "near_x": 500.0,
+        "near_z": 2740.0
+      }
+    },
+    {
+      "name": "LC2 Right Die 4.8 MN",
+      "settings": {
+        "description": "Forging force pushing the bed down.",
+        "force_y": 0.0,
+        "force_z": -4800000.0
+      },
+      "selection": {
+        "description": "Right die seat on the bolster",
+        "part": "Press Frame",
+        "selector_type": "NearestToPoint",
+        "near_x": 500.0,
+        "near_z": 810.0
+      }
+    },
+    {
+      "name": "LC3 Left Cylinder 12.32 MN",
+      "settings": {
+        "description": "Cylinder reaction pushing the crown up.",
+        "force_y": 0.0,
+        "force_z": 12320000.0
+      },
+      "selection": {
+        "description": "Left cylinder seat under the crown",
+        "part": "Press Frame",
+        "selector_type": "NearestToPoint",
+        "near_x": -500.0,
+        "near_z": 2740.0
+      }
+    },
+    {
+      "name": "LC3 Left Die 12.32 MN",
+      "settings": {
+        "description": "Forging force pushing the bed down.",
+        "force_y": 0.0,
+        "force_z": -12320000.0
+      },
+      "selection": {
+        "description": "Left die seat on the bolster",
+        "part": "Press Frame",
+        "selector_type": "NearestToPoint",
+        "near_x": -500.0,
+        "near_z": 810.0
+      }
+    },
+    {
+      "name": "LC3 Right Cylinder 5.28 MN",
+      "settings": {
+        "description": "Cylinder reaction pushing the crown up.",
+        "force_y": 0.0,
+        "force_z": 5280000.0
+      },
+      "selection": {
+        "description": "Right cylinder seat under the crown",
+        "part": "Press Frame",
+        "selector_type": "NearestToPoint",
+        "near_x": 500.0,
+        "near_z": 2740.0
+      }
+    },
+    {
+      "name": "LC3 Right Die 5.28 MN",
+      "settings": {
+        "description": "Forging force pushing the bed down.",
+        "force_y": 0.0,
+        "force_z": -5280000.0
+      },
+      "selection": {
+        "description": "Right die seat on the bolster",
+        "part": "Press Frame",
+        "selector_type": "NearestToPoint",
+        "near_x": 500.0,
+        "near_z": 810.0
+      }
+    }
+  ],
+  "info": {
+    "copyright": "Copyright (c) 2026 Kutay Demir.",
+    "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+    "title": "16 MN Four-Pillar Hydraulic Press Frame",
+    "purpose": "Compare the continuous press frame under balanced cylinder and die loads. The pillars carry tension. The fixed feet react the net frame weight.",
+    "engineering_decision": "Check pillar stress and crown and bed stiffness for rated, off-centre and overload forging.",
+    "baseline": "With a 120 mm Tet10 target size, LC3 governs the envelope at 121 MPa peak nodal von Mises stress and 1.20 mm peak displacement. The reaction resultant is about 618 kN in all cases.",
+    "design_variables": [
+      "PILLAR_D: pillar diameter (280 mm)",
+      "CROWN_H and BED_H: crown and bed depth (700 and 600 mm)",
+      "Mesh element size (120 mm)"
+    ],
+    "load_cases": [
+      "LC1: 8 + 8 MN, both stations (rated 16 MN).",
+      "LC2: 11.2 + 4.8 MN, die off-centre to the left (70/30 split).",
+      "LC3: 12.32 + 5.28 MN, LC2 at 110 % pressure, the assumed relief-valve setting.",
+      "Every case adds self-weight. Each cylinder force is matched by an equal die force at the same station."
+    ],
+    "fidelity": "Linear-elastic Tet10 CalculiX model of one continuous steel solid with fully fixed feet. Units are mm, N, MPa and tonne. Sharp pillar junctions give mesh-dependent stress peaks. A connection model is needed to assess nuts, guides, bolts and welds.",
+    "visual_target": "Hand estimate: 16 MN over four 280 mm pillars gives 65 MPa tension and 0.68 mm stretch in LC1. In LC3 the left pillars carry about 5.2 MN each (85 MPa). The foot reactions equal the frame weight, about 618 kN (63 t), in every case.",
+    "workflow": [
+      "Show the geometry and check the highlighted feet, cylinder seats and die seats.",
+      "Run the study; all three load cases solve in one run.",
+      "Switch load cases in Results and compare pillar stress and crown-to-bed opening.",
+      "Halve the element size and confirm the pillar stress away from the corners does not change."
+    ],
+    "acceptance_criteria": [
+      "The resultant support reaction balances the frame weight of about 618 kN.",
+      "Average pillar stress near the hand estimate; crown and bed rotation add some bending at the pillar surface.",
+      "Von Mises stress below 237 MPa (355 MPa / 1.5) away from the sharp pillar corners."
+    ]
+  },
+  "load_cases": [
+    {
+      "name": "LC1 Rated, Centred (16 MN)",
+      "loads": [
+        "Self-Weight",
+        "LC1 Left Cylinder 8 MN",
+        "LC1 Left Die 8 MN",
+        "LC1 Right Cylinder 8 MN",
+        "LC1 Right Die 8 MN"
+      ]
+    },
+    {
+      "name": "LC2 Off-Centre Die (16 MN, 70/30)",
+      "loads": [
+        "Self-Weight",
+        "LC2 Left Cylinder 11.2 MN",
+        "LC2 Left Die 11.2 MN",
+        "LC2 Right Cylinder 4.8 MN",
+        "LC2 Right Die 4.8 MN"
+      ]
+    },
+    {
+      "name": "LC3 Relief-Valve Overload (17.6 MN, 70/30)",
+      "loads": [
+        "Self-Weight",
+        "LC3 Left Cylinder 12.32 MN",
+        "LC3 Left Die 12.32 MN",
+        "LC3 Right Cylinder 5.28 MN",
+        "LC3 Right Die 5.28 MN"
+      ]
+    }
+  ]
+}

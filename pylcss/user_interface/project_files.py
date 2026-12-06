@@ -29,7 +29,6 @@ _WINDOWS_RESERVED_NAMES = {
     *(f"LPT{index}" for index in range(1, 10)),
 }
 _JSON_COMPONENTS: dict[str, tuple[str, ...]] = {
-    "design_studio.cad": ("nodes",),
     "surrogate_settings.json": (),
     "solution_space.json": ("version",),
     "optimization_setup.json": (
@@ -65,14 +64,11 @@ def save_project_manifest(folder_path: PathLike) -> Path:
         "saved_at": datetime.now(timezone.utc).isoformat(),
         "components": [
             "modeling",
-            "design_studio",
             "surrogate",
             "solution_space",
             "optimization",
             "sensitivity",
         ],
-        "design_studio_graph": "design_studio.cad",
-        "design_studio_results": "design_studio.cad.results.h5",
     }
     return atomic_json_dump(manifest, folder / "pylcss_project.json")
 
@@ -163,27 +159,6 @@ def _validate_result_files(folder: Path) -> None:
         if _integer_attribute(handle.attrs.get("version")) != 1:
             raise ProjectValidationError(
                 "solution_space.h5 uses an unsupported version."
-            )
-
-    result_path = folder / "design_studio.cad.results.h5"
-    if not result_path.is_file():
-        raise ProjectValidationError(
-            "The project is incomplete: Design Studio results are missing."
-        )
-
-    from pylcss.cae.design_studio.result_store import (
-        FORMAT_NAME as RESULT_FORMAT,
-        FORMAT_VERSION as RESULT_VERSION,
-    )
-
-    with h5py.File(result_path, "r") as handle:
-        if _text_attribute(handle.attrs.get("format")) != RESULT_FORMAT:
-            raise ProjectValidationError(
-                "design_studio.cad.results.h5 has an unrecognized format."
-            )
-        if _integer_attribute(handle.attrs.get("version")) != RESULT_VERSION:
-            raise ProjectValidationError(
-                "design_studio.cad.results.h5 uses an unsupported version."
             )
 
 

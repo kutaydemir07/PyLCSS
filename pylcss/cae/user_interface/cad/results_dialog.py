@@ -6,7 +6,7 @@ Provides an interactive popup window for comprehensive FEA, TopOpt, and Crash
 results with:
 1. Live 3D Model Display selector (switches VTK viewer in real time).
 2. Data Tables (Components, Assembly Ties, Reactions, Load Cases, Mesh Quality, KPIs).
-3. Graph Results (Convergence History, SAE J211 Crash Curves, Energy Balance).
+3. Graph Results (Convergence History, Crash Curves, Energy Balance).
 4. Run summary and timing.
 5. CSV Export.
 """
@@ -400,12 +400,15 @@ class DetailedResultsWidget(QtWidgets.QWidget):
     undeformed_requested = QtCore.Signal(bool)
     extrema_requested = QtCore.Signal(bool)
     deform_scale_requested = QtCore.Signal(str)
+    case_requested = QtCore.Signal(str)
     switch_to_setup_requested = QtCore.Signal()
+    crash_curves_requested = QtCore.Signal()
 
-    def __init__(self, parent: Optional[QtWidgets.QWidget] = None):
+    def __init__(self, parent: Optional[QtWidgets.QWidget] = None, *, show_crash_graphs: bool = True):
         super().__init__(parent)
         self.setAttribute(QtCore.Qt.WA_StyledBackground, True)
         self._theme_name = "dark"
+        self._show_crash_graphs = show_crash_graphs
         self.setStyleSheet(_DIALOG_DARK_QSS)
 
         self._data: Dict[str, Any] = {}
@@ -443,7 +446,8 @@ class DetailedResultsWidget(QtWidgets.QWidget):
             selected_tables = self._subtabs_tables.tabText(self._subtabs_tables.currentIndex())
             selected_graphs = self._subtabs_graphs.tabText(self._subtabs_graphs.currentIndex())
             self._populate_tables()
-            self._populate_graphs()
+            if self._tabs.isTabVisible(self._tabs.indexOf(self._tab_graphs)):
+                self._populate_graphs()
             self._populate_summary()
             for tabs, title in ((self._subtabs_tables, selected_tables), (self._subtabs_graphs, selected_graphs)):
                 for index in range(tabs.count()):
@@ -485,7 +489,7 @@ class DetailedResultsWidget(QtWidgets.QWidget):
         lbl_empty_desc.setStyleSheet("color: #64748b; font-size: 11px;")
         lbl_empty_desc.setAlignment(QtCore.Qt.AlignCenter)
 
-        btn_go_setup = QtWidgets.QPushButton("Switch to Setup")
+        btn_go_setup = QtWidgets.QPushButton("Back to Study")
         self._btn_go_setup = btn_go_setup
         btn_go_setup.setStyleSheet(
             "background: #d29922; color: #ffffff; padding: 6px 16px; border-radius: 4px; font-weight: bold; font-size: 11px;"
@@ -528,6 +532,17 @@ class DetailedResultsWidget(QtWidgets.QWidget):
         title_layout.addWidget(self._badge_type)
         title_layout.addStretch(1)
 
+        self._case_row = QtWidgets.QWidget()
+        case_layout = QtWidgets.QHBoxLayout(self._case_row)
+        case_layout.setContentsMargins(0, 0, 0, 0)
+        case_layout.addWidget(QtWidgets.QLabel("Load case"))
+        self._case_combo = QtWidgets.QComboBox()
+        self._case_combo.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+        self._case_combo.currentTextChanged.connect(self.case_requested.emit)
+        case_layout.addWidget(self._case_combo, 1)
+        bar_layout.insertWidget(1, self._case_row)
+        self._case_row.hide()
+
         # 3D View Selector
         lbl_3d = QtWidgets.QLabel("3D Field:")
         lbl_3d.setStyleSheet("font-weight: 600; font-size: 11px;")
@@ -567,7 +582,7 @@ class DetailedResultsWidget(QtWidgets.QWidget):
         self._lbl_scale = QtWidgets.QLabel("Scale:")
         self._scale_combo = QtWidgets.QComboBox()
         self._scale_combo.setMinimumWidth(75)
-        self._scale_combo.addItems(["Auto", "True (1x)", "2x", "5x", "10x", "25x", "50x", "100x"])
+        self._scale_combo.addItems(["Auto", "True (1x)", "2x", "5x", "10x", "25x", "50x", "100x", "200x"])
         self._scale_combo.currentTextChanged.connect(self.deform_scale_requested.emit)
         controls_layout.addWidget(self._lbl_scale)
         controls_layout.addWidget(self._scale_combo)
@@ -599,7 +614,7 @@ class DetailedResultsWidget(QtWidgets.QWidget):
         bottom_bar.setContentsMargins(0, 4, 0, 0)
         bottom_bar.setSpacing(10)
 
-        self._btn_export_csv = QtWidgets.QPushButton("Export Tables to CSV...")
+        self._btn_export_csv = QtWidgets.QPushButton("Export CSV…")
         self._btn_export_csv.setToolTip("Export all result tables to CSV spreadsheet files")
         self._btn_export_csv.clicked.connect(self._export_csv)
         try:
@@ -619,12 +634,17 @@ class DetailedResultsWidget(QtWidgets.QWidget):
             pass
         bottom_bar.addWidget(self._btn_copy_summary)
 
+        self._btn_crash_curves = QtWidgets.QPushButton("Crash Curves")
+        self._btn_crash_curves.setVisible(False)
+        self._btn_crash_curves.clicked.connect(self.crash_curves_requested.emit)
+        bottom_bar.addWidget(self._btn_crash_curves)
+
         bottom_bar.addStretch(1)
 
-        # Retained hidden for backward compatibility
-        self._btn_return_setup = QtWidgets.QPushButton("Return to Setup", self)
-        self._btn_return_setup.setVisible(False)
+        self._btn_return_setup = QtWidgets.QPushButton("Back to Study")
+        self._btn_return_setup.setToolTip("Return to the study outline and 3D view.")
         self._btn_return_setup.clicked.connect(self.switch_to_setup_requested.emit)
+        bottom_bar.addWidget(self._btn_return_setup)
 
         res_layout.addLayout(bottom_bar)
 
@@ -777,9 +797,16 @@ class DetailedResultsWidget(QtWidgets.QWidget):
         self._results_container.setVisible(True)
 
         rtype = self._data.get("type", "unknown").lower()
+        is_crash = rtype == "crash" or self._data.get("backend") == "OpenCourant"
+        show_graphs = self._show_crash_graphs or not is_crash
+        self._tabs.setTabVisible(self._tabs.indexOf(self._tab_graphs), show_graphs)
+        raw_history = (self._data.get("histories") or {}).get("raw") or {}
+        self._btn_crash_curves.setVisible(not show_graphs and len(raw_history.get("time_ms", [])) >= 2)
         title = analysis_label(self._data)
         self._lbl_title.setText(f"{title} Results")
-        badge = ("Lattice" if "Lattice" in title else "Topology") if rtype == "topopt_voxel" else {"external_solver": "FEA"}.get(rtype, rtype.upper())
+        badge = ("Lattice" if "Lattice" in title else "Topology") if rtype == "topopt_voxel" else (
+            "CRASH" if is_crash else {"external_solver": "FEA"}.get(rtype, rtype.upper())
+        )
         if rtype == "topopt_voxel" and fea_result(self._data):
             badge += " + FEA"
         self._badge_type.setText(badge)
@@ -787,7 +814,8 @@ class DetailedResultsWidget(QtWidgets.QWidget):
 
         self._populate_3d_controls()
         self._populate_tables()
-        self._populate_graphs()
+        if show_graphs:
+            self._populate_graphs()
         self._populate_summary()
 
     def set_active_3d_mode(self, mode_name: str):
@@ -809,13 +837,29 @@ class DetailedResultsWidget(QtWidgets.QWidget):
 
         self._update_field_controls(str(mode_name))
 
+    def set_load_cases(self, names, active):
+        names = list(names)
+        blocker = QtCore.QSignalBlocker(self._case_combo)
+        if names != [self._case_combo.itemText(i) for i in range(self._case_combo.count())]:
+            self._case_combo.clear()
+            self._case_combo.addItems(names)
+        if active:
+            self._case_combo.setCurrentText(active)
+        self._case_row.setVisible(len(names) > 1)
+        del blocker
+
     def select_tab(self, tab_name: str):
         """Accept both the current tab names and legacy action names."""
-        widgets = {"tables": self._tab_tables, "details": self._tab_tables,
+        widgets = {"tables": self._tab_tables, "details": self._tab_tables, "crash_checks": self._tab_tables,
                    "graphs": self._tab_graphs, "trends": self._tab_graphs}
         widget = widgets.get(str(tab_name).lower(), self._tab_summary)
         index = self._tabs.indexOf(widget)
         self._tabs.setCurrentWidget(widget if self._tabs.isTabVisible(index) else self._tab_summary)
+        if tab_name == "crash_checks":
+            for index in range(self._subtabs_tables.count()):
+                if self._subtabs_tables.tabText(index) == "Numerical Checks":
+                    self._subtabs_tables.setCurrentIndex(index)
+                    break
 
     # ── 3D Controls ───────────────────────────────────────────────────
     def _get_available_3d_modes(self) -> List[str]:
@@ -832,7 +876,8 @@ class DetailedResultsWidget(QtWidgets.QWidget):
                 w.deleteLater()
 
         modes = self._get_available_3d_modes()
-        current = str(self._data.get("visualization_mode") or modes[0])
+        from .result_fields import result_field_name
+        current = result_field_name(self._data, str(self._data.get("visualization_mode") or modes[0]))
         if self._data.get("type") == "topopt_voxel":
             from .result_fields import topopt_view_mode
             current = topopt_view_mode(self._data, current)
@@ -866,11 +911,13 @@ class DetailedResultsWidget(QtWidgets.QWidget):
         from .result_fields import topopt_view_result
         selected = topopt_view_result(self._data, mode)
         display_data = fea_result(selected) if mode.startswith("FEA ") else selected
-        has_disp = display_data.get("displacement") is not None
-        self._lbl_scale.setVisible(has_disp)
-        self._scale_combo.setVisible(has_disp)
+        has_disp = display_data.get("displacement") is not None and not display_data.get("is_envelope")
+        # Structural results show the actual multiplier in the 3D toolbar.
+        use_panel_scale = has_disp and self._data.get("type") not in {"fea", "external_solver", "modal"}
+        self._lbl_scale.setVisible(use_panel_scale)
+        self._scale_combo.setVisible(use_panel_scale)
         self._chk_undeformed.setVisible(has_disp)
-        self._chk_extrema.setVisible(mode not in {"Default View", "CAD", "STL Shape", "Lattice", "Manufactured Mesh", "Deformed Animation"})
+        self._chk_extrema.setVisible(mode not in {"Default View", "CAD", "Recovered Surface", "Lattice", "Manufactured Mesh", "Deformed Animation"})
         self._field_controls_widget.setVisible(has_disp or not self._chk_extrema.isHidden())
 
     def _on_3d_combo_changed(self, mode: str):
@@ -915,6 +962,43 @@ class DetailedResultsWidget(QtWidgets.QWidget):
 
         data = self._data
         rtype = data.get("type", "")
+
+        cases = data.get("case_comparison") or []
+        if len(cases) > 1:
+            rows = [[case["name"], _fmt(case.get("peak_stress_mpa"), "MPa"),
+                     _fmt(case.get("peak_displacement_mm"), "mm"), _fmt(case.get("min_safety_factor"))]
+                    for case in cases]
+            table = self._create_table(
+                ["Case", "Stress", "Disp.", "Yield SF"],
+                rows, is_dark=self._is_dark(),
+            )
+            table.setWordWrap(True)
+            table.setTextElideMode(QtCore.Qt.ElideNone)
+            header = table.horizontalHeader()
+            header.setStretchLastSection(False)
+            header.setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
+            table.verticalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeToContents)
+            for col, meaning in enumerate(("Peak von Mises stress", "Peak displacement", "Minimum yield safety factor"), 1):
+                header.setSectionResizeMode(col, QtWidgets.QHeaderView.ResizeToContents)
+                table.horizontalHeaderItem(col).setToolTip(meaning)
+            for row, case in enumerate(cases):
+                table.item(row, 0).setToolTip(case["name"])
+            for col, key, pick in (
+                (1, "peak_stress_mpa", max),
+                (2, "peak_displacement_mm", max),
+                (3, "min_safety_factor", min),
+            ):
+                values = [case[key] for case in cases if case.get(key) is not None]
+                if values:
+                    governing = pick(values)
+                    for row, case in enumerate(cases):
+                        if case.get(key) == governing:
+                            item = table.item(row, col)
+                            font = item.font()
+                            font.setBold(True)
+                            item.setFont(font)
+                            item.setToolTip("Governing value across load cases")
+            self._subtabs_tables.addTab(table, "Load cases")
 
         if rtype == "modal" and data.get("modes"):
             rows = [[m["mode"], _fmt(m.get("frequency_hz")), _fmt(m.get("frequency_rad_s")), _fmt(m.get("period_s"))] for m in data["modes"]]
@@ -967,7 +1051,8 @@ class DetailedResultsWidget(QtWidgets.QWidget):
             self._subtabs_tables.addTab(self._create_table(cols, rows, is_dark=self._is_dark()), "Assembly Ties")
 
         # 3. Load Cases Table (TopOpt Multi-load & Cases)
-        cases = [c for c in data.get("structural_cases") or [] if isinstance(c, dict)]
+        optimization = data.get("topology_source") or data
+        cases = [c for c in optimization.get("structural_cases") or [] if isinstance(c, dict)]
         if len(cases) > 1:
             cols = ["Case", "Discipline", "Compliance", "Peak displacement"]
             rows = []
@@ -977,7 +1062,17 @@ class DetailedResultsWidget(QtWidgets.QWidget):
                     comp = _fmt(c.get("compliance"), "N mm")
                     disp = _fmt(c.get("maximum_displacement"), "mm")
                     rows.append([name, "Structural", comp, disp])
-            self._subtabs_tables.addTab(self._create_table(cols, rows, is_dark=self._is_dark()), "Case comparison")
+            self._subtabs_tables.addTab(self._create_table(cols, rows, is_dark=self._is_dark()), "Optimization load cases")
+
+        checks = analysis.get("case_checks") or []
+        if checks:
+            cols = ["Load case", "Peak von Mises", "Peak displacement", "Compliance", "Mesh convergence", "Force balance"]
+            rows = [[entry["name"], _fmt(entry.get("peak_stress"), "MPa"),
+                     _fmt(entry.get("peak_displacement"), "mm"), _fmt(entry.get("compliance"), "N·mm"),
+                     {True: "Passed", False: "Failed"}.get(entry.get("converged"), "Not assessed"),
+                     {True: "Passed", False: "Failed"}.get(entry.get("equilibrium_balanced"), "Not assessed")]
+                    for entry in checks]
+            self._subtabs_tables.addTab(self._create_table(cols, rows, is_dark=self._is_dark()), "FEA load cases")
 
         # 4. Reaction Forces Table
         rx = detail_data.get("reaction_force")
@@ -1009,33 +1104,38 @@ class DetailedResultsWidget(QtWidgets.QWidget):
                 ["5th Percentile Mean-Ratio", _fmt(quality.get("p05_mean_ratio"))],
                 ["Average Mean-Ratio", _fmt(quality.get("mean_mean_ratio"))],
                 ["Maximum Edge Ratio", _fmt(quality.get("max_edge_ratio"))],
-                ["Collapsed Elements", _fmt(quality.get("degenerate_elements"))],
+                ["Collapsed Elements", _fmt(quality.get("degenerate_element_count", quality.get("degenerate_elements")))],
             ]
+            if "min_jacobian_ratio_bound" in quality:
+                rows.extend([
+                    ["Minimum Tet10 Jacobian Ratio (Lower Bound)", _fmt(quality["min_jacobian_ratio_bound"])],
+                    ["Tet10 Elements Failing Jacobian Check", str(quality["invalid_jacobian_count"])],
+                ])
             self._subtabs_tables.addTab(self._create_table(cols, rows, is_dark=self._is_dark()), "Mesh Quality")
 
-        # 6. Crash SAE J211 KPIs Table
+        # 6. Crash KPIs
         if rtype == "crash":
             cols = ["Crash Metric", "Value", "Unit"]
             rows = []
-            for k, lbl, u in [
-                ("peak_force", "Peak Crushing Force", "kN"),
-                ("mean_force", "Mean Crushing Force", "kN"),
-                ("crush_force_efficiency", "Crush-Force Efficiency (CFE)", ""),
-                ("specific_energy_absorption", "Specific Energy Absorption (SEA)", "kJ/kg"),
-                ("structural_mass_kg", "Deformable Structure Mass", "kg"),
-                ("crush_distance", "Useful Crush Distance", "mm"),
-                ("peak_acceleration_g", "Peak Deceleration Pulse", "g"),
-                ("delta_v", "Impact Velocity Change (Δv)", "m/s"),
-                ("absorbed_energy_kj", "Total Absorbed Energy", "kJ"),
-                ("n_failed", "Failed Elements Count", "elements"),
+            for k, lbl, u, scale in [
+                ("peak_force", "Peak Crushing Force", "kN", 1.0),
+                ("mean_force", "Mean Crushing Force", "kN", 1.0),
+                ("crush_force_efficiency", "Crush-Force Efficiency (CFE)", "%", 100.0),
+                ("specific_energy_absorption", "Specific Energy Absorption (SEA)", "kJ/kg", 1.0),
+                ("structural_mass_kg", "Deformable Structure Mass", "kg", 1.0),
+                ("crush_distance", "Useful Crush Distance", "mm", 1.0),
+                ("peak_acceleration_g", "Peak Deceleration Pulse", "g", 1.0),
+                ("delta_v", "Impact Velocity Change (Δv)", "m/s", 1.0),
+                ("absorbed_energy_kj", "Internal Energy at End", "kJ", 1.0),
+                ("n_failed", "Failed Elements Count", "elements", 1.0),
             ]:
                 if data.get(k) is not None:
-                    rows.append([lbl, _fmt(data[k]), u])
+                    rows.append([lbl, _fmt(float(data[k]) * scale), u])
             if rows:
                 self._subtabs_tables.addTab(self._create_table(cols, rows, is_dark=self._is_dark()), "Crash KPIs")
 
         # 6b. Crash Solution Quality & Energy Gates Table
-        if rtype == "crash":
+        if rtype == "crash" or data.get("backend") == "OpenCourant":
             quality = data.get("quality") or {}
             checks = {c.get("id"): c for c in quality.get("checks", []) if isinstance(c, dict)}
             q_cols = ["Numerical Check", "Value", "Status"]
@@ -1044,29 +1144,62 @@ class DetailedResultsWidget(QtWidgets.QWidget):
             eb_chk = checks.get("energy_balance", {})
             eb_val = crash_check_percent(data, "energy_balance", "energy_balance_max_error")
             if eb_val is not None:
-                val_num = float(eb_val)
-                q_rows.append(["Energy Balance Error", f"{val_num:.2f}%", str(eb_chk.get("status") or "—").title()])
+                q_rows.append(["Energy Balance Error", f"{float(eb_val):.2f}%", str(eb_chk.get("status") or "—").replace("_", " ").title()])
 
             hg_chk = checks.get("hourglass_energy", {})
             hg_val = hg_chk.get("value")
             if hg_val is not None:
-                val_num = float(hg_val)
-                q_rows.append(["Hourglass Energy Ratio", f"{val_num:.2f}%", str(hg_chk.get("status") or "—").title()])
+                q_rows.append(["Hourglass Energy Ratio", f"{float(hg_val):.2f}%", str(hg_chk.get("status") or "—").replace("_", " ").title()])
 
             art_chk = checks.get("hourglass_plus_contact_energy", {})
             art_val = art_chk.get("value")
             if art_val is not None:
-                val_num = float(art_val)
-                q_rows.append(["Hourglass + Contact Energy", f"{val_num:.2f}%", str(art_chk.get("status") or "—").title()])
+                q_rows.append(["Hourglass + Contact Energy", f"{float(art_val):.2f}%", str(art_chk.get("status") or "—").replace("_", " ").title()])
 
             am_chk = checks.get("added_mass", {})
             am_val = crash_check_percent(data, "added_mass", "mass_balance_max_error")
             if am_val is not None:
-                val_num = float(am_val)
-                q_rows.append(["Added Mass", f"{val_num:.2f}%", str(am_chk.get("status") or "—").title()])
+                q_rows.append(["Added Mass", f"{float(am_val):.2f}%", str(am_chk.get("status") or "—").replace("_", " ").title()])
+
+            we_chk = checks.get("work_energy_consistency", {})
+            if we_chk:
+                we_val = we_chk.get("value")
+                q_rows.append(["Work-Energy Consistency Error", f"{float(we_val):.2f}%" if we_val is not None else "—", str(we_chk.get("status") or "—").replace("_", " ").title()])
+
+            im_chk = checks.get("impulse_momentum_consistency", {})
+            if im_chk:
+                im_val = im_chk.get("value")
+                q_rows.append(["Impulse-Momentum Error", f"{float(im_val):.2f}%" if im_val is not None else "N/A", str(im_chk.get("status") or "—").replace("_", " ").title()])
+
+            dt_chk = checks.get("time_step_evolution", {})
+            if dt_chk and dt_chk.get("value") is not None:
+                q_rows.append(["Min / Initial Time Step", f"{float(dt_chk['value']):.3f}", str(dt_chk.get("status") or "—").replace("_", " ").title()])
+
+            for check_id, title in (
+                ("normal_termination", "Engine Termination"),
+                ("solver_model_check", "Starter and Engine Diagnostics"),
+                ("analysis_duration", "Requested Time Reached"),
+                ("history_resolution", "History Resolution"),
+                ("rigid_wall_force_channel", "Native Rigid-Wall Force"),
+                ("crash_pulse_channel", "Acceleration History"),
+                ("signal_processing_contract", "History Units and CFC Filtering"),
+                ("independent_impactor_kinematics", "Independent Impactor Kinematics"),
+            ):
+                check = checks.get(check_id)
+                if check:
+                    q_rows.append([title, "—", check["status"].replace("_", " ").title()])
 
             if q_rows:
                 self._subtabs_tables.addTab(self._create_table(q_cols, q_rows, is_dark=self._is_dark()), "Numerical Checks")
+            validation = []
+            for check_id, title in (("material_validation", "Material traceability"),
+                                    ("physical_benchmark", "Physical impact test correlation")):
+                check = checks.get(check_id)
+                if check:
+                    validation.append([title, check["status"].replace("_", " ").title(), check["message"]])
+            if validation:
+                table = self._create_table(["Physical check", "Status", "Details"], validation, is_dark=self._is_dark())
+                self._subtabs_tables.addTab(table, "Physical Validation")
 
         # 7. Measurements Table
         if self._measurements:
@@ -1106,15 +1239,18 @@ class DetailedResultsWidget(QtWidgets.QWidget):
         plot_bg = "#181b22" if is_dark else "#ffffff"
 
         # Each optimization response has its own units and interpretation.
-        if rtype == "topopt_voxel" and data.get("study_kind") != "lattice_infill" and not data.get("generated_lattice"):
+        optimization = data.get("topology_source") or data
+        if rtype == "topopt_voxel" and data.get("study_kind") != "lattice_infill":
             histories = (
                 ("objective_history", "Objective", "Objective value", "#58a6ff"),
-                ("compliance_history", "Stiffness", "Structural compliance (N mm)", "#3fb950"),
+                ("compliance_history", "Compliance", "Structural compliance (N·mm)", "#3fb950"),
                 ("change_history", "Design change", "Mean density change", "#d29922"),
                 ("stress_history", "Stress constraint", "Aggregated stress (MPa)", "#f85149"),
             )
             for key, title, axis, color in histories:
-                raw_values = data.get(key)
+                if key == "objective_history" and optimization.get("objective_mode") == "compliance":
+                    continue
+                raw_values = optimization.get(key)
                 if raw_values is None:
                     continue
                 values = np.asarray(raw_values, dtype=float).reshape(-1)
@@ -1125,7 +1261,7 @@ class DetailedResultsWidget(QtWidgets.QWidget):
                 plot.plot(np.arange(1, values.size + 1), values, name=title,
                           pen=pg.mkPen(color if is_dark else "#0969da", width=2), connect="finite")
                 if key == "stress_history":
-                    allowable = float((data.get("stress_aggregation") or {}).get("allowable_stress") or 0)
+                    allowable = float((optimization.get("stress_aggregation") or {}).get("allowable_stress") or 0)
                     if allowable > 0:
                         plot.addItem(pg.InfiniteLine(pos=allowable, angle=0, label="Allowable stress",
                             pen=pg.mkPen("#f85149", width=1, style=QtCore.Qt.DashLine)))
@@ -1146,7 +1282,7 @@ class DetailedResultsWidget(QtWidgets.QWidget):
             self._subtabs_graphs.addTab(plot, "FEA mesh convergence")
             has_any_plot = True
 
-        # 2. Crash SAE J211 Plots
+        # 2. Crash time histories
         if rtype == "crash":
             histories = data.get("histories") or {}
             processed = histories.get("processed") or {}
@@ -1202,6 +1338,23 @@ class DetailedResultsWidget(QtWidgets.QWidget):
                 drawn = 0
                 for ch_key, ch_name, color in channels:
                     ch_val = processed.get(ch_key)
+                    if ch_val is None:
+                        ch_val = raw.get(ch_key)
+                    if ch_val is None and ch_key == "total_energy_kj":
+                        ke_v = raw.get("kinetic_energy_kj")
+                        ie_v = raw.get("internal_energy_kj")
+                        if ke_v is not None and ie_v is not None:
+                            ke_a = np.asarray(ke_v, dtype=float)
+                            ie_a = np.asarray(ie_v, dtype=float)
+                            nt = min(ke_a.size, ie_a.size)
+                            if nt >= 2:
+                                tot_a = ke_a[:nt] + ie_a[:nt]
+                                rke_v = raw.get("rotational_kinetic_energy_kj")
+                                if rke_v is not None:
+                                    rke_a = np.asarray(rke_v, dtype=float)
+                                    if rke_a.size >= nt:
+                                        tot_a = tot_a + rke_a[:nt]
+                                ch_val = tot_a
                     if ch_val is not None:
                         v_arr = np.asarray(ch_val, dtype=float)
                         k_cnt = min(t_arr.size, v_arr.size)
@@ -1211,6 +1364,48 @@ class DetailedResultsWidget(QtWidgets.QWidget):
                 if drawn:
                     self._subtabs_graphs.addTab(p_e, "Energy Balance vs. Time")
                     has_any_plot = True
+
+                # 2c. Deceleration Pulse (a-t)
+                acc_val = processed.get("acceleration_g")
+                if acc_val is None:
+                    acc_val = raw.get("acceleration_g")
+                if acc_val is not None:
+                    a_arr = np.asarray(acc_val, dtype=float)
+                    k_cnt = min(t_arr.size, a_arr.size)
+                    if k_cnt >= 2:
+                        p_a = pg.PlotWidget(background=plot_bg)
+                        self._configure_plot(p_a, "Time (ms)", "Deceleration (g)")
+                        raw_a = raw.get("acceleration_g")
+                        if raw_a is not None:
+                            ra_arr = np.asarray(raw_a, dtype=float)
+                            if ra_arr.size >= k_cnt:
+                                p_a.plot(t_arr[:k_cnt], ra_arr[:k_cnt], name="Raw",
+                                         pen=pg.mkPen("#64748b" if is_dark else "#94a3b8", width=1))
+                        p_a.plot(t_arr[:k_cnt], a_arr[:k_cnt], name="Filtered Pulse",
+                                 pen=pg.mkPen("#f85149" if is_dark else "#cf222e", width=2))
+                        self._subtabs_graphs.addTab(p_a, "Deceleration (a-t)")
+                        has_any_plot = True
+
+                # 2d. Impactor / Body Velocity (v-t)
+                meas_meta = histories.get("measurement") or {}
+                if str(meas_meta.get("scenario") or "") == "moving_body_fixed_wall":
+                    vel_val = raw.get("moving_body_velocity_m_s")
+                    vel_label = "Body CoM Velocity (m/s)"
+                else:
+                    vel_val = raw.get("rigid_wall_velocity_m_s")
+                    if vel_val is None:
+                        vel_val = raw.get("moving_body_velocity_m_s")
+                    vel_label = "Rigid Wall Velocity (m/s)"
+                if vel_val is not None:
+                    v_arr = np.asarray(vel_val, dtype=float)
+                    k_cnt = min(t_arr.size, v_arr.size)
+                    if k_cnt >= 2:
+                        p_v = pg.PlotWidget(background=plot_bg)
+                        self._configure_plot(p_v, "Time (ms)", vel_label)
+                        p_v.plot(t_arr[:k_cnt], v_arr[:k_cnt], name=vel_label,
+                                 pen=pg.mkPen("#58a6ff" if is_dark else "#0969da", width=2))
+                        self._subtabs_graphs.addTab(p_v, "Velocity (v-t)")
+                        has_any_plot = True
 
         # 3. FEA Component Comparison Bar Chart
         components = (analysis or data).get("components")
@@ -1263,6 +1458,7 @@ class DetailedResultsWidget(QtWidgets.QWidget):
         grid.setHorizontalSpacing(24)
         grid.setVerticalSpacing(8)
         grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 2)
         for index, row in enumerate(rows):
             label, value = row[:2]
             meaning = row[2] if len(row) > 2 else ""
@@ -1278,6 +1474,7 @@ class DetailedResultsWidget(QtWidgets.QWidget):
             grid.addWidget(key_widget, index, 0)
             grid.addWidget(value_widget, index, 1)
         self._summary_layout.addWidget(group)
+        group.show()
 
     def _populate_performance_overview(self):
         data = self._data
@@ -1308,6 +1505,7 @@ class DetailedResultsWidget(QtWidgets.QWidget):
             grid.setColumnStretch(0, 1)
             grid.setColumnStretch(1, 1)
             self._summary_layout.addWidget(cards)
+            cards.show()
 
         self._add_overview_section("Run status", result_state_rows(data))
         sections.sort(key=lambda section: section[0] != "FEA analysis")
@@ -1320,6 +1518,7 @@ class DetailedResultsWidget(QtWidgets.QWidget):
             label.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
             label.setStyleSheet("padding: 8px; border-left: 2px solid #d29922;")
             self._summary_layout.addWidget(label)
+            label.show()
         elapsed = data.get("solver_elapsed_s")
         if elapsed is None and isinstance(data.get("timing"), dict):
             elapsed = sum(float(value or 0) for value in data["timing"].values())
@@ -1333,6 +1532,7 @@ class DetailedResultsWidget(QtWidgets.QWidget):
             w = item.widget()
             if w is not None:
                 w.hide()
+                w.setParent(None)
                 w.deleteLater()
 
         data = self._data
@@ -1377,7 +1577,7 @@ class DetailedResultsWidget(QtWidgets.QWidget):
                 ("specific_energy_absorption", "specific_energy_absorption_kJ_kg", "Specific Energy Absorption", "kJ/kg", 1.0),
                 ("peak_force", "peak_crushing_force_kN", "Peak Crushing Force", "kN", 1.0),
                 ("mean_force", "mean_crushing_force_kN", "Mean Crushing Force", "kN", 1.0),
-                ("absorbed_energy_kj", "absorbed_energy_kJ", "Absorbed Energy", "kJ", 1.0),
+                ("absorbed_energy_kj", "absorbed_energy_kJ", "Internal Energy at End", "kJ", 1.0),
                 ("crush_distance", "useful_crush_stroke_mm", "Crush Stroke", "mm", 1.0),
                 ("peak_acceleration_g", "peak_acceleration_g", "Peak Deceleration", "g", 1.0),
                 ("delta_v", "delta_v_m_s", "Velocity Change", "m/s", 1.0),
@@ -1399,10 +1599,23 @@ class DetailedResultsWidget(QtWidgets.QWidget):
                 ("hourglass_energy", None, "Hourglass Energy"),
                 ("hourglass_plus_contact_energy", None, "Hourglass + Contact Energy"),
                 ("added_mass", "mass_balance_max_error", "Added Mass"),
+                ("work_energy_consistency", None, "Work-Energy Consistency"),
+                ("impulse_momentum_consistency", None, "Impulse-Momentum Error"),
             ):
                 value = crash_check_percent(data, check_id, fallback)
                 if value is not None:
                     numerical_rows.append((label, _fmt(value, "%")))
+            q_checks = {
+                c.get("id"): c
+                for c in (data.get("quality") or {}).get("checks", [])
+                if isinstance(c, dict)
+            }
+            dt_chk = q_checks.get("time_step_evolution", {})
+            if dt_chk.get("value") is not None:
+                numerical_rows.append(("Min / Initial Time Step", f"{float(dt_chk['value']):.3f}"))
+            mv_chk = q_checks.get("material_validation", {})
+            if mv_chk.get("status"):
+                numerical_rows.append(("Material Traceability", str(mv_chk["status"]).replace("_", " ").title()))
             for title, rows in (("Impact Results", crash_rows), ("Numerical Checks", numerical_rows)):
                 if not rows:
                     continue
@@ -1435,9 +1648,13 @@ class DetailedResultsWidget(QtWidgets.QWidget):
                 ])
             if data.get("peak_displacement") is not None and rtype.lower() != "modal":
                 res_rows.append(("Peak Displacement", _fmt(data["peak_displacement"], "mm")))
+            if data.get("peak_plastic_strain") is not None:
+                res_rows.append(("Peak Plastic Strain (PEEQ)", _fmt(data["peak_plastic_strain"])))
             min_safety = data.get("minimum_yield_safety_factor", data.get("min_safety_factor"))
             if min_safety is not None:
                 res_rows.append(("Minimum Yield Safety Factor", _fmt(min_safety)))
+            if data.get("equilibrium_error_pct") is not None and rtype.lower() != "modal":
+                res_rows.append(("Force Equilibrium Error", _fmt(data["equilibrium_error_pct"], "%")))
             if data.get("compliance") is not None:
                 res_rows.append(("Structural Compliance", _fmt(data["compliance"], "N mm")))
             if data.get("strain_energy") is not None:

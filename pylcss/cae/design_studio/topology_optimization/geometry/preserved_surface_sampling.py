@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .amrto_surface import geometry_fingerprint
+from .surface_layout import geometry_fingerprint
 from .cad_fingerprint import cad_shape_fingerprint
 
 

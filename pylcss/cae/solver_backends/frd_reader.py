@@ -35,8 +35,12 @@ class FrdResult(TypedDict):
     displacement: np.ndarray
     stress: np.ndarray
     von_mises: np.ndarray
+    strain: np.ndarray
+    equiv_strain: np.ndarray
+    stress_error_pct: np.ndarray
     nodal_force: np.ndarray
     ener: np.ndarray
+    peeq: np.ndarray
     steps: list[FrdStep]
 
 
@@ -152,7 +156,7 @@ def _parse_result_block(
     return data, idx
 
 
-def read_frd(path: str | Path) -> FrdResult:
+def read_frd(path: str | Path, *, required_fields: tuple[str, ...] = ()) -> FrdResult:
     """Parse a CalculiX FRD file and return the displacement and stress fields.
 
     Returns
@@ -175,8 +179,20 @@ def read_frd(path: str | Path) -> FrdResult:
     coords: dict[int, tuple[float, float, float]] = {}
     last_disp: dict[int, list[float]] = {}
     last_stress: dict[int, list[float]] = {}
+    last_strain: dict[int, list[float]] = {}
+    last_error: dict[int, list[float]] = {}
     last_force: dict[int, list[float]] = {}
     last_ener: dict[int, list[float]] = {}
+    last_peeq: dict[int, list[float]] = {}
+    required = {
+        "DISP": (3, "displacement"),
+        "STRESS": (6, "stress"),
+        "STRAIN": (6, "strain"),
+        "FORC": (3, "nodal force"),
+        "ENER": (1, "strain-energy density"),
+        "PEEQ": (1, "equivalent plastic strain"),
+    }
+    checked_blocks: dict[str, tuple[float, dict[int, list[float]]]] = {}
     steps: list[FrdStep] = []
 
     idx = 0
@@ -225,6 +241,13 @@ def read_frd(path: str | Path) -> FrdResult:
         if stripped.startswith("-1") and current_block:
             num_components = current_components or _guess_component_count(current_block)
             block_data, idx = _parse_result_block(lines, idx, num_components)
+            field = current_block
+            if field in {"TOSTRAIN", "MESTRAIN", "ELSTRAIN"}:
+                field = "STRAIN"
+            elif field == "PE" and num_components == 1:
+                field = "PEEQ"
+            if field in required_fields:
+                checked_blocks[field] = (current_time, block_data)
             steps.append(
                 {
                     "step": current_step,
@@ -236,10 +259,16 @@ def read_frd(path: str | Path) -> FrdResult:
                 last_disp = block_data
             elif current_block == "STRESS":
                 last_stress = block_data
+            elif current_block in {"TOSTRAIN", "MESTRAIN", "ELSTRAIN"}:
+                last_strain = block_data
+            elif current_block == "ERROR":
+                last_error = block_data
             elif current_block == "FORC":
                 last_force = block_data
             elif current_block == "ENER":
                 last_ener = block_data
+            elif current_block == "PEEQ" or (current_block == "PE" and num_components == 1):
+                last_peeq = block_data
             current_block = None
             current_components = 0
             continue
@@ -248,6 +277,15 @@ def read_frd(path: str | Path) -> FrdResult:
 
     if not coords:
         raise ValueError(f"FRD file {path} contained no nodal coordinates.")
+
+    final_time = max((step["time"] for step in steps), default=0.0)
+    for field in required_fields:
+        width, label = required[field]
+        time, records = checked_blocks.get(field, (None, {}))
+        if time != final_time:
+            raise ValueError(f"CalculiX FRD is missing {label} ({field}) at the final increment.")
+        if any(len(records.get(node_id, ())) < width for node_id in coords):
+            raise ValueError(f"CalculiX FRD has incomplete {label} ({field}) at the final increment.")
 
     node_ids_sorted = sorted(coords.keys())
     node_ids = np.asarray(node_ids_sorted, dtype=int)
@@ -283,6 +321,30 @@ def read_frd(path: str | Path) -> FrdResult:
             )
         )
 
+    strain = np.zeros((0, 6), dtype=float)
+    equiv_strain = np.zeros(0, dtype=float)
+    if last_strain:
+        strain = np.zeros((n_nodes, 6), dtype=float)
+        for i, nid in enumerate(node_ids_sorted):
+            row = last_strain.get(nid)
+            if row and len(row) >= 6:
+                strain[i] = row[:6]
+        # CalculiX FRD TOSTRAIN stores tensorial shear components (e_xy = gamma_xy / 2).
+        exx, eyy, ezz, exy, eyz, ezx = (strain[:, k] for k in range(6))
+        equiv_strain = np.sqrt(
+            (2.0 / 9.0)
+            * ((exx - eyy) ** 2 + (eyy - ezz) ** 2 + (ezz - exx) ** 2)
+            + (4.0 / 3.0) * (exy**2 + eyz**2 + ezx**2)
+        )
+
+    stress_error_pct = np.zeros(0, dtype=float)
+    if last_error:
+        stress_error_pct = np.zeros(n_nodes, dtype=float)
+        for i, nid in enumerate(node_ids_sorted):
+            row = last_error.get(nid)
+            if row:
+                stress_error_pct[i] = float(row[0])
+
     ener = np.zeros(n_nodes, dtype=float)
     if last_ener:
         for i, nid in enumerate(node_ids_sorted):
@@ -297,14 +359,26 @@ def read_frd(path: str | Path) -> FrdResult:
             if row and len(row) >= 3:
                 nodal_force[i] = row[:3]
 
+    peeq = np.zeros(0, dtype=float)
+    if last_peeq:
+        peeq = np.zeros(n_nodes, dtype=float)
+        for i, nid in enumerate(node_ids_sorted):
+            row = last_peeq.get(nid)
+            if row:
+                peeq[i] = float(row[0])
+
     return {
         "nodes": nodes,
         "node_ids": node_ids,
         "displacement": displacement,
         "stress": stress,
         "von_mises": von_mises,
+        "strain": strain,
+        "equiv_strain": equiv_strain,
+        "stress_error_pct": stress_error_pct,
         "nodal_force": nodal_force,
         "ener": ener,
+        "peeq": peeq,
         "steps": steps,
     }
 
@@ -316,7 +390,8 @@ def _guess_component_count(block_name: str) -> int:
         "STRESS": 6,
         "TOSTRAIN": 6,
         "FORC": 3,
-        "PE": 6,
+        "PE": 1,
+        "PEEQ": 1,
         "ENER": 1,
         "TEMP": 1,
     }.get(block_name.upper(), 1)

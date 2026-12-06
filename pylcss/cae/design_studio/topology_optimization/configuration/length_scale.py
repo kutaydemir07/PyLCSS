@@ -1,7 +1,14 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Physical length-scale policy for density-based topology optimization."""
+"""Minimum member size and density-filter radius.
+
+The policy follows the minimum-member control of commercial density codes:
+the minimum member size spans at least three elements (Altair OptiStruct
+DOPTPRM MINDIM; the Altair Inspire default minimum thickness is three average
+element sizes), and the density filter radius is half that size. With the
+three-element default this is the classic 1.5-element filter radius.
+"""
 
 from __future__ import annotations
 
@@ -12,21 +19,16 @@ import numpy as np
 
 
 MIN_FEATURE_ELEMENTS = 3.0
-PROGRAM_CONTROLLED_FEATURE_ELEMENTS = 3.0
-
-# Maximum offset for the cone-filter size relation used below.
-MAX_THRESHOLD_OFFSET = 0.25
 
 
 @dataclass(frozen=True)
 class LengthScale:
-    """Physical cone-filter radius, feature sizes, and robust projection thresholds."""
+    """Physical cone-filter radius and the minimum member size it encodes."""
 
     filter_radius: float
     minimum_solid_size: float
-    minimum_void_size: float
-    eta_eroded: float = 0.5 + MAX_THRESHOLD_OFFSET
-    eta_dilated: float = 0.5 - MAX_THRESHOLD_OFFSET
+    requested_minimum_solid_size: float = 0.0
+    raised_to_mesh: bool = False
 
 
 def coarsest_active_edge(
@@ -60,17 +62,18 @@ def voxel_edge_lengths(
     return span / dims
 
 
-def _nonnegative_feature_size(value: object) -> float:
+def minimum_member_size(value: object) -> float:
+    """Normalize a requested minimum member size; 0 means automatic."""
     if value is None:
         return 0.0
     if isinstance(value, (bool, np.bool_)):
-        raise ValueError("Minimum solid and void sizes must be finite and non-negative.")
+        raise ValueError("Minimum member size must be finite and non-negative.")
     try:
         number = float(value)
     except (TypeError, ValueError) as exc:
-        raise ValueError("Minimum solid and void sizes must be finite and non-negative.") from exc
+        raise ValueError("Minimum member size must be finite and non-negative.") from exc
     if not np.isfinite(number) or number < 0.0:
-        raise ValueError("Minimum solid and void sizes must be finite and non-negative.")
+        raise ValueError("Minimum member size must be finite and non-negative.")
     return number
 
 
@@ -78,47 +81,22 @@ def resolve_physical_length_scale(
     bounds: tuple[Sequence[float], Sequence[float]],
     shape: Sequence[int],
     minimum_solid_size: float | None,
-    minimum_void_size: float | None = None,
 ) -> LengthScale:
-    """Resolve physical sizes and robust thresholds for a cone density filter.
+    """Resolve the minimum member size and filter radius on a voxel grid.
 
-    Explicit sizes stay fixed across mesh refinements and must span at least
-    three cells on the coarsest axis. An unspecified solid size uses three
-    cells; an unspecified void size uses the resolved solid size.
-
-    The nominal-feature planning relation used here is
-    d = 2 * R * sqrt(threshold_offset).
-    Choose R from the larger request at MAX_THRESHOLD_OFFSET, then derive
-    each threshold from its own request. Equal requests give (0.75, 0.25).
-    These settings drive the solver's robust projection. They state a target
-    length scale; this helper does not measure the recovered 3-D feature sizes.
+    An unspecified size uses three elements. A request below three elements
+    is raised to three elements, as OptiStruct does for MINDIM; the report
+    keeps the requested value next to the resolved one.
     """
-    edges = voxel_edge_lengths(bounds, shape)
-    limiting_edge = coarsest_active_edge(edges)
-    solid = _nonnegative_feature_size(minimum_solid_size)
-    void = _nonnegative_feature_size(minimum_void_size)
-    if solid <= 0.0:
-        solid = PROGRAM_CONTROLLED_FEATURE_ELEMENTS * limiting_edge
-    if void <= 0.0:
-        void = solid
-
-    for label, value in (("solid", solid), ("void", void)):
-        resolved_elements = value / limiting_edge
-        if resolved_elements + 1e-9 < MIN_FEATURE_ELEMENTS:
-            raise ValueError(
-                f"Minimum {label} size {value:.6g} spans only "
-                f"{resolved_elements:.2f} cells on the coarsest voxel axis; "
-                f"at least {MIN_FEATURE_ELEMENTS:.0f} are required. Increase "
-                "the quality/resolution or request a larger physical feature."
-            )
-
-    radius = max(solid, void) / (2.0 * np.sqrt(MAX_THRESHOLD_OFFSET))
-    eta_eroded = 0.5 + (solid / (2.0 * radius)) ** 2
-    eta_dilated = 0.5 - (void / (2.0 * radius)) ** 2
+    edge = coarsest_active_edge(voxel_edge_lengths(bounds, shape))
+    requested = minimum_member_size(minimum_solid_size)
+    floor = MIN_FEATURE_ELEMENTS * edge
+    resolved = requested if requested > 0.0 else floor
+    raised = requested > 0.0 and resolved < floor * (1.0 - 1e-9)
+    resolved = max(resolved, floor)
     return LengthScale(
-        filter_radius=float(radius),
-        minimum_solid_size=solid,
-        minimum_void_size=void,
-        eta_eroded=float(np.clip(eta_eroded, 0.5 + 1e-6, 0.5 + MAX_THRESHOLD_OFFSET)),
-        eta_dilated=float(np.clip(eta_dilated, 0.5 - MAX_THRESHOLD_OFFSET, 0.5 - 1e-6)),
+        filter_radius=float(0.5 * resolved),
+        minimum_solid_size=float(resolved),
+        requested_minimum_solid_size=float(requested),
+        raised_to_mesh=bool(raised),
     )

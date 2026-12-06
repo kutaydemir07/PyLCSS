@@ -15,6 +15,7 @@ from typing import Any, Mapping
 
 import numpy as np
 from pylcss.cae.crash_utils import json_safe as _json_safe, sha256_file
+from pylcss.process_utils import windows_io_path
 
 
 def mesh_fingerprint(mesh: Any) -> dict[str, object]:
@@ -126,9 +127,9 @@ def write_crash_manifest(
 ) -> Path:
     """Write the compact audit record atomically next to solver artifacts."""
     root = Path(work_dir)
-    root.mkdir(parents=True, exist_ok=True)
+    windows_io_path(root).mkdir(parents=True, exist_ok=True)
     target = root / "pylcss_crash_manifest.json"
-    temporary = target.with_suffix(".json.tmp")
+    temporary = windows_io_path(target.with_suffix(".json.tmp"))
     payload = {
         "provenance": _json_safe(provenance),
         "quality": _json_safe(quality),
@@ -138,5 +139,5 @@ def write_crash_manifest(
         json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False),
         encoding="utf-8",
     )
-    temporary.replace(target)
+    temporary.replace(windows_io_path(target))
     return target

@@ -1,33 +1,26 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""NodeGraphQt adapters for topology studies."""
+"""Settings and run entry points of density studies (TopOpt, lattice infill)."""
 
 from __future__ import annotations
 
 from pylcss.cae.design_studio._lazy_imports import load_attribute, public_names
 
 __all__ = [
-    "LatticeInfillNode",
-    "TopologyLoadNode",
-    "TopologyOptVoxelNode",
-    "TopologySupportNode",
+    "LatticeInfillSettings",
+    "TopologyOptimizationSettings",
 ]
 
-_STUDY_NODES = (
-    "pylcss.cae.design_studio.topology_optimization.integration.study_definition_nodes"
-)
 _LAZY_EXPORTS = {
-    "LatticeInfillNode": (
-        "pylcss.cae.design_studio.topology_optimization.integration.lattice_infill_node",
-        "LatticeInfillNode",
+    "LatticeInfillSettings": (
+        "pylcss.cae.design_studio.topology_optimization.integration.lattice_infill",
+        "LatticeInfillSettings",
     ),
-    "TopologyLoadNode": (_STUDY_NODES, "TopologyLoadNode"),
-    "TopologyOptVoxelNode": (
-        "pylcss.cae.design_studio.topology_optimization.integration.topology_node",
-        "TopologyOptVoxelNode",
+    "TopologyOptimizationSettings": (
+        "pylcss.cae.design_studio.topology_optimization.integration.topology_settings",
+        "TopologyOptimizationSettings",
     ),
-    "TopologySupportNode": (_STUDY_NODES, "TopologySupportNode"),
 }
 
 

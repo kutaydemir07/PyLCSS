@@ -25,7 +25,7 @@ BoxRegion = tuple[float, float, float, float, float, float]
 
 
 def _payload_bounds(payload: Any) -> Optional[tuple[np.ndarray, np.ndarray]]:
-    """Return physical bounds stored by TopologyOptVoxelNode, if present."""
+    """Return physical bounds stored by a topology result, if present."""
     if not isinstance(payload, dict):
         return None
     bounds = payload.get("bounds")
@@ -464,7 +464,7 @@ def _prepare_boolean_continuity(shape: Any, *, return_parent_face_indices: bool 
     if (np.any(bounds_delta[::2] > geometry_tolerance)
             or np.any(bounds_delta[1::2] < -geometry_tolerance)):
         raise RuntimeError("Exact C1 subdivision changed the CAD bounds")
-    from .amrto_volume import assert_unchanged_cad_volume
+    from .cad_volume import assert_unchanged_cad_volume
     assert_unchanged_cad_volume(shape, candidate, relative_tolerance=1e-6)
 
     # The divider uses exact spline segmentation, not approximation. Check
@@ -489,7 +489,7 @@ def _prepare_boolean_continuity(shape: Any, *, return_parent_face_indices: bool 
                 for a in (.125, .5, .875) for b in (.125, .5, .875)):
             raise RuntimeError("C1 topology healing changed the fitted surface geometry")
         parent_face_indices.append(parent_index)
-    from .amrto_volume import assert_rectangular_spline_partition
+    from .cad_volume import assert_rectangular_spline_partition
     assert_rectangular_spline_partition(shape, candidate, parent_face_indices)
     logger.info("Prepared %d fitted CAD faces as %d exact C1 faces for analytic booleans",
                 len(faces), len(candidate.Faces()))
@@ -1063,6 +1063,22 @@ def _box_domain_contains_shape(shape: Any, domain: Any) -> bool:
                 and np.all(body_bounds[:, 1] <= domain_bounds[:, 1] + tolerance))
 
 
+class ContactIntegrationError(RuntimeError):
+    """Retain an explicitly failed native contact candidate inside this process.
+
+    Shapes never enter the serialized reconstruction report. The integration
+    boundary maps their supporting surfaces and optionally writes a BREP
+    checkpoint before retaining only JSON-safe evidence.
+    """
+
+    def __init__(self, message, *, shape, quality, stage, evidence=None):
+        super().__init__(message)
+        self.shape = shape
+        self.quality = quality
+        self.stage = str(stage)
+        self.evidence = dict(evidence or {})
+
+
 def _repair_boolean_vertex_contacts(shape: Any, quality: Optional[dict[str, Any]] = None, *,
                                     contact_repair_report: Optional[dict[str, Any]] = None) -> Any:
     """Normalize proven analytic partitions or bounded short vertex contacts.
@@ -1079,7 +1095,6 @@ def _repair_boolean_vertex_contacts(shape: Any, quality: Optional[dict[str, Any]
     from OCP.Precision import Precision
     from OCP.ShapeFix import ShapeFix_Wireframe
     from OCP.TopTools import TopTools_IndexedMapOfShape
-    from .amrto_contact_retry import ContactIntegrationError
     from .cad_contact_partition import normalize_coplanar_contact_partitions
     from .step_export import _assert_matching_surface_geometry
 
@@ -1492,27 +1507,36 @@ def _stock_boundary_pad_tools(source: Any, pads: list[Any]) -> Optional[list[Any
 
 
 def _fuse_stock_boundary_pads(body: Any, tools: list[Any], source: Any) -> Any:
-    """Union exact pads, with one exact subdivision retry for invalid trims."""
-    from .amrto_boolean_retry import (boolean_with_history,
-        incident_original_spline_faces, exact_bezier_retry_body)
+    """Union exact pads with the body, then clip to the source domain."""
     from .step_export import _closed
 
-    fused, union_history = boolean_with_history(body, tools, 'fuse')
-    result, clip_history = boolean_with_history(fused, [source], 'common')
-    retry = None
-    if not result.isValid():
-        selected = incident_original_spline_faces(body, result, (union_history, clip_history))
-        candidate, retry = exact_bezier_retry_body(body, selected)
-        fused, _ = boolean_with_history(candidate, tools, 'fuse')
-        result, _ = boolean_with_history(fused, [source], 'common')
+    fused, _ = boolean_with_history(body, tools, 'fuse')
+    result, _ = boolean_with_history(fused, [source], 'common')
     if (not result.isValid() or not _closed(result)
             or len(result.Solids()) != len(body.Solids())):
         raise RuntimeError('Stock-boundary pad union did not retain connected closed material')
-    if retry is not None:
-        logger.info('Recovered stock-boundary pad trims by exact Bezier subdivision of %d '
-                    'original faces into %d children; no refitting or material removal.',
-                    len(selected), sum(row['child_count'] for row in retry['patches']))
     return result
+
+
+def boolean_with_history(body, tools, operation):
+    """Keep OCCT provenance for a non-destructive, zero-fuzzy Boolean."""
+    import cadquery as cq
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Common, BRepAlgoAPI_Fuse
+    from OCP.TopTools import TopTools_ListOfShape
+
+    arguments, native_tools = TopTools_ListOfShape(), TopTools_ListOfShape()
+    arguments.Append(body.wrapped)
+    for tool in tools:
+        native_tools.Append(tool.wrapped)
+    builder = {'fuse': BRepAlgoAPI_Fuse, 'common': BRepAlgoAPI_Common}[operation]()
+    builder.SetArguments(arguments)
+    builder.SetTools(native_tools)
+    builder.SetNonDestructive(True)
+    builder.SetRunParallel(True)
+    builder.Build()
+    if not builder.IsDone():
+        raise RuntimeError(f'Stock-boundary pad {operation} failed')
+    return cq.Shape.cast(builder.Shape()), builder
 
 
 def _apply_passive_regions_to_step(
@@ -1691,70 +1715,6 @@ def _apply_passive_regions_to_step(
     if source_domain is not None and not _box_domain_contains_shape(material_result, source_domain):
         _assert_source_contains_material(material_result, source_domain)
     return result
-
-
-def restore_paper_non_design_regions(
-    shape: Any,
-    payload: Any,
-    *,
-    void_axial_margin: float = 0.02,
-    void_radial_margin: float = 0.0,
-) -> tuple[Any, dict[str, Any]]:
-    """Restore protected CAD interfaces after the accepted fitting stage.
-
-    The fitted design isosurface can include approximate holes and interfaces.
-    Those samples are not exact CAD interfaces. Intersecting with the source solid removes
-    bore intrusions and exterior bumps; adding the original protected layers
-    restores their complete analytic material. The existing paired material,
-    source and bore checks remain authoritative.
-
-    A shared-boundary tensor surface can retain C0 knots at chart junctions.
-    Regularize those exact spline spans once before the native Booleans; this
-    preserves their surfaces and checks the enclosed material independently.
-    This operation never refits or repartitions the source charts.
-    """
-    from .step_export import _closed
-
-    solids, cuts, hardware = _collect_passive_tools(
-        payload, void_axial_margin=void_axial_margin,
-        void_radial_margin=void_radial_margin,
-    )
-    source = (_coerce_to_solid(payload.get('source_cad_shape'))
-              if isinstance(payload, dict) else None)
-    report = {
-        'method': 'Exact source-domain clipping and original non-design CAD layers',
-        'source_cad_applied': source is not None,
-        'preserved_solid_count': len(solids),
-        'preserved_void_count': len(cuts),
-        'hardware_count': len(hardware),
-        'fitting_attempts': 0,
-    }
-    if source is None and not (solids or cuts or hardware):
-        return shape, {**report, 'applied': False}
-    if not shape.isValid() or not _closed(shape):
-        raise RuntimeError('Exact non-design restoration requires a valid closed reconstructed body')
-    boolean_ready = _prepare_boolean_continuity(shape)
-    report.update(input_face_count=len(shape.Faces()),
-                  boolean_ready_face_count=len(boolean_ready.Faces()),
-                  exact_continuity_subdivision=len(boolean_ready.Faces()) != len(shape.Faces()))
-    from .amrto_parameter_domains import normalize_paper_parameter_domains
-    boolean_ready, parameter_domains = normalize_paper_parameter_domains(boolean_ready)
-    report['parameter_domains'] = parameter_domains
-    contact_repair_report = {}
-    result = _apply_passive_regions_to_step(
-        boolean_ready, payload, void_axial_margin=void_axial_margin,
-        void_radial_margin=void_radial_margin, prepare_continuity=False,
-        # Canonicalize bounded Boolean trim contacts before the existing
-        # mandatory-material, source-domain and protected-void checks.
-        require_all_solid_tools=True, repair_boolean_contacts=True,
-        contact_repair_report=contact_repair_report,
-    )
-    if not result.isValid() or not _closed(result):
-        raise RuntimeError('Exact non-design restoration did not retain valid closed material')
-    return result, {**report, 'applied': True,
-                    'contact_repair': contact_repair_report,
-                    'solid_count': len(result.Solids()),
-                    'face_count': len(result.Faces())}
 
 
 def _attach_passive_regions_to_lattice(

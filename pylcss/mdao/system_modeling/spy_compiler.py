@@ -52,7 +52,7 @@ def build_spy_model(
     lines = [
         "import os",
         "import numpy as np",
-        "from pylcss.cae.design_studio import runtime as cad",
+        "from pylcss.cae.studies import runtime as cad",
         "",
         "BASE_DIR = os.path.dirname(os.path.abspath(__file__))",
         "",

@@ -38,12 +38,60 @@ class PickingMixin:
         x, y = self.interactor.GetEventPosition()
         mods = QtWidgets.QApplication.keyboardModifiers()
         ctrl = bool(mods & QtCore.Qt.ControlModifier)
+        shift = bool(mods & QtCore.Qt.ShiftModifier)
         if self._vertex_picking_mode:
-            self._do_vertex_pick(x, y, ctrl)
+            self._do_vertex_pick(x, y, ctrl, shift)
         elif self._edge_picking_mode:
-            self._do_edge_pick(x, y, ctrl)
+            self._do_edge_pick(x, y, ctrl, shift)
         elif self._picking_mode:
-            self._do_face_pick(x, y, ctrl)
+            self._do_face_pick(x, y, ctrl, shift)
+
+    @staticmethod
+    def _apply_pick(indices, index, ctrl_held, shift_held):
+        """New picked list: click replaces, Ctrl+click toggles, Shift+click removes."""
+        if shift_held:
+            return [i for i in indices if i != index]
+        if not ctrl_held:
+            return [index]
+        if index in indices:
+            return [i for i in indices if i != index]
+        return list(indices) + [index]
+
+    def _report_pick_count(self, indices, noun, plural):
+        count = len(indices)
+        self._pick_count_lbl.setText(f"{count} {noun if count == 1 else plural} selected")
+        self.pick_selection_changed.emit(list(indices))
+
+    def finish_picking(self):
+        """Confirm the picking session, as the Done button does."""
+        if self._picking_mode or self._edge_picking_mode or self._vertex_picking_mode:
+            self._on_pick_done()
+
+    def preset_picked(self, indices):
+        """Start the active picking mode with *indices* already selected."""
+        indices = [int(i) for i in dict.fromkeys(indices)]
+        if self._vertex_picking_mode:
+            self._picked_vertex_indices = [i for i in indices if 0 <= i < len(self._all_occ_vertices)]
+            self._picked_occ_vertices = [self._all_occ_vertices[i] for i in self._picked_vertex_indices]
+            self._update_vertex_highlight_actors()
+            self._report_pick_count(self._picked_vertex_indices, "vertex", "vertices")
+        elif self._edge_picking_mode:
+            self._picked_edge_indices = [i for i in indices if 0 <= i < len(self._all_occ_edges)]
+            self._picked_occ_edges = [self._all_occ_edges[i] for i in self._picked_edge_indices]
+            self._update_edge_highlight_actors()
+            self._report_pick_count(self._picked_edge_indices, "edge", "edges")
+        elif self._picking_mode:
+            # Faces of a mesh part are stored by component index, not position.
+            stored = {
+                int(face.get("stored_index", -1)): position
+                for position, face in enumerate(self._all_occ_faces)
+                if isinstance(face, dict)
+            }
+            indices = [stored.get(i, -1) if i >= _MESH_COMPONENT_INDEX_BASE else i for i in indices]
+            self._picked_face_indices = [i for i in indices if 0 <= i < len(self._all_occ_faces)]
+            self._picked_occ_faces = [self._all_occ_faces[i] for i in self._picked_face_indices]
+            self._update_highlight_actors()
+            self._report_pick_count(self._picked_face_indices, "face", "faces")
 
     def _exit_other_picking_modes(self, keep):
         """Leave every picking mode except *keep* before entering it.
@@ -122,22 +170,22 @@ class PickingMixin:
         if self._btn_pick_faces is not None:
             self._btn_pick_faces.setEnabled(True)
 
-    def _do_face_pick(self, vtk_x, vtk_y, ctrl_held):
+    def _do_face_pick(self, vtk_x, vtk_y, ctrl_held, shift_held=False):
         """Run the face cell-picker at the given VTK viewport coordinates."""
         if not self._picking_mode:
             return
 
         x, y = vtk_x, vtk_y
 
-        # Use cell picker for face selection
-        picker = vtk.vtkCellPicker()
-        picker.SetTolerance(0.001)
-        # Restrict hits to the rendered engineering surface. Without a pick
-        # list, a BC overlay/highlight actor can return its own local cell id,
-        # which may accidentally resolve to a different geometry face.
-        if self.current_actor is not None:
-            picker.AddPickList(self.current_actor)
-            picker.PickFromListOn()
+        # Use cached cell picker (with spatial locator) for face selection.
+        if self.current_actor is not None and hasattr(self, "_cached_cell_picker"):
+            picker = self._cached_cell_picker(self.current_actor, 0.001)
+        else:
+            picker = vtk.vtkCellPicker()
+            picker.SetTolerance(0.001)
+            if self.current_actor is not None:
+                picker.AddPickList(self.current_actor)
+                picker.PickFromListOn()
         picker.Pick(x, y, 0, self.renderer)
 
         cell_id = picker.GetCellId()
@@ -148,31 +196,15 @@ class PickingMixin:
         if face_idx is None:
             return
 
-        if not ctrl_held:
-            # Replace selection
-            self._picked_face_indices = [face_idx]
-            self._picked_occ_faces = (
-                [self._all_occ_faces[face_idx]]
-                if face_idx < len(self._all_occ_faces)
-                else []
-            )
-        else:
-            # Toggle face in/out of selection
-            if face_idx in self._picked_face_indices:
-                self._picked_face_indices.remove(face_idx)
-                if face_idx < len(self._all_occ_faces):
-                    face = self._all_occ_faces[face_idx]
-                    if face in self._picked_occ_faces:
-                        self._picked_occ_faces.remove(face)
-            else:
-                self._picked_face_indices.append(face_idx)
-                if face_idx < len(self._all_occ_faces):
-                    self._picked_occ_faces.append(self._all_occ_faces[face_idx])
-
-        # Update highlights
+        self._picked_face_indices = self._apply_pick(
+            self._picked_face_indices, face_idx, ctrl_held, shift_held
+        )
+        self._picked_occ_faces = [
+            self._all_occ_faces[i] for i in self._picked_face_indices
+            if i < len(self._all_occ_faces)
+        ]
         self._update_highlight_actors()
-        n = len(self._picked_face_indices)
-        self._pick_count_lbl.setText(f"{n} face{'s' if n != 1 else ''} selected")
+        self._report_pick_count(self._picked_face_indices, "face", "faces")
 
     def _update_highlight_actors(self):
         """Re-render face highlights for currently selected faces."""
@@ -232,7 +264,7 @@ class PickingMixin:
         self._clear_edge_highlight_actors()
 
         # Show picking toolbar with edge label
-        self._pick_icon_lbl.setText("Edge Picking Mode  --  Click edges to select")
+        self._pick_icon_lbl.setText("Select edges")
         self._picking_toolbar.show()
         self._pick_count_lbl.setText("0 selected")
 
@@ -279,7 +311,7 @@ class PickingMixin:
 
         self.vtkWidget.setCursor(QtGui.QCursor(QtCore.Qt.ArrowCursor))
 
-    def _do_edge_pick(self, vtk_x, vtk_y, ctrl_held):
+    def _do_edge_pick(self, vtk_x, vtk_y, ctrl_held, shift_held=False):
         """Run the edge cell-picker at the given VTK viewport coordinates."""
         if not self._edge_picking_mode:
             return
@@ -289,10 +321,13 @@ class PickingMixin:
 
         x, y = vtk_x, vtk_y
 
-        picker = vtk.vtkCellPicker()
-        picker.SetTolerance(0.02)  # wider tolerance helps hit thin lines
-        picker.AddPickList(self._edge_actor)
-        picker.PickFromListOn()
+        if hasattr(self, "_cached_cell_picker"):
+            picker = self._cached_cell_picker(self._edge_actor, 0.02)
+        else:
+            picker = vtk.vtkCellPicker()
+            picker.SetTolerance(0.02)  # wider tolerance helps hit thin lines
+            picker.AddPickList(self._edge_actor)
+            picker.PickFromListOn()
         picker.Pick(x, y, 0, self.renderer)
 
         cell_id = picker.GetCellId()
@@ -303,28 +338,15 @@ class PickingMixin:
         if edge_idx is None:
             return
 
-        if not ctrl_held:
-            self._picked_edge_indices = [edge_idx]
-            self._picked_occ_edges = (
-                [self._all_occ_edges[edge_idx]]
-                if edge_idx < len(self._all_occ_edges)
-                else []
-            )
-        else:
-            if edge_idx in self._picked_edge_indices:
-                self._picked_edge_indices.remove(edge_idx)
-                if edge_idx < len(self._all_occ_edges):
-                    e = self._all_occ_edges[edge_idx]
-                    if e in self._picked_occ_edges:
-                        self._picked_occ_edges.remove(e)
-            else:
-                self._picked_edge_indices.append(edge_idx)
-                if edge_idx < len(self._all_occ_edges):
-                    self._picked_occ_edges.append(self._all_occ_edges[edge_idx])
-
+        self._picked_edge_indices = self._apply_pick(
+            self._picked_edge_indices, edge_idx, ctrl_held, shift_held
+        )
+        self._picked_occ_edges = [
+            self._all_occ_edges[i] for i in self._picked_edge_indices
+            if i < len(self._all_occ_edges)
+        ]
         self._update_edge_highlight_actors()
-        n = len(self._picked_edge_indices)
-        self._pick_count_lbl.setText(f"{n} edge{'s' if n != 1 else ''} selected")
+        self._report_pick_count(self._picked_edge_indices, "edge", "edges")
 
     def _update_edge_highlight_actors(self):
         """Re-render edge highlights for currently selected edges."""
@@ -364,7 +386,7 @@ class PickingMixin:
         self._picked_occ_vertices = []
         self._clear_vertex_highlight_actors()
         self._pick_icon_lbl.setText(
-            "Vertex Picking Mode  --  Click corner points to select"
+            "Select vertices"
         )
         self._picking_toolbar.show()
         self._pick_count_lbl.setText("0 selected")
@@ -387,7 +409,7 @@ class PickingMixin:
         self._vertex_picking_mode = False
         self._picking_toolbar.hide()
         self._clear_vertex_highlight_actors()
-        self._pick_icon_lbl.setText("Face Picking Mode  --  Click faces to select")
+        self._pick_icon_lbl.setText("Select faces")
         self._rotation_locked = False
         self._apply_rotation_lock(False)
         if self._vertex_pick_callback_id is not None:
@@ -404,7 +426,7 @@ class PickingMixin:
         self.vtkWidget.setCursor(QtGui.QCursor(QtCore.Qt.ArrowCursor))
         self._request_render()
 
-    def _do_vertex_pick(self, vtk_x, vtk_y, ctrl_held):
+    def _do_vertex_pick(self, vtk_x, vtk_y, ctrl_held, shift_held=False):
         """Pick one OCC vertex from the dedicated point actor."""
         if not self._vertex_picking_mode or self._vertex_actor is None:
             return
@@ -416,23 +438,32 @@ class PickingMixin:
         vertex_idx = int(picker.GetPointId())
         if not 0 <= vertex_idx < len(self._all_occ_vertices):
             return
-        if not ctrl_held:
-            self._picked_vertex_indices = [vertex_idx]
-        elif vertex_idx in self._picked_vertex_indices:
-            self._picked_vertex_indices.remove(vertex_idx)
-        else:
-            self._picked_vertex_indices.append(vertex_idx)
+        self._picked_vertex_indices = self._apply_pick(
+            self._picked_vertex_indices, vertex_idx, ctrl_held, shift_held
+        )
         self._picked_occ_vertices = [
             self._all_occ_vertices[index] for index in self._picked_vertex_indices
         ]
         self._update_vertex_highlight_actors()
-        count = len(self._picked_vertex_indices)
-        self._pick_count_lbl.setText(
-            f"{count} vertex{'es' if count != 1 else ''} selected"
-        )
+        self._report_pick_count(self._picked_vertex_indices, "vertex", "vertices")
 
     def _update_vertex_highlight_actors(self):
         self._clear_vertex_highlight_actors()
+        bounds = self.renderer.ComputeVisiblePropBounds() if self._picked_vertex_indices else None
+        diagonal = (
+            float(
+                np.linalg.norm(
+                    [
+                        bounds[1] - bounds[0],
+                        bounds[3] - bounds[2],
+                        bounds[5] - bounds[4],
+                    ]
+                )
+            )
+            if bounds and len(bounds) == 6
+            else 1.0
+        )
+        radius = max(0.001, 0.012 * diagonal)
         for index in self._picked_vertex_indices:
             if not 0 <= index < len(self._all_occ_vertices):
                 continue
@@ -443,21 +474,7 @@ class PickingMixin:
                 continue
             sphere = vtk.vtkSphereSource()
             sphere.SetCenter(*point)
-            bounds = self.renderer.ComputeVisiblePropBounds()
-            diagonal = (
-                float(
-                    np.linalg.norm(
-                        [
-                            bounds[1] - bounds[0],
-                            bounds[3] - bounds[2],
-                            bounds[5] - bounds[4],
-                        ]
-                    )
-                )
-                if bounds and len(bounds) == 6
-                else 1.0
-            )
-            sphere.SetRadius(max(0.001, 0.012 * diagonal))
+            sphere.SetRadius(radius)
             sphere.SetThetaResolution(16)
             sphere.SetPhiResolution(12)
             mapper = vtk.vtkPolyDataMapper()
@@ -510,7 +527,8 @@ class PickingMixin:
                 actor.GetProperty().SetEdgeColor(1.0, 0.85, 0.2)
                 actor.GetProperty().SetLineWidth(1.5)
                 self.renderer.AddActor(actor)
-                self.actors.append(actor)
+                # A highlight, so the next highlight_faces() call replaces it.
+                self._highlight_actors.append(actor)
         self._request_render()
         self.face_picked.emit(picked)
 
@@ -556,7 +574,7 @@ class PickingMixin:
                 actor.GetProperty().SetEdgeColor(1.0, 0.85, 0.2)
                 actor.GetProperty().SetLineWidth(1.5)
                 self.renderer.AddActor(actor)
-                self.actors.append(actor)
+                self._highlight_actors.append(actor)
         self._request_render()
 
     def highlight_edges(self, edge_indices):

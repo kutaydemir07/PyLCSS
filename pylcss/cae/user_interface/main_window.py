@@ -6,9 +6,15 @@
 from pathlib import Path
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from pylcss.cae.user_interface.cad import ProfessionalCadApp
+from pylcss.cae.user_interface.study import StudyWorkbench
 from pylcss.user_interface.background_shutdown import prepare_window_close
-from pylcss.user_interface.common.theme_manager import THEMES, apply_theme, current_theme
+from pylcss.user_interface.common.theme_manager import (
+    THEMES,
+    apply_theme,
+    current_theme,
+    is_theme_applied,
+    retheme_widget_styles,
+)
 
 
 _MENUBAR_DARK_QSS = """
@@ -17,7 +23,7 @@ _MENUBAR_DARK_QSS = """
         color: #d1d5db;
         border-bottom: 1px solid #282c34;
         padding: 2px 6px;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        font-family: "Segoe UI";
         font-size: 12px;
     }
     QMenuBar::item {
@@ -63,7 +69,7 @@ _MENUBAR_LIGHT_QSS = """
         color: #344054;
         border-bottom: 1px solid #e2e8f0;
         padding: 2px 6px;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        font-family: "Segoe UI";
         font-size: 12px;
     }
     QMenuBar::item {
@@ -141,13 +147,13 @@ class CAEMainWindow(QtWidgets.QMainWindow):
         self.stack = QtWidgets.QStackedWidget(self)
         self.setCentralWidget(self.stack)
 
-        self.cad_widget = ProfessionalCadApp()
+        self.cad_widget = StudyWorkbench()
         self.stack.addWidget(self.cad_widget)  # Index 0: Setup
 
         from pylcss.cae.user_interface.cad.results_dialog import DetailedResultsWidget
         from pylcss.cae.user_interface.cad.cad_viewer import CQ3DViewer
 
-        self.results_page = DetailedResultsWidget()
+        self.results_page = DetailedResultsWidget(show_crash_graphs=False)
         self.results_workspace = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
         self.results_viewer = CQ3DViewer(self.results_workspace)
         self.results_viewer.setObjectName("results_viewer")
@@ -159,35 +165,46 @@ class CAEMainWindow(QtWidgets.QMainWindow):
         self.results_workspace.setChildrenCollapsible(False)
         self.results_workspace.addWidget(self.results_viewer)
         self.results_workspace.addWidget(self.results_page)
-        self.results_workspace.setStretchFactor(0, 2)
-        self.results_workspace.setStretchFactor(1, 3)
-        self.results_workspace.setSizes([640, 960])
+        self.results_workspace.setStretchFactor(0, 3)
+        self.results_workspace.setStretchFactor(1, 2)
+        self.results_workspace.setSizes([960, 640])
         self.stack.addWidget(self.results_workspace)  # Index 1: Results
 
-        # Connect results page back to cad_widget
+        self._setup_viewer_dirty = False
+        self._results_viewer_dirty = True
+        self._pending_undeformed: bool | None = None
+        self._pending_extrema: bool | None = None
+        self._pending_scale: str | None = None
+
+        # Connect results page back to cad_widget — only render the currently
+        # visible 3D viewer and defer syncing the hidden viewer until set_page().
         self.results_page.switch_to_setup_requested.connect(
             lambda: self.set_page("setup")
         )
+        self.results_page.case_requested.connect(self._on_results_page_case_requested)
         self.results_page.view_mode_requested.connect(
-            self.cad_widget._on_results_view_mode_requested
+            self._on_results_page_view_mode_requested
         )
         self.results_page.undeformed_requested.connect(
-            self.cad_widget._on_results_undeformed_requested
+            self._on_results_page_undeformed_requested
         )
         self.results_page.extrema_requested.connect(
-            self.cad_widget._on_results_extrema_requested
+            self._on_results_page_extrema_requested
         )
         self.results_page.deform_scale_requested.connect(
-            self.cad_widget._on_results_deform_scale_requested
+            self._on_results_page_deform_scale_requested
         )
-        # Keep the Setup viewer and the dedicated Results viewer in sync. The
-        # Results viewer exposes the same camera toolbar and result controls.
-        self.results_page.view_mode_requested.connect(self.results_viewer.set_result_field)
-        self.results_page.undeformed_requested.connect(self.results_viewer.set_undeformed_overlay)
-        self.results_page.extrema_requested.connect(self.results_viewer.set_result_extrema)
-        self.results_page.deform_scale_requested.connect(self.results_viewer.set_deformation_scale)
+        self.results_page.crash_curves_requested.connect(
+            lambda: self.cad_widget.show_crash_curves(viewer=self.results_viewer)
+        )
         self.results_viewer.result_field_changed.connect(
-            self.cad_widget._on_viewer_result_field_changed
+            self._on_results_viewer_field_changed
+        )
+        self.cad_widget.viewer.deformation_scale_changed.connect(
+            lambda scale, choice: self._sync_deformation_scale(scale, choice, self.results_viewer)
+        )
+        self.results_viewer.deformation_scale_changed.connect(
+            lambda scale, choice: self._sync_deformation_scale(scale, choice, self.cad_widget.viewer)
         )
 
         # Connect cad_widget results to results_page
@@ -204,25 +221,39 @@ class CAEMainWindow(QtWidgets.QMainWindow):
         # File Menu
         self.file_menu = self.menu_bar.addMenu("File")
 
-        act_new = self.file_menu.addAction("New Project")
-        act_new.setShortcut("Ctrl+N")
-        act_new.triggered.connect(self.cad_widget._new_project)
+        new_menu = self.file_menu.addMenu("New Study")
+        for kind, label in (("fea", "FEA"), ("crash", "Crash"),
+                            ("topopt", "Topology Optimization"), ("lattice", "Lattice Infill")):
+            new_menu.addAction(
+                label, lambda k=kind: self._open_in_setup(lambda: self.cad_widget.new_study(k))
+            )
 
-        act_open = self.file_menu.addAction("Open Project…")
+        act_open = self.file_menu.addAction("Open…")
         act_open.setShortcut("Ctrl+O")
-        act_open.triggered.connect(self.cad_widget._open_project)
+        act_open.triggered.connect(lambda: self._open_in_setup(self.cad_widget._open_project))
 
         act_examples = self.file_menu.addAction("Examples…")
-        act_examples.triggered.connect(self.cad_widget._open_example)
+        act_examples.triggered.connect(lambda: self._open_in_setup(self.cad_widget._open_example))
 
         self.file_menu.addSeparator()
 
-        act_save = self.file_menu.addAction("Save Project")
+        act_save = self.file_menu.addAction("Save Study")
         act_save.setShortcut("Ctrl+S")
         act_save.triggered.connect(self.cad_widget._save_project)
 
+        act_save_as = self.file_menu.addAction("Save Study As…")
+        act_save_as.setShortcut("Ctrl+Shift+S")
+        act_save_as.triggered.connect(self.cad_widget._save_as_project)
+
+        act_save_project = self.file_menu.addAction("Save Project…")
+        act_save_project.setToolTip("Save every open study and a project file listing them.")
+        act_save_project.triggered.connect(self.cad_widget.save_project_file)
+
+        act_save_project_as = self.file_menu.addAction("Save Project As…")
+        act_save_project_as.triggered.connect(self.cad_widget.save_project_file_as)
+
         act_import = self.file_menu.addAction("Import CAD…")
-        act_import.triggered.connect(self.cad_widget._import_cad)
+        act_import.triggered.connect(lambda: self._open_in_setup(self.cad_widget._import_cad))
 
         act_export = self.file_menu.addAction("Export Results…")
         act_export.triggered.connect(self.cad_widget._export_simulation_results)
@@ -234,13 +265,6 @@ class CAEMainWindow(QtWidgets.QMainWindow):
 
         # View Menu
         self.view_menu = self.menu_bar.addMenu("View")
-
-        layout_menu = self.view_menu.addMenu("Layout Mode")
-        layout_menu.addAction("3D Focus", lambda: self._set_layout("3d"))
-        layout_menu.addAction("Split View", lambda: self._set_layout("split"))
-        layout_menu.addAction("Graph Focus", lambda: self._set_layout("graph"))
-        layout_menu.addSeparator()
-        layout_menu.addAction("Toggle Split Orientation", self.cad_widget.toggle_split_orientation)
 
         theme_menu = self.view_menu.addMenu("Theme")
         self._theme_action_group = QtGui.QActionGroup(self)
@@ -264,33 +288,15 @@ class CAEMainWindow(QtWidgets.QMainWindow):
         help_action.setShortcut("F1")
         help_action.triggered.connect(self._show_help)
 
-        self.menu_bar.addSeparator()
-
-        # Navigation Actions: Setup & Results
-        self._page_action_group = QtGui.QActionGroup(self)
-        self._page_action_group.setExclusive(True)
+        # Results are shown under the study's Results item; its Tables & Graphs
+        # button opens the full-width tables page, which returns here.
         self._page_actions = {}
 
-        pages = (
-            ("setup", "Setup", "Parametric CAD modeling, node graph, boundary conditions, and solvers"),
-            ("results", "Results", "Simulation data tables, convergence graphs, and mechanical KPIs"),
-        )
-        for page_id, label, tip in pages:
-            action = QtGui.QAction(f"  {label}  ", self)
-            action.setCheckable(True)
-            action.setToolTip(tip)
-            action.setData(page_id)
-            action.triggered.connect(
-                lambda checked=False, p=page_id: self.set_page(p)
-            )
-            self._page_action_group.addAction(action)
-            self.menu_bar.addAction(action)
-            self._page_actions[page_id] = action
-
-        # Default page: Setup
-        self._page_actions["setup"].setChecked(True)
-
-        self._set_theme(current_theme(), persist=False)
+        active_theme = current_theme()
+        if is_theme_applied(active_theme):
+            self.apply_theme(active_theme)
+        else:
+            self._set_theme(active_theme, persist=False)
 
     def set_page(self, page_id: str) -> None:
         """Switch active page between 'setup' and 'results'."""
@@ -305,39 +311,122 @@ class CAEMainWindow(QtWidgets.QMainWindow):
             measurements = getattr(self.cad_widget.results, "_measurements", [])
             if last_data:
                 self._on_result_received(last_data, measurements)
+            self.cad_widget.link_crash_curves_to_viewer(self.results_viewer)
         else:  # "setup"
             self.stack.setCurrentIndex(0)
+            if self._setup_viewer_dirty:
+                self._setup_viewer_dirty = False
+                last_data = self.cad_widget._last_render_data
+                if isinstance(last_data, dict) and last_data:
+                    self.cad_widget._render_object(last_data, part_name=None)
+                if self._pending_undeformed is not None:
+                    self.cad_widget._on_results_undeformed_requested(self._pending_undeformed)
+                    self._pending_undeformed = None
+                if self._pending_extrema is not None:
+                    self.cad_widget._on_results_extrema_requested(self._pending_extrema)
+                    self._pending_extrema = None
+                if self._pending_scale is not None:
+                    blocker = QtCore.QSignalBlocker(self.cad_widget.viewer)
+                    self.cad_widget._on_results_deform_scale_requested(self._pending_scale)
+                    del blocker
+                    self._pending_scale = None
+            self.cad_widget.link_crash_curves_to_viewer(self.cad_widget.viewer)
         self.menu_bar.update()
 
-    def set_stage(self, stage_id: str) -> None:
-        """Compatibility method for stage switching."""
-        stage_id = stage_id.lower()
-        if stage_id in ("results", "insights"):
-            self.set_page("results")
-            self.cad_widget.set_stage(stage_id)
+    def _on_results_page_case_requested(self, case: str) -> None:
+        on_results = self.stack.currentWidget() is self.results_workspace
+        if on_results:
+            self._setup_viewer_dirty = True
+            self.cad_widget.show_case(case, render_viewer=False)
         else:
+            self.cad_widget.show_case(case)
+
+    def _on_results_page_view_mode_requested(self, mode: str) -> None:
+        if self.stack.currentWidget() is self.results_workspace:
+            self._setup_viewer_dirty = True
+            self.results_viewer.set_result_field(mode)
+        else:
+            self._results_viewer_dirty = True
+            self.cad_widget._on_results_view_mode_requested(mode)
+
+    def _on_results_page_undeformed_requested(self, visible: bool) -> None:
+        if self.stack.currentWidget() is self.results_workspace:
+            self._setup_viewer_dirty = True
+            self._pending_undeformed = bool(visible)
+            self.results_viewer.set_undeformed_overlay(visible)
+        else:
+            self._results_viewer_dirty = True
+            self.cad_widget._on_results_undeformed_requested(visible)
+
+    def _on_results_page_extrema_requested(self, visible: bool) -> None:
+        if self.stack.currentWidget() is self.results_workspace:
+            self._setup_viewer_dirty = True
+            self._pending_extrema = bool(visible)
+            self.results_viewer.set_result_extrema(visible)
+        else:
+            self._results_viewer_dirty = True
+            self.cad_widget._on_results_extrema_requested(visible)
+
+    def _on_results_page_deform_scale_requested(self, scale: str) -> None:
+        if self.stack.currentWidget() is self.results_workspace:
+            self._setup_viewer_dirty = True
+            self._pending_scale = str(scale)
+            self.results_viewer.set_deformation_scale(scale)
+        else:
+            self._results_viewer_dirty = True
+            self.cad_widget._on_results_deform_scale_requested(scale)
+
+    def _on_results_viewer_field_changed(self, field_name: str) -> None:
+        self._setup_viewer_dirty = True
+        # Update shared payload and summary labels without re-emitting
+        # result_received back into results_viewer.render_simulation().
+        self.cad_widget._on_viewer_result_field_changed(field_name, notify=False)
+        combo = getattr(self.results_page, "_3d_mode_combo", None)
+        if combo is not None and combo.currentText() != str(field_name):
+            blocker = QtCore.QSignalBlocker(combo)
+            idx = combo.findText(str(field_name))
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+            del blocker
+
+    def _open_in_setup(self, action) -> None:
+        """Run a File action and return to Setup when the active study changes."""
+        before = (self.cad_widget.study, self.cad_widget._study_generation)
+        action()
+        after = (self.cad_widget.study, self.cad_widget._study_generation)
+        if after != before or self.cad_widget.result is None:
             self.set_page("setup")
-            self.cad_widget.set_stage(stage_id)
 
     def _on_open_results_page_requested(self, initial_tab: str = "tables") -> None:
-        """Handle Tables & Graphs button click from Setup inspector."""
-        last_data = getattr(self.cad_widget.results, "_last_data", None)
-        measurements = getattr(self.cad_widget.results, "_measurements", [])
-        if last_data:
-            self._on_result_received(last_data, measurements)
-        self.results_page.select_tab(initial_tab)
+        """Open the requested detail tab for the current result."""
         self.set_page("results")
+        self.results_page.select_tab(initial_tab)
 
     def _on_result_received(self, data, measurements=None) -> None:
         """Refresh the result panels and mirror the payload in the VTK pane."""
         self.results_page.update_result(data, measurements)
+        study_result = self.cad_widget.result
+        is_fea = isinstance(data, dict) and data.get("type") in {"fea", "external_solver", "modal"}
+        self.results_page.set_load_cases(study_result.results if is_fea and study_result else (),
+                                         self.cad_widget.active_case)
         if self.stack.currentWidget() is self.results_workspace and isinstance(data, dict) and data:
+            self._results_viewer_dirty = False
+            self.results_viewer.set_fea_result_display(is_fea)
+            if is_fea:
+                overlay = self.cad_widget.viewer._cached_bc_data or (None, None, None)
+                self.results_viewer.set_bc_overlay_data(*overlay)
             self.results_viewer.render_simulation(data)
+        else:
+            self._results_viewer_dirty = True
 
-    def _set_layout(self, mode: str) -> None:
-        self.set_page("setup")
-        if hasattr(self, "cad_widget") and self.cad_widget is not None:
-            self.cad_widget.set_layout_mode(mode)
+    def _sync_deformation_scale(self, scale, choice, viewer) -> None:
+        result = self.cad_widget._last_render_data
+        if isinstance(result, dict) and not result.get("is_envelope"):
+            result.update(deformation_scale=scale, _scale_choice=choice)
+            if viewer.isVisible():
+                blocker = QtCore.QSignalBlocker(viewer)
+                viewer.set_deformation_scale(choice)
+                del blocker
 
     def _show_help(self) -> None:
         if self._help_dialog is None:
@@ -355,7 +444,9 @@ class CAEMainWindow(QtWidgets.QMainWindow):
 
     def _set_theme(self, name: str, *, persist: bool = True) -> None:
         theme_name = apply_theme(name, persist=persist)
-        self.apply_theme(theme_name)
+        app = QtWidgets.QApplication.instance()
+        if app is None or self not in app.topLevelWidgets():
+            self.apply_theme(theme_name)
 
     def apply_theme(self, theme_name: str) -> None:
         """Apply theme to CAE window, menu bar, results page and children."""
@@ -379,6 +470,7 @@ class CAEMainWindow(QtWidgets.QMainWindow):
         self.setStyleSheet(
             f"QMainWindow {{ background-color: {'#181a1f' if theme_name == 'dark' else '#f8fafc'}; }}"
         )
+        retheme_widget_styles(self, theme_name)
         self.menu_bar.update()
 
     def save_project(self) -> None:
@@ -388,6 +480,9 @@ class CAEMainWindow(QtWidgets.QMainWindow):
         self.cad_widget._open_project()
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        if not self.cad_widget._confirm_discard():
+            event.ignore()
+            return
         prepare_window_close(self)
         super().closeEvent(event)
         if event.isAccepted():

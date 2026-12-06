@@ -1,26 +1,46 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE.
 
-"""Clickable camera-orientation cube for the CAD viewer."""
+"""Clickable camera-orientation cube for the CAD viewer.
+
+The cube is painted with QPainter into an image that VTK draws as a 2D
+overlay in its own top layer, so it blends with the scene at the display's
+own resolution. A Qt widget stacked over the native VTK window can only be
+cut out with a one-bit mask in logical pixels, which leaves stepped, clipped
+edges on scaled displays. Mouse events reach the cube through an event
+filter on the VTK widget; a click on the cube never turns the camera.
+"""
 
 from __future__ import annotations
 
 import numpy as np
+import vtk
 from PySide6 import QtCore, QtGui, QtWidgets
+from vtkmodules.util.numpy_support import numpy_to_vtk
 
 __all__ = ["NavCubeWidget"]
 
+_ROLL_TIPS = {-90.0: "Roll the view 90° counterclockwise", 90.0: "Roll the view 90° clockwise"}
+_AXIS_COLORS = {
+    "X": QtGui.QColor(229, 96, 84),
+    "Y": QtGui.QColor(104, 186, 108),
+    "Z": QtGui.QColor(92, 154, 240),
+}
 
-class NavCubeWidget(QtWidgets.QWidget):
-    """Clickable orientation cube overlay.
+
+class NavCubeWidget(QtCore.QObject):
+    """Clickable orientation cube drawn in the corner of a VTK view.
+
     Mirrors the scene camera orientation; click any face, edge or corner
-    to jump to that standard view.
+    to jump to that standard view, or a roll button to turn the view by 90°.
     """
 
     view_requested = QtCore.Signal(object, object)  # (pos_tuple, up_tuple)
     roll_requested = QtCore.Signal(float)  # (angle_in_degrees)
 
-    SIZE = 140  # widget pixel size
+    SIZE = 140  # overlay size in logical pixels
+    MARGIN = 8  # distance from the view's bottom-left corner
+    LAYER = 2  # above the scene (0) and the condition symbols (1)
 
     # Unit cube vertices  (+X=Right, -Y=Front, +Z=Top, matching viewer axes)
     _V = np.array(
@@ -39,12 +59,12 @@ class NavCubeWidget(QtWidgets.QWidget):
 
     # faces  (vertex_indices, label, cam_pos_norm, cam_up)
     _FACES = [
-        ((4, 5, 6, 7), "+Z", (0, 0, 1), (0, 1, 0)),
-        ((3, 2, 1, 0), "-Z", (0, 0, -1), (0, 1, 0)),
-        ((0, 1, 5, 4), "-Y", (0, -1, 0), (0, 0, 1)),
-        ((2, 3, 7, 6), "+Y", (0, 1, 0), (0, 0, 1)),
-        ((1, 2, 6, 5), "+X", (1, 0, 0), (0, 0, 1)),
-        ((3, 0, 4, 7), "-X", (-1, 0, 0), (0, 0, 1)),
+        ((4, 5, 6, 7), "TOP", (0, 0, 1), (0, 1, 0)),
+        ((3, 2, 1, 0), "BOTTOM", (0, 0, -1), (0, 1, 0)),
+        ((0, 1, 5, 4), "FRONT", (0, -1, 0), (0, 0, 1)),
+        ((2, 3, 7, 6), "BACK", (0, 1, 0), (0, 0, 1)),
+        ((1, 2, 6, 5), "RIGHT", (1, 0, 0), (0, 0, 1)),
+        ((3, 0, 4, 7), "LEFT", (-1, 0, 0), (0, 0, 1)),
     ]
     _FACE_N = np.array(
         [
@@ -54,6 +74,19 @@ class NavCubeWidget(QtWidgets.QWidget):
             (0, 1, 0),
             (1, 0, 0),
             (-1, 0, 0),
+        ],
+        dtype=float,
+    )
+    # Reading direction of each face label (right, up), as seen from outside
+    # in the standard view the face selects, so the label reads upright there.
+    _FACE_TEXT_AXES = np.array(
+        [
+            ((1, 0, 0), (0, 1, 0)),  # top
+            ((-1, 0, 0), (0, 1, 0)),  # bottom
+            ((1, 0, 0), (0, 0, 1)),  # front
+            ((-1, 0, 0), (0, 0, 1)),  # back
+            ((0, 1, 0), (0, 0, 1)),  # right
+            ((0, -1, 0), (0, 0, 1)),  # left
         ],
         dtype=float,
     )
@@ -86,24 +119,71 @@ class NavCubeWidget(QtWidgets.QWidget):
         (7, (-1, 1, 1), (0, 0, 1)),  # BLT
     ]
 
-    def __init__(self, parent=None):
+    # Roll buttons in overlay coordinates (logical pixels).
+    _ROLL_RECTS = (
+        (QtCore.QRectF(6, 4, 26, 26), -90.0),
+        (QtCore.QRectF(SIZE - 32, 4, 26, 26), 90.0),
+    )
+
+    def __init__(self, parent, vtk_widget, scene_renderer):
         super().__init__(parent)
-        self.setFixedSize(self.SIZE, self.SIZE)
-        self.setMouseTracking(True)
-        self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, False)
-        self.setAutoFillBackground(False)
-        self.setCursor(QtCore.Qt.PointingHandCursor)
-        self.setToolTip("Click a face, edge, or corner to set the view orientation")
+        self._widget = vtk_widget
+        self._render_window = vtk_widget.GetRenderWindow()
         self._rot = np.eye(3)
         self._hovered = None
+        self._pressed = None
         self._light_mode = False
-        self._update_mask()
+        self._visible = True
+        self._offset = (self.MARGIN, self.MARGIN)
+        self._saved_cursor = None
+        self._dirty = True
+        self._dpr = 0.0
 
-    def set_light_mode(self, enabled):
-        self._light_mode = bool(enabled)
-        self.update()
+        self._image = vtk.vtkImageData()
+        mapper = vtk.vtkImageMapper()
+        mapper.SetInputData(self._image)
+        mapper.SetColorWindow(255.0)
+        mapper.SetColorLevel(127.5)
+        self._actor = vtk.vtkActor2D()
+        self._actor.SetMapper(mapper)
+        self._actor.PickableOff()
+        self._renderer = vtk.vtkRenderer()
+        self._renderer.SetLayer(self.LAYER)
+        self._renderer.InteractiveOff()
+        self._renderer.PreserveColorBufferOn()
+        self._renderer.AddActor2D(self._actor)
+        if self._render_window.GetNumberOfLayers() <= self.LAYER:
+            self._render_window.SetNumberOfLayers(self.LAYER + 1)
+        self._render_window.AddRenderer(self._renderer)
+        # Refresh the image before the frame is drawn, so the cube never lags
+        # the camera by a frame and no extra render is needed.
+        scene_renderer.AddObserver("StartEvent", self._on_render_start)
+        vtk_widget.installEventFilter(self)
+        self._paint_image()
 
     # ── public ────────────────────────────────────────────────────────────
+
+    def set_light_mode(self, enabled):
+        if self._light_mode != bool(enabled):
+            self._light_mode = bool(enabled)
+            self._changed()
+
+    def set_offset(self, x, y):
+        """Place the cube *x*, *y* logical pixels from the bottom-left corner."""
+        offset = (int(x), int(y))
+        if offset != self._offset:
+            self._offset = offset
+            self._changed()
+
+    def setVisible(self, visible):
+        if self._visible != bool(visible):
+            self._visible = bool(visible)
+            if not self._visible:
+                self._set_hover(None)
+            self._changed()
+
+    def isVisible(self):
+        return self._visible
 
     def update_rotation(self, camera):
         """Synchronize the cube with a rigid, orthonormal camera frame."""
@@ -120,9 +200,19 @@ class NavCubeWidget(QtWidgets.QWidget):
         if not np.any(right):
             return
         view_up = self._normalized(np.cross(right, forward))
-        self._rot = np.asarray([right, view_up, -forward])
-        self._update_mask()
-        self.update()
+        rotation = np.asarray([right, view_up, -forward])
+        if not np.allclose(rotation, self._rot, atol=1e-9):
+            self._rot = rotation
+            self._dirty = True
+
+    def render_image(self):
+        """The cube as a QImage, the way the viewer draws it (for tests and docs)."""
+        image = QtGui.QImage(self.SIZE, self.SIZE, QtGui.QImage.Format_RGBA8888)
+        image.fill(QtCore.Qt.transparent)
+        painter = QtGui.QPainter(image)
+        self._paint(painter)
+        painter.end()
+        return image
 
     @staticmethod
     def _normalized(vector):
@@ -140,14 +230,146 @@ class NavCubeWidget(QtWidgets.QWidget):
         view_up = preferred - direction * float(np.dot(preferred, direction))
         return tuple(float(value) for value in cls._normalized(view_up))
 
+    # ── VTK overlay ───────────────────────────────────────────────────────
+
+    def _changed(self):
+        self._dirty = True
+        request = getattr(self._widget, "request_render", None)
+        if request is not None:
+            request()
+
+    def _device_ratio(self):
+        try:
+            return max(1.0, float(self._widget.devicePixelRatioF()))
+        except Exception:
+            return 1.0
+
+    def _origin(self):
+        """Top-left of the cube in widget (logical, y-down) coordinates."""
+        height = self._widget.height()
+        x = self._offset[0]
+        top = height - self._offset[1] - self.SIZE
+        return x, max(self.MARGIN, top)
+
+    def _on_render_start(self, renderer, _event):
+        self._actor.SetVisibility(self._visible)
+        if not self._visible:
+            return
+        self.update_rotation(renderer.GetActiveCamera())
+        ratio = self._device_ratio()
+        if self._dirty or ratio != self._dpr:
+            self._paint_image()
+        x, top = self._origin()
+        bottom = self._widget.height() - top - self.SIZE
+        self._actor.SetPosition(round(x * ratio), round(bottom * ratio))
+
+    def _paint_image(self):
+        ratio = self._device_ratio()
+        side = max(1, round(self.SIZE * ratio))
+        image = QtGui.QImage(side, side, QtGui.QImage.Format_RGBA8888)
+        image.fill(QtCore.Qt.transparent)
+        image.setDevicePixelRatio(side / self.SIZE)
+        painter = QtGui.QPainter(image)
+        self._paint(painter)
+        painter.end()
+        pixels = np.frombuffer(image.constBits(), dtype=np.uint8, count=image.sizeInBytes())
+        pixels = pixels.reshape(side, image.bytesPerLine())[:, : side * 4].reshape(side, side, 4)
+        # VTK images start at the bottom row.
+        data = numpy_to_vtk(np.ascontiguousarray(pixels[::-1]).reshape(-1, 4), deep=True,
+                            array_type=vtk.VTK_UNSIGNED_CHAR)
+        self._image.SetDimensions(side, side, 1)
+        self._image.GetPointData().SetScalars(data)
+        self._image.Modified()
+        self._dpr = ratio
+        self._dirty = False
+
+    # ── mouse ─────────────────────────────────────────────────────────────
+
+    def _local(self, position):
+        x, top = self._origin()
+        local = QtCore.QPointF(position.x() - x, position.y() - top)
+        if 0 <= local.x() < self.SIZE and 0 <= local.y() < self.SIZE:
+            return local
+        return None
+
+    def _hit_at(self, position):
+        local = self._local(position)
+        return None if local is None else self._hit_test(local.x(), local.y())
+
+    def eventFilter(self, watched, event):
+        if watched is not self._widget or not self._visible:
+            return False
+        kind = event.type()
+        if kind == QtCore.QEvent.MouseMove:
+            if event.buttons() != QtCore.Qt.NoButton:
+                # A camera drag that crosses the cube keeps turning the view.
+                return self._pressed is not None
+            hit = self._hit_at(event.position())
+            self._set_hover(hit, event.position())
+            return hit is not None
+        if kind in (QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonDblClick):
+            if event.button() != QtCore.Qt.LeftButton:
+                return False
+            hit = self._hit_at(event.position())
+            if hit is None:
+                return False
+            self._pressed = hit
+            return True
+        if kind == QtCore.QEvent.MouseButtonRelease:
+            if event.button() != QtCore.Qt.LeftButton or self._pressed is None:
+                return False
+            pressed, self._pressed = self._pressed, None
+            if self._hit_at(event.position()) == pressed:
+                self._activate(pressed)
+            return True
+        if kind == QtCore.QEvent.Leave:
+            self._set_hover(None)
+        return False
+
+    def _set_hover(self, hit, position=None):
+        if hit == self._hovered:
+            return
+        self._hovered = hit
+        widget = self._widget
+        if hit is not None and self._saved_cursor is None:
+            self._saved_cursor = widget.cursor() if widget.testAttribute(QtCore.Qt.WA_SetCursor) else False
+            widget.setCursor(QtCore.Qt.PointingHandCursor)
+        elif hit is None and self._saved_cursor is not None:
+            if self._saved_cursor is False:
+                widget.unsetCursor()
+            else:
+                widget.setCursor(self._saved_cursor)
+            self._saved_cursor = None
+        if hit is not None and hit[0] == "roll" and position is not None:
+            QtWidgets.QToolTip.showText(widget.mapToGlobal(position.toPoint()), _ROLL_TIPS[hit[1]], widget)
+        else:
+            QtWidgets.QToolTip.hideText()
+        self._changed()
+
+    def _activate(self, hit):
+        kind, index = hit
+        if kind == "roll":
+            self.roll_requested.emit(index)
+            return
+        if kind == "face":
+            direction = self._FACES[index][2]
+        elif kind == "edge":
+            direction = self._EDGES[index][2]
+        else:
+            direction = self._CORNERS[index][1]
+        self.view_requested.emit(direction, self._view_up_for(direction))
+
     # ── geometry helpers ──────────────────────────────────────────────────
+
+    def _scale(self):
+        # Worst case: camera axis along a body diagonal, where the silhouette
+        # reaches sqrt(3) unit lengths from the centre.
+        return (self.SIZE / 2.0 - 10.0) / np.sqrt(3.0)
 
     def _project(self):
         """Project 8 vertices. Returns (8,3): cols = screen_x, screen_y, depth."""
         cx = cy = self.SIZE / 2.0
-        # Worst-case: camera axis aligned with body diagonal → L1-norm = sqrt(3).
-        # scale × sqrt(3) must fit in (half-width − margin) for ALL orientations.
-        scale = (self.SIZE / 2.0 - 8.0) / np.sqrt(3.0)
+        scale = self._scale()
         v = self._V @ self._rot.T
         p = np.empty((8, 3))
         p[:, 0] = cx + v[:, 0] * scale
@@ -155,25 +377,10 @@ class NavCubeWidget(QtWidgets.QWidget):
         p[:, 2] = v[:, 2]
         return p
 
-    def _update_mask(self):
-        """Update the widget mask so only the cube and roll buttons are visible."""
-        p = self._project()
-        bitmap = QtGui.QBitmap(self.size())
-        bitmap.fill(QtCore.Qt.color0)
-        painter = QtGui.QPainter(bitmap)
-        painter.setBrush(QtCore.Qt.color1)
-        painter.setPen(QtGui.QPen(QtCore.Qt.color1, 2))
-        for fi in range(6):
-            vi_list = self._FACES[fi][0]
-            poly = [
-                QtCore.QPoint(int(round(p[v, 0])), int(round(p[v, 1])))
-                for v in vi_list
-            ]
-            painter.drawPolygon(QtGui.QPolygon(poly))
-        painter.drawRect(6, 3, 28, 28)
-        painter.drawRect(self.SIZE - 34, 3, 28, 28)
-        painter.end()
-        self.setMask(bitmap)
+    def _screen_vector(self, axis):
+        """Screen-space image of a world direction, one unit long."""
+        v = self._rot @ np.asarray(axis, dtype=float)
+        return QtCore.QPointF(v[0], -v[1])
 
     def _face_visibility(self):
         """Signed visibility of each face in the current camera frame."""
@@ -218,11 +425,9 @@ class NavCubeWidget(QtWidgets.QWidget):
 
     def _hit_test(self, mx, my):
         # Fixed screen-space roll controls take priority.
-        if my < 30:
-            if mx < 35:
-                return "roll", -90.0
-            if mx > self.SIZE - 35:
-                return "roll", 90.0
+        for rectangle, angle in self._ROLL_RECTS:
+            if rectangle.adjusted(-2, -2, 2, 2).contains(QtCore.QPointF(mx, my)):
+                return "roll", angle
 
         projected = self._project()
         visibility = self._face_visibility()
@@ -279,100 +484,42 @@ class NavCubeWidget(QtWidgets.QWidget):
                 return "face", int(face_index)
         return None
 
-    # ------------------------------------------------------------------
-    # events
-    # ------------------------------------------------------------------
+    # ── paint ─────────────────────────────────────────────────────────────
 
-    def mouseMoveEvent(self, event):
-        hit = self._hit_test(event.x(), event.y())
-        if hit != self._hovered:
-            self._hovered = hit
-            self.setCursor(
-                QtCore.Qt.PointingHandCursor if hit else QtCore.Qt.ArrowCursor
-            )
-            self.update()
-
-    def leaveEvent(self, event):
-        self._hovered = None
-        self.setCursor(QtCore.Qt.ArrowCursor)
-        self.update()
-        super().leaveEvent(event)
-
-    def mouseReleaseEvent(self, event):
-        if event.button() != QtCore.Qt.LeftButton:
-            return
-        hit = self._hit_test(event.x(), event.y())
-        if hit is None:
-            return
-        kind, index = hit
-        if kind == "roll":
-            self.roll_requested.emit(index)
-            return
-        if kind == "face":
-            direction = self._FACES[index][2]
-        elif kind == "edge":
-            direction = self._EDGES[index][2]
-        else:
-            direction = self._CORNERS[index][1]
-        self.view_requested.emit(direction, self._view_up_for(direction))
-
-    # ------------------------------------------------------------------
-    # paint
-    # ------------------------------------------------------------------
-
-    def paintEvent(self, event):
-        del event
+    def _paint(self, painter):
         projected = self._project()
         visibility = self._face_visibility()
-        painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        painter.setRenderHint(QtGui.QPainter.TextAntialiasing)
+        accent = QtGui.QColor(48, 145, 225)
 
         if self._light_mode:
-            control = QtGui.QColor(232, 237, 242, 238)
-            control_outline = QtGui.QColor(105, 119, 138, 170)
+            control = QtGui.QColor(246, 248, 251, 235)
+            control_outline = QtGui.QColor(105, 119, 138, 150)
             control_text = QtGui.QColor(63, 76, 94)
-            outline = QtGui.QColor(64, 77, 95, 225)
-            label_color = QtGui.QColor(255, 255, 255)
+            outline = QtGui.QColor(52, 63, 79, 230)
         else:
-            control = QtGui.QColor(43, 51, 64, 242)
-            control_outline = QtGui.QColor(170, 190, 217, 150)
+            control = QtGui.QColor(43, 51, 64, 225)
+            control_outline = QtGui.QColor(170, 190, 217, 120)
             control_text = QtGui.QColor(205, 219, 238)
-            outline = QtGui.QColor(225, 234, 247, 225)
-            label_color = QtGui.QColor(255, 255, 255)
+            outline = QtGui.QColor(225, 234, 247, 215)
 
-        # Fixed roll controls stay readable while the cube follows the camera.
-        for rectangle, key in (
-            (QtCore.QRectF(6, 3, 28, 28), ("roll", -90.0)),
-            (
-                QtCore.QRectF(self.SIZE - 34, 3, 28, 28),
-                ("roll", 90.0),
-            ),
-        ):
-            hovered = self._hovered == key
-            painter.setPen(
-                QtGui.QPen(
-                    QtGui.QColor(48, 156, 245)
-                    if hovered
-                    else control_outline,
-                    1.0,
-                )
-            )
-            painter.setBrush(
-                QtGui.QColor(42, 132, 207) if hovered else control
-            )
-            painter.drawRoundedRect(rectangle, 6, 6)
-
-        # Muted axis hues retain the +/- XYZ engineering convention without
-        # looking like saturated primary-colour plastic.
+        # Muted axis hues retain the X/Y/Z colour convention (red, green,
+        # blue) without looking like saturated primary-colour plastic.
         face_colors = (
-            np.array((98, 123, 154), dtype=float),  # +Z
-            np.array((72, 91, 116), dtype=float),  # -Z
-            np.array((91, 130, 111), dtype=float),  # -Y
-            np.array((68, 102, 87), dtype=float),  # +Y
-            np.array((151, 112, 95), dtype=float),  # +X
-            np.array((119, 87, 76), dtype=float),  # -X
+            np.array((98, 123, 154), dtype=float),  # top (+Z)
+            np.array((72, 91, 116), dtype=float),  # bottom (-Z)
+            np.array((91, 130, 111), dtype=float),  # front (-Y)
+            np.array((68, 102, 87), dtype=float),  # back (+Y)
+            np.array((151, 112, 95), dtype=float),  # right (+X)
+            np.array((119, 87, 76), dtype=float),  # left (-X)
         )
 
+        scale = self._scale()
+        label_font = QtGui.QFont("Segoe UI")
+        label_font.setPixelSize(11)
+        label_font.setWeight(QtGui.QFont.DemiBold)
+        label_font.setLetterSpacing(QtGui.QFont.PercentageSpacing, 104)
         face_depths = [
             float(np.mean(projected[list(face[0]), 2])) for face in self._FACES
         ]
@@ -383,34 +530,42 @@ class NavCubeWidget(QtWidgets.QWidget):
             vertices, label, _direction, _up = self._FACES[face_index]
             polygon = QtGui.QPolygonF(
                 [
-                    QtCore.QPointF(
-                        projected[vertex, 0], projected[vertex, 1]
-                    )
+                    QtCore.QPointF(projected[vertex, 0], projected[vertex, 1])
                     for vertex in vertices
                 ]
             )
-            hovered = self._hovered == ("face", face_index)
-            if hovered:
-                color = QtGui.QColor(48, 145, 225)
+            if self._hovered == ("face", face_index):
+                color = accent
             else:
                 brightness = 0.78 + 0.22 * facing
-                rgb = np.clip(
-                    face_colors[face_index] * brightness, 0, 255
-                ).astype(int)
+                rgb = np.clip(face_colors[face_index] * brightness, 0, 255).astype(int)
                 color = QtGui.QColor(int(rgb[0]), int(rgb[1]), int(rgb[2]))
-
-            painter.setPen(QtGui.QPen(outline, 1.15))
+            painter.setPen(QtGui.QPen(outline, 1.15, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap,
+                                      QtCore.Qt.RoundJoin))
             painter.setBrush(color)
             painter.drawPolygon(polygon)
 
-            if facing > 0.10:
-                painter.setFont(
-                    QtGui.QFont("Segoe UI", 7, QtGui.QFont.DemiBold)
-                )
-                painter.setPen(label_color)
-                painter.drawText(
-                    polygon.boundingRect(), QtCore.Qt.AlignCenter, label
-                )
+            # The label lies on the face, foreshortened with it, and fades
+            # out as the face turns edge-on.
+            opacity = min(1.0, max(0.0, (facing - 0.18) / 0.32))
+            if opacity <= 0.0:
+                continue
+            right, up = self._FACE_TEXT_AXES[face_index]
+            r = self._screen_vector(right)
+            u = self._screen_vector(up)
+            center = polygon.boundingRect().center()
+            painter.save()
+            # One local pixel maps to the projected unit vectors, so the
+            # face square spans -scale..scale in both directions.
+            painter.setTransform(
+                QtGui.QTransform(r.x(), r.y(), -u.x(), -u.y(), center.x(), center.y()), True
+            )
+            painter.setOpacity(opacity)
+            painter.setFont(label_font)
+            painter.setPen(QtGui.QColor(255, 255, 255))
+            painter.drawText(QtCore.QRectF(-scale, -scale, 2 * scale, 2 * scale),
+                             QtCore.Qt.AlignCenter, label)
+            painter.restore()
 
         # Paint every silhouette/shared edge bordering a visible face. Hidden
         # geometry stays absent, so the cube reads as a solid object.
@@ -421,7 +576,7 @@ class NavCubeWidget(QtWidgets.QWidget):
             hovered = self._hovered == ("edge", edge_index)
             painter.setPen(
                 QtGui.QPen(
-                    QtGui.QColor(48, 156, 245) if hovered else outline,
+                    accent if hovered else outline,
                     4.0 if hovered else 1.15,
                     QtCore.Qt.SolidLine,
                     QtCore.Qt.RoundCap,
@@ -435,29 +590,77 @@ class NavCubeWidget(QtWidgets.QWidget):
         if self._hovered is not None and self._hovered[0] == "corner":
             vertex = self._CORNERS[self._hovered[1]][0]
             painter.setPen(QtGui.QPen(QtGui.QColor(230, 246, 255), 1.0))
-            painter.setBrush(QtGui.QColor(48, 156, 245))
+            painter.setBrush(accent)
             painter.drawEllipse(
-                QtCore.QPointF(
-                    projected[vertex, 0], projected[vertex, 1]
-                ),
-                5.5,
-                5.5,
+                QtCore.QPointF(projected[vertex, 0], projected[vertex, 1]), 5.5, 5.5
             )
 
-        painter.setFont(QtGui.QFont("Segoe UI Symbol", 15, QtGui.QFont.DemiBold))
-        for rectangle, key, symbol in (
-            (QtCore.QRectF(7, 4, 26, 26), ("roll", -90.0), "↶"),
-            (
-                QtCore.QRectF(self.SIZE - 33, 4, 26, 26),
-                ("roll", 90.0),
-                "↷",
-            ),
-        ):
-            painter.setPen(
-                QtGui.QColor(255, 255, 255)
-                if self._hovered == key
-                else control_text
-            )
-            painter.drawText(rectangle, QtCore.Qt.AlignCenter, symbol)
+        self._paint_triad(painter)
 
-        painter.end()
+        # Fixed roll controls stay readable while the cube follows the camera.
+        for rectangle, angle in self._ROLL_RECTS:
+            hovered = self._hovered == ("roll", angle)
+            painter.setPen(QtGui.QPen(accent if hovered else control_outline, 1.0))
+            painter.setBrush(QtGui.QColor(42, 132, 207) if hovered else control)
+            painter.drawRoundedRect(rectangle, 6, 6)
+            self._paint_roll_icon(
+                painter, rectangle.center(), angle < 0,
+                QtGui.QColor(255, 255, 255) if hovered else control_text,
+            )
+
+    def _paint_triad(self, painter):
+        """Global X/Y/Z directions, in the free bottom-left corner."""
+        origin = QtCore.QPointF(17.0, self.SIZE - 18.0)
+        length = 14.0
+        font = QtGui.QFont("Segoe UI")
+        font.setPixelSize(9)
+        font.setWeight(QtGui.QFont.Bold)
+        painter.setFont(font)
+        axes = []
+        for name, axis in (("X", (1, 0, 0)), ("Y", (0, 1, 0)), ("Z", (0, 0, 1))):
+            depth = float((self._rot @ np.asarray(axis, dtype=float))[2])
+            axes.append((depth, name, self._screen_vector(axis)))
+        for _depth, name, direction in sorted(axes):
+            color = _AXIS_COLORS[name]
+            tip = origin + direction * length
+            painter.setPen(QtGui.QPen(color, 1.8, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+            painter.drawLine(origin, tip)
+            projected = float(np.hypot(direction.x(), direction.y()))
+            if projected < 0.25:
+                # An axis along the line of sight keeps its letter below the
+                # origin, clear of the other two.
+                text_center = origin + QtCore.QPointF(8.0, 11.0)
+            else:
+                text_center = origin + direction / projected * (projected * length + 6.0)
+            painter.drawText(QtCore.QRectF(text_center.x() - 6, text_center.y() - 6, 12, 12),
+                             QtCore.Qt.AlignCenter, name)
+
+    @staticmethod
+    def _paint_roll_icon(painter, center, counterclockwise, color):
+        """A curved arrow; counterclockwise points left over the top."""
+        painter.save()
+        painter.translate(center)
+        if not counterclockwise:
+            painter.scale(-1.0, 1.0)
+        radius = 6.0
+        start, sweep = -35.0, 245.0
+        path = QtGui.QPainterPath()
+        bounds = QtCore.QRectF(-radius, -radius + 1.0, 2 * radius, 2 * radius)
+        path.arcMoveTo(bounds, start)
+        path.arcTo(bounds, start, sweep)
+        painter.setPen(QtGui.QPen(color, 1.7, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+        painter.setBrush(QtCore.Qt.NoBrush)
+        painter.drawPath(path)
+        end = path.currentPosition()
+        theta = np.radians(start + sweep)
+        tangent = QtCore.QPointF(-np.sin(theta), -np.cos(theta))
+        normal = QtCore.QPointF(-tangent.y(), tangent.x())
+        head = QtGui.QPolygonF([
+            end + tangent * 3.6,
+            end - tangent * 1.2 + normal * 3.2,
+            end - tangent * 1.2 - normal * 3.2,
+        ])
+        painter.setPen(QtCore.Qt.NoPen)
+        painter.setBrush(color)
+        painter.drawPolygon(head)
+        painter.restore()

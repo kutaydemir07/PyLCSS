@@ -30,6 +30,9 @@ class NonDesignInspectorMixin:
             "Flat, circular and curved contours follow the selected surface. "
             "The cyan volume is kept as solid material during optimization."
         )
+        hint = QtWidgets.QLabel("Preserve load and support faces to reuse those selections in CAD FEA.")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
         try:
             regions = read_non_design_regions(
                 node.get_property("non_design_regions") or "[]"
@@ -44,11 +47,12 @@ class NonDesignInspectorMixin:
             layout.addWidget(reset)
         for index, region in enumerate(regions):
             row = QtWidgets.QGroupBox(
-                f"Region {index + 1} · {len(region['face_indices'])} face(s)"
+                str(region.get("name") or f"Region {index + 1}")
             )
             form = QtWidgets.QFormLayout(row)
             thickness = QtWidgets.QDoubleSpinBox()
             thickness.setLocale(QtCore.QLocale(QtCore.QLocale.C))
+            thickness.setKeyboardTracking(False)
             thickness.setRange(0.001, 1_000_000.0)
             thickness.setDecimals(3)
             thickness.setSingleStep(0.5)
@@ -63,12 +67,12 @@ class NonDesignInspectorMixin:
                 self._write_non_design_regions(node, current)
 
             thickness.valueChanged.connect(changed)
-            form.addRow("Inward Thickness:", thickness)
+            form.addRow("Inward thickness", thickness)
             faces = QtWidgets.QLabel(
                 ", ".join(str(i + 1) for i in region["face_indices"])
             )
             faces.setWordWrap(True)
-            form.addRow("Faces:", faces)
+            form.addRow("Faces", faces)
             buttons = QtWidgets.QWidget()
             buttons_layout = QtWidgets.QHBoxLayout(buttons)
             buttons_layout.setContentsMargins(0, 0, 0, 0)
@@ -205,7 +209,8 @@ class NonDesignInspectorMixin:
                 regions.append(region)
             else:
                 regions[region_index] = region
-            self.update_property("non_design_enabled", True)
+            # Avoid queuing duplicate OCCT previews when both properties update.
+            node.set_property("non_design_enabled", True)
             self._write_non_design_regions(node, regions, rebuild=True)
             app._preview_topopt_non_design(node, render_domain=True)
 

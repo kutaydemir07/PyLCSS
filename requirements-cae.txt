@@ -2,7 +2,6 @@
 cadquery==2.6.1
 vtk==9.3.1
 scikit-fem==11.0.0
-netgen-mesher==6.2.2506
 meshio==5.3.5
 scikit-image==0.26.0
 numpy-stl==3.2.0

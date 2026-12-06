@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 import numpy as np
+from pylcss.process_utils import windows_io_path
 
 
 def as_array(value: object) -> np.ndarray:
@@ -21,10 +22,13 @@ def as_array(value: object) -> np.ndarray:
 
 def sha256_file(path: str | Path | None) -> str | None:
     """Fingerprint an existing file without loading it all into memory."""
-    if not path or not Path(path).is_file():
+    if not path:
+        return None
+    source = windows_io_path(Path(path))
+    if not source.is_file():
         return None
     digest = hashlib.sha256()
-    with Path(path).open("rb") as stream:
+    with source.open("rb") as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()

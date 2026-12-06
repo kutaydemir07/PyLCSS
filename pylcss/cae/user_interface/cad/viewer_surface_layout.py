@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE.
-"""AMRTO intermediate views with quad cells and selectable sparse regions."""
+"""Surface layout view: control quads grouped by CAD face, selectable per group."""
 import colorsys
 import numpy as np
 import vtk
@@ -9,7 +9,7 @@ from vtk.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray
 
 def render_surface_layout(viewer, data):
     from .viewer_simulation import build_surface_polydata
-    from pylcss.cae.design_studio.topology_optimization.geometry.amrto_surface import cached_surface_layout
+    from pylcss.cae.design_studio.topology_optimization.geometry.surface_layout import cached_surface_layout
     layout = cached_surface_layout(data)
     if layout is None:
         return False

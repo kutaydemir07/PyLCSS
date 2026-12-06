@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import numpy as np
 
-LATTICE_DISPLAY_REVISION = 2
 LATTICE_DISPLAY_FACE_BUDGETS = {
     'Standard': 300_000,
     'High': 1_500_000,
@@ -13,10 +12,16 @@ MAX_LATTICE_DISPLAY_FACES = max(LATTICE_DISPLAY_FACE_BUDGETS.values())
 LATTICE_DISPLAY_CREASE_ANGLE = 55.
 
 
+def lattice_cell_result(payload):
+    """True for a result whose surface is lattice cells (Generate Lattice, Lattice Infill)."""
+    return bool(payload.get('generated_lattice') or payload.get('study_kind') == 'lattice_infill')
+
+
 def lattice_display_quality(payload):
-    """Resolve saved settings, including projects predating display quality."""
+    """Display budget of the lattice quality used to build the cells."""
     settings = (payload.get('generated_lattice') or {}).get('settings') or {}
-    value = settings.get('post_lattice_quality') or payload.get('post_lattice_quality') or 'High'
+    value = (settings.get('lattice_quality')
+             or (payload.get('lattice_infill') or {}).get('build_quality') or 'High')
     return value if value in LATTICE_DISPLAY_FACE_BUDGETS else 'High'
 
 
@@ -53,6 +58,93 @@ def _sampled_surface_deviation(source, candidate, samples=2048):
     return maximum
 
 
+# Triangles per MeshLab slab when the display reduction uses several cores.
+_DISPLAY_BLOCK_FACES = 1_000_000
+
+
+def _decimate_display_block(task):
+    """Reduce one slab in a worker process; MeshLab keeps its boundary edges."""
+    from .quad_remeshing import topology_preserving_decimation
+    vertices, faces, target = task
+    reduced = topology_preserving_decimation(vertices, faces, target)
+    return np.asarray(reduced.vertices, dtype=np.float64), np.asarray(reduced.faces, dtype=np.int64)
+
+
+def _coordinate_keys(points):
+    return np.ascontiguousarray(points, dtype=np.float64).view(np.dtype((np.void, 24))).ravel()
+
+
+def _blockwise_reduction(vertices, faces, target, offset, workers):
+    """Reduce slabs along the longest axis in parallel and weld them again.
+
+    Every edge a slab shares with its neighbour is a slab boundary, which
+    MeshLab's boundary preservation keeps unchanged in double precision, so the
+    reduced slabs weld at identical coordinates. ``offset`` 0.5 moves the cuts
+    into the middle of the previous slabs, whose fine boundary strips this pass
+    reduces.
+    """
+    import trimesh
+    from pylcss.process_utils import worker_process_pool
+
+    axis = int(np.argmax(np.ptp(vertices, axis=0)))
+    position = vertices[:, axis][faces].sum(axis=1)
+    count = max(2, int(np.ceil(len(faces) / _DISPLAY_BLOCK_FACES)))
+    fractions = (np.arange(count) + .5 if offset else np.arange(1, count)) / count
+    label = np.searchsorted(np.quantile(position, fractions), position, side='right')
+    corner_labels = np.repeat(label, 3)
+    lowest = np.full(len(vertices), np.iinfo(np.int64).max, dtype=np.int64)
+    highest = np.full(len(vertices), -1, dtype=np.int64)
+    np.minimum.at(lowest, faces.ravel(), corner_labels)
+    np.maximum.at(highest, faces.ravel(), corner_labels)
+    shared = lowest != highest
+    order = np.argsort(label, kind='stable')
+    starts = np.searchsorted(label[order], np.arange(len(fractions) + 2))
+    tasks, blocks = [], []
+    for index in range(len(fractions) + 1):
+        selection = order[starts[index]:starts[index + 1]]
+        if not len(selection):
+            continue
+        used, local = np.unique(faces[selection], return_inverse=True)
+        share = max(4, int(target * len(selection) / len(faces)))
+        tasks.append((vertices[used], local.reshape(-1, 3), share))
+        blocks.append(used)
+    with worker_process_pool(min(workers, len(tasks))) as pool:
+        results = list(pool.map(_decimate_display_block, tasks))
+    welded_vertices, welded_faces, next_id = [vertices], [], len(vertices)
+    for used, (block_vertices, block_faces) in zip(blocks, results):
+        fixed = used[shared[used]]
+        merged, inverse = np.unique(np.concatenate((_coordinate_keys(vertices[fixed]),
+                                                    _coordinate_keys(block_vertices))), return_inverse=True)
+        fixed_group, block_group = inverse[:len(fixed)], inverse[len(fixed):]
+        if len(np.unique(fixed_group)) != len(fixed):
+            raise ValueError('Coincident slab-boundary vertices cannot be welded unambiguously')
+        owner = np.full(len(merged), -1, dtype=np.int64)
+        owner[fixed_group] = fixed
+        identity = owner[block_group]
+        kept = identity[identity >= 0]
+        if len(kept) != len(fixed) or len(np.unique(kept)) != len(fixed):
+            raise ValueError('A reduced display slab changed its shared boundary')
+        new = identity < 0
+        identity[new] = next_id + np.arange(np.count_nonzero(new))
+        next_id += int(np.count_nonzero(new))
+        welded_vertices.append(block_vertices[new])
+        welded_faces.append(identity[block_faces])
+    mesh = trimesh.Trimesh(np.concatenate(welded_vertices), np.concatenate(welded_faces), process=False)
+    mesh.remove_unreferenced_vertices()
+    return mesh
+
+
+def _parallel_display_decimation(vertices, faces, target, workers):
+    """Two slab passes with staggered cuts, then one MeshLab pass if needed."""
+    from .quad_remeshing import topology_preserving_decimation
+
+    first = _blockwise_reduction(vertices, faces, target, 0., workers)
+    second = _blockwise_reduction(np.asarray(first.vertices), np.asarray(first.faces), target, .5, workers)
+    if len(second.faces) > target:
+        second = topology_preserving_decimation(second.vertices, second.faces, target)
+    return second
+
+
 def prepare_lattice_display(recovered, *, quality='High', max_faces=None):
     """Prepare checked detail and crease-aware lighting in the CAD process."""
     import trimesh
@@ -81,13 +173,13 @@ def prepare_lattice_display(recovered, *, quality='High', max_faces=None):
 
     report = {'source_faces': len(faces), 'maximum_display_faces': max_faces,
               'manufacturing_mesh_changed': False, 'display_only': True,
-              'revision': LATTICE_DISPLAY_REVISION, 'quality': quality,
+              'quality': quality,
               'absolute_maximum_display_faces': MAX_LATTICE_DISPLAY_FACES,
               'normal_crease_angle_degrees': LATTICE_DISPLAY_CREASE_ANGLE,
               'method': 'Quality-aware detail with checked topology, volume and sampled surface deviation'}
     selected = source
     if len(faces) > max_faces:
-        from .amrto_quadrangulation import _topology_preserving_decimation
+        from .quad_remeshing import topology_preserving_decimation
         # This existing MeshLab backend checks the edge-collapse link condition.
         # VTK's reducers can create nonmanifold edges on high-genus TPMS input.
         def shell_signature(mesh):
@@ -104,30 +196,40 @@ def prepare_lattice_display(recovered, *, quality='High', max_faces=None):
         if len(source.faces) > MAX_LATTICE_DISPLAY_FACES and max_faces < MAX_LATTICE_DISPLAY_FACES:
             budgets.append(MAX_LATTICE_DISPLAY_FACES)
         selected = None
+        from pylcss.process_utils import worker_process_count
+        # Large surfaces reduce in parallel slabs; the single MeshLab pass
+        # remains the fallback, under the same independent checks.
+        workers = worker_process_count(int(np.ceil(len(faces) / _DISPLAY_BLOCK_FACES)))
+        methods = (('Parallel MeshLab slabs', 'MeshLab') if workers > 1 and len(faces) > 2 * _DISPLAY_BLOCK_FACES
+                   else ('MeshLab',))
         for budget in budgets:
-            try:
-                candidate = _topology_preserving_decimation(vertices, faces, budget)
-                candidate.remove_unreferenced_vertices()
-                if len(candidate.faces) > budget:
-                    raise ValueError('The reducer could not meet the triangle budget')
-                if (not candidate.is_watertight or not candidate.is_winding_consistent
-                        or candidate.euler_number != source.euler_number
-                        or candidate.body_count != source.body_count
-                        or shell_signature(candidate) != source_shells):
-                    raise ValueError('The reduced display changed a closed shell or its topology')
-                volume_error = abs(float(candidate.volume)-float(source.volume)) / max(abs(float(source.volume)), 1e-30)
-                if volume_error > allowed_volume_error:
-                    raise ValueError('The reduced display exceeded its volume error allowance')
-                deviation = _sampled_surface_deviation(source, candidate)
-                if deviation > allowed_deviation:
-                    raise ValueError('The reduced display exceeded its sampled surface deviation allowance')
-                selected = candidate
-                report.update(source_euler=int(source.euler_number), display_euler=int(candidate.euler_number),
-                              relative_display_volume_error=volume_error,
-                              sampled_surface_deviation=deviation)
+            for method in methods:
+                try:
+                    candidate = (_parallel_display_decimation(vertices, faces, budget, workers)
+                                 if method != 'MeshLab' else topology_preserving_decimation(vertices, faces, budget))
+                    candidate.remove_unreferenced_vertices()
+                    if len(candidate.faces) > budget:
+                        raise ValueError('The reducer could not meet the triangle budget')
+                    if (not candidate.is_watertight or not candidate.is_winding_consistent
+                            or candidate.euler_number != source.euler_number
+                            or candidate.body_count != source.body_count
+                            or shell_signature(candidate) != source_shells):
+                        raise ValueError('The reduced display changed a closed shell or its topology')
+                    volume_error = abs(float(candidate.volume)-float(source.volume)) / max(abs(float(source.volume)), 1e-30)
+                    if volume_error > allowed_volume_error:
+                        raise ValueError('The reduced display exceeded its volume error allowance')
+                    deviation = _sampled_surface_deviation(source, candidate)
+                    if deviation > allowed_deviation:
+                        raise ValueError('The reduced display exceeded its sampled surface deviation allowance')
+                    selected = candidate
+                    report.update(source_euler=int(source.euler_number), display_euler=int(candidate.euler_number),
+                                  relative_display_volume_error=volume_error,
+                                  sampled_surface_deviation=deviation, reduction_method=method)
+                    break
+                except (ValueError, RuntimeError) as exc:
+                    attempts.append({'face_budget': budget, 'method': method, 'reason': str(exc)})
+            if selected is not None:
                 break
-            except (ValueError, RuntimeError) as exc:
-                attempts.append({'face_budget': budget, 'reason': str(exc)})
         if selected is None:
             if len(source.faces) > MAX_LATTICE_DISPLAY_FACES:
                 raise ValueError('The lattice cannot be reduced within the safe display limit while preserving '

@@ -5,15 +5,18 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import contextmanager
 import logging
 import os
 from pathlib import Path
 import re
 import shutil
+import tempfile
 import time
 
 from pylcss.cae.solver_backends.base import SolverBackendError
-from pylcss.cae.solver_backends.execution import resolve_executable, run_process, tail
+from pylcss.cae.solver_backends.execution import _RUNS_ROOT, resolve_executable, run_process, tail
+from pylcss.process_utils import windows_io_path
 
 
 logger = logging.getLogger(__name__)
@@ -32,6 +35,44 @@ _ENGINE_NAMES = (
     "engine_linux64_gf_sp",
     "engine_linux64_gf_dp",
 )
+_CYCLE_TIME = re.compile(r"\bT=\s*([+\-\d.eEdD]+)")
+
+
+@contextmanager
+def native_run_directory(output_dir: Path, job_name: str):
+    """Keep Windows solver intermediates short and publish them to the run folder."""
+    # Reserve room for restart suffixes and temporary PID/hostname-based names.
+    if os.name != "nt" or len(str(output_dir)) + len(job_name) + 32 <= 235:
+        yield output_dir
+        return
+
+    for candidate in (_RUNS_ROOT, Path(tempfile.gettempdir())):
+        try:
+            root = candidate.resolve()
+            if len(str(root)) + len(job_name) + 52 > 235:
+                continue
+            root.mkdir(parents=True, exist_ok=True)
+            scratch = Path(tempfile.mkdtemp(prefix="courant-", dir=root)).resolve()
+        except OSError:
+            continue
+        break
+    else:
+        raise SolverBackendError(
+            f"OpenCourant needs a shorter Windows path. No temporary folder was available for {output_dir}."
+        )
+
+    try:
+        shutil.copytree(windows_io_path(output_dir), scratch, dirs_exist_ok=True)
+        yield scratch
+    finally:
+        try:
+            shutil.copytree(scratch, windows_io_path(output_dir), dirs_exist_ok=True)
+        except OSError as exc:
+            raise SolverBackendError(
+                f"Could not copy OpenCourant artifacts to {output_dir}. The files are in {scratch}: {exc}"
+            ) from exc
+        if scratch.parent == root:
+            shutil.rmtree(scratch, ignore_errors=True)
 
 
 def read_courant_diagnostics(
@@ -41,7 +82,8 @@ def read_courant_diagnostics(
     """Read Starter/Engine termination and summary counts from OUT files."""
 
     def stage(path: Path) -> dict[str, object]:
-        if not path.is_file():
+        io_path = windows_io_path(path)
+        if not io_path.is_file():
             return {
                 "path": str(path),
                 "available": False,
@@ -49,7 +91,7 @@ def read_courant_diagnostics(
                 "error_count": None,
                 "warning_count": None,
             }
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = io_path.read_text(encoding="utf-8", errors="replace")
         errors = re.findall(r"(?mi)^\s*(\d+)\s+ERROR\(S\)\s*$", text)
         warnings = re.findall(r"(?mi)^\s*(\d+)\s+WARNING\(S\)\s*$", text)
         normal_termination = "NORMAL TERMINATION" in text.upper()
@@ -105,7 +147,7 @@ def stage_file(source: Path, work_dir: Path) -> Path:
     if already_staged:
         return destination
     try:
-        shutil.copy2(source, destination)
+        shutil.copy2(windows_io_path(source), windows_io_path(destination))
     except OSError as exc:
         raise SolverBackendError(
             f"Could not stage OpenCourant deck {source} in {work_dir}: {exc}"
@@ -204,6 +246,7 @@ def _run_stage(
     stage: str,
     failure_subject: str,
     thread_count: int | None = None,
+    on_cycle: Callable[[str], None] | None = None,
 ) -> str:
     extra_paths, extra_environment = _runtime_environment(executable)
     if thread_count is not None:
@@ -219,13 +262,14 @@ def _run_stage(
     started_at = time.monotonic()
     logger.info("OpenCourant %s: launching %s", stage, input_path.name)
     process = run_process(
-        [executable, "-i", str(input_path), *arguments],
+        [executable, "-i", input_path.name, *arguments],
         cwd=work_dir,
         timeout_s=timeout_s,
         extra_path_dirs=extra_paths,
         extra_env=extra_environment,
         stdout_file=work_dir / f"_pylcss_{stage.lower()}.log",
         cancel_callback=cancel_callback,
+        on_cycle=on_cycle,
     )
     logger.info(
         "OpenCourant %s: completed in %.1fs (exit=%d)",
@@ -331,6 +375,7 @@ def run_engine(
     job_name: str,
     user_supplied: bool,
     element_count: int | None = None,
+    on_time: Callable[[float], None] | None = None,
 ) -> str:
     """Run Engine with an SMP width matched to the model size."""
     thread_count = _engine_thread_count(element_count)
@@ -341,6 +386,12 @@ def run_engine(
         element_count if element_count else "an unknown number of",
         max(1, os.cpu_count() or 1),
     )
+
+    def report_cycle(line: str) -> None:
+        match = _CYCLE_TIME.search(line)
+        if match and on_time is not None:
+            on_time(float(match[1].upper().replace("D", "E")))
+
     return _run_stage(
         executable=executable,
         arguments=["-nthread", str(thread_count)],
@@ -352,4 +403,5 @@ def run_engine(
         stage="Engine",
         failure_subject=" on the user-supplied deck" if user_supplied else "",
         thread_count=thread_count,
+        on_cycle=report_cycle if on_time is not None else None,
     )

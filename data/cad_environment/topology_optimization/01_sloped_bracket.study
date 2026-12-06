@@ -1,0 +1,92 @@
+{
+  "format": "pylcss-study",
+  "version": 1,
+  "kind": "topopt",
+  "name": "GE Jet-Engine Bracket — Vertical Load Case",
+  "description": "Lightest stiff layout of the GE bracket benchmark under its 35.6 kN vertical pin load.",
+  "parts": [
+    {
+      "name": "Bracket",
+      "geometry": {
+        "description": "GE bracket benchmark geometry: four bolt bosses and a two-lug clevis, base on the XY plane.",
+        "source": "CAD File",
+        "filepath": "assets/ge_sloped_bracket.step"
+      },
+      "material": {
+        "name": "Ti-6Al-4V",
+        "settings": {
+          "preset": "Titanium Ti-6Al-4V",
+          "youngs_modulus": 113800.0,
+          "poissons_ratio": 0.34,
+          "density": 4.43e-09,
+          "yield_strength": 903.0
+        }
+      }
+    }
+  ],
+  "solver": {
+    "non_design_regions": "[{\"name\": \"Bolt hole rings\", \"face_indices\": [23, 24, 25, 26], \"thickness_mm\": 3, \"face_signatures\": [{\"type\": \"CYLINDER\", \"area\": 263.0419865491104, \"center\": [-74.02830000000002, -13.196569873760353, 3.924300100000065]}, {\"type\": \"CYLINDER\", \"area\": 254.27392033078996, \"center\": [-74.02829999999999, 38.87457940074, 3.9243000999999995]}, {\"type\": \"CYLINDER\", \"area\": 254.27392033079, \"center\": [74.02829999998501, -17.69246910374, 3.924300100001]}, {\"type\": \"CYLINDER\", \"area\": 254.27392033077322, \"center\": [74.02829999998399, 20.408371828785338, 3.924300100000837]}]}, {\"name\": \"Counterbore rings\", \"face_indices\": [27, 29, 41, 43], \"thickness_mm\": 3, \"face_signatures\": [{\"type\": \"CYLINDER\", \"area\": 878.713469763584, \"center\": [-73.7458004344089, -13.196570617938665, 17.038768557309524]}, {\"type\": \"CYLINDER\", \"area\": 878.7134697636723, \"center\": [-73.74580043440817, 38.87457865661084, 17.03876855731026]}, {\"type\": \"CYLINDER\", \"area\": 878.7134697640574, \"center\": [73.74580043438903, -17.692468359611198, 17.03876855731343]}, {\"type\": \"CYLINDER\", \"area\": 878.7134697640679, \"center\": [73.74580043438806, 20.408372572913784, 17.038768557313553]}]}, {\"name\": \"Clevis bore rings\", \"face_indices\": [56, 57], \"thickness_mm\": 5, \"face_signatures\": [{\"type\": \"CYLINDER\", \"area\": 381.2973780208922, \"center\": [14.287500000000005, -36.37778193102958, 44.72459397099253]}, {\"type\": \"CYLINDER\", \"area\": 381.29737802083133, \"center\": [-14.2875, -36.3777819310294, 44.72459397099233]}]}]",
+    "cad_export_filename": "ge_bracket_optimized.step",
+    "topology_minimum_solid_size_mm": 7.5,
+    "volfrac": 0.3
+  },
+  "supports": [
+    {
+      "name": "Bolt Holes",
+      "settings": {},
+      "selection": {
+        "description": "Walls of the four bolt holes",
+        "part": "Bracket",
+        "selector_type": "Coordinate Range",
+        "range_expr": "(z > 3) & (z < 5)"
+      }
+    }
+  ],
+  "loads": [
+    {
+      "name": "Vertical Pin Load 35.6 kN",
+      "settings": {
+        "description": "8,000 lbf pulling the pin straight up.",
+        "load_type": "Bearing Load",
+        "force_y": 0.0,
+        "force_z": 35586.0
+      },
+      "selection": {
+        "description": "Both clevis pin bores",
+        "part": "Bracket",
+        "selector_type": "Coordinate Range",
+        "range_expr": "(x*x > 150) & (x*x < 260) & (y > -40) & (y < -33) & (z > 40) & (z < 50)"
+      }
+    }
+  ],
+  "info": {
+    "copyright": "Copyright (c) 2026 Kutay Demir.",
+    "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+    "title": "GE Jet-Engine Bracket — Vertical Load Case",
+    "purpose": "Remove material from the GE jet-engine bracket benchmark while keeping the bolt and pin interfaces, for the 8,000 lbf (35.6 kN) vertical pin load of the original challenge.",
+    "engineering_decision": "Find a stiff load path from the clevis to the four bolts with 30 % of the material.",
+    "baseline": "Ready to run: bolt holes fixed, pin load set, rings kept around every hole.",
+    "design_variables": [
+      "Material fraction (30 %)",
+      "Minimum member size (7.5 mm, giving 2.5 mm voxels)"
+    ],
+    "load_cases": [
+      "Four bolt hole walls fixed.",
+      "35.6 kN vertical pin load, shared by the two clevis bores as a bearing load."
+    ],
+    "fidelity": "Linear-elastic SIMP compliance optimisation on a voxel grid; Ti-6Al-4V with E = 113.8 GPa. Only the vertical case of the four challenge load cases is used; bolt preload and pin contact are not modelled.",
+    "visual_target": "The clevis lugs stand on a low arched shell that spreads into short arms to the four bolt bosses; most of the flat base outside this footprint is removed. The rings around every hole stay solid.",
+    "workflow": [
+      "Show the geometry and check the bolt holes, clevis bores and kept rings.",
+      "Run the optimisation.",
+      "Review the shape and convergence, then recover CAD.",
+      "Run the FEA check on the recovered part."
+    ],
+    "acceptance_criteria": [
+      "One connected part joining both clevis bores to all four bolt holes.",
+      "Final material fraction close to 30 % (reference run 28.9 %).",
+      "FEA check: von Mises below 903 MPa / 1.5 = 602 MPa away from the hole edges."
+    ],
+    "geometry_source": "https://github.com/fenics-dolfiny/dolfiny/blob/8d3b71645ee1ac44ea78ebe19ad9bbe672575a9f/demo/structural_optimisation/ge_bracket_rotated_nonds.step"
+  }
+}

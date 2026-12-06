@@ -51,6 +51,9 @@ _GLOBAL_CHANNEL_ALIASES = {
     "hourglass_energy_kj": ("HE", "HOURGLASSENERGY"),
     "external_work_kj": ("EFW", "EXTERNALWORK"),
     "mass_tonne": ("MASS", "GLOBALMASS"),
+    "added_mass_tonne": ("ADDEDMASS",),
+    "added_mass_pct": ("PERCENTAGEADDEDMASS", "ADDEDMASSPERCENT", "MASSPERCENTAGEINCREASE"),
+    "plastic_work_kj": ("PLASTICWORK", "WPLA"),
     "timestep_ms": ("DT", "TIMESTEP"),
     "momentum_x": ("XMOM", "XMOMENTUM"),
     "momentum_y": ("YMOM", "YMOMENTUM"),
@@ -170,7 +173,7 @@ def convert_time_history_to_csv(
     # shell at the user.
     def run_converter(input_path: Path) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [str(converter_path), str(input_path)],
+            [str(converter_path), input_path.name],
             cwd=str(input_path.parent),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -298,9 +301,11 @@ def parse_time_history_csv(
     }
 
     for output_name, aliases in _GLOBAL_CHANNEL_ALIASES.items():
-        matches = [
-            header for header in headers if _match_column(normalized[header], aliases)
-        ]
+        matches = [header for header in headers if normalized[header] in aliases]
+        if not matches and output_name not in {"mass_tonne", "added_mass_tonne", "added_mass_pct"}:
+            matches = [
+                header for header in headers if _match_column(normalized[header], aliases)
+            ]
         if not matches:
             continue
         # Object channels may repeat for several walls. The generated PyLCSS

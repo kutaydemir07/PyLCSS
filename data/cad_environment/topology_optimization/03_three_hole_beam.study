@@ -1,0 +1,94 @@
+{
+  "format": "pylcss-study",
+  "version": 1,
+  "kind": "topopt",
+  "name": "Three-Hole Bracket",
+  "description": "Plate with two pinned holes on the left and a loaded hole on the right.",
+  "parts": [
+    {
+      "name": "Design Space",
+      "geometry": {
+        "description": "180 x 100 x 12 mm plate with three 16 mm holes.",
+        "source": "CadQuery Script",
+        "code": "# Rectangular stock; both left holes are supports, the right hole is loaded.\nresult = cq.Workplane('XY').box(L, H, T)\ncenters = [(-L/2+25, H/2-20), (-L/2+25, -H/2+20), (L/2-25, 0)]\ntags = ['left_upper_bore', 'left_lower_bore', 'right_load_bore']\nfor cx, cy in centers:\n    bore = cq.Workplane('XY').center(cx, cy).circle(D/2).extrude(T+2)\n    result = result.cut(bore.translate((0, 0, -T/2-1)))\nfor i in range(len(centers)):\n    cx, cy = centers[i]\n    result.faces(cq.NearestToPointSelector((cx, cy, 0))).tag(tags[i])\n",
+        "parameters": "L = 180\nH = 100\nT = 12\nD = 16"
+      },
+      "material": {
+        "name": "Structural Steel",
+        "settings": {
+          "yield_strength": 355.0
+        }
+      }
+    }
+  ],
+  "solver": {
+    "non_design_regions": "[{\"name\": \"Upper left ring\", \"face_indices\": [7], \"thickness_mm\": 5, \"face_signatures\": [{\"type\": \"CYLINDER\", \"area\": 603.1857894892403, \"center\": [-65.0, 30.0, -7.332945515596442e-16]}]}, {\"name\": \"Lower left ring\", \"face_indices\": [6], \"thickness_mm\": 5, \"face_signatures\": [{\"type\": \"CYLINDER\", \"area\": 603.1857894892403, \"center\": [-65.0, -30.0, -7.332945515596442e-16]}]}, {\"name\": \"Right ring\", \"face_indices\": [8], \"thickness_mm\": 5, \"face_signatures\": [{\"type\": \"CYLINDER\", \"area\": 603.1857894892403, \"center\": [65.0, -2.1987620058006032e-16, -7.332945515596442e-16]}]}]",
+    "cad_export_filename": "three_hole_bracket_optimized.step",
+    "topology_minimum_solid_size_mm": 5.0,
+    "volfrac": 0.35
+  },
+  "supports": [
+    {
+      "name": "Upper Left Hole",
+      "settings": {},
+      "selection": {
+        "description": "Wall of the upper left hole",
+        "part": "Design Space",
+        "selector_type": "Tag",
+        "tag": "left_upper_bore"
+      }
+    },
+    {
+      "name": "Lower Left Hole",
+      "settings": {},
+      "selection": {
+        "description": "Wall of the lower left hole",
+        "part": "Design Space",
+        "selector_type": "Tag",
+        "tag": "left_lower_bore"
+      }
+    }
+  ],
+  "loads": [
+    {
+      "name": "Pin Load 1 kN Down",
+      "settings": {
+        "load_type": "Bearing Load"
+      },
+      "selection": {
+        "description": "Wall of the right hole",
+        "part": "Design Space",
+        "selector_type": "Tag",
+        "tag": "right_load_bore"
+      }
+    }
+  ],
+  "info": {
+    "copyright": "Copyright (c) 2026 Kutay Demir.",
+    "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+    "title": "Three-Hole Bracket",
+    "purpose": "Connect a loaded pin hole to two supported pin holes with the least material.",
+    "engineering_decision": "Find the stiffest bracket shape with 35 % of the plate material.",
+    "baseline": "Ready to run: left holes fixed, right hole loaded, 5 mm rings kept around all holes.",
+    "design_variables": [
+      "Material fraction (35 %)",
+      "Minimum member size (5 mm, giving 1.67 mm voxels)",
+      "Script parameters L, H, T and D"
+    ],
+    "load_cases": [
+      "Both left hole walls fixed.",
+      "1 kN downward bearing load in the right hole."
+    ],
+    "fidelity": "Linear-elastic SIMP compliance optimisation on a voxel grid. Pins are idealised: fixed hole walls on the left, a bearing load on the right.",
+    "visual_target": "Two arms run from the right ring to the two left rings, the upper arm in tension and the lower arm in compression, joined by a thin web in the mid-plane of the plate.",
+    "workflow": [
+      "Run the optimisation.",
+      "Review the density shape and convergence history.",
+      "Recover CAD and run the FEA check."
+    ],
+    "acceptance_criteria": [
+      "One connected part joining all three rings.",
+      "Final material fraction within 1 % of 35 %."
+    ]
+  }
+}

@@ -19,6 +19,8 @@ _VALIDATION_CHECKS = {
     "validation_missing",
     "validation_failed",
     "validation_result_invalid",
+    "validation_load_cases_missing",
+    "generated_lattice_volume_limit",
     "validation_settings_invalid",
     "mesh_convergence_not_demonstrated",
     "validated_stress_exceeds_yield",
@@ -58,8 +60,25 @@ def _peak(analysis, name):
     return peak if peak >= 0 else None
 
 
+def volume_limit_met(fraction, limit, *, allow_solver_tolerance=False) -> bool | None:
+    """Apply the requested limit to measured geometry and the solver tolerance to the field."""
+    try:
+        fraction, limit = float(fraction), float(limit)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not (math.isfinite(fraction) and fraction >= 0 and 0 < limit <= 1):
+        return None
+    tolerance = max(1e-4, 0.01 * limit) if allow_solver_tolerance else 0.0
+    return fraction <= limit + tolerance
+
+
 def update_verification_status(
-    output, *, material=None, safety_factor=None, displacement_limit=None
+    output,
+    *,
+    material=None,
+    safety_factor=None,
+    displacement_limit=None,
+    allow_cached_fingerprint: bool = False,
 ):
     """Combine existing geometry/optimization checks with current independent FEA.
 
@@ -117,19 +136,50 @@ def update_verification_status(
         messages.append(message)
 
     analysis = output.get("validation")
+    output.pop("validation_summary", None)
     current = output.get("fea_analysis_status") in (None, "completed")
     completed = (
         isinstance(analysis, dict)
         and analysis.get("source") in {'topopt_cad_fea', 'topopt_lattice_fea'}
         and current
     )
-    lattice = bool(output.get('generated_lattice') or output.get('study_kind') == 'post_topopt_lattice')
+    generated = bool(output.get("generated_lattice"))
+    lattice = generated or bool(output.get("lattice_optimization")) or output.get("study_kind") == "lattice_optimization"
+    optimization = output.get("topology_source") or output
+    if generated:
+        fraction = output.get("final_vol_frac")
+        limit = optimization.get("target_vol_frac", output.get("target_vol_frac"))
+        within_limit = volume_limit_met(fraction, limit)
+        if within_limit is None:
+            block("generated_lattice_volume_limit", "The generated lattice volume could not be checked against the study limit.")
+        elif not within_limit:
+            block("generated_lattice_volume_limit",
+                  f"The generated lattice uses {float(fraction):.2%} of the design space. The volume limit is {float(limit):.2%}.")
+    validation_attempted = completed or output.get("fea_analysis_status") == "failed"
+    fp_cache = output.get("_geometry_fingerprint_cache")
     if completed and lattice:
         from ..geometry.lattice_tet_mesh import lattice_surface_fingerprint
         surface = output.get('recovered_shape')
         try:
-            matching = (analysis.get('source') == 'topopt_lattice_fea' and isinstance(surface, dict)
-                        and analysis.get('analysis_geometry_sha256') == lattice_surface_fingerprint(surface))
+            if generated and analysis.get('source') == 'topopt_lattice_fea' and isinstance(surface, dict):
+                verts = surface.get('vertices')
+                faces = surface.get('faces')
+                digest = None
+                if (
+                    allow_cached_fingerprint
+                    and isinstance(fp_cache, tuple)
+                    and len(fp_cache) == 4
+                    and fp_cache[0] == "lattice"
+                    and fp_cache[1] is verts
+                    and fp_cache[2] is faces
+                ):
+                    digest = fp_cache[3]
+                if digest is None:
+                    digest = lattice_surface_fingerprint(surface)
+                    output["_geometry_fingerprint_cache"] = ("lattice", verts, faces, digest)
+                matching = analysis.get('analysis_geometry_sha256') == digest
+            else:
+                matching = False
         except (KeyError, TypeError, ValueError):
             matching = False
         if not matching:
@@ -141,17 +191,47 @@ def update_verification_status(
         if current_cad is not None:
             from ..geometry.cad_fingerprint import cad_shape_fingerprint
             try:
-                matching=analysis.get('analysis_geometry_sha256')==cad_shape_fingerprint(current_cad)
+                digest = None
+                if (
+                    allow_cached_fingerprint
+                    and isinstance(fp_cache, tuple)
+                    and len(fp_cache) == 3
+                    and fp_cache[0] == "cad"
+                    and fp_cache[1] is current_cad
+                ):
+                    digest = fp_cache[2]
+                if digest is None:
+                    digest = cad_shape_fingerprint(current_cad)
+                    output["_geometry_fingerprint_cache"] = ("cad", current_cad, digest)
+                matching = analysis.get('analysis_geometry_sha256') == digest
             except (TypeError,ValueError,RuntimeError):matching=False
             if not matching:
                 block('cad_analysis_geometry_mismatch','The FEA result does not describe the current CAD solid.')
                 completed=False
-    validation_attempted = completed
+    case_checks = (analysis.get("case_checks") or []) if isinstance(analysis, dict) else []
+    required_cases = optimization.get("structural_cases") or output.get("structural_cases") or ()
+    expected_cases = {case["name"] for case in required_cases
+                      if isinstance(case, dict) and "name" in case}
+    verified_cases = {case.get("name") for case in case_checks if isinstance(case, dict)}
+    if completed and expected_cases and (len(expected_cases) > 1 or case_checks) and (
+        len(case_checks) != len(expected_cases) or verified_cases != expected_cases
+    ):
+        block('validation_load_cases_missing', 'Independent FEA must cover every optimization load case.')
+        completed = False
     infill = output.get("study_kind") == "lattice_infill"
     if completed:
         try:
-            stress = _peak(analysis, "stress")
-            displacement = _peak(analysis, "displacement")
+            if case_checks:
+                peaks = [(float(row["peak_stress"]), float(row["peak_displacement"])) for row in case_checks]
+                if not all(math.isfinite(value) and value >= 0 for pair in peaks for value in pair):
+                    raise ValueError("Invalid load-case response.")
+                stress, displacement = (max(values) for values in zip(*peaks))
+            else:
+                stress = _peak(analysis, "stress")
+                displacement = _peak(analysis, "displacement")
+        except (KeyError, TypeError, ValueError, OverflowError):
+            stress = displacement = None
+        try:
             factor = float(criteria.get("safety_factor", 1.0))
             limit = float(criteria.get("displacement_limit_mm", 0.0))
             allowable = float(criteria.get("yield_strength", 0.0))
@@ -175,18 +255,26 @@ def update_verification_status(
             completed = False
         else:
             convergence = analysis.get("convergence_study") or {}
+            checked_convergence = [row.get('converged') for row in case_checks]
+            converged = convergence.get('converged')
+            if checked_convergence:
+                converged = (None if all(value is None for value in checked_convergence)
+                             else all(value is True for value in checked_convergence))
+            balanced = (all(row.get('equilibrium_balanced') is True for row in case_checks)
+                        if case_checks else analysis.get('equilibrium_balanced'))
             output["validation_summary"] = {
                 "max_stress": stress,
                 "max_displacement": displacement,
                 "compliance": analysis.get("compliance"),
-                "converged": convergence.get("converged"),
+                "converged": converged,
             }
-            if convergence.get('converged') is not True:
+            if converged is not True:
                 block(
                     "mesh_convergence_not_demonstrated",
-                    "The independent FEA mesh-convergence check did not converge.",
+                    "Run FEA with mesh refinement to assess convergence." if converged is None
+                    else "The independent FEA mesh-convergence check did not converge.",
                 )
-            if analysis.get('equilibrium_balanced') is not True:
+            if balanced is not True:
                 block('lattice_equilibrium_not_balanced' if lattice else 'equilibrium_not_balanced',
                       'The independent FEA did not demonstrate force equilibrium.')
             if allowable <= 0:
@@ -207,7 +295,7 @@ def update_verification_status(
         messages.append(
             "This infill is generated geometry. Independently analyse it before load-bearing use."
         )
-    else:
+    elif not validation_attempted:
         block(
             "independent_validation_not_run",
             "Independent analysis of the current geometry is not complete. The topology result remains suitable for concept screening.",
@@ -224,6 +312,9 @@ def update_verification_status(
             if validation_attempted
             else "geometry built"
         )
+    elif validation_attempted or (generated and "generated_lattice_volume_limit" in failed):
+        status = ('verification failed' if set(failed) - {'mesh_convergence_not_demonstrated'}
+                  else 'verification incomplete')
     else:
         status = "concept only"
     gate.update(
@@ -233,8 +324,8 @@ def update_verification_status(
         failed_checks=list(dict.fromkeys(failed)),
         advisory_checks=list(dict.fromkeys(advisory)),
         independent_validation_completed=completed,
-        verification_scope=('Resolved linear-elastic lattice yield and displacement; buckling and fatigue not assessed'
-                            if lattice else 'Independent CAD linear-elastic checks'),
+        verification_scope=("Generated material volume, load-case coverage, and resolved linear-elastic lattice yield and displacement"
+                            if lattice else "Independent CAD linear-elastic checks"),
         verification_warnings=messages,
     )
     output["quality_gate"] = gate

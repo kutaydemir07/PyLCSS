@@ -271,7 +271,7 @@ def convert_anim_files(
             pass
         try:
             proc = subprocess.run(
-                [converter, str(anim)],
+                [converter, anim.name],
                 cwd=str(anim.parent),
                 capture_output=True,
                 text=True,
@@ -343,6 +343,8 @@ def _extract_cell_scalar(
     mesh: Any,
     name_matches: Callable[[str], bool],
     reducer: str = "max",
+    *,
+    default: float = 0.0,
 ) -> np.ndarray | None:
     """Return one scalar per meshio cell across all matching result fields."""
     blocks = list(getattr(mesh, "cells", []) or [])
@@ -356,7 +358,7 @@ def _extract_cell_scalar(
     for name, values_by_block in cell_data.items():
         if not name_matches(str(name).lower()):
             continue
-        candidate: np.ndarray = np.zeros(total, dtype=float)
+        candidate: np.ndarray = np.full(total, float(default), dtype=float)
         offset = 0
         valid_field = False
         for block_index, n_cells in enumerate(block_sizes):
@@ -531,6 +533,7 @@ def _vtk_point_data(
         mesh,
         lambda name: "erosion" in name and "status" in name,
         reducer="min",
+        default=1.0,
     )
     failed_cell = None
     if erosion_status is not None:
@@ -770,8 +773,8 @@ def read_animation_frames(
             "This usually means the impact velocity is far below yield onset for "
             "the material+geometry combo — the simulation is purely elastic and "
             "the deformation is microscopic relative to the box size.  Raise the "
-            "ImpactCondition velocity, or set disp_scale on the CrashSolver node "
-            "to a large value (e.g. 1000) to amplify the elastic vibration for "
+            "Impact velocity or End time, or increase Deformation scale on the "
+            "Solver page / viewer toolbar to amplify the elastic vibration for "
             "visualization."
         )
 

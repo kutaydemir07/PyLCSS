@@ -42,8 +42,12 @@ class CQ3DViewer(
     edge_picked = QtCore.Signal(list)
     vertex_picked = QtCore.Signal(list)
     picking_cancelled = QtCore.Signal()
+    # Indices picked so far, after every click of a picking session.
+    pick_selection_changed = QtCore.Signal(list)
     face_picking_requested = QtCore.Signal()
     result_field_changed = QtCore.Signal(str)
+    deformation_scale_changed = QtCore.Signal(float, str)
+    crash_time_changed = QtCore.Signal(float)
 
     SCALAR_BAR_WIDTH = 0.15
     SCALAR_BAR_RIGHT_MARGIN = 0.012
@@ -82,7 +86,7 @@ class CQ3DViewer(
         tb_layout.setContentsMargins(12, 6, 12, 6)
 
         self._pick_icon_lbl = QtWidgets.QLabel(
-            "Face Picking Mode  --  Click faces to select"
+            "Select faces"
         )
         self._pick_icon_lbl.setStyleSheet(
             "color: white; font-weight: bold; font-size: 13px;"
@@ -97,7 +101,9 @@ class CQ3DViewer(
         )
         tb_layout.addWidget(self._pick_count_lbl)
 
-        self._pick_hint_lbl = QtWidgets.QLabel("Ctrl+Click = multi-select")
+        self._pick_hint_lbl = QtWidgets.QLabel(
+            "Ctrl+click add/remove · Shift+click remove"
+        )
         self._pick_hint_lbl.setStyleSheet(
             "color: #aad4ff; font-size: 11px; margin-right: 16px;"
         )
@@ -242,6 +248,9 @@ class CQ3DViewer(
         # Shaded-with-edges is the default display style in every commercial
         # CAD/CAE package, so the viewer opens that way too.
         self._show_edges = True
+        self._fea_result_display = False
+        self._setup_display = (True, True)
+        self._fea_display = (False, False)
         self._edge_actor = None  # wireframe line actor (OCC edges)
         self._show_undeformed = False
         self._undeformed_actor = None
@@ -328,14 +337,13 @@ class CQ3DViewer(
         self._install_cad_interactor_style()
         self._init_render_quality()
 
-        # NavCube overlay – replaces the VTK axes orientation marker widget
+        # The navigation cube replaces the VTK axes orientation marker. VTK
+        # draws it in a layer above the condition symbols.
         self.marker_widget.SetEnabled(0)
-        self._nav_cube = NavCubeWidget(self)
+        self._nav_cube = NavCubeWidget(self, self.vtkWidget, self.renderer)
         self._nav_cube.view_requested.connect(self._set_camera_view)
         self._nav_cube.roll_requested.connect(self._roll_camera)
         self._nav_cube.update_rotation(self.renderer.GetActiveCamera())
-        self._nav_cube.raise_()
-        self._nav_cube.show()
 
         self.ensure_navigation_cube_visible()
         self._render_observer_id = self.vtkWidget.GetRenderWindow().AddObserver(
@@ -491,26 +499,34 @@ class CQ3DViewer(
         # ── View ────────────────────────────────────────────────────────
         self._btn_fit = QtWidgets.QToolButton()
         self._btn_fit.setIcon(self._toolbar_icon("fa5s.expand"))
+        self._btn_fit.setText("Fit")
+        self._btn_fit.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
         self._btn_fit.setToolTip("Fit all visible geometry in the 3-D view (F)")
         self._btn_fit.clicked.connect(self._fit_visible_geometry)
         self._add_toolbar_widget(self._btn_fit)
+        self._fit_shortcut = QtGui.QShortcut(QtGui.QKeySequence("F"), self)
+        self._fit_shortcut.setContext(QtCore.Qt.WidgetWithChildrenShortcut)
+        self._fit_shortcut.activated.connect(self._on_fit_shortcut)
 
         self._view_toolbar.addSeparator()
 
         # ── Display ─────────────────────────────────────────────────────
         self._btn_edges = QtWidgets.QToolButton()
         self._btn_edges.setIcon(self._toolbar_icon("fa5s.border-all"))
+        self._btn_edges.setText("Edges")
+        self._btn_edges.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
         self._btn_edges.setCheckable(True)
         self._btn_edges.setChecked(True)
         self._btn_edges.setToolTip(
-            "Show or hide CAD feature edges and analysis element edges. "
-            "Shaded-with-edges is the default display style."
+            "Show or hide CAD feature edges and analysis element edges."
         )
         self._btn_edges.toggled.connect(self._toggle_edges)
         self._add_toolbar_widget(self._btn_edges)
 
         self._btn_bc_overlay = QtWidgets.QToolButton()
         self._btn_bc_overlay.setIcon(self._toolbar_icon("fa5s.anchor"))
+        self._btn_bc_overlay.setText("BCs")
+        self._btn_bc_overlay.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
         self._btn_bc_overlay.setCheckable(True)
         self._btn_bc_overlay.setChecked(True)
         self._btn_bc_overlay.setToolTip(
@@ -550,6 +566,11 @@ class CQ3DViewer(
         self._add_toolbar_widget(self._section_axis)
         self._set_toolbar_widget_visible(self._section_axis, False)
 
+        self._section_timer = QtCore.QTimer(self)
+        self._section_timer.setSingleShot(True)
+        self._section_timer.setInterval(33)
+        self._section_timer.timeout.connect(self._update_section_cut)
+
         self._section_slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
         self._section_slider.setRange(0, 100)
         self._section_slider.setValue(50)
@@ -557,7 +578,9 @@ class CQ3DViewer(
         self._section_slider.setToolTip(
             "Move the section plane through the active actor."
         )
-        self._section_slider.valueChanged.connect(self._update_section_cut)
+        self._section_slider.sliderPressed.connect(self._on_section_slider_pressed)
+        self._section_slider.sliderReleased.connect(self._on_section_slider_released)
+        self._section_slider.valueChanged.connect(self._on_section_slider_changed)
         self._add_toolbar_widget(self._section_slider)
         self._set_toolbar_widget_visible(self._section_slider, False)
 
@@ -595,15 +618,14 @@ class CQ3DViewer(
         self._set_toolbar_widget_visible(self._scale_label, False)
         self._scale_combo = QtWidgets.QComboBox()
         self._scale_combo.setToolTip(
-            "Displacement exaggeration used for the deformed shape. "
-            "'True (1x)' shows real scale; 'Auto' scales the peak "
-            "displacement to 5% of the model size. Display only — the "
-            "solved displacements are unchanged."
+            "Multiplier used to display the deformed shape. Auto shows the "
+            "chosen multiplier. True (1x) shows actual displacement in a static study."
         )
         self._scale_combo.addItems(
             ["Auto", "True (1x)", "2x", "5x", "10x", "25x", "50x", "100x", "200x"]
         )
-        self._scale_combo.setMaximumWidth(110)
+        self._scale_combo.setMinimumContentsLength(12)
+        self._scale_combo.setMaximumWidth(180)
         self._scale_combo.currentTextChanged.connect(self._switch_deformation_scale)
         self._add_toolbar_widget(self._scale_combo)
         self._set_toolbar_widget_visible(self._scale_combo, False)
@@ -738,13 +760,40 @@ class CQ3DViewer(
     def _fit_visible_geometry(self):
         """Reset the active camera to all visible engineering actors."""
         try:
+            camera = self.renderer.GetActiveCamera()
+            reserve_legend = self._fea_result_display and self.scalar_bar.GetVisibility()
+            camera.SetWindowCenter(0.13 if reserve_legend else 0.0, 0.0)
             self.renderer.ResetCamera()
+            if reserve_legend:
+                if camera.GetParallelProjection():
+                    camera.SetParallelScale(camera.GetParallelScale() * 1.18)
+                else:
+                    camera.Dolly(1.0 / 1.18)
+                self.renderer.ResetCameraClippingRange()
             self._update_scene_scale()
             self._request_render()
         except Exception:
             logging.getLogger(__name__).debug(
                 "Optional UI operation failed.", exc_info=True
             )
+
+    def set_fea_result_display(self, enabled):
+        """Restore the edge and boundary overlay preferences for this view."""
+        enabled = bool(enabled)
+        if enabled == self._fea_result_display:
+            return
+        current = (self._btn_edges.isChecked(), self._btn_bc_overlay.isChecked())
+        if enabled:
+            self._setup_display = current
+            edges, boundaries = self._fea_display
+        else:
+            self._fea_display = current
+            edges, boundaries = self._setup_display
+            self.renderer.GetActiveCamera().SetWindowCenter(0.0, 0.0)
+            self._configure_result_fields(None)
+        self._fea_result_display = enabled
+        self._btn_edges.setChecked(edges)
+        self._btn_bc_overlay.setChecked(boundaries)
 
     def _configure_result_fields(self, data):
         """Expose post-processing fields that are already cached in a result."""
@@ -755,9 +804,13 @@ class CQ3DViewer(
             self._set_toolbar_widget_visible(self._field_combo, False)
             if not isinstance(data, dict):
                 self._last_result_data = None
+                self._set_toolbar_widget_visible(self._scale_label, False)
+                self._set_toolbar_widget_visible(self._scale_combo, False)
             return
 
-        from .result_fields import available_result_fields, topopt_view_mode
+        from .result_fields import (
+            available_result_fields, result_deformation_scale, result_field_name, topopt_view_mode,
+        )
         self._last_result_data = dict(data)
         fields = available_result_fields(data)
         if fields == ["Default View"]:
@@ -770,7 +823,7 @@ class CQ3DViewer(
             return
 
         self._last_result_data = dict(data)
-        current = str(data.get("visualization_mode") or fields[0])
+        current = result_field_name(data, str(data.get("visualization_mode") or fields[0]))
         if data.get("type") == "topopt_voxel":
             current = topopt_view_mode(data, current)
             if "density" in current.lower() or "voxel" in current.lower():
@@ -790,9 +843,26 @@ class CQ3DViewer(
 
         # Deformation scale is meaningful only when the result carries a
         # displacement field.
-        has_displacement = data.get("displacement") is not None
+        has_displacement = data.get("displacement") is not None and not data.get("is_envelope")
         self._set_toolbar_widget_visible(self._scale_label, has_displacement)
         self._set_toolbar_widget_visible(self._scale_combo, has_displacement)
+        if has_displacement and data.get("type") in {"fea", "external_solver", "modal"}:
+            scale = result_deformation_scale(data)
+            auto = data.get("auto_deformation_scale", 1.0)
+            blocker = QtCore.QSignalBlocker(self._scale_combo)
+            self._scale_combo.setItemText(0, f"Auto ({float(auto):.3g}×)")
+            labels = [self._scale_combo.itemText(i) for i in range(self._scale_combo.count())]
+            label = labels[0] if np.isclose(scale, auto) and data.get("_scale_choice", "Auto") == "Auto" else (
+                "True (1x)" if scale == 1.0 else f"{scale:g}x"
+            )
+            if label not in labels:
+                self._scale_combo.addItem(label)
+            self._scale_combo.setCurrentText(label)
+            del blocker
+        else:
+            blocker = QtCore.QSignalBlocker(self._scale_combo)
+            self._scale_combo.setItemText(0, "Auto")
+            del blocker
 
     def _switch_result_field(self, field_name):
         """Re-render one cached result field without solving again."""
@@ -816,12 +886,12 @@ class CQ3DViewer(
 
     def _switch_deformation_scale(self, choice):
         """Re-render the cached result at a different display exaggeration."""
-        if self._updating_field_selector or not self._last_result_data:
+        if self._updating_field_selector or not self._last_result_data or self._last_result_data.get("is_envelope"):
             return
         text = str(choice).strip()
         if text.startswith("True"):
             scale = 1.0
-        elif text.lower() == "auto":
+        elif text.lower().startswith("auto"):
             scale = self._last_result_data.get("auto_deformation_scale") or 1.0
         else:
             try:
@@ -829,11 +899,11 @@ class CQ3DViewer(
             except ValueError:
                 return
         payload = dict(self._last_result_data)
+        payload["_scale_choice"] = "Auto" if text.lower().startswith("auto") else text
         payload["deformation_scale"] = float(scale)
         payload["disp_scale"] = float(scale)
         if self._crash_base_data and self._crash_frames:
-            self._crash_base_data["disp_scale"] = float(scale)
-            self._render_crash_frame(self._crash_slider.value())
+            self._crash_scale.setValue(float(scale))
             return
         # Keep whichever field the user is currently looking at.
         payload["visualization_mode"] = (
@@ -841,6 +911,8 @@ class CQ3DViewer(
             or payload.get("visualization_mode")
         )
         self.render_simulation(payload)
+        if payload.get("type") in {"fea", "external_solver", "modal"}:
+            self.deformation_scale_changed.emit(float(scale), payload["_scale_choice"])
 
     def _switch_contour_bands(self, choice):
         """Set discrete contour banding and re-render the cached result."""
@@ -1109,6 +1181,31 @@ class CQ3DViewer(
         self._section_clipper = tail
         self._section_bounds = tuple(bounds)
         return True
+
+    def _on_fit_shortcut(self):
+        focused = QtWidgets.QApplication.focusWidget()
+        if isinstance(focused, (QtWidgets.QLineEdit, QtWidgets.QTextEdit, QtWidgets.QPlainTextEdit, QtWidgets.QAbstractSpinBox)):
+            return
+        self._fit_visible_geometry()
+
+    def _on_section_slider_pressed(self):
+        if hasattr(self, "_on_interaction_start"):
+            self._on_interaction_start()
+
+    def _on_section_slider_released(self):
+        if hasattr(self, "_section_timer"):
+            self._section_timer.stop()
+        self._update_section_cut()
+        if hasattr(self, "_on_interaction_end"):
+            self._on_interaction_end()
+
+    def _on_section_slider_changed(self, *_args):
+        if self._section_slider.isSliderDown():
+            if not self._section_timer.isActive():
+                self._section_timer.start()
+        else:
+            self._section_timer.stop()
+            self._update_section_cut()
 
     def _update_section_cut(self, *_args):
         actor = self.current_actor

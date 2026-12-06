@@ -71,7 +71,16 @@ def stop_widget_workers(widget):
     Keep detached QThreads alive until they finish. Application shutdown's
     bounded cleanup handles any native process still stopping at exit.
     """
-    threads = _running_threads(widget)
+    stop_detached_workers(_running_threads(widget))
+
+
+def stop_detached_workers(threads):
+    """Cancel *threads* and silence them; keep them alive until they end.
+
+    Their late results and errors are discarded, so the caller can go on at
+    once, for example to close or replace what they were working on.
+    """
+    threads = [thread for thread in threads if thread.isRunning()]
     for thread in threads:
         thread.setParent(None)
         if thread not in _detached_widget_threads:

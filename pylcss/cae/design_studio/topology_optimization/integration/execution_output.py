@@ -21,6 +21,7 @@ from ..manufacturing.structures import (
 )
 from ..optimization.results import TopologyOptVoxelResult
 from ..optimization.voxel_solver import _projection_matched_level
+from ..verification.quality_gate import update_verification_status, volume_limit_met
 from .boundary_mapping import _bounds_payload
 from .execution_setup import PreparedTopologyStudy
 from .lattice_settings import resolve_lattice_structure_options
@@ -35,9 +36,6 @@ from .voxelization import (
 )
 
 logger = logging.getLogger(__name__)
-
-# Invalidate surfaces recovered before certified final CAD mesh restoration.
-_SURFACE_RECOVERY_CACHE_REVISION = 6
 
 
 def _cad_shape_cache_identity(shape: Any) -> Any:
@@ -195,8 +193,12 @@ def build_topology_output(
     node: Any,
     result: TopologyOptVoxelResult,
     study: PreparedTopologyStudy,
+    progress_stage_callback: Any = None,
 ) -> TopologyOutputContext | None:
-    """Recover the optimized surface and construct the base result payload."""
+    """Recover the optimized surface and construct the base result payload.
+
+    *progress_stage_callback(label)* receives the names of the recovery stages.
+    """
     bounds = study.bounds
     material = study.material
     bc = study.bc
@@ -217,17 +219,30 @@ def build_topology_output(
 
     support_selection_types = _selection_type_counts(study.constraints)
     load_selection_types = _selection_type_counts(study.loads)
-    logger.info("TopologyOptVoxelNode: %s", result.message)
+    logger.info("Topology optimization: %s", result.message)
     density = np.asarray(result.density, dtype=float)
-    density_cutoff = _effective_density_cutoff(
+    lattice_result = problem.material_model == "lattice"
+    # A lattice's body is where its projected existence puts material; the
+    # cutoff applies to that field, as it does to a topology density. Its
+    # `density` is the material fraction, existence times cell density, whose
+    # target is the material budget rather than the body's volume.
+    envelope_field = (
+        np.asarray(result.lattice_existence, dtype=float)
+        if lattice_result and result.lattice_existence is not None
+        else density
+    )
+    density_cutoff = problem.lattice_existence_cutoff if lattice_result else _effective_density_cutoff(
         node.get_property("density_cutoff"),
-        density=density,
+        density=envelope_field,
         target_volfrac=problem.volfrac,
     )
+    # A lattice optimization's envelope is nearly the whole design space; its
+    # result is the graded cell density, shown first as in Ansys Mechanical.
     visualization_mode = (
         "Density"
-        if str(node.get_property("visualization") or "STL Shape") == "Density"
-        else "STL Shape"
+        if lattice_result
+        or str(node.get_property("visualization") or "Recovered Surface") == "Density"
+        else "Recovered Surface"
     )
     # Lattice dimensions given in model units win over the voxel-denominated
     # ones, because a voxel is a different physical length on every part.
@@ -258,7 +273,7 @@ def build_topology_output(
     setattr(node, "_last_member_plan", None)
     is_infill_study = callable(getattr(node, "resolve_infill_cell_size", None))
     manufactured_density = None
-    if structure_options.mode != "solid":
+    if structure_options.mode != "solid" and not is_infill_study:
         manufactured_density = build_manufacturing_field(
             density,
             density_cutoff,
@@ -268,7 +283,7 @@ def build_topology_output(
             member_plan=member_plan,
         )
     connectivity_density = (
-        manufactured_density if manufactured_density is not None else density
+        manufactured_density if manufactured_density is not None else envelope_field
     )
     component_count, component_voxels = _meaningful_material_components(
         connectivity_density,
@@ -281,11 +296,10 @@ def build_topology_output(
         design_domain,
     )
     # Recover the delivered blueprint on its smoother filtered field. The
-    # inverse-projected cutoff describes the corresponding nominal boundary;
-    # robust studies analyze the separate eroded density field.
+    # inverse-projected cutoff describes the corresponding nominal boundary.
     recovery_field, recovery_cutoff = _select_recovery_field(
         result,
-        density,
+        envelope_field,
         density_cutoff,
     )
 
@@ -314,6 +328,14 @@ def build_topology_output(
     except (ValueError, TypeError):
         pass
 
+    recovery_settings = {}
+    if is_infill_study:
+        from .lattice_infill import DEFAULT_BUILD_QUALITY
+
+        recovery_settings["surface_quality"] = (
+            node.get_property("infill_build_quality") or DEFAULT_BUILD_QUALITY
+        )
+
     def recover_surface(
         field: np.ndarray,
         cutoff: float,
@@ -340,6 +362,8 @@ def build_topology_output(
             raise_errors=is_infill_study,
             structure_options=structure_options,
             member_plan=member_plan,
+            progress_stage_callback=progress_stage_callback,
+            **recovery_settings,
         )
 
     # Key on the actual density bytes — not id(result.density), which Python's
@@ -354,6 +378,7 @@ def build_topology_output(
         hash(np.ascontiguousarray(design_domain, dtype=bool).tobytes()),
         recovery_cutoff,
         structure_options,
+        recovery_settings.get("surface_quality"),
         str(bc.solid_boxes),
         str(bc.void_boxes),
         str(bc.solid_cylinders),
@@ -361,7 +386,6 @@ def build_topology_output(
         str(bc.joint_pin_cylinders),
         hash(np.ascontiguousarray(passive_solid_mask).tobytes()),
         hash(np.ascontiguousarray(passive_void_mask).tobytes()),
-        _SURFACE_RECOVERY_CACHE_REVISION,
         _cad_shape_cache_identity(source_cad_shape),
         _cad_shape_cache_identity(study.source_design_domain) if is_infill_study else None,
         tuple(_cad_shape_cache_identity(shape) for shape in explicit_solid_shapes),
@@ -391,7 +415,7 @@ def build_topology_output(
             else None
         )
         filtered_recovery_used = (
-            result.recovery_density is not None and recovery_field is not density
+            result.recovery_density is not None and recovery_field is not envelope_field
         )
         if (
             structure_options.mode == "solid"
@@ -405,7 +429,7 @@ def build_topology_output(
                 )
             )
         ):
-            projected_recovery = recover_surface(density, density_cutoff)
+            projected_recovery = recover_surface(envelope_field, density_cutoff)
             projected_components = int(
                 (projected_recovery or {})
                 .get("surface_quality", {})
@@ -461,16 +485,17 @@ def build_topology_output(
         # the unsized initial one-voxel member thickness.
         structure_options = resolved_options
         setattr(node, "_last_structure_options", structure_options)
-        manufactured_density = build_manufacturing_field(
-            density,
-            density_cutoff,
-            structure_options,
-            passive_solid_mask=passive_solid_mask,
-            passive_void_mask=passive_void_mask,
-            member_plan=member_plan,
-        )
+        if not is_infill_study:
+            manufactured_density = build_manufacturing_field(
+                density,
+                density_cutoff,
+                structure_options,
+                passive_solid_mask=passive_solid_mask,
+                passive_void_mask=passive_void_mask,
+                member_plan=member_plan,
+            )
     if isinstance(recovered, dict) and recovered.get("recovery_field_fallback"):
-        recovery_field = density
+        recovery_field = envelope_field
         recovery_cutoff = density_cutoff
     if is_infill_study and isinstance(recovered, dict):
         geometric_density = recovered.get("manufactured_density")
@@ -504,6 +529,7 @@ def build_topology_output(
     )
     final_volume = float(source_material_fraction * source_volume)
     material_density = float(material.get("rho", material.get("density", 0.0)))
+    mass_available = not is_infill_study or material_density > 0.
     analysis_grid_manufactured_material_fraction = (
         _source_material_fraction(manufactured_density, design_domain)
         if manufactured_density is not None
@@ -536,7 +562,11 @@ def build_topology_output(
         if manufactured_density is not None
         else final_volume
     )
-    manufactured_volume = recovery_reference_volume
+    manufactured_volume = (
+        recovered_design_volume
+        if is_infill_study and recovered_design_volume is not None
+        else recovery_reference_volume
+    )
     manufactured_material_fraction = (
         manufactured_volume / source_volume if source_volume > 1e-12 else 0.0
     )
@@ -545,9 +575,17 @@ def build_topology_output(
         objective_full_run_change_pct,
         objective_baseline_index,
     ) = _objective_reduction_metrics(result)
+    # A lattice result recovers its envelope (cells and solid), so compare
+    # it with the envelope on the analysis grid, not with the cell material.
+    drift_reference_volume = (
+        float(_source_material_fraction((envelope_field >= density_cutoff).astype(float),
+                                        design_domain)
+              * source_volume)
+        if lattice_result else recovery_reference_volume
+    )
     recovery_volume_delta_pct = (
-        100.0 * (recovered_design_volume / recovery_reference_volume - 1.0)
-        if (recovered_design_volume is not None and recovery_reference_volume > 1e-12)
+        100.0 * (recovered_design_volume / drift_reference_volume - 1.0)
+        if (recovered_design_volume is not None and drift_reference_volume > 1e-12)
         else None
     )
     voxel_edge_lengths = np.asarray(
@@ -577,23 +615,23 @@ def build_topology_output(
             "requested_minimum_solid_size": float(
                 node.get_property("topology_minimum_solid_size_mm") or 0.0
             ),
-            "requested_minimum_void_size": float(
-                node.get_property("topology_minimum_void_size_mm") or 0.0
-            ),
             "filter_radius": float(problem.rmin),
             "filter_radius_units": (
                 "model units" if problem.filter_radius_is_physical else "voxel units"
             ),
             "minimum_solid_size": float(problem.minimum_solid_size),
-            "minimum_void_size": float(problem.minimum_void_size),
             "minimum_solid_size_elements": _feature_elements(
                 problem.minimum_solid_size
             ),
-            "minimum_void_size_elements": _feature_elements(problem.minimum_void_size),
             "voxel_edge_lengths": [float(value) for value in voxel_edge_lengths],
             "active_topology_axes": ["XYZ"[axis] for axis in length_scale_active_axes],
         },
         "load_aggregation": problem.load_aggregation,
+        "manufacturing_controls": {
+            "symmetry_axes": problem.symmetry_axes,
+            "extrusion_axis": problem.extrusion_axis,
+            "draw_direction": problem.draw_direction,
+        },
         "stress_aggregation": (
             {
                 "method": "adaptive-scaled p-norm of von Mises stress",
@@ -626,6 +664,13 @@ def build_topology_output(
         "requested_structure_options": requested_structure_options,
         "member_plan": member_plan,
         "density_cutoff": density_cutoff,
+        # The Density view thresholds `density`. A lattice's material fraction
+        # inside its body is at least the cutoff times the minimum density.
+        "display_density_cutoff": (
+            float(density_cutoff) * float(problem.lattice_min_density)
+            if lattice_result
+            else density_cutoff
+        ),
         # The smooth-boundary viewer contours a field the same way recovery
         # does, so it has to be handed the same field. Contouring the projected
         # `density` instead showed the viewer a terraced boundary that did not
@@ -654,27 +699,32 @@ def build_topology_output(
         "density_equivalent_volume": final_volume,
         "total_volume": total_volume,
         "source_volume": source_volume,
-        "mass": final_volume * material_density,
-        "density_equivalent_mass": final_volume * material_density,
+        "mass": final_volume * material_density if mass_available else None,
+        "density_equivalent_mass": final_volume * material_density if mass_available else None,
         "recovered_design_volume": recovered_design_volume,
         "recovered_design_mass": (
             recovered_design_volume * material_density
-            if recovered_design_volume is not None
+            if recovered_design_volume is not None and mass_available
             else None
         ),
         "recovered_assembly_volume": recovered_assembly_volume,
         "recovered_assembly_mass": (
             recovered_assembly_volume * material_density
-            if recovered_assembly_volume is not None
+            if recovered_assembly_volume is not None and mass_available
             else None
         ),
         "assembly_hardware_volume": assembly_hardware_volume,
         "recovery_volume_delta_pct": recovery_volume_delta_pct,
         "recovery_volume_reference": (
-            "manufactured structure"
+            "lattice envelope"
+            if lattice_result
+            else "manufactured structure"
             if manufactured_density is not None
             else "density-equivalent design"
         ),
+        "lattice_optimization": result.lattice,
+        "lattice_existence": result.lattice_existence,
+        "lattice_cell_density": result.lattice_cell_density,
         "manufacturing": {
             "structure": structure_options.display_name,
             "process": "Unrestricted",
@@ -732,7 +782,7 @@ def build_topology_output(
             ),
             "material_fraction": manufactured_material_fraction,
             "volume": manufactured_volume,
-            "mass": manufactured_volume * material_density,
+            "mass": manufactured_volume * material_density if mass_available else None,
             "analysis_grid_material_fraction": (
                 analysis_grid_manufactured_material_fraction
             ),
@@ -845,7 +895,10 @@ def build_topology_output(
 
     if is_infill_study:
         if isinstance(recovered, dict):
-            output["passive_regions"].update(recovered.get("preserved_lattice_geometry") or {})
+            # Its triangles never replace the original CAD selection; export
+            # certifies the preserved regions against that CAD.
+            for key, value in (recovered.get("preserved_lattice_geometry") or {}).items():
+                output["passive_regions"].setdefault(key, value)
         _apply_lattice_infill_reporting(
             node, output, recovered, requested_structure_options
         )
@@ -890,11 +943,9 @@ def _apply_lattice_infill_reporting(
     surface = recovered.get("surface_quality") if isinstance(recovered, dict) else None
     output["study_kind"] = "lattice_infill"
 
-    achieved = None
-    if isinstance(sizing, dict) and sizing.get("achieved_relative_density"):
-        achieved = float(sizing["achieved_relative_density"])
-    elif isinstance(connectivity, dict) and connectivity.get("relative_density"):
-        achieved = float(connectivity["relative_density"])
+    sizing = sizing or {}
+    surface = surface or {}
+    achieved = sizing.get("mesh_relative_density", sizing.get("achieved_relative_density"))
     if achieved is not None:
         output["final_vol_frac"] = achieved
     output["target_vol_frac"] = (
@@ -904,12 +955,9 @@ def _apply_lattice_infill_reporting(
     # The delivered body count. The mesh has already had sub-resolution
     # contouring specks removed, so this is the number of bodies a slicer will
     # actually see, not a voxel-connectivity proxy for it.
-    if isinstance(surface, dict) and surface.get("connected_components"):
-        manufacturing = output.get("manufacturing")
-        if isinstance(manufacturing, dict):
-            manufacturing["meaningful_component_count"] = int(
-                surface["connected_components"]
-            )
+    bodies = surface.get("positive_outer_shell_count", surface.get("connected_components"))
+    if bodies is not None:
+        output["manufacturing"]["meaningful_component_count"] = int(bodies)
 
     output["lattice_infill"] = {
         "pattern": structure_options.display_name,
@@ -928,12 +976,12 @@ def _apply_lattice_infill_reporting(
         ),
         "skin_mode": str(node.get_property("infill_skin_mode") or "None"),
         "cell_size_voxels": float(structure_options.cell_size_voxels),
-        "member_thickness_model_units": (
-            float(sizing.get("member_thickness_model_units"))
-            if isinstance(sizing, dict)
-            and sizing.get("member_thickness_model_units") is not None
-            else None
-        ),
+        "built_member": sizing.get("built_member") or {},
+        "fixed_material_fraction": sizing.get("fixed_material_fraction"),
+        "solid_volume": output.get("recovered_design_volume"),
+        "connected_bodies": bodies,
+        "enclosed_cavities": surface.get("negative_cavity_shell_count"),
+        "watertight": surface.get("is_watertight"),
         "envelope_reach": (
             float(connectivity.get("envelope_reach"))
             if isinstance(connectivity, dict)
@@ -1008,7 +1056,15 @@ def finalize_topology_output(
             "so geometry recovery used the connected projected density. "
             "Review surface finish and refine the grid before release.",
         )
-    if manufactured_components == 0:
+    if is_infill_study and manufactured_components == 0:
+        block("no_material_component", "The lattice mesh contains no solid body.")
+    elif is_infill_study and manufactured_components > expected_components:
+        block(
+            "disconnected_lattice",
+            f"The lattice has {manufactured_components} connected bodies inside "
+            f"{expected_components} source body/bodies. Try a smaller cell size or an outer shell.",
+        )
+    elif manufactured_components == 0:
         block(
             "no_load_bearing_component",
             "The recovered result contains no meaningful load-bearing material "
@@ -1032,6 +1088,12 @@ def finalize_topology_output(
     if isinstance(connectivity, dict) and connectivity:
         reach = float(connectivity.get("envelope_reach") or 0.0)
         ligaments = int(connectivity.get("connecting_ligaments") or 0)
+        if connectivity.get("repaired_samples"):
+            advise(
+                "lattice_trim_repair",
+                "Connection repair added material outside the periodic pattern. "
+                "Inspect the added connections in the generated geometry.",
+            )
         pitch = float(connectivity.get("resolved_cell_voxels") or 0.0)
         if 0.0 < reach < 0.90:
             block(
@@ -1054,7 +1116,9 @@ def finalize_topology_output(
                 "the cell pitch so the network closes on its own.",
             )
     intermediate_fraction = float(output.get("intermediate_density_fraction") or 0.0)
-    if structure_options.mode == "solid" and intermediate_fraction > 0.10:
+    # Intermediate densities of a lattice optimization are graded cells.
+    if (structure_options.mode == "solid" and intermediate_fraction > 0.10
+            and not output.get("lattice_optimization")):
         advise(
             "intermediate_density",
             f"{intermediate_fraction:.1%} of the design domain remains at an "
@@ -1103,18 +1167,44 @@ def finalize_topology_output(
                 + (f" ({', '.join(defects)})" if defects else "")
                 + ". Repair or refine it before meshing/export.",
             )
-        recovered_components = int(surface_quality.get("connected_components") or 0)
+        # An inward shell bounds a sealed cavity inside a body; it is not a
+        # separate piece. Count outer shells as bodies and report cavities
+        # on their own, since they decide powder removal and machinability.
+        recovered_components = int(
+            surface_quality.get(
+                "positive_outer_shell_count",
+                surface_quality.get("connected_components"),
+            )
+            or 0
+        )
+        cavity_shells = int(surface_quality.get("negative_cavity_shell_count") or 0)
         hardware_components = len(
             list((output.get("multibody") or {}).get("assembly_hardware") or [])
         )
         expected_surface_components = expected_components + hardware_components
-        if recovered_components > expected_surface_components:
+        if recovered_components > expected_surface_components and not is_infill_study:
             block(
                 "recovered_surface_disconnected",
                 f"The recovered surface contains {recovered_components} "
-                "components; no more than "
+                "separate bodies; no more than "
                 f"{expected_surface_components} are expected from the design "
                 "bodies and separate joint hardware.",
+            )
+        if cavity_shells and is_infill_study:
+            advise(
+                "recovered_surface_enclosed_cavity",
+                f"The mesh encloses {cavity_shells} internal "
+                f"cavit{'y' if cavity_shells == 1 else 'ies'}. "
+                "Check whether your process needs drainage or powder removal.",
+            )
+        elif cavity_shells:
+            advise(
+                "recovered_surface_enclosed_cavity",
+                f"The recovered part contains {cavity_shells} sealed internal "
+                f"cavit{'y' if cavity_shells == 1 else 'ies'}. It cannot be "
+                "machined or cast as is, and additive manufacturing needs a "
+                "powder or resin drain; fill the cavity or add a drain hole "
+                "before release.",
             )
         # A closed, two-manifold surface can still pass through itself, and the
         # fairing and feature-snapping stages are what put it there. Every
@@ -1162,8 +1252,7 @@ def finalize_topology_output(
         )
     if not is_infill_study:
         final_fraction = float(output.get("final_vol_frac") or 0.0)
-        volume_tolerance = max(1e-4, 0.01 * float(problem.volfrac))
-        if final_fraction > float(problem.volfrac) + volume_tolerance:
+        if volume_limit_met(final_fraction, problem.volfrac, allow_solver_tolerance=True) is False:
             block(
                 "topology_volume_constraint",
                 f"Target volume is not satisfied ({final_fraction:.1%} material "
@@ -1215,14 +1304,25 @@ def finalize_topology_output(
         # setting not working, which is how this node read before.
         advise(
             "infill_pitch_coarsened_to_budget",
-            f"The requested {float(infill_summary.get('requested_cell_size') or 0.0):.3g} "
-            "cell needs a finer grid than the "
-            f"{infill_summary.get('build_quality') or 'current'} build quality "
-            f"allows, so a {float(infill_summary.get('cell_size') or 0.0):.3g} "
-            "cell was built instead. The relative density is still the one "
-            "requested — the cells are larger and there are fewer of them. "
-            "Raise Build Quality for the pitch you asked for.",
+            f"Cell size increased from {infill_summary['requested_cell_size']:.3g} mm to "
+            f"{infill_summary['cell_size']:.3g} mm to fit the grid budget.",
         )
+    if isinstance(infill_summary, dict):
+        achieved = infill_summary.get("achieved_relative_density")
+        requested = infill_summary["requested_relative_density"]
+        fixed = infill_summary.get("fixed_material_fraction") or 0.
+        if fixed > requested:
+            advise(
+                "infill_target_below_fixed_material",
+                f"The shell and any prescribed solids already occupy {fixed:.1%} of the "
+                f"source body, above the {requested:.1%} target. Reduce shell thickness or raise the target.",
+            )
+        elif achieved is not None and abs(achieved - requested) > .01:
+            advise(
+                "infill_density_target_missed",
+                f"The mesh occupies {achieved:.1%} of the source body against a {requested:.1%} target. "
+                "Review the cell size, shell thickness, and grid resolution.",
+            )
     stranded = _loads_stranded_in_void(result, problem)
     if stranded:
         block(
@@ -1271,8 +1371,6 @@ def finalize_topology_output(
         "expected_component_count": expected_components,
     }
     output["warnings"] = list(output.get("warnings") or []) + warnings_out
-    from ..verification.quality_gate import update_verification_status
-
     return update_verification_status(
         output,
         material=material,

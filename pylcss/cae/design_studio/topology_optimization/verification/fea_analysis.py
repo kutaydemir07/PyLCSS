@@ -9,9 +9,10 @@ from time import perf_counter
 
 import numpy as np
 
+from ..geometry.cad_gmsh_cli import cad_tet_mesh_cli
 from ..geometry.lattice_cad import topopt_export_formats
 from ..configuration.fea_meshing import CadFeaMeshOptions, FEA_QUALITY_OPTIONS
-from ._common import cad_tet_mesh, validate_boundary_definitions, validated_cad_shape
+from ._common import validate_boundary_definitions, validated_cad_shape
 
 
 def _lattice_input_fingerprint(geometry_hash, material, supports, loads, options, surface_tolerance=0.):
@@ -42,14 +43,14 @@ def _lattice_input_fingerprint(geometry_hash, material, supports, loads, options
         if backend=='Automatic':
             from pylcss.cae.solver_backends.sparse_static import sparse_static_available
             backend='Sparse Direct' if sparse_static_available() else 'CalculiX'
-        data = canonical(['pylcss-topopt-linear-fea-v2',backend,geometry_hash, material, supports, loads, settings, surface_tolerance])
+        data = canonical(['pylcss-topopt-linear-fea-v3',backend,geometry_hash, material, supports, loads, settings, surface_tolerance])
         return hashlib.sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode()).hexdigest()
     except (TypeError, ValueError, RuntimeError):
         return None  # Unsupported inputs disable reuse, never weaken the key.
 
 
 def is_lattice_analysis(result):
-    return bool(result.get('generated_lattice') or result.get('study_kind') == 'post_topopt_lattice')
+    return bool(result.get('generated_lattice') or result.get('study_kind') == 'lattice_optimization')
 
 
 def topopt_fea_unavailable_reason(result):
@@ -60,6 +61,8 @@ def topopt_fea_unavailable_reason(result):
         return "Unsupported study physics"
     if (result.get("multibody") or {}).get("global_joints"):
         return "Connector analysis required"
+    if result.get("lattice_optimization") and not result.get("generated_lattice"):
+        return "Generate the lattice before running verification FEA."
     if is_lattice_analysis(result):
         surface = result.get('recovered_shape')
         if not isinstance(surface, dict) or any(
@@ -72,8 +75,8 @@ def topopt_fea_unavailable_reason(result):
     if result.get("cad_shape") is None and result.get("shape") is None:
         return "Build CAD"
     report = result.get("cad_reconstruction") or {}
-    if report.get("paper_pipeline") and report.get("is_solid") is False:
-        return "CAD surfaces need stitching into a solid"
+    if report.get("is_solid") is False or report.get("export_ready") is False:
+        return "Build a valid CAD solid with restored interfaces"
     return ""
 
 
@@ -85,12 +88,48 @@ def run_topopt_fea(
     *,
     quality="Standard",
     mesh_options=None,
+    load_cases=None,
     progress_callback=None,
     cancel_callback=None,
     initial_analysis=None,
+    _shared_meshes=None,
 ):
     """Solve the current CAD or resolved lattice, using geometric boundary conditions."""
+    if load_cases:
+        from .quality_gate import _peak
+
+        case_checks = []
+        governing = None
+        governing_stress = -1.
+        shared_meshes = {}
+        for case in load_cases:
+            name = case['name']
+            if progress_callback is not None:
+                progress_callback(f'Checking {name}')
+            response = run_topopt_fea(
+                result, material, supports, case['loads'], quality=quality,
+                mesh_options=mesh_options, progress_callback=progress_callback,
+                cancel_callback=cancel_callback, _shared_meshes=shared_meshes,
+            )
+            if response is None:
+                return None
+            stress = _peak(response, 'stress')
+            displacement = _peak(response, 'displacement')
+            if stress is None or displacement is None:
+                raise ValueError(f'Load case {name!r} did not provide finite stress and displacement.')
+            if stress > governing_stress:
+                governing = dict(response, load_case=name)
+                governing_stress = stress
+            case_checks.append({
+                'name': name, 'peak_stress': stress, 'peak_displacement': displacement,
+                'compliance': response.get('compliance'),
+                'equilibrium_balanced': response.get('equilibrium_balanced'),
+                'converged': (response.get('convergence_study') or {}).get('converged'),
+            })
+        return dict(governing, case_checks=case_checks)
+
     from pylcss.cae.solver_backends import ExternalRunConfig, run_calculix_static
+    from pylcss.cae.solver_backends.mesh import straight_sided_tetrahedra
 
     reason = topopt_fea_unavailable_reason(result)
     if reason:
@@ -200,27 +239,34 @@ def run_topopt_fea(
             if progress_callback is not None:
                 progress_callback('Refining lattice stress variations and hotspots' if lattice and level > 0 else
                                   f'Meshing {target}, level {level+1} (maximum size {level_size:.4g} mm)')
-            mesher = lattice_tet_mesh if lattice else cad_tet_mesh
+            mesher = lattice_tet_mesh if lattice else cad_tet_mesh_cli
             marked = stress_refinement_elements(analysis) if lattice and level > 0 and analysis is not None else None
+            shareable = _shared_meshes is not None and (not lattice or level == 0)
+            mesh_key = (level, level_size)
+            shared_mesh = _shared_meshes.get(mesh_key) if shareable else None
             try:
-                mesh = (reuse_lattice_mesh(base_mesh, element_order=options.element_order,
-                                      max_elements=options.max_elements, refine=level > 0, marked_elements=marked)
-                    if lattice and base_mesh is not None else mesher(
-                shape,
-                size if lattice else level_size,
-                directory,
-                minimum_size=level_minimum,
-                grading=options.mesh_grading,
-                element_order=options.element_order,
-                max_elements=options.max_elements,
-                **({'refinement_level': level, 'cancel_callback': cancel_callback} if lattice else {}),
-                **({'surface_tolerance_mm': surface_tolerance} if lattice else {}),
-                ))
+                if shared_mesh is not None:
+                    mesh = shared_mesh
+                elif lattice and base_mesh is not None:
+                    mesh = reuse_lattice_mesh(
+                        base_mesh, element_order=options.element_order, max_elements=options.max_elements,
+                        refine=level > 0, marked_elements=marked,
+                    )
+                else:
+                    mesh = mesher(
+                        shape, size if lattice else level_size, directory,
+                        minimum_size=level_minimum, grading=options.mesh_grading,
+                        element_order=options.element_order, max_elements=options.max_elements,
+                        cancel_callback=cancel_callback,
+                        **({'refinement_level': level, 'surface_tolerance_mm': surface_tolerance} if lattice else {}),
+                    )
             except ValueError as error:
                 if level>0 and analysis is not None and 'elements' in str(error) and ('limit' in str(error) or 'exceed' in str(error)):
                     refinement_stop_reason=str(error)
                     break
                 raise
+            if shareable and shared_mesh is None:
+                _shared_meshes[mesh_key] = mesh
             if lattice and level == 0:
                 base_mesh = mesh
             if cancelled():
@@ -251,7 +297,8 @@ def run_topopt_fea(
             meshing_seconds = perf_counter() - meshing_started
             solve_started = perf_counter()
             analysis = None
-            if options.solver_backend != 'CalculiX':
+            curved = options.solver_backend != 'CalculiX' and not straight_sided_tetrahedra(mesh)
+            if options.solver_backend != 'CalculiX' and not curved:
                 from pylcss.cae.solver_backends.sparse_static import run_sparse_static
                 analysis = run_sparse_static(mesh, material, supports, loads, cancel_callback=cancel_callback)
                 if analysis is None and options.solver_backend == 'Sparse Direct':
@@ -265,6 +312,8 @@ def run_topopt_fea(
                         cancel_callback=cancel_callback,
                     ),
                 )
+                if curved:
+                    analysis.setdefault("warnings", []).append("Used CalculiX for curved C3D10 geometry.")
             meshing_report = getattr(mesh, 'surface_meshing_report' if lattice else 'cad_meshing_report', {})
             native_warnings = meshing_report.get("native_warnings", [])
             if native_warnings:
@@ -297,9 +346,9 @@ def run_topopt_fea(
                                             else 'Native CAD remeshing with smaller elements' if level>0
                                             else 'Initial volume mesh'),
                     "minimum_element_size": level_minimum,
-                    **({'surface_meshing': meshing_report} if lattice else
-                       {'cad_meshing': getattr(mesh, 'cad_meshing_report', {'backend': 'Netgen'})}),
+                    ('surface_meshing' if lattice else 'cad_meshing'): meshing_report,
                     "meshing": meshing_report,
+                    "mesh_reused_across_cases": shared_mesh is not None,
                     "compliance": analysis.get("compliance"),
                     "peak_von_mises": analysis.get(
                         "peak_stress_nodal", analysis.get("max_stress_gauss")

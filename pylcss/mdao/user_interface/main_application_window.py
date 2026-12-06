@@ -33,6 +33,7 @@ from pylcss.user_interface.common import (
     THEMES,
     apply_theme,
     current_theme,
+    is_theme_applied,
     retheme_node_graph,
     retheme_widget_styles,
 )
@@ -194,8 +195,6 @@ class MainWindow(QtWidgets.QMainWindow):
             "Visual node-based system modeling environment. Create and connect computational nodes to define mathematical relationships between design variables and system outputs.",
         )
 
-        self.cad_widget = None
-
         # 3. Surrogate Training Tab (NEW)
         # Pass modeling_widget to it so it can access the graph nodes
         self.surrogate_widget: SurrogateTrainingWidget = SurrogateTrainingWidget(
@@ -283,12 +282,18 @@ class MainWindow(QtWidgets.QMainWindow):
             self.menu_bar.addAction(action)
             self._page_actions.append(action)
 
-        self._set_theme(current_theme(), persist=False)
+        active_theme = current_theme()
+        if is_theme_applied(active_theme):
+            self.apply_theme(active_theme)
+        else:
+            self._set_theme(active_theme, persist=False)
 
     def _set_theme(self, theme_name: str, *, persist: bool = True) -> None:
         """Apply a complete application theme, including non-Qt canvases."""
         theme_name = apply_theme(theme_name, persist=persist)
-        self.apply_theme(theme_name)
+        app = QtWidgets.QApplication.instance()
+        if app is None or self not in app.topLevelWidgets():
+            self.apply_theme(theme_name)
 
     def apply_theme(self, theme_name: str) -> None:
         """Apply theme to MDAO window components."""
@@ -298,7 +303,7 @@ class MainWindow(QtWidgets.QMainWindow):
         palette = THEMES[theme_name]
         self._apply_workspace_palettes(theme_name)
         self._refresh_main_tab_chrome(theme_name)
-        graphs = [getattr(self.cad_widget, "graph", None)]
+        graphs = []
         current_system_graph = getattr(self.modeling_widget, "current_graph", None)
         if current_system_graph is not None:
             graphs.append(current_system_graph)
@@ -315,12 +320,6 @@ class MainWindow(QtWidgets.QMainWindow):
             if graph is None:
                 continue
             retheme_node_graph(graph, theme_name)
-
-        if self.cad_widget is not None and hasattr(self.cad_widget, "apply_theme"):
-            try:
-                self.cad_widget.apply_theme(theme_name)
-            except Exception:
-                pass
 
         themed_components = (
             ("system modeling", self.modeling_widget),
@@ -524,12 +523,6 @@ class MainWindow(QtWidgets.QMainWindow):
     def _collect_active_tasks(self) -> list[str]:
         tasks: list[str] = []
 
-        if (
-            hasattr(self.cad_widget, "_execution_is_active")
-            and self.cad_widget._execution_is_active()
-        ):
-            tasks.append("CAD computation")
-
         optimization_worker = getattr(self.optimization_widget, "worker", None)
         if optimization_worker is not None and optimization_worker.isRunning():
             tasks.append("optimization")
@@ -586,11 +579,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if hasattr(self, "_tab_icon_names"):
             self._refresh_main_tab_chrome(current_theme(), index)
         current_widget = self.tabs.widget(index)
-        if current_widget == self.cad_widget:
-            QtCore.QTimer.singleShot(
-                0, self.cad_widget.viewer.ensure_navigation_cube_visible
-            )
-        elif current_widget == self.surrogate_widget:
+        if current_widget == self.surrogate_widget:
             self.surrogate_widget.refresh_nodes()
         elif current_widget == self.sensitivity_widget:
             self.sensitivity_widget.refresh_outputs()

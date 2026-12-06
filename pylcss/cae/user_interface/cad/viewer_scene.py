@@ -24,7 +24,7 @@ __all__ = ["SceneRenderingMixin"]
 
 class SceneRenderingMixin:
     def showEvent(self, event):
-        """Restore the Qt navigation overlay after a parent tab is shown."""
+        """Re-place the navigation cube after a parent tab is shown."""
         super().showEvent(event)
         if hasattr(self, "_nav_cube"):
             QtCore.QTimer.singleShot(0, self.ensure_navigation_cube_visible)
@@ -123,16 +123,40 @@ class SceneRenderingMixin:
         if (layers or void_layers) and fade_base and self.current_actor is not None:
             self._non_design_base_actor = (self.current_actor, self.current_actor.GetProperty().GetOpacity())
             self.current_actor.GetProperty().SetOpacity(0.22)
+        from vtk.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray
+
         for layer, is_void in [(layer, False) for layer in layers] + [(layer, True) for layer in void_layers]:
-            vertices, triangles = private_cad_mesh_copy(layer).tessellate(0.05, 0.1)
+            if (
+                isinstance(layer, dict)
+                and layer.get("vertices") is not None
+                and layer.get("triangles") is not None
+            ):
+                np_verts = np.ascontiguousarray(layer["vertices"], dtype=np.float64).reshape(-1, 3)
+                np_tris = np.ascontiguousarray(layer["triangles"], dtype=np.int64).reshape(-1, 3)
+            else:
+                cached_tri = getattr(layer, "_pylcss_non_design_tri", None)
+                if cached_tri is not None:
+                    np_verts, np_tris = cached_tri
+                else:
+                    vertices, triangles = private_cad_mesh_copy(layer).tessellate(0.05, 0.1)
+                    np_verts = np.ascontiguousarray(
+                        [(v.x, v.y, v.z) for v in vertices], dtype=np.float64
+                    ).reshape(-1, 3)
+                    np_tris = np.ascontiguousarray(triangles, dtype=np.int64).reshape(-1, 3)
+                    try:
+                        layer._pylcss_non_design_tri = (np_verts, np_tris)
+                    except Exception:
+                        pass
+            if np_verts.size == 0 or np_tris.size == 0:
+                continue
             points = vtk.vtkPoints()
-            for vertex in vertices:
-                points.InsertNextPoint(*vertex.toTuple())
+            points.SetData(numpy_to_vtk(np_verts, deep=True, array_type=vtk.VTK_DOUBLE))
+            n_tris = len(np_tris)
+            conn = np.empty((n_tris, 4), dtype=np.int64)
+            conn[:, 0] = 3
+            conn[:, 1:] = np_tris
             cells = vtk.vtkCellArray()
-            for triangle in triangles:
-                cells.InsertNextCell(3)
-                for index in triangle:
-                    cells.InsertCellPoint(index)
+            cells.SetCells(n_tris, numpy_to_vtkIdTypeArray(conn.ravel(), deep=True))
             polydata = vtk.vtkPolyData()
             polydata.SetPoints(points)
             polydata.SetPolys(cells)
@@ -231,13 +255,8 @@ class SceneRenderingMixin:
 
     def _position_nav_cube(self):
         """Keep the NavCube anchored to the bottom-left of the VTK area."""
-        margin = 8
-        playback_clearance = self._bottom_overlay_clearance(margin)
-        y = self.height() - NavCubeWidget.SIZE - margin - playback_clearance
-        y = max(margin, y)
-        self._nav_cube.move(margin, y)
-        self._nav_cube.raise_()
-        self._nav_cube.show()
+        margin = NavCubeWidget.MARGIN
+        self._nav_cube.set_offset(margin, margin + self._bottom_overlay_clearance(margin))
 
     def _bottom_overlay_clearance(self, margin):
         if not hasattr(self, "_crash_panel") or not self._crash_panel.isVisible():
@@ -248,7 +267,7 @@ class SceneRenderingMixin:
         return panel_height + margin
 
     def ensure_navigation_cube_visible(self):
-        """Synchronize and raise the cube after tab, layout, or native-window changes."""
+        """Synchronize the cube after tab, layout, or native-window changes."""
         if self._viewer_closed:
             return
         if not hasattr(self, "_nav_cube") or not hasattr(self, "vtkWidget"):
@@ -256,20 +275,14 @@ class SceneRenderingMixin:
         self._position_nav_cube()
         self._nav_cube.update_rotation(self.renderer.GetActiveCamera())
         self._nav_cube.setVisible(True)
-        self._nav_cube.raise_()
-        self._nav_cube.update()
+        self._request_render()
 
     def _on_vtk_render(self):
-        """Sync NavCube rotation to camera after every VTK render."""
+        """Finish deferred setup after a VTK render."""
         if self._viewer_closed:
             return
-        try:
-            self._nav_cube.update_rotation(self.renderer.GetActiveCamera())
-            self._nav_cube.raise_()
-        except Exception:
-            logging.getLogger(__name__).debug(
-                "Optional UI operation failed.", exc_info=True
-            )
+        # The navigation cube follows the camera from the scene renderer's
+        # StartEvent, before each frame is drawn.
         # First render is the earliest point the OpenGL context can be
         # inspected; shader-dependent features stay off until it passes.
         try:
@@ -765,9 +778,10 @@ class SceneRenderingMixin:
         # so a 20-band legend stays readable.
         bands = getattr(self, "_contour_bands", None)
         n_labels = min(int(bands) + 1, 13) if bands else 6
+        label_format = self._legend_label_format(n_labels)
         for setter in (
             lambda: bar.SetNumberOfLabels(n_labels),
-            lambda: bar.SetLabelFormat("%.3g"),
+            lambda: bar.SetLabelFormat(label_format),
             lambda: bar.SetUnconstrainedFontSize(True),
             lambda: bar.SetBarRatio(0.22),  # slim colour strip, room for labels
             lambda: bar.SetTextPad(6),
@@ -804,6 +818,32 @@ class SceneRenderingMixin:
                 "Optional UI operation failed.", exc_info=True
             )
 
+    def _legend_label_format(self, n_labels):
+        """One number format for every legend tick, set by the tick spacing.
+
+        A per-label "%.3g" mixes 227 with 90.9 on the same legend; a shared
+        count of decimals keeps the column aligned and comparable.
+        """
+        # The range given with the title; the lookup table only learns its
+        # range from the mapper at the next render.
+        legend_range = getattr(self, "_legend_range", None)
+        if legend_range is None:
+            return "%.3g"
+        try:
+            low, high = float(legend_range[0]), float(legend_range[1])
+        except (TypeError, ValueError):
+            return "%.3g"
+        largest = max(abs(low), abs(high))
+        if not np.isfinite(largest) or largest == 0.0:
+            return "%.3g"
+        if largest >= 1e5 or largest < 1e-3:
+            return "%.2e"
+        step = abs(high - low) / max(int(n_labels) - 1, 1)
+        if step <= 0.0:
+            return "%.3g"
+        decimals = int(min(4, max(0, 1 - np.floor(np.log10(step)))))
+        return f"%.{decimals}f"
+
     def _update_scalar_bar(self, title, min_val, max_val, lut=None):
         """Update and show the scalar bar."""
         if not title:
@@ -812,10 +852,11 @@ class SceneRenderingMixin:
 
         compact_titles = {
             "Von Mises Stress (MPa)": "Von Mises Stress\n(MPa)",
-            "Equivalent Plastic Strain": "Plastic Strain",
+            "Equivalent Plastic Strain": "Equivalent\nPlastic Strain",
             "Element Failure (0=intact, 1=failed)": "Element Failure",
         }
         self.scalar_bar.SetTitle(compact_titles.get(str(title), str(title)))
+        self._legend_range = (min_val, max_val)
 
         if lut:
             self.scalar_bar.SetLookupTable(lut)
@@ -1150,8 +1191,13 @@ class SceneRenderingMixin:
         # Mesh the entire B-rep once with a tolerance in model units. Meshing
         # each face using relative deflection can visibly coarsen large patches.
         absolute_mesh = None
+        if display_mesh is None:
+            display_mesh = getattr(shape, "_pylcss_display_mesh", None) or getattr(
+                topo_shape, "_pylcss_display_mesh", None
+            )
         if isinstance(display_mesh, dict) and len(display_mesh.get("face_ranges", ())) == len(occ_faces):
-            absolute_mesh = (np.asarray(display_mesh["vertices"]), np.asarray(display_mesh["faces"]),
+            absolute_mesh = (np.asarray(display_mesh["vertices"], dtype=np.float64),
+                             np.asarray(display_mesh["faces"], dtype=np.int64),
                              display_mesh["face_ranges"])
         if absolute_mesh is None:
             try:
@@ -1166,63 +1212,97 @@ class SceneRenderingMixin:
                 absolute_mesh = tessellate_cad_absolute(
                     topo_shape, max(1e-4, min(.1, diagonal * 1e-3)), .5, return_face_ranges=True,
                 )
+                if absolute_mesh is not None and len(absolute_mesh[2]) == len(occ_faces):
+                    cached_payload = {
+                        "vertices": np.ascontiguousarray(absolute_mesh[0], dtype=np.float64),
+                        "faces": np.ascontiguousarray(absolute_mesh[1], dtype=np.int64),
+                        "face_ranges": tuple(absolute_mesh[2]),
+                    }
+                    try:
+                        topo_shape._pylcss_display_mesh = cached_payload
+                    except Exception:
+                        pass
             except Exception:
                 logging.getLogger(__name__).debug("Absolute CAD display mesh unavailable", exc_info=True)
 
         if use_per_face:
-            for face_idx, occ_face in enumerate(occ_faces):
-                face_pd = vtk.vtkPolyData()
-                face_points = vtk.vtkPoints()
-                face_polys = vtk.vtkCellArray()
+            from vtk.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray
 
-                try:
-                    if absolute_mesh is not None:
-                        vertices, mesh_triangles, ranges = absolute_mesh
-                        start, end, triangle_start, triangle_end = ranges[face_idx]
-                        tri = (vertices[start:end].tolist(),
-                               (mesh_triangles[triangle_start:triangle_end] - start).tolist())
-                    else:
-                        tri = private_cad_mesh_copy(occ_face).tessellate(tolerance=0.1, angularTolerance=0.2)
-                    if isinstance(tri, dict):
-                        verts = tri.get("vertices") or tri.get("verts") or []
-                        triangles = tri.get("triangles") or tri.get("faces") or []
-                    else:
-                        verts, triangles = tri[0], tri[1]
-
-                    if not verts:
+            if absolute_mesh is not None:
+                all_verts = np.ascontiguousarray(absolute_mesh[0], dtype=np.float64).reshape(-1, 3)
+                all_tris = np.ascontiguousarray(absolute_mesh[1], dtype=np.int64).reshape(-1, 3)
+                ranges = absolute_mesh[2]
+                combined_points.SetData(numpy_to_vtk(all_verts, deep=True, array_type=vtk.VTK_DOUBLE))
+                n_all_tris = len(all_tris)
+                if n_all_tris > 0:
+                    comb_conn = np.empty((n_all_tris, 4), dtype=np.int64)
+                    comb_conn[:, 0] = 3
+                    comb_conn[:, 1:] = all_tris
+                    combined_polys.SetCells(
+                        n_all_tris, numpy_to_vtkIdTypeArray(comb_conn.ravel(), deep=True)
+                    )
+                for face_idx in range(len(occ_faces)):
+                    start, end, tri_start, tri_end = ranges[face_idx]
+                    if end <= start or tri_end <= tri_start:
                         self._face_polydata_list.append(None)
                         continue
-
-                    pt_offset = combined_points.GetNumberOfPoints()
-                    local_pt_offset = face_points.GetNumberOfPoints()
-
-                    for v in verts:
-                        coordinates = (v.x, v.y, v.z) if hasattr(v, "x") else v
-                        combined_points.InsertNextPoint(*coordinates)
-                        face_points.InsertNextPoint(*coordinates)
-
-                    for t in triangles:
-                        # Combined mesh
-                        combined_polys.InsertNextCell(3)
-                        combined_polys.InsertCellPoint(t[0] + pt_offset)
-                        combined_polys.InsertCellPoint(t[1] + pt_offset)
-                        combined_polys.InsertCellPoint(t[2] + pt_offset)
-                        self._face_map[global_cell_idx] = face_idx
-                        global_cell_idx += 1
-
-                        # Per-face mesh
-                        face_polys.InsertNextCell(3)
-                        face_polys.InsertCellPoint(t[0] + local_pt_offset)
-                        face_polys.InsertCellPoint(t[1] + local_pt_offset)
-                        face_polys.InsertCellPoint(t[2] + local_pt_offset)
-
-                    face_pd.SetPoints(face_points)
-                    face_pd.SetPolys(face_polys)
+                    f_verts = np.ascontiguousarray(all_verts[start:end], dtype=np.float64)
+                    f_tris = np.ascontiguousarray(all_tris[tri_start:tri_end] - start, dtype=np.int64)
+                    n_ft = len(f_tris)
+                    f_pts = vtk.vtkPoints()
+                    f_pts.SetData(numpy_to_vtk(f_verts, deep=True, array_type=vtk.VTK_DOUBLE))
+                    f_conn = np.empty((n_ft, 4), dtype=np.int64)
+                    f_conn[:, 0] = 3
+                    f_conn[:, 1:] = f_tris
+                    f_polys = vtk.vtkCellArray()
+                    f_polys.SetCells(n_ft, numpy_to_vtkIdTypeArray(f_conn.ravel(), deep=True))
+                    face_pd = vtk.vtkPolyData()
+                    face_pd.SetPoints(f_pts)
+                    face_pd.SetPolys(f_polys)
                     self._face_polydata_list.append(face_pd)
-
-                except Exception:
-                    self._face_polydata_list.append(None)
-                    continue
+                    self._face_map.update(dict.fromkeys(range(tri_start, tri_end), face_idx))
+            else:
+                for face_idx, occ_face in enumerate(occ_faces):
+                    try:
+                        tri = private_cad_mesh_copy(occ_face).tessellate(tolerance=0.1, angularTolerance=0.2)
+                        if isinstance(tri, dict):
+                            verts = tri.get("vertices") or tri.get("verts") or []
+                            triangles = tri.get("triangles") or tri.get("faces") or []
+                        else:
+                            verts, triangles = tri[0], tri[1]
+                        if not verts:
+                            self._face_polydata_list.append(None)
+                            continue
+                        f_verts = np.ascontiguousarray(
+                            [(v.x, v.y, v.z) if hasattr(v, "x") else v for v in verts],
+                            dtype=np.float64,
+                        ).reshape(-1, 3)
+                        f_tris = np.ascontiguousarray(triangles, dtype=np.int64).reshape(-1, 3) if triangles else np.empty((0, 3), dtype=np.int64)
+                        pt_offset = combined_points.GetNumberOfPoints()
+                        for v in f_verts:
+                            combined_points.InsertNextPoint(float(v[0]), float(v[1]), float(v[2]))
+                        for t in f_tris:
+                            combined_polys.InsertNextCell(3)
+                            combined_polys.InsertCellPoint(int(t[0]) + pt_offset)
+                            combined_polys.InsertCellPoint(int(t[1]) + pt_offset)
+                            combined_polys.InsertCellPoint(int(t[2]) + pt_offset)
+                            self._face_map[global_cell_idx] = face_idx
+                            global_cell_idx += 1
+                        f_pts = vtk.vtkPoints()
+                        f_pts.SetData(numpy_to_vtk(f_verts, deep=True, array_type=vtk.VTK_DOUBLE))
+                        f_polys = vtk.vtkCellArray()
+                        if len(f_tris):
+                            f_conn = np.empty((len(f_tris), 4), dtype=np.int64)
+                            f_conn[:, 0] = 3
+                            f_conn[:, 1:] = f_tris
+                            f_polys.SetCells(len(f_tris), numpy_to_vtkIdTypeArray(f_conn.ravel(), deep=True))
+                        face_pd = vtk.vtkPolyData()
+                        face_pd.SetPoints(f_pts)
+                        face_pd.SetPolys(f_polys)
+                        self._face_polydata_list.append(face_pd)
+                    except Exception:
+                        self._face_polydata_list.append(None)
+                        continue
 
             poly_data = vtk.vtkPolyData()
             poly_data.SetPoints(combined_points)
@@ -1360,9 +1440,6 @@ class SceneRenderingMixin:
 
         if dataset is None:
             return
-        if dataset.GetCellData().GetArray('SurfaceGroup') is not None:
-            self._configure_surface_group_picking(dataset)
-            return
         try:
             n_cells = int(dataset.GetNumberOfCells())
             n_points = int(dataset.GetNumberOfPoints())
@@ -1376,9 +1453,14 @@ class SceneRenderingMixin:
                 # deliberately unavailable for this dense raw surface.
                 self._mesh_picking_too_dense = True
                 return
+            if dataset.GetCellData().GetArray('SurfaceGroup') is not None:
+                self._configure_surface_group_picking(dataset)
+                return
 
-            all_points = np.array(
-                [dataset.GetPoint(i) for i in range(n_points)], dtype=float
+            from vtk.util.numpy_support import vtk_to_numpy
+
+            all_points = np.asarray(
+                vtk_to_numpy(dataset.GetPoints().GetData()), dtype=float
             )
             mins = np.min(all_points, axis=0)
             maxs = np.max(all_points, axis=0)
@@ -1601,7 +1683,7 @@ class SceneRenderingMixin:
             # projects. New clicks resolve to geometric feature regions, so a
             # cylindrical side, cone, fillet, or freeform smooth face can be
             # selected as one surface instead of only ±X/±Y/±Z end patches.
-            from pylcss.cae.design_studio.nodes.mesh_selection import (
+            from pylcss.cae.studies.mesh_selection import (
                 _feature_surface_component_indices,
             )
 
@@ -1647,23 +1729,42 @@ class SceneRenderingMixin:
             self._face_polydata_list = []
 
     def _configure_surface_group_picking(self, dataset):
-        """Pick a whole AMRTO sparse layout from any of its display cells."""
+        """Pick a whole surface layout group (one CAD face) from any of its display cells."""
         from vtk.util.numpy_support import vtk_to_numpy
-        from pylcss.cae.design_studio.nodes.mesh_selection import _MESH_LAYOUT_INDEX_BASE
+        from pylcss.cae.studies.mesh_selection import _MESH_LAYOUT_INDEX_BASE
+        n_cells = int(dataset.GetNumberOfCells())
+        if n_cells > _MESH_PICKING_MAX_SURFACE_CELLS:
+            self._mesh_picking_too_dense = True
+            return
         groups = vtk_to_numpy(dataset.GetCellData().GetArray('SurfaceGroup'))
         points = vtk_to_numpy(dataset.GetPoints().GetData())
+        cell_areas = None
+        if hasattr(vtk, "vtkCellSizeFilter"):
+            size_filter = vtk.vtkCellSizeFilter()
+            size_filter.SetInputData(dataset)
+            size_filter.ComputeVertexCountOff()
+            size_filter.ComputeLengthOff()
+            size_filter.ComputeVolumeOff()
+            size_filter.ComputeAreaOn()
+            size_filter.Update()
+            area_arr = size_filter.GetOutput().GetCellData().GetArray("Area")
+            if area_arr is not None and area_arr.GetNumberOfTuples() == n_cells:
+                cell_areas = np.asarray(vtk_to_numpy(area_arr), dtype=float)
         for group in np.unique(groups):
             cell_ids = np.flatnonzero(groups == group)
             region = self._polydata_from_cells(dataset, cell_ids.tolist())
             region_points = vtk_to_numpy(region.GetPoints().GetData())
             center = region_points.mean(axis=0)
-            area = 0.
-            for cell_id in cell_ids:
-                cell = dataset.GetCell(int(cell_id))
-                ids = [cell.GetPointId(i) for i in range(cell.GetNumberOfPoints())]
-                corners = points[ids]
-                for i in range(1, len(corners)-1):
-                    area += .5*np.linalg.norm(np.cross(corners[i]-corners[0], corners[i+1]-corners[0]))
+            if cell_areas is not None:
+                area = float(np.sum(cell_areas[cell_ids]))
+            else:
+                area = 0.0
+                for cell_id in cell_ids:
+                    cell = dataset.GetCell(int(cell_id))
+                    ids = [cell.GetPointId(i) for i in range(cell.GetNumberOfPoints())]
+                    corners = points[ids]
+                    for i in range(1, len(corners)-1):
+                        area += .5*np.linalg.norm(np.cross(corners[i]-corners[0], corners[i+1]-corners[0]))
             face_index = len(self._all_occ_faces)
             self._all_occ_faces.append({
                 'mesh_virtual_face': True, 'selector': 'Surface Group',

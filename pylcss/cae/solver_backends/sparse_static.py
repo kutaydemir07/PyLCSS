@@ -207,14 +207,27 @@ def run_sparse_static(mesh, material, supports, loads, *, cancel_callback=None):
         np.add.at(nodal_energy, conn[index], energy_density*volumes)
     nodal_energy /= np.maximum(weight, 1e-30)
     yield_strength = float(material.get('yield_strength', material.get('yield_stress', 0.)) or 0.)
+    rho = float(material.get('rho', material.get('density', 0.)) or 0.)
+    total_volume = float(volumes.sum())
     maximum_displacement = float(np.linalg.norm(displacement.reshape(-1, 3), axis=1).max())
     characteristic_length = max(float(np.ptp(mesh.p, axis=1).max()), 1e-9)
     auto_scale = float(np.clip(.05*characteristic_length/maximum_displacement, 1., 200.)) if maximum_displacement > 1e-9 else 1.
-    safety = yield_strength/np.maximum(nodal_stress, 1e-30) if yield_strength > 0 else None
+    peak_vm = float(nodal_stress.max()) if nodal_stress.size else 0.0
+    if yield_strength > 0.0 and nodal_stress.size:
+        safety = np.where(
+            nodal_stress > 1e-12,
+            np.clip(yield_strength / np.maximum(nodal_stress, 1e-12), 0.01, 100.0),
+            100.0,
+        )
+        # Keep the reported scalar unclipped to match CalculiX summaries.
+        min_safety = float(yield_strength / peak_vm) if peak_vm > 1e-12 else None
+    else:
+        safety = None
+        min_safety = None
     gauss_vm = np.sqrt(np.maximum(0., .5*((stress_q[..., 0]-stress_q[..., 1])**2+(stress_q[..., 1]-stress_q[..., 2])**2
                      +(stress_q[..., 2]-stress_q[..., 0])**2)+3*np.sum(stress_q[..., 3:]**2, axis=-1)))
-    return dict(type='fea', backend='scikit-fem / MKL PARDISO', mesh=mesh, displacement=displacement,
-        stress=nodal_stress, stress_tensor=tensor_sum, peak_stress_nodal=float(nodal_stress.max()),
+    result = dict(type='fea', backend='scikit-fem / MKL PARDISO', mesh=mesh, displacement=displacement,
+        stress=nodal_stress, stress_tensor=tensor_sum, peak_stress_nodal=peak_vm,
         max_stress_gauss=float(gauss_vm.max()), peak_displacement=maximum_displacement,
         stress_location='Envelope of unaveraged element-nodal von Mises stresses',
         stress_tensor_location='Volume-averaged incident element-nodal tensor for component display',
@@ -224,10 +237,13 @@ def run_sparse_static(mesh, material, supports, loads, *, cancel_callback=None):
         equilibrium_balanced=equilibrium_error < 1., reaction_node_ids=np.unique(fixed//3),
         nodal_force=reaction.reshape(-1, 3), ener_nodal=nodal_energy, element_ener=energy_density,
         applied_nodal_force=force.reshape(-1,3),
-        element_volumes=volumes, volume=float(volumes.sum()), strain_energy=energy, compliance=2*energy,
+        element_volumes=volumes, volume=total_volume, strain_energy=energy, compliance=2*energy,
         yield_strength=yield_strength, safety_factor=safety,
-        min_safety_factor=float(safety.min()) if safety is not None else None,
+        min_safety_factor=min_safety,
         auto_deformation_scale=auto_scale, deformation_scale=auto_scale, visualization_mode='Von Mises Stress',
         solver_elapsed_s=solve_seconds, assembly_seconds=assembly_seconds, elapsed_seconds=perf_counter()-start,
         linear_residual_relative=residual_relative, warnings=warnings, external_status='completed', analysis_type='Linear',
         message='Linear solid analysis completed; independent residual and force balance recorded.')
+    if rho > 0.0:
+        result['mass'] = float(total_volume * rho)
+    return result

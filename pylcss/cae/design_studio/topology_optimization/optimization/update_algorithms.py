@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Callable, Optional
 
 import numpy as np
 
@@ -15,58 +15,87 @@ def optimality_criteria_update(
     volume_fraction: float,
     active_mask: Optional[np.ndarray] = None,
     passive_density: Optional[np.ndarray] = None,
+    *,
+    volume_gradient: Optional[np.ndarray] = None,
+    volume_evaluator: Optional[Callable[[np.ndarray], float]] = None,
+    total_volume_target: Optional[float] = None,
 ) -> np.ndarray:
-    """Update active solid densities within the material budget and move limit."""
+    """Update active solid densities within the material budget and move limit.
+
+    When ``volume_gradient`` and ``volume_evaluator`` are provided, the update
+    uses the filtered/projected volume sensitivities and enforces the physical
+    total volume ``total_volume_target`` directly so holed domains and passive
+    solid regions do not drift from the requested material budget.
+    """
     active = (
         np.ones_like(x, dtype=bool)
         if active_mask is None
         else np.asarray(active_mask, dtype=bool)
     )
-    x_active = np.asarray(x, dtype=float)[active]
+    base_full = np.asarray(x, dtype=float).copy()
+    if passive_density is not None:
+        base_full[~active] = np.asarray(passive_density, dtype=float)[~active]
+    x_active = base_full[active]
     gradient_active = np.asarray(gradient, dtype=float)[active]
     if x_active.size == 0:
-        updated = np.asarray(x, dtype=float).copy()
-        if passive_density is not None:
-            updated[~active] = np.asarray(passive_density, dtype=float)[~active]
-        return updated
+        return base_full
 
-    target = min(float(volume_fraction), 1.0) * float(x_active.size)
+    if volume_gradient is not None:
+        dv_active = np.maximum(np.asarray(volume_gradient, dtype=float)[active], 1e-12)
+    else:
+        dv_active = np.ones_like(x_active)
+
+    use_evaluator = volume_evaluator is not None and total_volume_target is not None
+    target = (
+        float(total_volume_target)
+        if use_evaluator
+        else min(float(volume_fraction), 1.0) * float(x_active.size)
+    )
     move = 0.2
     lower = np.maximum(1e-3, x_active - move)
     upper = np.minimum(1.0, x_active + move)
     lower = np.minimum(lower, upper)
 
     def candidate(multiplier: float) -> np.ndarray:
-        ratio = np.maximum(-gradient_active / multiplier, 0.0)
+        ratio = np.maximum(-gradient_active / (multiplier * dv_active), 0.0)
         return np.clip(x_active * np.sqrt(ratio), lower, upper)
+
+    def measure(active_values: np.ndarray) -> float:
+        if not use_evaluator:
+            return float(np.sum(active_values))
+        trial = base_full.copy()
+        trial[active] = active_values
+        return float(volume_evaluator(trial))
 
     lower_multiplier = upper_multiplier = 1e-9
     for _ in range(200):
-        if float(np.sum(candidate(upper_multiplier))) <= target:
+        if measure(candidate(upper_multiplier)) <= target:
             break
         lower_multiplier = upper_multiplier
         upper_multiplier *= 2.0
     for _ in range(200):
-        if float(np.sum(candidate(lower_multiplier))) >= target:
+        if measure(candidate(lower_multiplier)) >= target:
             break
         upper_multiplier = lower_multiplier
         lower_multiplier *= 0.5
 
+    tolerance = 1e-9 * max(abs(target), 1.0)
     updated_active = candidate(upper_multiplier)
     while upper_multiplier - lower_multiplier > 1e-8 * (
         lower_multiplier + upper_multiplier
     ):
         midpoint = 0.5 * (lower_multiplier + upper_multiplier)
         updated_active = candidate(midpoint)
-        if float(np.sum(updated_active)) > target:
+        current_volume = measure(updated_active)
+        if abs(current_volume - target) <= tolerance:
+            break
+        if current_volume > target:
             lower_multiplier = midpoint
         else:
             upper_multiplier = midpoint
 
-    updated = np.asarray(x, dtype=float).copy()
+    updated = base_full.copy()
     updated[active] = updated_active
-    if passive_density is not None:
-        updated[~active] = np.asarray(passive_density, dtype=float)[~active]
     return updated
 
 

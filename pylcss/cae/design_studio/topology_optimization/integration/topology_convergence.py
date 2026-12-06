@@ -38,36 +38,6 @@ def _nearest_resample(values: np.ndarray, shape: Sequence[int]) -> np.ndarray:
     return source[np.ix_(*indices)]
 
 
-def resample_density_field(
-    values: np.ndarray,
-    shape: Sequence[int],
-) -> np.ndarray:
-    """Trilinearly transfer a density design to another structured grid."""
-    source = np.asarray(values, dtype=float)
-    if source.ndim != 3:
-        raise ValueError("A topology warm start must be a three-dimensional field.")
-    target_shape = tuple(max(1, int(value)) for value in tuple(shape)[:3])
-    if source.shape == target_shape:
-        return source.copy()
-    coordinates = np.meshgrid(
-        *(
-            np.linspace(0.0, source.shape[axis] - 1.0, target_shape[axis])
-            for axis in range(3)
-        ),
-        indexing="ij",
-    )
-    return np.asarray(
-        ndi.map_coordinates(
-            source,
-            coordinates,
-            order=1,
-            mode="nearest",
-            prefilter=False,
-        ),
-        dtype=float,
-    )
-
-
 def _refined_shape(
     base_shape: Sequence[int],
     factor: float,
@@ -92,11 +62,11 @@ def refine_prepared_study(
     factor: float,
     *,
     max_voxels: int | None = 500_000,
-    target_shape: Sequence[int] | None = None,
 ) -> PreparedTopologyStudy:
     """Clone a study at a finer grid while preserving physical parameters."""
     old_shape = (study.nelx, study.nely, study.nelz)
-    if target_shape is None and study.voxel_pitch is not None:
+    target_shape = None
+    if study.voxel_pitch is not None:
         common = reduce(gcd, old_shape)
         scale_steps = max(1, ceil(factor * common - 1e-12))
         target_shape = tuple(count // common * scale_steps for count in old_shape)
@@ -132,37 +102,6 @@ def refine_prepared_study(
             np.max((problem.unitx, problem.unity, problem.unitz))
         )
 
-    # Coarsening keeps the physical radius but grows the element it is measured
-    # against, so a radius that spans two elements on the target grid spans one
-    # on a half-scale one and less than one below that. A cone filter narrower
-    # than an element averages each element with itself, which is no
-    # regularization at all, and the problem rejects it outright.
-    #
-    # A coarse level is a topology warm start, not the study: it develops the
-    # shape and hands it up. Holding it at one element regularizes it at the
-    # only scale its own grid can express, and the target level — which is the
-    # study — still carries the requested physical radius exactly.
-    coarsest_new_edge = float(
-        np.max(np.asarray(span, dtype=float) / np.asarray(new_shape, dtype=float))
-    )
-    # A level that cannot carry the requested radius cannot enforce the length
-    # scale that radius encodes either: its thresholds would still be the ones
-    # derived for the requested member size while the radius under them had
-    # changed, so it would enforce some other size without saying so. Such a
-    # level is a warm start, so it regularizes at the scale its own grid can
-    # express and leaves the requirement to the target level.
-    robust_length_scale = bool(problem.robust_length_scale)
-    if physical_radius < coarsest_new_edge:
-        logger.info(
-            "Coarse level holds the density filter at one element "
-            "(%.4g requested, %.4g on this grid); the minimum member size is "
-            "enforced on the target level.",
-            physical_radius,
-            coarsest_new_edge,
-        )
-        physical_radius = coarsest_new_edge
-        robust_length_scale = False
-
     design_domain = None
     if study.source_design_domain is not None:
         design_domain = _mesh_design_domain_grid(
@@ -195,7 +134,6 @@ def refine_prepared_study(
         unitz=float(span[2] / new_shape[2]),
         rmin=physical_radius,
         filter_radius_is_physical=True,
-        robust_length_scale=robust_length_scale,
         design_domain=design_domain,
         passive_solid_mask=passive_solid,
         passive_void_mask=passive_void,

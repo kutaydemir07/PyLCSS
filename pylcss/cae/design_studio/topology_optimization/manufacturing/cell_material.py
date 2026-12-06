@@ -5,9 +5,9 @@
 CellMaterialLaw interpolates normalized C11, C12, and C44 values and their
 density derivatives, and maps density back to measured cell parameters.
 The registry determines which families can build a reduced material law.
-Bundled tables cover gyroid, diamond, cubic, and octet at Poisson ratios
-0.30 and 0.34 on 24-voxel cells; other eligible laws can be built on demand
-with build_cell_material_law and cached under the local PyLCSS directory.
+Bundled tables cover bcc, cubic, diamond, gyroid, octet, and primitive at
+Poisson ratios 0.30 and 0.34 on 24-voxel cells; other eligible laws can be built
+on demand with build_cell_material_law and cached under the local PyLCSS directory.
 
 The desktop workflow solves solid SIMP and generates cells afterward.
 These laws calibrate strut geometry and remain available to library callers
@@ -575,6 +575,7 @@ def build_cell_material_law(
     resolution: int = DATABASE_RESOLUTION,
     density_grid: tuple[float, ...] = DATABASE_DENSITY_GRID,
     progress: Callable[[str], None] | None = None,
+    cancel_callback: Callable[[], bool] | None = None,
 ) -> CellMaterialLaw:
     """Homogenize an eligible family over a density sweep.
 
@@ -594,6 +595,8 @@ def build_cell_material_law(
     constants: list[tuple[float, float, float]] = []
     residual = 0.0
     for requested in density_grid:
+        if cancel_callback is not None and cancel_callback():
+            raise InterruptedError(f"Homogenization of {family} lattice cancelled.")
         parameter, achieved = solve_cell_parameter_for_density(
             family, resolution, requested
         )
@@ -672,6 +675,8 @@ def cell_material_law(
     poisson: float = DATABASE_POISSON,
     resolution: int = DATABASE_RESOLUTION,
     allow_build: bool = True,
+    progress: Callable[[str], None] | None = None,
+    cancel_callback: Callable[[], bool] | None = None,
 ) -> CellMaterialLaw | None:
     """Retrieve a law from memory, bundled data, disk, or a new cell sweep.
 
@@ -711,7 +716,13 @@ def cell_material_law(
         float(poisson),
         int(resolution),
     )
-    law = build_cell_material_law(family, poisson=poisson, resolution=resolution)
+    law = build_cell_material_law(
+        family,
+        poisson=poisson,
+        resolution=resolution,
+        progress=progress,
+        cancel_callback=cancel_callback,
+    )
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(law.to_dict(), indent=1), encoding="utf-8")

@@ -13,9 +13,21 @@ import numpy as np
 
 from pylcss.cae.solver_backends.base import SolverBackendError
 from pylcss.cae.solver_backends.calculix_deck import (
+    _GRAVITY_DIR_MAP,
+    _add_cload_map,
+    _aggregate_cload_lines,
+    _bearing_load_nodal_vectors,
+    _el_file_outputs,
+    _force_load_nodal_vectors,
     _material_block,
+    _moment_load_nodal_vectors,
+    _resolve_constraint_dofs_and_transform,
     _step_header,
-    _surface_area_weights_from_mesh_selection,
+)
+from pylcss.cae.solver_backends.calculix_results import (
+    _is_transformed_constraint,
+    compute_moment_equilibrium,
+    compute_support_reactions,
 )
 from pylcss.cae.solver_backends.mesh import (
     id_lines,
@@ -71,6 +83,11 @@ class PreparedAssembly:
     parts: tuple[PartLayout, ...]
     connections: tuple[dict[str, Any], ...]
     constrained_node_ids: np.ndarray
+    constrained_dofs: np.ndarray
+    external_nodal_force: np.ndarray
+    assembly_model: str
+    support_masks: tuple[tuple[str, str, np.ndarray], ...] = ()
+    analysis_type: str = "Linear"
 
 
 def _safe_token(value: str, index: int) -> str:
@@ -144,12 +161,38 @@ def _bbox_gap(first: PartLayout, second: PartLayout) -> float:
     return float(np.linalg.norm(separation))
 
 
+def _faces_near_bbox(
+    mesh: Any,
+    faces: list[tuple[int, int]],
+    other_min: np.ndarray,
+    other_max: np.ndarray,
+    margin: float,
+) -> list[tuple[int, int]]:
+    """Keep external tet faces whose bounding box lies within ``margin`` of another part."""
+    if not faces:
+        return []
+    points, cells = mesh_to_tet4(mesh, [])
+    local_faces = ((0, 1, 2), (0, 1, 3), (1, 2, 3), (0, 2, 3))
+    lo = other_min - margin
+    hi = other_max + margin
+    kept: list[tuple[int, int]] = []
+    for elem_idx, face_id in faces:
+        tri = points[cells[elem_idx, list(local_faces[face_id - 1])]]
+        tmin = tri.min(axis=0)
+        tmax = tri.max(axis=0)
+        if np.all(tmax >= lo) and np.all(tmin <= hi):
+            kept.append((elem_idx, face_id))
+    return kept
+
+
 def _build_connections(
     parts: list[PartLayout],
     *,
     tolerance: float,
     connection_mode: str,
     warnings: list[str],
+    contact_friction: float = 0.0,
+    contact_stiffness: float = 0.0,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     if len(parts) < 2:
         return [], []
@@ -159,72 +202,163 @@ def _build_connections(
             "produce rigid-body modes unless every component is independently supported."
         )
         return [], []
-    if connection_mode != "Automatic Bonded":
+    valid_modes = {"Automatic Bonded", "Frictionless Contact", "Frictional Contact"}
+    if connection_mode not in valid_modes:
         raise SolverBackendError(
             f"Unsupported assembly connection mode: {connection_mode!r}."
         )
+    is_contact = connection_mode in {"Frictionless Contact", "Frictional Contact"}
+    mu = 0.0
+    if connection_mode == "Frictional Contact":
+        mu = nonnegative_float(contact_friction, label="Contact friction coefficient")
 
-    surface_lines: list[str] = []
+    ext_faces = {}
+    bboxes = {}
     for part in parts:
         faces = _external_tet_faces(part.mesh)
         if not faces:
             raise SolverBackendError(
                 f"Component {part.name!r} has no external tetrahedron faces."
             )
-        surface_lines.append(f"*SURFACE, NAME={part.surface_name}, TYPE=ELEMENT")
-        surface_lines.extend(
-            f"{part.element_start + local_element + 1}, S{face_id}"
-            for local_element, face_id in faces
-        )
+        ext_faces[part.token] = faces
+        pts = np.asarray(part.mesh.p, dtype=float)
+        bboxes[part.token] = (np.min(pts, axis=1), np.max(pts, axis=1))
 
-    tie_lines: list[str] = []
+    surface_lines: list[str] = []
+    conn_lines: list[str] = []
     reports: list[dict[str, Any]] = []
+    if is_contact:
+        min_e = min(float(p.material.get("E", 210000.0) or 210000.0) for p in parts)
+        k_normal = (
+            float(contact_stiffness)
+            if float(contact_stiffness or 0.0) > 0.0
+            else max(50.0 * min_e, 1e3)
+        )
+        conn_lines.extend(
+            [
+                "*SURFACE INTERACTION, NAME=PYLCSS_CONTACT",
+                "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=LINEAR",
+                f"{k_normal:.12g}",
+            ]
+        )
+        if connection_mode == "Frictional Contact" and mu > 0.0:
+            k_stick = max(0.1 * k_normal, 1e2)
+            conn_lines.extend(["*FRICTION", f"{mu:.12g}, {k_stick:.12g}"])
+
+    pair_index = 0
     for first_index, first in enumerate(parts):
+        a_min, a_max = bboxes[first.token]
         for second in parts[first_index + 1 :]:
             gap = _bbox_gap(first, second)
             if gap > tolerance:
                 continue
-            tie_name = f"BOND_{first.token}_{second.token}"[:72]
-            tie_lines.append(
-                f"*TIE, NAME={tie_name}, POSITION TOLERANCE={tolerance:.12g}, ADJUST=NO"
+            b_min, b_max = bboxes[second.token]
+            margin = max(tolerance * 1.5, 1e-3)
+            faces_a = _faces_near_bbox(first.mesh, ext_faces[first.token], b_min, b_max, margin)
+            faces_b = _faces_near_bbox(second.mesh, ext_faces[second.token], a_min, a_max, margin)
+            if not faces_a or not faces_b:
+                continue
+            pair_index += 1
+            surf_a = f"SA_{pair_index}_{first.token}"[:72]
+            surf_b = f"SB_{pair_index}_{second.token}"[:72]
+            surface_lines.append(f"*SURFACE, NAME={surf_a}, TYPE=ELEMENT")
+            surface_lines.extend(
+                f"{first.element_start + local_el + 1}, S{fid}" for local_el, fid in faces_a
             )
-            tie_lines.append(f"{second.surface_name}, {first.surface_name}")
-            reports.append(
-                {
-                    "name": tie_name,
-                    "component_a": first.name,
-                    "component_b": second.name,
-                    "type": "bonded_tie",
-                    "search_tolerance_mm": tolerance,
-                    "bounding_box_gap_mm": gap,
-                    "review_status": "automatic_requires_review",
-                }
+            surface_lines.append(f"*SURFACE, NAME={surf_b}, TYPE=ELEMENT")
+            surface_lines.extend(
+                f"{second.element_start + local_el + 1}, S{fid}" for local_el, fid in faces_b
             )
+            if is_contact:
+                cname = f"CNT_{first.token}_{second.token}"[:72]
+                conn_lines.append(
+                    f"*CONTACT PAIR, INTERACTION=PYLCSS_CONTACT, TYPE=SURFACE TO SURFACE"
+                )
+                conn_lines.append(f"{surf_b}, {surf_a}")
+                reports.append(
+                    {
+                        "name": cname,
+                        "component_a": first.name,
+                        "component_b": second.name,
+                        "type": "frictional_contact" if mu > 0.0 else "frictionless_contact",
+                        "label": f"Frictional (mu={mu:g})" if mu > 0.0 else "Frictionless",
+                        "friction": mu,
+                        "search_tolerance_mm": tolerance,
+                        "bounding_box_gap_mm": gap,
+                        "faces_a": len(faces_a),
+                        "faces_b": len(faces_b),
+                        "review_status": "automatic_requires_review",
+                    }
+                )
+            else:
+                tie_name = f"BOND_{first.token}_{second.token}"[:72]
+                conn_lines.append(
+                    f"*TIE, NAME={tie_name}, POSITION TOLERANCE={tolerance:.12g}, ADJUST=NO"
+                )
+                conn_lines.append(f"{surf_b}, {surf_a}")
+                reports.append(
+                    {
+                        "name": tie_name,
+                        "component_a": first.name,
+                        "component_b": second.name,
+                        "type": "bonded_tie",
+                        "label": "Bonded (Tie)",
+                        "search_tolerance_mm": tolerance,
+                        "bounding_box_gap_mm": gap,
+                        "faces_a": len(faces_a),
+                        "faces_b": len(faces_b),
+                        "review_status": "automatic_requires_review",
+                    }
+                )
     if not reports:
         raise SolverBackendError(
-            "Automatic bonded-interface search found no component pair within "
+            f"Automatic interface search found no mating component faces within "
             f"{tolerance:g} mm. Move mating faces together or increase the "
             "connection tolerance after checking the intended geometry."
         )
-    warnings.append(
-        f"Created {len(reports)} automatic bonded interface(s). Review the "
-        "connection report; friction, separation, and bolt preload are not represented."
-    )
-    return surface_lines + tie_lines, reports
+    if is_contact:
+        kind_desc = f"frictional (mu={mu:g})" if mu > 0.0 else "frictionless"
+        warnings.append(
+            f"Created {len(reports)} automatic {kind_desc} surface-to-surface contact pair(s). "
+            "Ensure every body is constrained against rigid-body motion."
+        )
+    else:
+        warnings.append(
+            f"Created {len(reports)} automatic bonded interface(s). Review the "
+            "connection report; friction, separation, and bolt preload are not represented."
+        )
+    return surface_lines + conn_lines, reports
 
 
 def _build_assembly_sets_and_step(
     parts: list[PartLayout],
+    total_nodes: int,
     constraints: list[dict[str, Any]],
     loads: list[dict[str, Any]],
     warnings: list[str],
     analysis_type: str,
-) -> tuple[list[str], list[str], np.ndarray]:
+    *,
+    step_controls: dict[str, Any] | None = None,
+    force_incremented: bool = False,
+) -> tuple[
+    list[str],
+    list[str],
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    list[tuple[str, str, np.ndarray]],
+]:
     model_lines: list[str] = []
-    step_lines: list[str] = _step_header(analysis_type)
+    step_lines: list[str] = _step_header(
+        analysis_type,
+        step_controls=step_controls,
+        force_incremented=force_incremented,
+    )
 
     boundary_lines: list[str] = []
-    constrained_nodes: set[int] = set()
+    constrained_dofs = np.zeros((total_nodes, 3), dtype=bool)
+    support_masks: list[tuple[str, str, np.ndarray]] = []
+    transformed_nodes: set[int] = set()
     for index, constraint in enumerate(constraints, start=1):
         part = _part_for_record(constraint, parts, f"Constraint {index}")
         geometries = dict_geometries(constraint)
@@ -249,23 +383,39 @@ def _build_assembly_sets_and_step(
             )
 
         set_name = f"BC_{index}_{part.token}"[:72]
-        global_nodes = local_nodes + part.node_start + 1
-        constrained_nodes.update(int(value) - 1 for value in global_nodes)
+        global_nodes_0 = np.asarray(local_nodes, dtype=int) + part.node_start
+        global_nodes = global_nodes_0 + 1
         model_lines.append(f"*NSET, NSET={set_name}")
         model_lines.extend(id_lines(global_nodes))
-        try:
-            fixed_dofs = [
-                integer(value, label=f"Constraint {index} DOF")
-                for value in constraint.get("fixed_dofs", [0, 1, 2])
-            ]
-        except TypeError as exc:
-            raise SolverBackendError(
-                f"Constraint {index} fixed_dofs must be a sequence."
-            ) from exc
-        if not set(fixed_dofs).issubset({0, 1, 2}):
-            raise SolverBackendError(
-                f"Constraint {index} fixed_dofs may only contain 0, 1, or 2."
+
+        fixed_dofs, transform_lines, uses_transform = _resolve_constraint_dofs_and_transform(
+            constraint, geometries, set_name, f"Constraint {index}"
+        )
+        if uses_transform:
+            overlap = transformed_nodes.intersection(int(n) for n in global_nodes)
+            if overlap:
+                raise SolverBackendError(
+                    f"Constraint {index} shares {len(overlap)} node(s) with another "
+                    "local-coordinate support (*TRANSFORM)."
+                )
+            transformed_nodes.update(int(n) for n in global_nodes)
+            model_lines.extend(transform_lines)
+        mask = np.zeros((total_nodes, 3), dtype=bool)
+        rx_dofs = (
+            np.array([0, 1, 2], dtype=int)
+            if (uses_transform or _is_transformed_constraint(constraint))
+            else np.asarray(fixed_dofs, dtype=int)
+        )
+        if rx_dofs.size:
+            mask[np.ix_(global_nodes_0, rx_dofs)] = True
+            constrained_dofs |= mask
+        support_masks.append(
+            (
+                str(constraint.get("name") or f"Support {index}"),
+                str(constraint.get("support_type") or constraint.get("type") or "Fixed"),
+                mask,
             )
+        )
         displacement = constraint.get("displacement")
         values = None
         if displacement is not None:
@@ -291,11 +441,46 @@ def _build_assembly_sets_and_step(
             "No boundary constraints were exported to the assembly deck."
         )
 
-    cload_lines: list[str] = []
+    cload_totals: dict[tuple[int, int], float] = {}
     dload_lines: list[str] = []
+    external_nodal_force = np.zeros((total_nodes, 3), dtype=float)
     for index, load in enumerate(loads, start=1):
-        part = _part_for_record(load, parts, f"Load {index}")
         load_type = str(load.get("type", "force") or "force").strip().lower()
+        if load_type == "gravity":
+            direction = str(load.get("direction", "-Y") or "-Y").strip().upper()
+            if direction not in _GRAVITY_DIR_MAP:
+                raise SolverBackendError(
+                    f"Unsupported gravity direction: {direction!r}."
+                )
+            acceleration = nonnegative_float(
+                load.get("accel", 9810.0),
+                label="Gravity acceleration",
+            )
+            dx, dy, dz = _GRAVITY_DIR_MAP[direction]
+            accel_vec = acceleration * np.asarray((dx, dy, dz), dtype=float)
+            from pylcss.cae.solver_backends.tet10_geometry import tet_nodal_volume_weights
+
+            # Gravity is a global body force acting on every part in the assembly.
+            for target_part in parts:
+                dload_lines.append(
+                    f"{target_part.element_set}, GRAV, {acceleration:.12g}, "
+                    f"{dx:.1f}, {dy:.1f}, {dz:.1f}"
+                )
+                quadratic = tet10_connectivity(target_part.mesh) is not None
+                pts, cells = (
+                    mesh_to_tet10(target_part.mesh, [])
+                    if quadratic
+                    else mesh_to_tet4(target_part.mesh, [])
+                )
+                rho = float(
+                    target_part.material.get("rho", target_part.material.get("density", 7.85e-9))
+                )
+                nodal_vol = tet_nodal_volume_weights(pts, cells)
+                node_slice = slice(target_part.node_start, target_part.node_start + target_part.node_count)
+                external_nodal_force[node_slice] += (nodal_vol * rho)[:, None] * accel_vec[None, :]
+            continue
+
+        part = _part_for_record(load, parts, f"Load {index}")
         if load_type == "force":
             geometries = dict_geometries(load)
             condition = str(load.get("condition", "") or "").strip()
@@ -318,52 +503,73 @@ def _build_assembly_sets_and_step(
                     "named selection and component mesh."
                 )
             force = load_vector(load)
-            area_weights = _surface_area_weights_from_mesh_selection(geometries)
-            total_area = float(sum(area_weights.values()))
-            if total_area > 1.0e-16:
-                selected = set(int(value) for value in local_nodes)
-                for local_node, area in sorted(area_weights.items()):
-                    if local_node not in selected:
-                        continue
-                    nodal_force = force * float(area) / total_area
-                    for dof, value in enumerate(nodal_force, start=1):
-                        if abs(float(value)) > 1.0e-16:
-                            cload_lines.append(
-                                f"{part.node_start + local_node + 1}, "
-                                f"{dof}, {float(value):.12g}"
-                            )
-            else:
-                nodal_force = force / max(local_nodes.size, 1)
-                for local_node in local_nodes:
-                    for dof, value in enumerate(nodal_force, start=1):
-                        if abs(float(value)) > 1.0e-16:
-                            cload_lines.append(
-                                f"{part.node_start + int(local_node) + 1}, "
-                                f"{dof}, {float(value):.12g}"
-                            )
-        elif load_type == "gravity":
-            direction = str(load.get("direction", "-Y") or "-Y").strip().upper()
-            direction_map = {
-                "-X": (-1.0, 0.0, 0.0),
-                "+X": (1.0, 0.0, 0.0),
-                "-Y": (0.0, -1.0, 0.0),
-                "+Y": (0.0, 1.0, 0.0),
-                "-Z": (0.0, 0.0, -1.0),
-                "+Z": (0.0, 0.0, 1.0),
-            }
-            if direction not in direction_map:
-                raise SolverBackendError(
-                    f"Unsupported gravity direction: {direction!r}."
+            nodal_map, used_area = _force_load_nodal_vectors(
+                part.mesh, local_nodes + 1, geometries, force
+            )
+            _add_cload_map(cload_totals, nodal_map, node_offset=part.node_start)
+            for local_node, nodal_force in nodal_map.items():
+                external_nodal_force[part.node_start + int(local_node)] += nodal_force
+            if used_area:
+                warnings.append(
+                    f"Force load {index} distributed by tributary surface area "
+                    f"over {len(nodal_map)} selected mesh nodes on {part.name}."
                 )
-            acceleration = nonnegative_float(
-                load.get("accel", 9810.0),
-                label="Gravity acceleration",
+        elif load_type in ("bearing_load", "bearing"):
+            geometries = dict_geometries(load)
+            condition = str(load.get("condition", "") or "").strip()
+            if geometries:
+                local_nodes = nodes_matching_geometries(part.mesh, geometries)
+            elif condition:
+                local_nodes = nodes_matching_condition(
+                    part.mesh,
+                    condition,
+                    warnings,
+                    label=f"Bearing load {index}",
+                )
+            else:
+                raise SolverBackendError(
+                    f"Bearing load {index} has no selected cylindrical geometry or condition."
+                )
+            if local_nodes.size == 0:
+                raise SolverBackendError(
+                    f"Bearing load {index} did not match any mesh nodes. Review the "
+                    "named selection and component mesh."
+                )
+            force = load_vector(load)
+            nodal_map = _bearing_load_nodal_vectors(
+                part.mesh, local_nodes + 1, geometries, force, index, warnings=warnings
             )
-            dx, dy, dz = direction_map[direction]
-            dload_lines.append(
-                f"{part.element_set}, GRAV, {acceleration:.12g}, "
-                f"{dx:.1f}, {dy:.1f}, {dz:.1f}"
+            _add_cload_map(cload_totals, nodal_map, node_offset=part.node_start)
+            for local_node, nodal_force in nodal_map.items():
+                external_nodal_force[part.node_start + int(local_node)] += nodal_force
+        elif load_type == "moment":
+            geometries = dict_geometries(load)
+            condition = str(load.get("condition", "") or "").strip()
+            if geometries:
+                local_nodes = nodes_matching_geometries(part.mesh, geometries)
+            elif condition:
+                local_nodes = nodes_matching_condition(
+                    part.mesh,
+                    condition,
+                    warnings,
+                    label=f"Moment load {index}",
+                )
+            else:
+                raise SolverBackendError(
+                    f"Moment load {index} has no selected face geometry or condition."
+                )
+            if local_nodes.size == 0:
+                raise SolverBackendError(
+                    f"Moment load {index} did not match any mesh nodes. Review the "
+                    "named selection and component mesh."
+                )
+            moment = load_vector(load)
+            nodal_map = _moment_load_nodal_vectors(
+                part.mesh, local_nodes + 1, geometries, moment, index, warnings=warnings
             )
+            _add_cload_map(cload_totals, nodal_map, node_offset=part.node_start)
+            for local_node, nodal_force in nodal_map.items():
+                external_nodal_force[part.node_start + int(local_node)] += nodal_force
         elif load_type == "pressure":
             geometries = dict_geometries(load)
             faces = tet_face_sets_for_geometries(part.mesh, geometries)
@@ -383,9 +589,16 @@ def _build_assembly_sets_and_step(
                 label=f"Pressure load {index} magnitude",
             )
             dload_lines.append(f"{set_name}, P, {pressure:.12g}")
+            if abs(pressure) > 1e-12:
+                from pylcss.cae.solver_backends.tet10_geometry import inward_face_quadrature
+
+                nodes, shape_values, vectors = inward_face_quadrature(part.mesh, faces)
+                local_p = np.einsum("eqd,qa->ead", vectors, shape_values) * pressure
+                np.add.at(external_nodal_force, nodes + part.node_start, local_p)
         else:
             warnings.append(f"Unsupported CalculiX load type: {load_type}")
 
+    cload_lines = _aggregate_cload_lines(cload_totals)
     if cload_lines:
         step_lines.append("*CLOAD")
         step_lines.extend(cload_lines)
@@ -411,14 +624,18 @@ def _build_assembly_sets_and_step(
             "*NODE FILE",
             "U, RF",
             "*EL FILE",
-            "S, E, ENER",
+            _el_file_outputs(analysis_type),
             "*END STEP",
         ]
     )
+    constrained_node_ids = np.flatnonzero(constrained_dofs.any(axis=1)).astype(int)
     return (
         model_lines,
         step_lines,
-        np.asarray(sorted(constrained_nodes), dtype=int),
+        constrained_node_ids,
+        constrained_dofs,
+        external_nodal_force,
+        support_masks,
     )
 
 
@@ -431,6 +648,9 @@ def prepare_calculix_assembly(
     analysis_type: str,
     connection_mode: str,
     connection_tolerance_mm: float,
+    contact_friction: float = 0.0,
+    contact_stiffness: float = 0.0,
+    step_controls: dict[str, Any] | None = None,
 ) -> PreparedAssembly:
     """Validate components and build a bonded CalculiX assembly deck."""
     if len(components) < 2:
@@ -441,7 +661,9 @@ def prepare_calculix_assembly(
         tolerance = float(connection_tolerance_mm)
     except (TypeError, ValueError) as exc:
         raise SolverBackendError("Connection tolerance must be numeric.") from exc
-    if not math.isfinite(tolerance) or tolerance <= 0.0:
+    if not math.isfinite(tolerance) or (
+        tolerance < 0.0 if connection_mode == "None (Disconnected)" else tolerance <= 0.0
+    ):
         raise SolverBackendError(
             "Connection tolerance must be finite and greater than zero."
         )
@@ -474,7 +696,7 @@ def prepare_calculix_assembly(
         )
         quadratic = tet10_connectivity(mesh) is not None
         if quadratic:
-            points, cells = mesh_to_tet10(mesh, warnings)
+            points, cells = mesh_to_tet10(mesh, warnings, check_jacobians=True)
             order = 10
         else:
             points, cells = mesh_to_tet4(mesh, warnings)
@@ -523,19 +745,38 @@ def prepare_calculix_assembly(
         tolerance=tolerance,
         connection_mode=connection_mode,
         warnings=warnings,
+        contact_friction=contact_friction,
+        contact_stiffness=contact_stiffness,
     )
-    model_lines, step_lines, constrained_node_ids = _build_assembly_sets_and_step(
+    is_contact = connection_mode in {"Frictionless Contact", "Frictional Contact"}
+    (
+        model_lines,
+        step_lines,
+        constrained_node_ids,
+        constrained_dofs,
+        external_nodal_force,
+        support_masks,
+    ) = _build_assembly_sets_and_step(
         layouts,
+        node_start,
         constraints,
         loads,
         warnings,
         analysis_type,
+        step_controls=step_controls,
+        force_incremented=is_contact,
     )
+    assembly_model = {
+        "None (Disconnected)": "disconnected",
+        "Automatic Bonded": "automatic_bonded_tie",
+        "Frictionless Contact": "frictionless_contact",
+        "Frictional Contact": "frictional_contact",
+    }.get(connection_mode, "automatic_bonded_tie")
 
     element_type = "C3D10" if expected_order == 10 else "C3D4"
     lines = [
         "*HEADING",
-        f"PyLCSS CalculiX bonded assembly ({analysis_type})",
+        f"PyLCSS CalculiX assembly ({assembly_model}, {analysis_type})",
         "*NODE",
     ]
     for node_id, xyz in enumerate(combined.p.T, start=1):
@@ -563,6 +804,11 @@ def prepare_calculix_assembly(
         parts=tuple(layouts),
         connections=tuple(connection_reports),
         constrained_node_ids=constrained_node_ids,
+        constrained_dofs=constrained_dofs,
+        external_nodal_force=external_nodal_force,
+        assembly_model=assembly_model,
+        support_masks=tuple(support_masks),
+        analysis_type=analysis_type,
     )
 
 
@@ -570,24 +816,85 @@ def assembly_result_summary(
     result: dict[str, Any],
     prepared: PreparedAssembly,
 ) -> dict[str, Any]:
-    """Add per-component mass and peak-response summaries to an FRD result."""
+    """Add per-component mass, equilibrium, FoS, and peak-response summaries."""
+    n_total_nodes = int(prepared.mesh.p.shape[1])
     stress = np.asarray(result.get("stress", []), dtype=float)
     displacement = np.asarray(result.get("displacement", []), dtype=float)
-    if displacement.size == 3 * prepared.mesh.p.shape[1]:
+    if displacement.size == 3 * n_total_nodes:
         displacement = displacement.reshape((-1, 3))
     else:
-        displacement = np.zeros((prepared.mesh.p.shape[1], 3), dtype=float)
+        displacement = np.zeros((n_total_nodes, 3), dtype=float)
     element_volumes = np.asarray(result.get("element_volumes", []), dtype=float)
     nodal_force = np.asarray(result.get("nodal_force", []), dtype=float)
     constrained = np.asarray(prepared.constrained_node_ids, dtype=int)
-    if nodal_force.ndim == 2 and nodal_force.shape[1] >= 3 and constrained.size:
-        reaction_force = np.sum(nodal_force[constrained, :3], axis=0)
+    constrained_dofs = np.asarray(prepared.constrained_dofs, dtype=bool)
+    ext_force = np.asarray(prepared.external_nodal_force, dtype=float)
+    coords = np.asarray(prepared.mesh.p, dtype=float).T
+    eq_coords = (
+        coords + displacement
+        if str(prepared.analysis_type) != "Linear"
+        else coords
+    )
+    applied_force = (
+        ext_force.sum(axis=0)
+        if ext_force.shape == (n_total_nodes, 3)
+        else np.zeros(3, dtype=float)
+    )
+    support_reactions: list[dict[str, Any]] = []
+    reaction_moment = np.zeros(3, dtype=float)
+    if nodal_force.shape == (n_total_nodes, 3) and prepared.support_masks:
+        support_reactions, reaction_force, reaction_moment, _ = compute_support_reactions(
+            eq_coords,
+            nodal_force,
+            ext_force if ext_force.shape == (n_total_nodes, 3) else None,
+            list(prepared.support_masks),
+        )
+    elif (
+        nodal_force.shape == (n_total_nodes, 3)
+        and constrained_dofs.shape == (n_total_nodes, 3)
+        and constrained_dofs.any()
+    ):
+        direct_fixed = (
+            np.where(constrained_dofs, ext_force, 0.0).sum(axis=0)
+            if ext_force.shape == (n_total_nodes, 3)
+            else np.zeros(3, dtype=float)
+        )
+        net_rx = np.where(
+            constrained_dofs,
+            nodal_force - (ext_force if ext_force.shape == (n_total_nodes, 3) else 0.0),
+            0.0,
+        )
+        reaction_force = np.where(constrained_dofs, nodal_force, 0.0).sum(axis=0) - direct_fixed
+        reaction_moment = np.cross(eq_coords, net_rx).sum(axis=0)
     else:
         reaction_force = np.zeros(3, dtype=float)
+
+    applied_magnitude = float(np.linalg.norm(applied_force))
+    reaction_magnitude = float(np.linalg.norm(reaction_force))
+    residual_force = applied_force + reaction_force
+    residual_magnitude = float(np.linalg.norm(residual_force))
+    ref_mag = max(applied_magnitude, reaction_magnitude, 1e-12)
+    equilibrium_error_pct = (
+        float((residual_magnitude / ref_mag) * 100.0) if ref_mag > 1e-9 else 0.0
+    )
+    equilibrium_balanced = bool(equilibrium_error_pct < 1.0)
+    applied_moment, residual_moment, moment_equilibrium_error_pct = (
+        compute_moment_equilibrium(
+            eq_coords,
+            ext_force if ext_force.shape == (n_total_nodes, 3) else None,
+            reaction_moment,
+        )
+    )
 
     summaries: list[dict[str, Any]] = []
     total_mass = 0.0
     minimum_safety_factor: float | None = None
+    any_yield = any(float(p.material.get("yield_strength", 0.0) or 0.0) > 0.0 for p in prepared.parts)
+    nodal_safety: np.ndarray | None = (
+        np.full(n_total_nodes, np.nan, dtype=float)
+        if any_yield and stress.size == n_total_nodes
+        else None
+    )
     for part in prepared.parts:
         node_slice = slice(part.node_start, part.node_start + part.node_count)
         element_slice = slice(
@@ -604,18 +911,25 @@ def assembly_result_summary(
         )
         mass = volume * density
         total_mass += mass
-        peak_stress = (
-            float(np.max(stress[node_slice]))
+        part_stress = (
+            stress[node_slice]
             if stress.size >= part.node_start + part.node_count
-            else 0.0
+            else np.zeros(part.node_count, dtype=float)
         )
+        peak_stress = float(np.max(part_stress)) if part_stress.size else 0.0
         peak_displacement = float(
             np.max(np.linalg.norm(displacement[node_slice], axis=1))
         )
         yield_strength = float(part.material.get("yield_strength", 0.0) or 0.0)
+        if nodal_safety is not None and yield_strength > 0.0:
+            nodal_safety[node_slice] = np.where(
+                part_stress > 1e-12,
+                np.clip(yield_strength / np.maximum(part_stress, 1e-12), 0.01, 100.0),
+                100.0,
+            )
         safety_factor = (
             yield_strength / peak_stress
-            if yield_strength > 0.0 and peak_stress > 0.0
+            if yield_strength > 0.0 and peak_stress > 1e-12
             else None
         )
         if safety_factor is not None:
@@ -639,15 +953,29 @@ def assembly_result_summary(
         )
     return {
         "mass": total_mass,
+        "applied_force": applied_force,
+        "applied_magnitude": applied_magnitude,
         "reaction_force": reaction_force,
-        "reaction_magnitude": float(np.linalg.norm(reaction_force)),
+        "reaction_magnitude": reaction_magnitude,
+        "residual_force": residual_force,
+        "residual_magnitude": residual_magnitude,
+        "equilibrium_error_pct": equilibrium_error_pct,
+        "equilibrium_balanced": equilibrium_balanced,
+        "applied_moment": applied_moment,
+        "reaction_moment": reaction_moment,
+        "residual_moment": residual_moment,
+        "moment_residual_nmm": float(np.linalg.norm(residual_moment)),
+        "moment_equilibrium_error_pct": moment_equilibrium_error_pct,
+        "support_reactions": support_reactions,
         "reaction_node_ids": constrained,
         "components": summaries,
         "connections": list(prepared.connections),
         "component_count": len(prepared.parts),
         "connection_count": len(prepared.connections),
+        "safety_factor": nodal_safety,
+        "min_safety_factor": minimum_safety_factor,
         "minimum_yield_safety_factor": minimum_safety_factor,
-        "assembly_model": "automatic_bonded_tie",
+        "assembly_model": prepared.assembly_model,
     }
 
 

@@ -2,18 +2,18 @@
   "_copyright": "Copyright (c) 2026 Kutay Demir.",
   "_license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
   "_title": "Four-Bolt Proof-Pressure Cover — FEA-Coupled Robust Design",
-  "_purpose": "Drive the matching 1.5 MPa Design Studio CalculiX study to balance cover thickness, center clearance, fastener diameter, stress, and displacement.",
-  "_fidelity": "The linked CAD study is a quadratic, single-body static idealization with fixed bolt-bearing surfaces. Bolt preload, gasket contact, thermal gradients, and fatigue require a higher-fidelity model.",
+  "_purpose": "Drive the matching 4 MPa CAE cover study to balance cover thickness, port radius and bolt hole diameter against stress and deflection.",
+  "_fidelity": "The linked study is a linear-elastic Tet10 CalculiX model of one body: pressure acts inside the r = 50 mm gasket circle and the bolt hole walls are fixed. Bolt preload, gasket contact, thermal gradients and fatigue need a higher-fidelity model.",
   "_visual_target": "Inspect CalculiX static stress and deflection contours mapped across the plate design parameter box.",
   "_engineering_decision": "Set thickness, center-hole radius and bolt-hole clearance diameter for the explicit OD160mm, PCD120mm annular cover idealization.",
-  "_baseline": "H=12.0mm, big_R=25.0mm, bolt_d=10.5mm. Run the linked CalculiX study; no mesh-converged stress or displacement baseline is supplied.",
+  "_baseline": "H = 12 mm, big_R = 25 mm, bolt_d = 10.5 mm. Reference run of the linked study: peak von Mises 168 MPa, peak deflection 0.023 mm.",
   "_design_variables": [
     "Cover plate thickness: 10.0 to 16.0 mm",
     "Center hole radius: 20.0 to 30.0 mm",
     "Bolt hole clearance diameter: 9.0 to 13.0 mm"
   ],
   "_load_cases": [
-    "1.5 MPa internal proof pressure across wetted circular face with four fixed bolt clamped boundary conditions"
+    "4 MPa proof pressure inside the gasket circle (r = 50 mm); the four bolt hole walls are fixed."
   ],
   "_requirements": [
     {
@@ -22,7 +22,7 @@
     },
     {
       "name": "Peak Center Deflection",
-      "requirement": "Maximum center plate deflection <= 0.60 mm to maintain gasket seal integrity."
+      "requirement": "Peak deflection <= 0.03 mm so the gasket stays compressed."
     }
   ],
   "_deliverables": [
@@ -38,7 +38,7 @@
   "_acceptance_criteria": [
     "Every retained box corner satisfies stress and displacement allowables.",
     "A mesh-refinement check changes the governing response by less than the project tolerance.",
-    "Units and the referenced .cad file resolve without manual code edits."
+    "Units and the referenced .study file resolve without manual code edits."
   ],
   "product_name": "Proof-Pressure Cover Solution Space",
   "systems": [
@@ -274,7 +274,7 @@
               "use_surrogate": false,
               "surrogate_status": "Not Trained",
               "surrogate_train_trigger": 0.0,
-              "code_content": "global _fea_plate_solution_surrogate\ntry:\n    _fea_plate_solution_surrogate\nexcept NameError:\n    _fea_plate_solution_surrogate = None\n\nfea_graph = r'data/cad_environment/01_fea/03_fea_plate_solution_space.cad'\nresult = cad.fea(\n        fea_graph,\n        H=float(H),\n        big_R=float(big_R),\n        bolt_d=float(bolt_d),\n    )\nmax_stress = float(result.max_stress)\npeak_deflection = float(result.peak_disp)\n"
+              "code_content": "global _fea_plate_solution_surrogate\ntry:\n    _fea_plate_solution_surrogate\nexcept NameError:\n    _fea_plate_solution_surrogate = None\n\nfea_study = r'data/cad_environment/01_fea/03_fea_plate_solution_space.study'\nresult = cad.fea(\n        fea_study,\n        H=float(H),\n        big_R=float(big_R),\n        bolt_d=float(bolt_d),\n    )\nmax_stress = float(result.max_stress)\npeak_deflection = float(result.peak_disp)\n"
             }
           },
           "0x17c1de7dd90": {
@@ -374,7 +374,7 @@
               "var_name": "peak_deflection",
               "unit": "mm",
               "req_min": "0.0",
-              "req_max": "0.60",
+              "req_max": "0.03",
               "minimize": false,
               "maximize": false
             }

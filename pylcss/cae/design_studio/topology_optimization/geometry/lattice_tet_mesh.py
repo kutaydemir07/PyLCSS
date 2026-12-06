@@ -50,7 +50,7 @@ def reuse_lattice_mesh(base, *, element_order, max_elements, refine=False, marke
     """Change interpolation order or subdivide an already accepted fixed solid."""
     from copy import deepcopy
     from skfem import MeshTet, MeshTet2
-    from pylcss.cae.design_studio.fem.quality import attach_mesh_quality
+    from pylcss.cae.studies.mesh_quality import attach_mesh_quality
     report = deepcopy(getattr(base, 'surface_meshing_report', {}))
     if not report.get('passed') or element_order not in ('C3D4', 'C3D10'):
         raise ValueError('Lattice mesh reuse requires an accepted material mesh and supported element order.')
@@ -92,7 +92,7 @@ def _shells(points, faces):
         shell.remove_unreferenced_vertices()
         volume = float(shell.volume)
         if not np.isfinite(volume) or volume == 0:
-            raise ValueError('A lattice shell has zero or nonfinite enclosed volume.')
+            raise ValueError('A faceted shell has zero or nonfinite enclosed volume.')
         tags[ids] = index
         shells.append((index, shell, volume))
     positive = [row for row in shells if row[2] > 0]
@@ -104,23 +104,71 @@ def _shells(points, faces):
         parents = [(other_volume, outer_tag) for outer_tag, outer, other_volume in positive
                    if outer.contains(point)[0]]
         if not parents:
-            raise ValueError('An inward lattice cavity has no enclosing material shell.')
+            raise ValueError('An inward cavity has no enclosing material shell.')
         cavities[min(parents)[1]].append(tag)
     return tags, cavities
+
+
+def fill_faceted_surface(points, faces, folder, *, maximum_size, max_elements,
+                         timeout_s, cancel_callback=None):
+    """Fill a screened boundary through Gmsh while preserving every facet."""
+    import meshio
+    from pylcss.cae.solver_backends.execution import run_process
+    from .cad_gmsh_cli import (
+        resolve_gmsh_executable, _mesh_arrays, _same_surface, _tetrahedral_boundary,
+    )
+
+    tags, volumes = _shells(points, faces)
+    executable = resolve_gmsh_executable()
+    if executable is None:
+        raise ValueError('Faceted volume meshing needs the standalone Gmsh executable.')
+    folder.mkdir(parents=True, exist_ok=True)
+    source = folder / 'surface_input.msh'
+    meshio.write(source, meshio.Mesh(points, [('triangle', faces)],
+        cell_data={'gmsh:geometrical': [tags], 'gmsh:physical': [tags]}),
+        file_format='gmsh22', binary=False)
+    source_hash = hashlib.sha256(source.read_bytes()).digest()
+    lines = ['General.AbortOnError=4;', 'General.NoPopup=1;', 'General.NumThreads=4;',
+             'Mesh.Algorithm3D=1;', 'Mesh.OptimizeNetgen=1;', 'Mesh.AngleToleranceFacetOverlap=.000001;',
+             'Mesh.MeshOnlyEmpty=1;', 'Mesh.SaveAll=1;', 'Mesh.ElementOrder=1;',
+             'Mesh.MshFileVersion=2.2;', 'Mesh.Binary=0;', f'Mesh.MeshSizeMax={maximum_size:.17g};',
+             'Merge "surface_input.msh";']
+    lines.extend(f'Surface Loop({1000+int(tag)})={{{int(tag)}}};' for tag in np.unique(tags))
+    for tag, holes in volumes.items():
+        loops = ','.join(str(1000+t) for t in (tag, *holes))
+        lines.append(f'Volume({1000+tag})={{{loops}}};')
+    lines.extend(('Mesh 3;', 'Save "volume.msh";'))
+    (folder / 'mesh.geo').write_text('\n'.join(lines)+'\n', encoding='ascii')
+    volume_file = folder / 'volume.msh'
+    volume_file.unlink(missing_ok=True)
+    log = folder / 'native.log'
+    result = run_process([executable, 'mesh.geo', '-parse_and_exit', '-nopopup', '-v', '4'],
+        cwd=folder, timeout_s=timeout_s, stdout_file=log, cancel_callback=cancel_callback)
+    if result.returncode != 0 or not volume_file.is_file():
+        raise ValueError(f'Gmsh could not fill the faceted surface (exit {result.returncode}).')
+    nodes, triangles, tets = _mesh_arrays(volume_file, volume=True)
+    if len(tets) > max_elements:
+        raise ValueError(f'Faceted mesh has {len(tets):,} elements, exceeding the limit of {max_elements:,}.')
+    report = _same_surface(points, faces, nodes, triangles)
+    volume, checks = _tetrahedral_boundary(nodes, tets, triangles)
+    checks['actual_tetrahedral_exterior_equals_analysis_surface'] = checks.pop(
+        'actual_tetrahedral_exterior_equals_native_CAD_surface')
+    if hashlib.sha256(source.read_bytes()).digest() != source_hash:
+        raise ValueError('Gmsh modified its faceted surface input.')
+    report.update(checks, material_volume_mm3=volume, material_shell_count=len(volumes),
+                  cavity_shell_count=len(np.unique(tags)) - len(volumes),
+                  native_warnings=[line for line in log.read_text(errors='replace').splitlines()
+                                   if line.startswith('Warning')])
+    return nodes, tets, report
 
 
 def lattice_tet_mesh(surface, element_size, directory, *, element_order='C3D10',
                      max_elements=500_000, refinement_level=0, timeout_s=300.,
                      cancel_callback=None, surface_tolerance_mm=0., **_):
-    import meshio
     from skfem import MeshTet, MeshTet2
-    from pylcss.cae.solver_backends.execution import run_process
-    from pylcss.cae.design_studio.fem.quality import attach_mesh_quality
+    from pylcss.cae.studies.mesh_quality import attach_mesh_quality
     from ..verification._common import finite_nonnegative, validation_integer
-    from .cad_gmsh_cli import (
-        resolve_gmsh_executable, _closed_boundary, _screen_boundary,
-        _mesh_arrays, _same_surface, _tetrahedral_boundary,
-    )
+    from .cad_gmsh_cli import _closed_boundary, _screen_boundary
 
     maximum = finite_nonnegative(element_size, name='Lattice element size', positive=True)
     timeout = finite_nonnegative(timeout_s, name='Lattice mesher timeout', positive=True)
@@ -147,10 +195,6 @@ def lattice_tet_mesh(surface, element_size, directory, *, element_order='C3D10',
     prepared_intersections = _screen_boundary(points, faces)
     if preparation['material_volume_relative_change'] > .01:
         raise ValueError('Lattice analysis preparation changed material volume by more than 1%.')
-    tags, volumes = _shells(points, faces)
-    executable = resolve_gmsh_executable()
-    if executable is None:
-        raise ValueError('Lattice FEA needs the standalone Gmsh executable.')
     folder = Path(directory).resolve() / f'lattice_level_{refinement}'
     folder.mkdir(parents=True, exist_ok=True)
     report = dict(backend='Gmsh discrete-surface volume mesh', passed=False,
@@ -160,38 +204,19 @@ def lattice_tet_mesh(surface, element_size, directory, *, element_order='C3D10',
                   analysis_surface_preparation=preparation, analysis_surface_intersections=prepared_intersections,
                   requested_surface_tolerance_mm=requested_tolerance,
                   source_surface_healed=False, source_surface_smoothed=False,
-                  source_CAD_used_as_analysis_geometry=False, material_shell_count=len(volumes),
-                  cavity_shell_count=len(np.unique(tags)) - len(volumes),
+                  source_CAD_used_as_analysis_geometry=False,
                   refinement_level=refinement, refinement_method='Uniform tetrahedral subdivision of the fixed faceted solid',
                   requested_maximum_size_mm=maximum, element_order=element_order)
     try:
-        meshio.write(folder/'surface_input.msh', meshio.Mesh(points, [('triangle', faces)],
-            cell_data={'gmsh:geometrical': [tags], 'gmsh:physical': [tags]}),
-            file_format='gmsh22', binary=False)
-        source_hash = hashlib.sha256((folder/'surface_input.msh').read_bytes()).hexdigest()
-        lines = ['General.AbortOnError=4;', 'General.NoPopup=1;', 'General.NumThreads=4;',
-                 'Mesh.Algorithm3D=1;', 'Mesh.OptimizeNetgen=1;', 'Mesh.AngleToleranceFacetOverlap=.000001;',
-                 'Mesh.MeshOnlyEmpty=1;', 'Mesh.SaveAll=1;', 'Mesh.ElementOrder=1;',
-                 'Mesh.MshFileVersion=2.2;', 'Mesh.Binary=0;', f'Mesh.MeshSizeMax={maximum:.17g};',
-                 'Merge "surface_input.msh";']
-        lines.extend(f'Surface Loop({1000+int(tag)})={{{int(tag)}}};' for tag in np.unique(tags))
-        for tag, holes in volumes.items():
-            loops = ','.join(str(1000+t) for t in (tag, *holes))
-            lines.append(f'Volume({1000+tag})={{{loops}}};')
-        lines.extend(('Mesh 3;', 'Save "volume.msh";'))
-        (folder/'mesh.geo').write_text('\n'.join(lines)+'\n', encoding='ascii')
-        (folder/'volume.msh').unlink(missing_ok=True)
-        result = run_process([executable, 'mesh.geo', '-parse_and_exit', '-nopopup', '-v', '4'],
-            cwd=folder, timeout_s=timeout, stdout_file=folder/'native.log', cancel_callback=cancel_callback)
-        if result.returncode != 0 or not (folder/'volume.msh').is_file():
-            raise ValueError(f'Gmsh could not fill the lattice material (exit {result.returncode}).')
-        nodes, triangles, tets = _mesh_arrays(folder/'volume.msh', volume=True)
-        report.update(_same_surface(points, faces, nodes, triangles))
-        volume, checks = _tetrahedral_boundary(nodes, tets, triangles)
-        checks['actual_tetrahedral_exterior_equals_analysis_surface'] = checks.pop(
-            'actual_tetrahedral_exterior_equals_native_CAD_surface')
-        report.update(checks, material_volume_mm3=volume,
-                      material_volume_relative_error=abs(volume-boundary['oriented_volume_mm3'])/boundary['oriented_volume_mm3'])
+        nodes, tets, fill_report = fill_faceted_surface(
+            points, faces, folder, maximum_size=maximum, max_elements=limit,
+            timeout_s=timeout, cancel_callback=cancel_callback,
+        )
+        report.update(fill_report)
+        volume = fill_report['material_volume_mm3']
+        report['material_volume_relative_error'] = abs(
+            volume / boundary['oriented_volume_mm3'] - 1
+        )
         if report['material_volume_relative_error'] > .01:
             raise ValueError('Lattice tetrahedral volume differs from its closed surface by more than 1%.')
         if len(tets) * 8**refinement > limit:
@@ -204,11 +229,7 @@ def lattice_tet_mesh(surface, element_size, directory, *, element_order='C3D10',
         quality = attach_mesh_quality(mesh)
         if not quality['solver_ready']:
             raise ValueError('Lattice volume mesh contains invalid or collapsed elements.')
-        if hashlib.sha256((folder/'surface_input.msh').read_bytes()).hexdigest() != source_hash:
-            raise ValueError('The external mesher modified the lattice surface input.')
-        report.update(passed=True, element_count=int(mesh.t.shape[1]), quality=quality,
-                      native_warnings=[line for line in (folder/'native.log').read_text(errors='replace').splitlines()
-                                       if line.startswith('Warning')])
+        report.update(passed=True, element_count=int(mesh.t.shape[1]), quality=quality)
         mesh.surface_meshing_report = report
         mesh.boundary_selection_nodes = mesh.dofs.get_facet_dofs(mesh.boundary_facets()).all()
         return mesh

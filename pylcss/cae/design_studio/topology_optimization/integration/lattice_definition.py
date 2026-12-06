@@ -8,8 +8,8 @@ DEFAULT_LATTICE_FAMILY = "Gyroid Lattice"
 
 
 class LatticeDefinitionMixin:
-    def __init__(self) -> None:
-        super().__init__()
+    def declare(self) -> None:
+        super().declare()
         self.create_property(
             "structure_mode",
             DEFAULT_LATTICE_FAMILY,

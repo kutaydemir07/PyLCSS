@@ -57,8 +57,7 @@ class ExampleSummary:
     workflow: tuple[str, ...]
     acceptance_criteria: tuple[str, ...]
     capabilities: tuple[str, ...]
-    node_count: int
-    connection_count: int
+    size: str
 
 
 def _text_list(value: Any) -> tuple[str, ...]:
@@ -101,29 +100,43 @@ def _requirements(value: Any) -> tuple[RequirementSummary, ...]:
     return tuple(requirements)
 
 
-def _cad_capabilities(nodes: dict[str, Any]) -> tuple[str, ...]:
-    types = {str(item.get("type_") or "") for item in nodes.values()}
-    customs = [item.get("custom", {}) for item in nodes.values() if isinstance(item.get("custom"), dict)]
+def _study_capabilities(data: dict[str, Any]) -> tuple[str, ...]:
+    """Short feature labels of a study file, read without building geometry."""
+    kind = str(data.get("kind") or "")
+    solver = data.get("solver") if isinstance(data.get("solver"), dict) else {}
+    parts = data.get("parts") if isinstance(data.get("parts"), list) else []
     labels: list[str] = []
-    is_modal = any(t.startswith("com.cad.sim.modal_solver.") for t in types) or any(str(c.get("analysis_type", "")).lower() == "modal" for c in customs)
-    if is_modal:
-        labels.append("Modal / vibration analysis")
-    checks = (
-        ("com.cad.sim.solver", "Static FEA"),
-        ("com.cad.sim.component", "Multi-body / multi-material"),
-        ("com.cad.sim.pressure_load", "Pressure loading"),
-        ("com.cad.sim.crash_solver", "Explicit impact"),
-        ("com.cad.sim.topopt_voxel", "Topology optimization"),
-        ("com.cad.sim.lattice_infill", "Adaptive lattice infill"),
-        ("com.cad.assembly", "Multiple CAD bodies"),
-        ("com.cad.code_part", "Parametric code geometry"),
+    if kind == "fea":
+        analysis = str(solver.get("analysis_type") or "Linear")
+        labels.append("Modal / vibration analysis" if analysis == "Modal" else f"Static FEA ({analysis})")
+        if len(data.get("load_cases") or []) > 1:
+            labels.append(f"{len(data['load_cases'])} load cases")
+    elif kind == "crash":
+        labels.append("Explicit impact")
+    elif kind == "topopt":
+        labels.append("Topology optimization")
+    elif kind == "lattice":
+        labels.append("Lattice infill")
+    if len(parts) > 1:
+        labels.append("Multi-part assembly")
+    sources = {str((part.get("geometry") or {}).get("source") or "Box") for part in parts if isinstance(part, dict)}
+    if "CadQuery Script" in sources or "FreeCAD Part" in sources:
+        labels.append("Parametric geometry")
+    if "Pressure" in {str((load.get("settings") or {}).get("load_type")) for load in data.get("loads") or []}:
+        labels.append("Pressure loading")
+    if "non_design_regions" in solver and solver.get("non_design_regions") not in ("", "[]", None):
+        labels.append("Non-design regions")
+    return tuple(labels or ["Study"])
+
+
+def _study_size(data: dict[str, Any]) -> str:
+    counts = (
+        (len(data.get("parts") or []), "part"),
+        (len(data.get("supports") or []), "support"),
+        (len(data.get("loads") or []), "load"),
+        (len(data.get("load_cases") or []), "load case"),
     )
-    for prefix, label in checks:
-        if prefix == "com.cad.sim.solver" and is_modal:
-            continue
-        if any(node_type == prefix or node_type.startswith(prefix + ".") for node_type in types):
-            labels.append(label)
-    return tuple(labels or ["Parametric modeling"])
+    return ", ".join(f"{n} {label}{'s' if n != 1 else ''}" for n, label in counts if n) or "Empty study"
 
 
 def _cad_category_sort_key(path: Path) -> tuple[int, str, str]:
@@ -139,19 +152,14 @@ def _cad_category_sort_key(path: Path) -> tuple[int, str, str]:
 def _load_cad_examples() -> list[ExampleSummary]:
     root = _REPO_ROOT / "data" / "cad_environment"
     examples: list[ExampleSummary] = []
-    for path in sorted(root.rglob("*.cad"), key=_cad_category_sort_key):
+    for path in sorted(root.rglob("*.study"), key=_cad_category_sort_key):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
-        nodes = data.get("nodes") if isinstance(data.get("nodes"), dict) else {}
-        connections = data.get("connections")
-        capabilities = list(_cad_capabilities(nodes))
-        region_ports = {c.get("in", [None, None])[1] for c in (connections or []) if isinstance(c, dict) and len(c.get("in", [])) > 1}
-        if "preserved_regions" in region_ports:
-            capabilities.append("Non-design solid bodies")
-        if "obstacle_regions" in region_ports:
-            capabilities.append("Obstacle / keep-out bodies")
+        if not isinstance(data, dict) or data.get("format") != "pylcss-study":
+            continue
+        info = data.get("info") if isinstance(data.get("info"), dict) else {}
         category = _CAD_CATEGORY_NAMES.get(
             path.parent.name,
             path.parent.name.replace("_", " ").title(),
@@ -159,36 +167,33 @@ def _load_cad_examples() -> list[ExampleSummary]:
         examples.append(
             ExampleSummary(
                 path=path,
-                title=str(data.get("_title") or path.stem.replace("_", " ").title()),
+                title=str(info.get("title") or data.get("name") or path.stem.replace("_", " ").title()),
                 category=category,
-                purpose=str(data.get("_purpose") or "Bundled Design Studio workflow."),
+                purpose=str(info.get("purpose") or data.get("description") or "Bundled CAE study."),
                 fidelity=str(
-                    data.get("_fidelity")
+                    info.get("fidelity")
                     or "Review the model assumptions and verify convergence before design use."
                 ),
                 visual_target=str(
-                    data.get("_visual_target")
+                    info.get("visual_target")
                     or "Review the final geometry and reported engineering fields."
                 ),
                 engineering_decision=str(
-                    data.get("_engineering_decision")
+                    info.get("engineering_decision")
                     or "Decide whether the design satisfies the stated requirements."
                 ),
                 baseline=str(
-                    data.get("_baseline")
+                    info.get("baseline")
                     or "Run the supplied baseline before changing the design."
                 ),
-                design_variables=_text_list(data.get("_design_variables")),
-                load_cases=_text_list(data.get("_load_cases")),
-                requirements=_requirements(data.get("_requirements")),
-                deliverables=_text_list(data.get("_deliverables")),
-                workflow=_text_list(data.get("_workflow")),
-                acceptance_criteria=_text_list(data.get("_acceptance_criteria")),
-                capabilities=tuple(capabilities),
-                node_count=len(nodes),
-                connection_count=(
-                    len(connections) if isinstance(connections, list) else 0
-                ),
+                design_variables=_text_list(info.get("design_variables")),
+                load_cases=_text_list(info.get("load_cases")),
+                requirements=_requirements(info.get("requirements")),
+                deliverables=_text_list(info.get("deliverables")),
+                workflow=_text_list(info.get("workflow")),
+                acceptance_criteria=_text_list(info.get("acceptance_criteria")),
+                capabilities=_study_capabilities(data),
+                size=_study_size(data),
             )
         )
     return examples
@@ -248,8 +253,7 @@ def _load_modeling_examples() -> list[ExampleSummary]:
                     + ("s" if len(systems) != 1 else ""),
                     "Solution-space ready",
                 ),
-                node_count=node_count,
-                connection_count=connection_count,
+                size=f"{node_count} nodes, {connection_count} connections",
             )
         )
     return examples
@@ -365,6 +369,7 @@ class ExampleBrowserDialog(QtWidgets.QDialog):
     ) -> None:
         index = current.data(0, QtCore.Qt.UserRole) if current is not None else None
         if not isinstance(index, int):
+            self._selected_path = None
             self._open_button.setEnabled(False)
             return
         example = self._examples[index]
@@ -436,9 +441,8 @@ class ExampleBrowserDialog(QtWidgets.QDialog):
                 if deliverables
                 else ""
             )
-            + "<h3>Graph size</h3>"
-            f"<p>{example.node_count} nodes, "
-            f"{example.connection_count} connections</p>"
+            + "<h3>Model size</h3>"
+            f"<p>{esc(example.size)}</p>"
             "<h3>Source</h3>"
             f"<p>{example.path.relative_to(_REPO_ROOT)}</p>"
         )

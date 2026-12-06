@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 
 
 class WorkspaceImportWorker(QtCore.QObject):
-    """Asynchronously imports heavy scientific dependencies without blocking the Qt event loop."""
+    """Asynchronously imports one workspace at a time off the Qt event loop."""
 
     finished = QtCore.Signal(str)
     failed = QtCore.Signal(str, str)
@@ -28,51 +28,134 @@ class WorkspaceImportWorker(QtCore.QObject):
         super().__init__(parent)
         self._lock = threading.Lock()
         self._loaded: set[str] = set()
-        self._target_requested: str | None = None
+        self._in_progress: str | None = None
+        self._requested: str | None = None
+        self._warmup_queue: list[str] = []
+        self._worker_running = False
 
     def warmup(self, available: Sequence[str]) -> None:
-        def _run() -> None:
+        """Queue optional background imports on the single serialized worker."""
+        start_thread = False
+        with self._lock:
+            if self._requested is not None:
+                return
             for name in ("mdao", "cae"):
-                if name in available:
-                    with self._lock:
-                        if name in self._loaded:
-                            continue
-                    try:
-                        self._import_one(name)
-                        with self._lock:
-                            self._loaded.add(name)
-                            target = self._target_requested
-                        if target == name:
-                            self.finished.emit(name)
-                    except Exception as exc:
-                        with self._lock:
-                            target = self._target_requested
-                        if target == name:
-                            self.failed.emit(name, str(exc))
-        threading.Thread(target=_run, daemon=True).start()
+                if (
+                    name in available
+                    and name not in self._loaded
+                    and name != self._in_progress
+                    and name not in self._warmup_queue
+                ):
+                    self._warmup_queue.append(name)
+            if self._warmup_queue and not self._worker_running:
+                self._worker_running = True
+                start_thread = True
+        if start_thread:
+            self._start_thread()
 
     def request_load(self, name: str) -> None:
+        """Ensure *name* is imported, emitting finished or failed exactly once."""
+        emit_loaded = False
+        start_thread = False
         with self._lock:
+            # Never keep warming an unchosen workspace once the user chooses one.
+            self._warmup_queue.clear()
             if name in self._loaded:
-                self.finished.emit(name)
-                return
-            self._target_requested = name
+                self._requested = None
+                emit_loaded = True
+            else:
+                self._requested = name
+                if not self._worker_running:
+                    self._worker_running = True
+                    start_thread = True
 
-        def _run() -> None:
-            try:
-                self._import_one(name)
+        # Emit outside the lock so queued/direct receivers cannot deadlock.
+        if emit_loaded:
+            self._emit_safe(self.finished, name)
+        elif start_thread:
+            self._start_thread()
+
+    def cancel(self) -> None:
+        """Drop pending warmup and suppress notifications for in-flight loads."""
+        with self._lock:
+            self._warmup_queue.clear()
+            self._requested = None
+
+    def _start_thread(self) -> None:
+        threading.Thread(
+            target=self._run_loop,
+            name="pylcss-workspace-import",
+            daemon=True,
+        ).start()
+
+    @staticmethod
+    def _emit_safe(signal: QtCore.SignalInstance, *args: object) -> None:
+        try:
+            signal.emit(*args)
+        except RuntimeError:
+            # The StartPage QObject was already destroyed during shutdown.
+            pass
+
+    def _run_loop(self) -> None:
+        try:
+            while True:
+                emit_already_loaded: str | None = None
                 with self._lock:
-                    self._loaded.add(name)
-                self.finished.emit(name)
-            except Exception as exc:
-                self.failed.emit(name, str(exc))
-        threading.Thread(target=_run, daemon=True).start()
+                    name: str | None = None
+                    if self._requested is not None:
+                        if self._requested in self._loaded:
+                            emit_already_loaded = self._requested
+                            self._requested = None
+                        else:
+                            name = self._requested
+                    while name is None and emit_already_loaded is None and self._warmup_queue:
+                        candidate = self._warmup_queue.pop(0)
+                        if candidate not in self._loaded:
+                            name = candidate
+                    if name is None and emit_already_loaded is None:
+                        self._in_progress = None
+                        self._worker_running = False
+                        return
+                    self._in_progress = name
+
+                if emit_already_loaded is not None:
+                    self._emit_safe(self.finished, emit_already_loaded)
+                    continue
+
+                assert name is not None
+                error: str | None = None
+                try:
+                    self._import_one(name)
+                except Exception as exc:
+                    logger.exception("Background import failed for workspace %s", name)
+                    error = str(exc)
+
+                with self._lock:
+                    self._in_progress = None
+                    if error is None:
+                        self._loaded.add(name)
+                    notify = self._requested == name
+                    if notify:
+                        self._requested = None
+
+                if notify:
+                    if error is None:
+                        self._emit_safe(self.finished, name)
+                    else:
+                        self._emit_safe(self.failed, name, error)
+        except BaseException:
+            with self._lock:
+                self._in_progress = None
+                self._worker_running = False
+            raise
 
     def _import_one(self, name: str) -> None:
         if name == "mdao":
             import pylcss.mdao.user_interface.main_application_window  # noqa: F401
         elif name == "cae":
             import pylcss.cae.user_interface.main_window  # noqa: F401
+        else:
+            raise ValueError(f"Unknown workspace: {name}")
 
 
 class WorkspaceButton(QtWidgets.QPushButton):
@@ -130,9 +213,9 @@ class WorkspaceButton(QtWidgets.QPushButton):
 
 
 class StartPage(QtWidgets.QMainWindow):
-    """Compact workspace chooser dialog with canonical branding and background warmup."""
+    """Compact workspace chooser dialog with canonical branding and async loading."""
 
-    def __init__(self, available: Sequence[str], preload: bool = True) -> None:
+    def __init__(self, available: Sequence[str], preload: bool = False) -> None:
         super().__init__()
         QtWidgets.QApplication.instance().setQuitOnLastWindowClosed(False)
         self.setWindowTitle("PyLCSS — Choose a workspace")
@@ -153,6 +236,10 @@ class StartPage(QtWidgets.QMainWindow):
         self._windows: dict[str, QtWidgets.QMainWindow] = {}
         self._buttons: dict[str, WorkspaceButton] = {}
         self._centered = False
+        self._loading_workspace: str | None = None
+        self._awaiting_import: str | None = None
+        self._cursor_overridden = False
+        self._closing = False
 
         container = QtWidgets.QWidget()
         self.setCentralWidget(container)
@@ -213,11 +300,22 @@ class StartPage(QtWidgets.QMainWindow):
 
         self._apply_theme()
 
-        # Non-blocking background loader and warmup worker
+        # Non-blocking background loader (serialized single worker, queued Qt delivery)
         self._worker = WorkspaceImportWorker(self)
-        self._worker.finished.connect(self._on_import_finished)
-        self._worker.failed.connect(self._on_import_failed)
+        self._worker.finished.connect(
+            self._on_import_finished, QtCore.Qt.ConnectionType.QueuedConnection
+        )
+        self._worker.failed.connect(
+            self._on_import_failed, QtCore.Qt.ConnectionType.QueuedConnection
+        )
         if preload:
+            preload_targets = tuple(available)
+            QtCore.QTimer.singleShot(
+                0, lambda targets=preload_targets: self._start_preload(targets)
+            )
+
+    def _start_preload(self, available: Sequence[str]) -> None:
+        if not self._closing and self._loading_workspace is None:
             self._worker.warmup(available)
 
     def center_on_screen(self) -> None:
@@ -237,6 +335,7 @@ class StartPage(QtWidgets.QMainWindow):
 
     def _apply_theme(self, theme_name: str | None = None) -> None:
         dark = is_dark_theme() if theme_name is None else (theme_name == "dark")
+        chosen = "dark" if dark else "light"
         dim_color = "#b5bac1" if dark else "#667085"
         self.subtitle.setStyleSheet(
             f"font-size: 11px; color: {dim_color}; margin-bottom: 2px;"
@@ -247,53 +346,95 @@ class StartPage(QtWidgets.QMainWindow):
             f"QProgressBar {{ border: none; background-color: {bg_col}; height: 4px; border-radius: 2px; }}"
             f"QProgressBar::chunk {{ background-color: {chunk_col}; border-radius: 2px; }}"
         )
+        self.setProperty("_pylcss_theme_ready", chosen)
 
     def apply_theme(self, theme_name: str | None = None) -> None:
         """Called automatically when application theme changes."""
         self._apply_theme(theme_name)
 
+    def _set_wait_cursor(self, active: bool) -> None:
+        if active and not self._cursor_overridden:
+            QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+            self._cursor_overridden = True
+        elif not active and self._cursor_overridden:
+            QtWidgets.QApplication.restoreOverrideCursor()
+            self._cursor_overridden = False
+
     def open_workspace(self, name: str) -> None:
+        if self._closing or self._loading_workspace is not None:
+            return
         if name in self._windows:
-            self._windows[name].showMaximized()
-            self._windows[name].raise_()
+            window = self._windows[name]
+            window.showMaximized()
+            window.raise_()
+            window.activateWindow()
             self.hide()
+            return
+        if name not in self._available:
             return
 
         # Immediate visual feedback so the user sees work is active
+        self._loading_workspace = name
+        self._awaiting_import = name
         self.subtitle.setText(f"Loading PyLCSS {name.upper()}...")
         self.progress_bar.show()
         for btn in self._buttons.values():
             btn.setEnabled(False)
-        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        self._set_wait_cursor(True)
 
-        # Delegate library import to background worker so main Qt event loop remains 100% interactive
+        # Delegate library import to the single background worker so Qt stays responsive
         self._worker.request_load(name)
 
     def _on_import_finished(self, name: str) -> None:
+        if self._closing or self._awaiting_import != name:
+            return
+        self._awaiting_import = None
         self.subtitle.setText(f"Initializing {name.upper()}...")
-        QtWidgets.QApplication.processEvents()
+        # Yield back to the normal Qt event loop so the subtitle paints cleanly
+        # without re-entrant processEvents().
+        QtCore.QTimer.singleShot(
+            0, lambda selected=name: self._initialize_workspace(selected)
+        )
+
+    def _initialize_workspace(self, name: str) -> None:
+        if self._closing or self._loading_workspace != name:
+            return
+        error: Exception | None = None
         try:
             if name not in self._windows:
                 window = create_window(name)
                 window.setAttribute(QtCore.Qt.WA_DeleteOnClose)
-                window.destroyed.connect(lambda: self.workspace_closed(name))
+                window.destroyed.connect(
+                    lambda _obj=None, selected=name: self.workspace_closed(selected)
+                )
                 self._windows[name] = window
-            self._windows[name].showMaximized()
-            self._windows[name].raise_()
+            window = self._windows[name]
+            window.showMaximized()
+            window.raise_()
+            window.activateWindow()
             self.hide()
         except Exception as exc:
             logger.exception("Workspace startup failed")
-            QtWidgets.QMessageBox.critical(
-                self, "Could not open workspace", str(exc)
-            )
+            error = exc
         finally:
-            QtWidgets.QApplication.restoreOverrideCursor()
+            self._loading_workspace = None
+            self._awaiting_import = None
+            self._set_wait_cursor(False)
             self._reset_loading_state()
 
+        if error is not None and not self._closing:
+            QtWidgets.QMessageBox.critical(
+                self, "Could not open workspace", str(error)
+            )
+
     def _on_import_failed(self, name: str, error: str) -> None:
-        QtWidgets.QApplication.restoreOverrideCursor()
+        if self._closing or self._awaiting_import != name:
+            return
+        self._loading_workspace = None
+        self._awaiting_import = None
+        self._set_wait_cursor(False)
         self._reset_loading_state()
-        logger.error(f"Failed to load workspace {name}: {error}")
+        logger.error("Failed to load workspace %s: %s", name, error)
         QtWidgets.QMessageBox.critical(self, "Could not open workspace", error)
 
     def _reset_loading_state(self) -> None:
@@ -305,14 +446,22 @@ class StartPage(QtWidgets.QMainWindow):
 
     def workspace_closed(self, name: str) -> None:
         self._windows.pop(name, None)
+        if self._closing:
+            return
         self.show()
         self.raise_()
         self.activateWindow()
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        self._closing = True
         if any(not window.close() for window in list(self._windows.values())):
+            self._closing = False
             event.ignore()
             return
+        self._worker.cancel()
+        self._loading_workspace = None
+        self._awaiting_import = None
+        self._set_wait_cursor(False)
         QtWidgets.QApplication.instance().quit()
         event.accept()
 
