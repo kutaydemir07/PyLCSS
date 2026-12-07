@@ -337,16 +337,21 @@ def run_cad_job(operation: str, *arguments, timeout_seconds: float | None = None
                         except (ValueError, TypeError):
                             pass
                 if progress_callback is not None and operation == "topopt" and preview.is_file():
+                    preview_payload = None
                     try:
                         stat = preview.stat()
                         stamp = (stat.st_mtime_ns, stat.st_size)
                         if stamp != previous_preview_stamp:
                             with preview.open("rb") as pstream:
-                                preview_payload, p_step, p_total = pickle.load(pstream)
-                            progress_callback(preview_payload, None, p_step, p_total)
+                                preview_payload, p_step, p_total = _CadJobUnpickler(pstream, directory).load()
                             previous_preview_stamp = stamp
-                    except (OSError, EOFError, pickle.UnpicklingError, ValueError):
-                        pass
+                    except Exception:
+                        # A preview is display only: one that cannot be read
+                        # (or is being replaced) is skipped, never fatal.
+                        logger.debug("Skipped an unreadable topology preview", exc_info=True)
+                        preview_payload = None
+                    if preview_payload is not None:
+                        progress_callback(preview_payload, None, p_step, p_total)
                 remaining = None if timeout_seconds is None else timeout_seconds - (monotonic() - started)
                 if remaining is not None and remaining <= 0:
                     raise RuntimeError(f"CAD {operation} job exceeded {timeout_seconds:g} seconds; "
@@ -460,16 +465,22 @@ def main(job_path=None, result_path=None):
         if operation not in functions:
             raise ValueError(f"Unsupported CAD background operation: {operation}")
         if operation in {"brep", "fea", "lattice", "lattice_infill", "lattice_display", "topopt"}:
+            from itertools import count
+            previews = count()
+
             def progress_callback(payload, _density, step, total):
                 if isinstance(payload, dict) and "_preview_payload" in payload:
                     preview_path = job.parent / "preview.pkl"
                     preview_tmp = preview_path.with_suffix(".tmp")
                     try:
+                        # CAD bodies travel as BREP files, as in the result;
+                        # new names keep a preview being read intact.
                         with preview_tmp.open("wb") as pstream:
-                            pickle.dump((payload["_preview_payload"], step, total), pstream, protocol=pickle.HIGHEST_PROTOCOL)
+                            _CadJobPickler(pstream, job.parent, prefix=f"preview_{next(previews)}_shape").dump(
+                                (payload["_preview_payload"], step, total))
                         os.replace(preview_tmp, preview_path)
-                    except OSError:
-                        pass
+                    except (OSError, RuntimeError):
+                        pass  # display only; the job continues without this preview
                     stage_text = payload.get("stage")
                     if not stage_text:
                         return

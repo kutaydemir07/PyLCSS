@@ -561,9 +561,9 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
         size = _double("voxel_size", 0.0, 0.0, 1e6, decimals=4, step=0.1, suffix=" mm")
         size.setSpecialValueText("Automatic")
         size.setToolTip(
-            "Edge length of the cubic voxel elements. Automatic uses one third of the "
-            "specified length scale or uses the Resolution setting. "
-            "The grid box pads outward to keep the exact size."
+            "Edge length of the cubic voxel elements. Automatic uses the Resolution "
+            "setting, refined where needed so the target minimum member spans three "
+            "elements. The grid box pads outward to keep the exact size."
         )
         member = _double("topology_minimum_solid_size_mm", 0.0, 0.0, 1e6, decimals=4, step=0.5, suffix=" mm")
         member.setSpecialValueText("Automatic")
@@ -589,7 +589,7 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
 
         def _mesh_controls():
             self._topopt_source_bounds = None
-            quality.setEnabled(size.value() <= 0 and member.value() <= 0)
+            quality.setEnabled(size.value() <= 0)
             from pylcss.cae.design_studio.topology_optimization.configuration.length_scale import resolve_physical_length_scale
             from pylcss.cae.design_studio.topology_optimization.integration.execution_setup import plan_topology_voxel_mesh
             from pylcss.cae.design_studio.topology_optimization.integration.geometry_mapping import _mesh_bounds
@@ -615,7 +615,8 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
                 estimate.setText(
                     f"{' × '.join(map(str, plan.shape))} · {plan.elements:,} voxels\n"
                     f"{plan.pitch:.4g} mm pitch · {ram:.2f} GiB RAM\n"
-                    f"Target member size {scale.minimum_solid_size:.4g} mm"
+                    f"Target member size {scale.minimum_solid_size:.4g} mm · filter radius "
+                    f"{scale.filter_radius:.4g} mm ({scale.filter_radius / plan.pitch:.3g} elements)"
                     + (" · Resource limited" if plan.resource_limited else "")
                     + (" · Over limit" if plan.resource_error() else "")
                 )

@@ -1572,12 +1572,67 @@ def extend_across_restored_surfaces(vertices, triangles, payload, voxel_size, *,
                                  'by_surface': counts, 'distance': margin, 'smoothing_width': float(voxel_size)}
 
 
+def _sampled_volume(region, inside=(), outside=(), cells=8):
+    """Volume of `region` that lies inside every `inside` shape and outside every `outside` shape.
+
+    A Boolean between coincident or grazing faces can fail silently and
+    return an operand unchanged, so a volume it reports is confirmed by
+    point classification, which intersects no surfaces. Each solid of the
+    region is sampled at the cell centres of a regular grid over its own
+    bounding box; the share of its interior points that satisfies the
+    relation scales its volume. A solid no grid point falls into keeps its
+    full volume.
+    """
+    from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+    from OCP.gp import gp_Pnt
+    from OCP.Precision import Precision
+    from OCP.TopAbs import TopAbs_IN, TopAbs_OUT
+
+    tolerance = Precision.Confusion_s()
+
+    def classifiers(shape):
+        return [BRepClass3d_SolidClassifier(solid.wrapped) for solid in shape.Solids()]
+
+    def state(group, point):
+        for classifier in group:
+            classifier.Perform(point, tolerance)
+            if classifier.State() != TopAbs_OUT:
+                return classifier.State()
+        return TopAbs_OUT
+
+    inside, outside = [classifiers(shape) for shape in inside], [classifiers(shape) for shape in outside]
+    total = 0.
+    for solid in region.Solids():
+        box = solid.BoundingBox()
+        axes = [low + (np.arange(cells) + .5) * (high - low) / cells
+                for low, high in ((box.xmin, box.xmax), (box.ymin, box.ymax), (box.zmin, box.zmax))]
+        own = classifiers(solid)
+        count = matching = 0
+        for x in axes[0]:
+            for y in axes[1]:
+                for z in axes[2]:
+                    point = gp_Pnt(float(x), float(y), float(z))
+                    if state(own, point) != TopAbs_IN:
+                        continue
+                    count += 1
+                    matching += (all(state(group, point) == TopAbs_IN for group in inside)
+                                 and all(state(group, point) == TopAbs_OUT for group in outside))
+        volume = solid_volume(solid.wrapped)
+        total += volume * matching / count if count else volume
+    return total
+
+
 def restore_non_design_regions(shape, payload, *, void_axial_margin=.02, void_radial_margin=0.):
     """Clip to the source domain, cut voids, add solid regions, cut voids again.
 
     Same tools and order as the shared passive-region step, with plain OCC
     Booleans. Checks afterwards: valid shape, every non-design solid (minus
-    voids) lies inside the result, and no material remains inside a void.
+    voids) lies inside the result, and no material remains inside a void; a
+    Boolean check that reports a violation is confirmed by point sampling.
+    If this order fails, the non-design solids are added before the clip:
+    as they lie inside the source, (F u N) n S = (F n S) u N, and they then
+    meet the fitted surface instead of clipped trims, where a grazing source
+    face can leave a fused face unorientable.
     """
     import cadquery as cq
     from .cad_features import _collect_passive_tools, _coerce_to_solid, _drop_boolean_sliver_solids, _native_boolean
@@ -1591,32 +1646,63 @@ def restore_non_design_regions(shape, payload, *, void_axial_margin=.02, void_ra
               'preserved_void_count': len(cuts), 'hardware_count': len(hardware)}
     if source is None and not (solids or cuts or hardware):
         return shape, {**report, 'applied': False}
-    result = shape
-    if source is not None:
-        result = _native_boolean(result, source, 'common')
-    for tool in cuts:
-        result = _native_boolean(result, tool, 'cut')
-    for tool in solids:
-        for solid in tool.Solids():
-            result = _native_boolean(result, solid, 'fuse')
-    for tool in cuts:
-        result = _native_boolean(result, tool, 'cut')
-    result = _drop_boolean_sliver_solids(result)
-    if not result.isValid() or not result.Solids():
-        raise SubdivisionReconstructionError('Non-design Booleans did not return a valid solid')
-    scale = max(solid_volume(result.wrapped), 1e-300)
-    missing = 0.
-    for tool in solids:
-        expected = tool
+
+    def cut_voids(result):
+        for tool in cuts:
+            result = _native_boolean(result, tool, 'cut')
+        return result
+
+    def add_solids(result):
+        for tool in solids:
+            for solid in tool.Solids():
+                result = _native_boolean(result, solid, 'fuse')
+        return result
+
+    def clip(result):
+        return _native_boolean(result, source, 'common') if source is not None else result
+
+    def checked(result):
+        result = _drop_boolean_sliver_solids(result)
+        if not result.isValid() or not result.Solids():
+            raise SubdivisionReconstructionError('Non-design Booleans did not return a valid solid')
+        limit = 1e-6 * max(solid_volume(result.wrapped), 1e-300)
+        sampled = 0
+        missing = 0.
+        for tool in solids:
+            expected = cut_voids(tool)
+            if expected.Solids():
+                region = _native_boolean(expected, result, 'cut')
+                volume = solid_volume(region.wrapped)
+                if volume > limit:
+                    volume, sampled = _sampled_volume(region, inside=[expected], outside=[result]), sampled + 1
+                missing += volume
+        intrusion = 0.
         for cut in cuts:
-            expected = _native_boolean(expected, cut, 'cut')
-        if expected.Solids():
-            missing += solid_volume(_native_boolean(expected, result, 'cut').wrapped)
-    intrusion = sum(solid_volume(_native_boolean(result, cut, 'common').wrapped) for cut in cuts)
-    report.update(missing_non_design_volume=missing, void_intrusion_volume=intrusion)
-    if missing > 1e-6 * scale or intrusion > 1e-6 * scale:
-        raise SubdivisionReconstructionError(
-            f'Non-design check failed: missing volume {missing:.3g}, void intrusion {intrusion:.3g}')
+            region = _native_boolean(result, cut, 'common')
+            volume = solid_volume(region.wrapped)
+            if volume > limit:
+                volume, sampled = _sampled_volume(region, inside=[result, cut]), sampled + 1
+            intrusion += volume
+        if missing > limit or intrusion > limit:
+            raise SubdivisionReconstructionError(
+                f'Non-design check failed: missing volume {missing:.3g}, void intrusion {intrusion:.3g}')
+        return result, {'missing_non_design_volume': missing, 'void_intrusion_volume': intrusion,
+                        'sampled_checks': sampled}
+
+    orders = [('clip, voids, non-design solids, voids', lambda: cut_voids(add_solids(cut_voids(clip(shape)))))]
+    if source is not None and solids:
+        orders.append(('voids, non-design solids, clip, voids', lambda: cut_voids(clip(add_solids(cut_voids(shape))))))
+    errors = []
+    for order, build in orders:
+        try:
+            result, checks = checked(build())
+        except (RuntimeError, ValueError) as exc:
+            errors.append(f'{order}: {exc}')
+            continue
+        report.update(checks, boolean_order=order)
+        break
+    else:
+        raise SubdivisionReconstructionError('Non-design Booleans failed (' + '; '.join(errors) + ')')
     if hardware:
         result = _compound_or_single(list(result.Solids()) + list(hardware))
     result = _single_solid_if_possible(result)

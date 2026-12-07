@@ -43,7 +43,8 @@ AUTOMATIC_VOXEL_BYTES_PER_ELEMENT = MATRIX_FREE_VOXEL_BYTES_PER_ELEMENT + 512 * 
 # overhead beyond the element estimate. Reserve 128 MiB for cold startup.
 # This remains a planning allowance, not a factorization-memory guarantee.
 VOXEL_SOLVER_STARTUP_BYTES = 128 * 1024**2
-# Elements across the minimum member when the member size sets the mesh.
+# Fewest elements across the minimum member; a coarser automatic mesh is
+# refined to it.
 ELEMENTS_PER_MINIMUM_MEMBER = 3
 
 
@@ -243,9 +244,10 @@ def voxel_mesh_plan(
     preset_budget = automatic_budget = None
     if size > 0:
         pitch, mode = size, "Element Size"
-    elif member > 0:
-        pitch, mode = member / ELEMENTS_PER_MINIMUM_MEMBER, "Minimum Member Size"
     else:
+        # As in Inspire, the automatic element size follows the Resolution
+        # setting, not the minimum member size: deriving the mesh from the
+        # member would fix the filter radius (half the member) at 1.5 elements.
         preset_budget = VOXEL_MESH_ELEMENT_BUDGETS[quality]
         budgets = [preset_budget]
         if limit:
@@ -256,6 +258,10 @@ def voxel_mesh_plan(
         automatic_budget = min(budgets)
         pitch = budget_voxel_size(span, max(8, automatic_budget))
         mode = "Resolution"
+        if member > 0 and member / ELEMENTS_PER_MINIMUM_MEMBER < pitch:
+            # The member must span at least three elements (OptiStruct MINDIM):
+            # refine a coarser Resolution mesh to it, never coarsen a finer one.
+            pitch, mode = member / ELEMENTS_PER_MINIMUM_MEMBER, "Minimum Member Size"
     shape = voxel_grid_from_size(span, pitch)
     # Anchor at the CAD minimum; only extend the far sides. Source
     # geometry defines solids, and every cell has the exact same pitch.
