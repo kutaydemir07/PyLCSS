@@ -758,6 +758,12 @@ class SolverPage(Page):
             toggle.toggled.connect(lambda expanded: toggle.setArrowType(
                 QtCore.Qt.DownArrow if expanded else QtCore.Qt.RightArrow
             ))
+        solver = "CalculiX" if study.kind == "fea" else "OpenCourant"
+        write_input = QtWidgets.QPushButton("Write Input File…")
+        write_input.setToolTip(f"Write the {solver} input of this study to a folder without solving.")
+        write_input.clicked.connect(self.workbench.write_input_file)
+        self.body.addWidget(write_input, alignment=QtCore.Qt.AlignLeft)
+        self.write_input = write_input
 
     def _changed(self, name, _value) -> None:
         if name in {"visualization", "deformation_scale", "disp_scale"}:
@@ -769,6 +775,44 @@ class SolverPage(Page):
 
 
 # -- results -------------------------------------------------------------------------
+
+def _topology_cad_state(payload: dict, *, building: bool) -> tuple[str, str, str, bool]:
+    """Build CAD button text, enabled state and the status line of a topology result."""
+    from pylcss.cae.design_studio.topology_optimization.geometry.cad_config import cached_cad_shape
+    from pylcss.cae.design_studio.topology_optimization.geometry.lattice_cad import topopt_export_formats
+    from pylcss.cae.user_interface.cad.inspector_topology import _topopt_cad_export_error
+
+    has_cad = cached_cad_shape(payload, "auto") is not None
+    supports_cad = "STEP" in topopt_export_formats(payload)
+    report = payload.get("cad_reconstruction") if isinstance(payload.get("cad_reconstruction"), dict) else {}
+    solid_error = _topopt_cad_export_error(report) if has_cad else None
+    display_failed = bool(has_cad and payload.get("_cad_display_error"))
+    notes = [str(report["error"])] if report.get("error") else []
+    warnings = report.get("warnings") or ()
+    notes.extend([str(warnings)] if isinstance(warnings, str) else [str(w) for w in warnings if w])
+    if not supports_cad:
+        status = "The lattice mesh is ready. Export it as STL."
+    elif building:
+        status = "Building CAD in the background."
+    elif has_cad and solid_error:
+        status = ("Fitted CAD surfaces are available for inspection; STEP solid export is unavailable. "
+                  "Rebuild CAD to retry solid construction.")
+        notes.insert(0, solid_error)
+    elif display_failed:
+        status = "CAD is built, but its display failed. Retry the CAD display."
+    elif has_cad:
+        faces = report.get("cad_face_count_after_feature_healing", report.get("cad_face_count"))
+        status = str(report.get("method") or "CAD B-rep") + (f", {int(faces)} faces" if faces is not None else "")
+        status += ". Ready for STEP export."
+    elif report.get("failed"):
+        status = "CAD reconstruction failed. Build CAD to retry."
+    else:
+        status = "Build CAD creates the CAD body for viewing and STEP export."
+    text = ("Rebuild CAD" if has_cad and solid_error else "Retry CAD Display" if display_failed
+            else "CAD Built" if has_cad else "Build CAD")
+    enabled = supports_cad and not building and (not has_cad or display_failed or bool(solid_error))
+    return text, status, "\n".join(dict.fromkeys(notes)), enabled
+
 
 class ResultsPage(Page):
     def __init__(self, workbench) -> None:
@@ -809,6 +853,8 @@ class ResultsPage(Page):
             self.verify_fea.clicked.connect(lambda: workbench.run_topology_result_action("fea"))
             actions.addWidget(self.verify_fea)
             self.body.addLayout(actions)
+            self.cad_status = _hint("")
+            self.body.addWidget(self.cad_status)
         self.summary_box = QtWidgets.QGroupBox("Summary")
         self._summary_form = QtWidgets.QFormLayout(self.summary_box)
         self._summary_form.setContentsMargins(8, 6, 8, 8)
@@ -842,6 +888,8 @@ class ResultsPage(Page):
             for warning in dict.fromkeys(result.warnings):
                 box_layout.addWidget(_hint(str(warning)))
             self.body.addWidget(box)
+        if self.study.kind == "topopt":
+            self._add_fea_verification(payload)
         if self.study.kind == "lattice":
             export = QtWidgets.QPushButton("Export STL…")
             export.clicked.connect(workbench.export_lattice_stl)
@@ -857,18 +905,66 @@ class ResultsPage(Page):
                 curves = QtWidgets.QPushButton("Crash Curves")
                 curves.clicked.connect(workbench.show_crash_curves)
                 self.body.addWidget(curves)
-            if payload.get("external_status") != "deck_written":
-                tables = QtWidgets.QPushButton("Checks && Tables")
-                tables.clicked.connect(lambda: workbench.results.open_detailed_results("crash_checks"))
-                self.body.addWidget(tables)
+            tables = QtWidgets.QPushButton("Checks && Tables")
+            tables.clicked.connect(lambda: workbench.results.open_detailed_results("crash_checks"))
+            self.body.addWidget(tables)
         else:
             tables = QtWidgets.QPushButton("Detailed Results")
             tables.clicked.connect(lambda: workbench.results.open_detailed_results("overview"))
             self.body.addWidget(tables)
+        if self.study.kind == "topopt":
+            self.export_geometry = QtWidgets.QPushButton("Export Geometry…")
+            self.export_geometry.clicked.connect(lambda: workbench.run_topology_result_action("export"))
+            self.body.addWidget(self.export_geometry)
         if self.study.kind in {"fea", "crash", "topopt"}:
             export = QtWidgets.QPushButton("Export Results…")
+            export.setToolTip("Save the result fields and key values as JSON or HDF5.")
             export.clicked.connect(lambda: workbench.export_results())
             self.body.addWidget(export)
+        if self.study.kind == "topopt":
+            self.refresh_topology_actions(payload)
+
+    def _add_fea_verification(self, payload: dict) -> None:
+        """Settings of the independent FEA run by Verify with FEA, collapsed by default."""
+        from pylcss.cae.user_interface.cad.inspector_controls import InspectorSection
+        from pylcss.cae.user_interface.cad.inspector_topopt_fea import topopt_fea_settings_group
+
+        node = self.study.solver
+        result = getattr(node, "_last_result", None)
+        if not isinstance(result, dict):
+            result = payload
+        worker = getattr(getattr(self.workbench, "topopt_panel", None), "_topopt_fea_worker", None)
+
+        def store(name, value):
+            node.set_property(name, value)
+            modified = getattr(self.workbench, "_set_modified", None)
+            if callable(modified):
+                modified()
+
+        group = topopt_fea_settings_group(
+            node, result, running=worker is not None and worker.isRunning(),
+            set_property=store, on_status_changed=lambda: self.update_summary(result),
+        )
+        self._fea_status = group.status_label
+        expanded = bool(getattr(self.workbench, "_fea_verification_expanded", False))
+        section = InspectorSection("FEA Verification", group, expanded, parent=self)
+
+        def remember(checked):
+            try:
+                self.workbench._fea_verification_expanded = bool(checked)
+            except AttributeError:
+                pass
+
+        section.toggle.toggled.connect(remember)
+        self.body.addWidget(section)
+
+    def set_fea_status(self, message: str) -> None:
+        label = getattr(self, "_fea_status", None)
+        if label is not None:
+            try:
+                label.setText(str(message))
+            except RuntimeError:
+                self._fea_status = None
 
     def refresh_topology_actions(self, payload=None) -> None:
         if not hasattr(self, "build_cad"):
@@ -884,6 +980,10 @@ class ResultsPage(Page):
         payload = payload or {}
         busy = bool(getattr(self.workbench, "_execution_is_active", lambda: False)()
                     or getattr(self.workbench, "_active_topopt_subworkers", lambda: [])())
+        panel = getattr(self.workbench, "topopt_panel", None)
+        cad_worker = getattr(panel, "_topopt_cad_preview_worker", None)
+        fea_worker = getattr(panel, "_topopt_fea_worker", None)
+        building = cad_worker is not None and cad_worker.isRunning()
         ready = cached_cad_shape(payload, "auto") is not None
         lattice = bool(payload.get("lattice_optimization") or payload.get("generated_lattice"))
         generated = bool(payload.get("generated_lattice"))
@@ -892,14 +992,37 @@ class ResultsPage(Page):
         self.generate_lattice.setEnabled(not busy and lattice and not generation_reason)
         self.generate_lattice.setToolTip(generation_reason or "Generate the physical lattice from the optimized density field.")
         self.build_cad.setVisible(not lattice or bool(generation_reason and not generated))
-        self.build_cad.setEnabled(not busy and not ready and bool(payload)
-                                  and "STEP" in topopt_export_formats(payload))
-        self.build_cad.setText("Build Lattice Envelope" if lattice else "CAD Built" if ready else "Build CAD")
+        cad_text, cad_status, cad_notes, cad_enabled = _topology_cad_state(payload, building=building)
+        self.build_cad.setEnabled(not busy and bool(payload) and cad_enabled)
+        self.build_cad.setText("Build Lattice Envelope" if lattice else cad_text)
+        self.build_cad.setToolTip(cad_status)
+        status_label = getattr(self, "cad_status", None)
+        if status_label is not None:
+            show = bool(payload) and (not self.build_cad.isHidden() or ready or building)
+            status_label.setText(cad_status if show else "")
+            status_label.setToolTip(cad_notes)
+            status_label.setVisible(bool(status_label.text()))
+        export = getattr(self, "export_geometry", None)
+        if export is not None:
+            formats = topopt_export_formats(payload) if payload else ()
+            export.setEnabled(not busy and bool(formats))
+            export.setToolTip("Save the result geometry as " + " or ".join(formats) + "."
+                              if formats else "Run the study first.")
+        if getattr(self, "_fea_status", None) is not None:
+            from pylcss.cae.user_interface.cad.inspector_topopt_fea import topopt_fea_status_text
+
+            self.set_fea_status(topopt_fea_status_text(
+                getattr(self.study.solver, "_last_result", None) or payload,
+                fea_worker is not None and fea_worker.isRunning(),
+            ))
         reason = topopt_fea_unavailable_reason(payload)
         self.verify_fea.setVisible(not lattice or generated)
         self.verify_fea.setText("Verify Lattice with FEA" if lattice else "Verify with FEA")
         self.verify_fea.setEnabled(not busy and not reason)
-        self.verify_fea.setToolTip(reason or "Run independent linear FEA with mesh refinement for every load case.")
+        self.verify_fea.setToolTip(
+            reason or "Run independent linear FEA for every load case. Standard uses one mesh. "
+            "Select Mesh Convergence in FEA Verification to enable refinement."
+        )
 
     def _add_density_preview(self, payload):
         from pylcss.cae.user_interface.cad.result_fields import density_preview_values
@@ -965,13 +1088,7 @@ class ResultsPage(Page):
                 combo.setCurrentText(self.workbench.active_case or combo.currentText())
                 del blocker
             rows.extend(fea_context_rows(payload, include_case=combo is None))
-        status = str(payload.get("external_status") or "").lower()
-        if status == "deck_written":
-            rows.append(("Status", "Input deck written"))
-            deck_path = payload.get("input_file") or payload.get("input_deck")
-            if deck_path:
-                rows.append(("Input file", str(deck_path)))
-        elif rtype == "modal":
+        if rtype == "modal":
             modes = payload.get("modes") or []
             rows.append(("Modes", str(len(modes))))
             if payload.get("active_mode") is not None:
@@ -1148,6 +1265,15 @@ class ResultsPage(Page):
                 min_fos = analysis.get("minimum_yield_safety_factor", analysis.get("min_safety_factor"))
                 if min_fos is not None:
                     rows.append(("FEA min safety", metric_value(min_fos)))
+                convergence = analysis.get("convergence_study") or {}
+                levels = [level for level in convergence.get("levels") or [] if isinstance(level, dict)]
+                if levels or convergence.get("converged") is not None:
+                    converged = convergence.get("converged")
+                    mesh_text = "Not assessed" if converged is None else "Converged" if converged else "Not converged"
+                    if levels and levels[-1].get("n_elements") is not None:
+                        mesh_text += (f" · {int(levels[-1]['n_elements']):,} "
+                                      f"{analysis.get('element_order') or 'C3D10'} elements")
+                    rows.append(("FEA mesh", mesh_text))
             if self.study.kind != "topopt" and gate.get("status"):
                 rows.append(("Checks", str(gate["status"])))
         for label, text in rows:

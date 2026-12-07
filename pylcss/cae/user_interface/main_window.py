@@ -281,6 +281,12 @@ class CAEMainWindow(QtWidgets.QMainWindow):
             theme_menu.addAction(action)
             self._theme_actions[theme_name] = action
 
+        # Tools Menu
+        self.tools_menu = self.menu_bar.addMenu("Tools")
+        solver_programs = self.tools_menu.addAction("Solver Programs…")
+        solver_programs.setToolTip("CalculiX and OpenCourant programs used by every study.")
+        solver_programs.triggered.connect(self._show_solver_programs)
+
         # Help Menu
         self._help_dialog = None
         self.help_menu = self.menu_bar.addMenu("Help")
@@ -427,6 +433,11 @@ class CAEMainWindow(QtWidgets.QMainWindow):
                 blocker = QtCore.QSignalBlocker(viewer)
                 viewer.set_deformation_scale(choice)
                 del blocker
+
+    def _show_solver_programs(self) -> None:
+        from pylcss.cae.user_interface.solver_programs import SolverProgramsDialog
+
+        SolverProgramsDialog(self).exec()
 
     def _show_help(self) -> None:
         if self._help_dialog is None:

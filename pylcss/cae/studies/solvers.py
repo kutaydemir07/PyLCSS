@@ -61,10 +61,12 @@ class FEASolverSettings(SettingsBlock):
         self.create_property("connection_tolerance_mm", 0.25, widget_type="float")
         self.create_property("contact_friction", 0.15, widget_type="float")
         self.create_property("contact_stiffness", 0.0, widget_type="float")
-        self.create_property("external_solver_path", "", widget_type="file")
         self.create_property("external_work_dir", "", widget_type="folder")
-        self.create_property("deck_only", False, widget_type="bool")
         self.create_property("external_timeout_s", 3600.0, widget_type="float")
+
+    # Folder of a Write Input File request: the solver input is written there
+    # and the solver is not started. Never saved with the study.
+    input_file_dir: str | None = None
 
     @property
     def is_modal(self) -> bool:
@@ -75,9 +77,8 @@ class FEASolverSettings(SettingsBlock):
 
         timeout = self.get_property("external_timeout_s")
         config = ExternalRunConfig(
-            executable=_project_path(self.get_property("external_solver_path"), self._project_dir),
-            work_dir=_project_path(self.get_property("external_work_dir"), self._project_dir),
-            run_solver=not bool(self.get_property("deck_only")),
+            work_dir=self.input_file_dir or _project_path(self.get_property("external_work_dir"), self._project_dir),
+            run_solver=not self.input_file_dir,
             timeout_s=3600.0 if timeout is None else timeout,
             job_name=job_name,
             cancel_callback=cancel_callback,
@@ -119,6 +120,7 @@ def run_static(
     loads: list[dict[str, Any]],
     settings: FEASolverSettings,
     cancel_callback: CancelCallback | None = None,
+    job_name: str = "pylcss_calculix",
 ) -> dict[str, Any]:
     """Solve one static load case on one part or a bonded assembly."""
     from pylcss.cae.solver_backends import (
@@ -142,7 +144,7 @@ def run_static(
     common = {
         "constraints": constraints,
         "loads": loads,
-        "config": settings.run_config("pylcss_calculix", cancel_callback),
+        "config": settings.run_config(job_name, cancel_callback),
         "visualization_mode": settings.get_property("visualization"),
         "analysis_type": analysis_type,
         "deformation_scale": settings.get_property("deformation_scale"),
@@ -213,15 +215,15 @@ class CrashSolverSettings(SettingsBlock):
         self.create_property("visualization", "Von Mises Stress", widget_type="combo", items=CRASH_VISUALIZATIONS)
         self.create_property("disp_scale", 1.0, widget_type="float")
         self.create_property("enable_mass_scaling", False, widget_type="bool")
+        # Explicit target time step of selective mass scaling (LS-DYNA DT2MS).
         self.create_property("mass_scaling_target_dt", 0.0, widget_type="float")
-        self.create_property("time_steps", 500, widget_type="int")
         # Courant safety factor of the mass-neutral time-step policy.
         self.create_property("time_step_scale", 0.9, widget_type="float")
-        self.create_property("opencourant_starter_path", "", widget_type="file")
-        self.create_property("opencourant_engine_path", "", widget_type="file")
         self.create_property("external_work_dir", "", widget_type="folder")
-        self.create_property("deck_only", False, widget_type="bool")
         self.create_property("external_timeout_s", 1800.0, widget_type="float")
+
+    # Folder of a Write Input File request; see FEASolverSettings.
+    input_file_dir: str | None = None
 
 
 def run_crash(
@@ -284,18 +286,14 @@ def run_crash(
 
     mass_scaling_dt = 0.0
     if mass_scaling:
-        target = float(settings.get_property("mass_scaling_target_dt") or 0.0)
-        if not math.isfinite(target) or target < 0.0:
-            raise StudyError("The mass-scaling target time step must be non-negative.")
-        steps = max(int(settings.get_property("time_steps") or 500), 1)
-        mass_scaling_dt = target if target > 0.0 else end_time / steps
+        mass_scaling_dt = float(settings.get_property("mass_scaling_target_dt") or 0.0)
+        if not math.isfinite(mass_scaling_dt) or mass_scaling_dt <= 0.0:
+            raise StudyError("Mass scaling needs a target time step greater than zero.")
 
     project_dir = settings._project_dir
     config = ExternalRunConfig(
-        executable=_project_path(settings.get_property("opencourant_starter_path"), project_dir),
-        secondary_executable=_project_path(settings.get_property("opencourant_engine_path"), project_dir),
-        work_dir=_project_path(settings.get_property("external_work_dir"), project_dir),
-        run_solver=not bool(settings.get_property("deck_only")),
+        work_dir=settings.input_file_dir or _project_path(settings.get_property("external_work_dir"), project_dir),
+        run_solver=not settings.input_file_dir,
         timeout_s=timeout_s,
         job_name="pylcss_opencourant",
         cancel_callback=cancel_callback,

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from functools import partial
@@ -466,6 +467,12 @@ def _build_envelope_result(
     return envelope
 
 
+def _input_job_name(case_name: str) -> str:
+    """Portable solver job name for the written input file of one load case."""
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", str(case_name)).strip("._") or "case"
+    return f"pylcss_{slug}"[:128]
+
+
 def _run_fea(study, cache, progress_callback, cancel_callback) -> StudyResult:
     from .solvers import run_modal, run_static
 
@@ -500,11 +507,13 @@ def _run_fea(study, cache, progress_callback, cancel_callback) -> StudyResult:
         _check_cancel(cancel_callback)
         _stage(progress_callback, f"Solving {case.name} ({index}/{len(cases)}, CalculiX)")
         case_loads = _loads_for_case(case, loads_by_name)
-        payload = run_static(components, supports, case_loads, settings, cancel_callback)
+        # Written input files keep one file per load case.
+        job_name = _input_job_name(case.name) if settings.input_file_dir else "pylcss_calculix"
+        payload = run_static(components, supports, case_loads, settings, cancel_callback, job_name)
         payload["load_case"] = case.name
         result.results[case.name] = payload
         solved_items.append((case.name, payload))
-    if len(solved_items) > 1:
+    if len(solved_items) > 1 and not settings.input_file_dir:
         comparison = [_case_summary_row(cname, cpayload) for cname, cpayload in solved_items]
         for _cname, cpayload in solved_items:
             cpayload["case_comparison"] = comparison
@@ -600,22 +609,33 @@ def run_study(
     cancel_callback: CancelCallback | None = None,
     cache: GeometryCache | None = None,
     settings_runner: Callable[..., Any] | None = None,
+    input_file_dir: str | None = None,
 ) -> StudyResult:
     """Run *study* and return its results; raise StudyError with the reason.
 
     *settings_runner(settings, progress_callback, cancel_callback)* replaces
     ``settings.run`` of TopOpt and Lattice Infill studies, for example to run
-    them in another process.
+    them in another process. *input_file_dir* writes the CalculiX or
+    OpenCourant input of an FEA or crash study to that folder without
+    starting the solver; each result then names its ``input_file``.
     """
     issues = study.issues()
     if issues:
         raise StudyError("\n".join(issues))
+    if input_file_dir and study.kind not in {"fea", "crash"}:
+        raise StudyError(f"{study.title} studies have no solver input file.")
     study.set_project_dir(study.project_dir)
     started = time.perf_counter()
     runner = _RUNNERS[study.kind]
     if settings_runner is not None and runner is _run_density:
         runner = partial(_run_density, settings_runner=settings_runner)
-    result = runner(study, cache or GeometryCache(), progress_callback, cancel_callback)
+    if input_file_dir:
+        study.solver.input_file_dir = str(input_file_dir)
+    try:
+        result = runner(study, cache or GeometryCache(), progress_callback, cancel_callback)
+    finally:
+        if input_file_dir:
+            study.solver.input_file_dir = None
     result.elapsed_s = time.perf_counter() - started
     for payload in result.results.values():
         payload["study_name"] = study.name

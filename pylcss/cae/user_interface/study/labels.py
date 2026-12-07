@@ -4,8 +4,6 @@
 """Display labels, tooltips and the panel style of study settings."""
 
 PROPERTY_LABELS = {'topology_minimum_solid_size_mm': 'Target Minimum Member Size (mm)',
- 'topology_objective_tolerance': 'Objective Change Tolerance',
- 'topology_overlap_tolerance': 'Minimum Topology Overlap',
  'length_x': 'Length (mm)',
  'width_y': 'Width (mm)',
  'height_z': 'Height (mm)',
@@ -48,7 +46,6 @@ PROPERTY_LABELS = {'topology_minimum_solid_size_mm': 'Target Minimum Member Size
  'component_name': 'Component Name',
  'visualization': 'Result Display',
  'deformation_scale': 'Deformation Scale',
- 'external_solver_path': 'CalculiX Application',
  'application_scope': 'Scenario Type',
  'velocity_x': 'Velocity X (mm/ms)',
  'velocity_y': 'Velocity Y (mm/ms)',
@@ -60,16 +57,12 @@ PROPERTY_LABELS = {'topology_minimum_solid_size_mm': 'Target Minimum Member Size
  'self_contact_enabled': 'Enable Self-Contact',
  'self_contact_friction': 'Self-Contact Friction',
  'end_time': 'End Time (ms)',
- 'time_steps': 'Mass-Scaling Steps',
  'n_frames': 'Result Frames',
  'disp_scale': 'Deformation Scale',
  'stress_scale_to_mpa': 'Native Stress to MPa',
  'enable_mass_scaling': 'Mass Scaling',
  'external_timeout_s': 'Solver Timeout (s)',
- 'opencourant_starter_path': 'Starter Path',
- 'opencourant_engine_path': 'Engine Path',
  'external_work_dir': 'Work Directory',
- 'deck_only': 'Deck Only',
  'youngs_modulus': "Young's Modulus (MPa)",
  'poissons_ratio': "Poisson's Ratio",
  'density': 'Density (t/mm³)',
@@ -146,12 +139,6 @@ PROPERTY_LABELS = {'topology_minimum_solid_size_mm': 'Target Minimum Member Size
 PROPERTY_TOOLTIPS = {'topology_minimum_solid_size_mm': 'Length scale for the density filter. The solver uses at '
                                    'least three voxel edges and sets the filter radius to half that length. '
                                    'Check member thickness on the recovered geometry.',
- 'topology_objective_tolerance': 'Maximum relative objective change between the final comparison '
-                                 'grids. 0.05 means 5%; this is an application criterion, not a '
-                                 'paper guarantee.',
- 'topology_overlap_tolerance': 'Minimum Jaccard overlap of thresholded topologies between '
-                               'comparison grids. 0.9 means 90% overlap.',
- 'topology_convergence_levels': 'Number of grid levels.',
  'infill_skin_mode': 'Add a solid inward shell around the lattice. Automatic chooses a thickness '
                      'based on cell size and grid spacing.',
  'infill_allow_pitch_coarsening': 'Allow larger cells if the selected grid resolution cannot '
@@ -166,17 +153,11 @@ PROPERTY_TOOLTIPS = {'topology_minimum_solid_size_mm': 'Length scale for the den
  'disp_scale': 'Multiplier on the displayed displacement (visual only).',
  'n_frames': 'Number of animation frames recorded for playback.',
  'end_time': 'Simulation duration. For impact: milliseconds.',
- 'time_steps': 'Impact only: when mass scaling is enabled, the OpenCourant target\n'
-               'time step is end_time / time_steps.  Higher = less added mass but\n'
-               'a slower run; lower = faster but more artificial inertia.',
- 'enable_mass_scaling': 'Hold the explicit time step at end_time / time_steps by adding mass to\n'
+ 'enable_mass_scaling': 'Hold the explicit time step at the target time step by adding mass to\n'
                         'nodes whose CFL bound is below that value (Courant /DT/NODA/CST).\n'
                         "Prevents the 'estimated remaining time' from drifting upward during\n"
                         'the run.  Slight artificial inertia is added — turn off for inertia-\n'
                         'sensitive impact studies.',
- 'deck_only': 'Write the solver deck (.inp for CalculiX / .k+.rad for OpenCourant)\n'
-              'but do NOT launch the solver — useful for inspecting the deck.',
- 'external_solver_path': 'Override the auto-discovered CalculiX ccx binary path.',
  'external_work_dir': 'Solver working directory.  Empty = a temp dir is created per run.',
  'external_timeout_s': 'Wall-clock timeout for the external solver run (seconds).',
  'assembly_connection': 'Automatic Bonded searches component pairs whose bounding boxes are within '
@@ -184,8 +165,6 @@ PROPERTY_TOOLTIPS = {'topology_minimum_solid_size_mm': 'Length scale for the den
                         'detected interface must be reviewed; this is not frictional contact.',
  'connection_tolerance_mm': 'Largest gap allowed for bonded interfaces.',
  'component_name': 'Name used in solver output.',
- 'opencourant_starter_path': 'Override the auto-discovered OpenCourant starter binary.',
- 'opencourant_engine_path': 'Override the auto-discovered OpenCourant engine binary.',
  'stress_scale_to_mpa': "Multiplier from anim_to_vtk's native deck stress unit to MPa. Use 1e6 for "
                         'tonne-mm-ms decks, 1000 for kg-mm-ms, or 1 when the converted stress is '
                         'already MPa.',
@@ -226,7 +205,6 @@ PROPERTY_TOOLTIPS = {'topology_minimum_solid_size_mm': 'Length scale for the den
  'convergence_patience': 'Consecutive iterations that must satisfy the convergence tolerance.',
  'volfrac': 'Material budget: target optimized density volume divided by the design-domain volume. '
             'Non-design hardware is reported separately.',
- 'topology_convergence_enabled': 'Repeat the solve on finer grids.',
  'structure_mode': 'Manufacturing interpretation applied after the density optimization. It does '
                    'not change or add optimizer iterations.',
  'optimization_type': 'Topology optimizes a solid and void layout. Lattice optimizes where '
@@ -265,12 +243,8 @@ PROPERTY_TOOLTIPS = {'topology_minimum_solid_size_mm': 'Length scale for the den
  'lattice_max_relative_density': 'Highest relative density before the solid-transition threshold.',
  'lattice_solid_transition_density': 'Density above which the recovered region remains solid '
                                      'instead of lattice.',
- 'advanced_settings_visible': 'Expand the numerical study controls in the inspector.',
  'design_goal': 'Engineering objective for structural stiffness or stress-constrained minimum '
                 'mass.',
- 'physics_mode': 'Topology studies use structural analysis.',
- 'formulation': 'Topology uses SIMP. Lattice uses the homogenized stiffness of the chosen cell '
-                'type.',
  'load_aggregation': 'Weighted Sum optimizes average weighted performance. Worst Case protects the '
                      'least favourable connected load or operating case.',
  'load_pnorm_p': 'Smooth maximum exponent for multiple load cases. Higher approaches a hard worst '
@@ -293,8 +267,6 @@ PROPERTY_TOOLTIPS = {'topology_minimum_solid_size_mm': 'Length scale for the den
  'replace_global_joints': "Use this case's joints instead of the global joints.",
  'time_step_scale': 'OpenCourant stability scale on the automatic CFL time step. The default 0.9 '
                     'retains margin.',
- 'solver_backend': 'Numerical solver used for this analysis. Auto selects the supported installed '
-                   'backend.',
  'run_external_solver': 'Run the configured external solver. When disabled, only the solver deck '
                         'is generated.',
  'history_samples': 'Requested number of history samples used for impact quality and response '

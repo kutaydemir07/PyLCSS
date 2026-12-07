@@ -14,21 +14,21 @@ from pylcss.cae.solver_backends.selection import normalize_geometries
 from .selection import SelectionSettings
 from .settings import SettingsBlock, StudyError, require_number
 
-# Translational degrees of freedom: 0=X, 1=Y, 2=Z.
-# Legacy "Block * Translation" keys remain supported for saved studies and tests.
+# Translational degrees of freedom: 0=X, 1=Y, 2=Z. Symmetry restrains the
+# translation normal to the symmetry plane; the two-axis constraints are the
+# 2D-benchmark supports the TopOpt and crash solvers need without local frames.
 SUPPORT_DOFS = {
     "Fixed": [0, 1, 2],
     "Symmetry X": [0],
     "Symmetry Y": [1],
     "Symmetry Z": [2],
-    "Block X Translation": [0],
-    "Block Y Translation": [1],
-    "Block Z Translation": [2],
-    "Block XY Translation": [0, 1],
-    "Block YZ Translation": [1, 2],
-    "Block XZ Translation": [0, 2],
+    "Constrained XY": [0, 1],
+    "Constrained YZ": [1, 2],
+    "Constrained XZ": [0, 2],
 }
 LOCAL_FRAME_SUPPORT_TYPES = ("Roller / Frictionless", "Cylindrical")
+# FEA prescribes any axis combination through Displacement; TopOpt and crash
+# have no local-frame or prescribed-motion supports.
 FEA_SUPPORT_TYPES = (
     "Fixed",
     "Displacement",
@@ -38,38 +38,16 @@ FEA_SUPPORT_TYPES = (
     "Symmetry Y",
     "Symmetry Z",
 )
-LEGACY_SUPPORT_LABELS = {
-    "Block X Translation": "Symmetry X (Ux = 0)",
-    "Block Y Translation": "Symmetry Y (Uy = 0)",
-    "Block Z Translation": "Symmetry Z (Uz = 0)",
-    "Block XY Translation": "Constrained XY (Ux = Uy = 0)",
-    "Block YZ Translation": "Constrained YZ (Uy = Uz = 0)",
-    "Block XZ Translation": "Constrained XZ (Ux = Uz = 0)",
+TOPOPT_SUPPORT_TYPES = tuple(SUPPORT_DOFS)
+SUPPORT_TYPES = FEA_SUPPORT_TYPES + tuple(t for t in TOPOPT_SUPPORT_TYPES if t not in FEA_SUPPORT_TYPES)
+SUPPORT_LABELS = {
+    "Symmetry X": "Symmetry X (Ux = 0)",
+    "Symmetry Y": "Symmetry Y (Uy = 0)",
+    "Symmetry Z": "Symmetry Z (Uz = 0)",
+    "Constrained XY": "Constrained XY (Ux = Uy = 0)",
+    "Constrained YZ": "Constrained YZ (Uy = Uz = 0)",
+    "Constrained XZ": "Constrained XZ (Ux = Uz = 0)",
 }
-TOPOPT_SUPPORT_TYPES = (
-    "Fixed",
-    "Symmetry X",
-    "Symmetry Y",
-    "Symmetry Z",
-    "Block XY Translation",
-    "Block YZ Translation",
-    "Block XZ Translation",
-)
-SUPPORT_TYPES = (
-    "Fixed",
-    "Displacement",
-    "Roller / Frictionless",
-    "Cylindrical",
-    "Symmetry X",
-    "Symmetry Y",
-    "Symmetry Z",
-    "Block X Translation",
-    "Block Y Translation",
-    "Block Z Translation",
-    "Block XY Translation",
-    "Block YZ Translation",
-    "Block XZ Translation",
-)
 LOAD_TYPES = ("Force", "Pressure", "Moment", "Bearing Load", "Gravity")
 FACE_ONLY_LOAD_TYPES = frozenset({"Pressure", "Bearing Load", "Moment"})
 GRAVITY_DIRECTIONS = ("-Y", "-Z", "-X", "+Y", "+Z", "+X")

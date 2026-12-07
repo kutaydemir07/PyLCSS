@@ -40,7 +40,6 @@ NON_EXECUTION_PROPERTIES = frozenset(
         "visualization",
         "deformation_scale",
         "disp_scale",
-        "advanced_settings_visible",
         "advanced_overrides",
         "cad_export_filename",
         "cad_export_format",

@@ -580,7 +580,7 @@ def run_opencourant_crash(
     if config.run_solver:
         if starter is None:
             raise SolverBackendError(
-                "OpenCourant Starter executable not found. Set the Starter program in Advanced settings "
+                "OpenCourant Starter executable not found. Set it in Tools > Solver Programs "
                 "or run scripts/install_solvers.py --only opencourant."
             )
         with native_run_directory(work_dir, job_name) as native_dir:
@@ -596,7 +596,7 @@ def run_opencourant_crash(
             )
             if engine is None:
                 raise SolverBackendError(
-                    "Starter completed but no Engine executable was found. Set the Engine program in Advanced settings."
+                    "Starter completed but no Engine executable was found. Set it in Tools > Solver Programs."
                 )
 
             # Starter rewrites this file, so restore the requested Engine controls.

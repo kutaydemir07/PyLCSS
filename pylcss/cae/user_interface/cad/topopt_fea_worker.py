@@ -6,6 +6,10 @@ import logging
 
 from PySide6 import QtCore
 
+from pylcss.cae.design_studio.topology_optimization.configuration.fea_meshing import (
+    DEFAULT_FEA_QUALITY,
+)
+
 from .cad_background import run_cad_job
 
 
@@ -22,7 +26,7 @@ class TopOptFeaWorker(QtCore.QThread):
         supports,
         loads,
         *,
-        quality="Standard",
+        quality=DEFAULT_FEA_QUALITY,
         mesh_options=None,
         load_cases=None,
         parent=None,

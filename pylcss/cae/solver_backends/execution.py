@@ -54,6 +54,32 @@ def _load_solver_paths_config() -> dict[str, str]:
     return _SOLVER_PATHS_CACHE
 
 
+def configured_solver_path(name: str) -> str:
+    """Return the program path stored under *name*, or an empty string."""
+    return _load_solver_paths_config().get(name, "")
+
+
+def save_solver_paths(updates: Mapping[str, str]) -> None:
+    """Store program paths for this installation; an empty value removes the entry."""
+    global _SOLVER_PATHS_CACHE
+    path = _solver_paths_config_path()
+    try:
+        raw: Any = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+    for name, value in updates.items():
+        text = str(value or "").strip()
+        if text:
+            raw[str(name)] = text
+        else:
+            raw.pop(str(name), None)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+    _SOLVER_PATHS_CACHE = None
+
+
 def _keep_runs_count() -> int:
     """Return retained scratch runs per backend prefix."""
     try:

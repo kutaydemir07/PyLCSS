@@ -88,7 +88,7 @@ NUMERIC_CONTROLS: dict[str, dict[str, str]] = {
     },
     "crash_solver": {
         "end_time": "End time", "n_frames": "Result frames",
-        "history_samples": "History samples", "time_steps": "Time steps",
+        "history_samples": "History samples",
         "mass_scaling_target_dt": "Mass-scaling target dt", "time_step_scale": "Time-step scale",
     },
     "topopt": {

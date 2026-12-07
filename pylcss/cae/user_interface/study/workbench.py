@@ -1967,6 +1967,49 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         worker.start()
         self._update_actions()
 
+    def write_input_file(self) -> None:
+        """Write the solver input of the FEA or crash study without solving."""
+        study = self.study
+        if study is None or study.kind not in {"fea", "crash"} or self._execution_is_active():
+            return
+        flush_pending_edits(self)
+        issues = study.issues()
+        if issues:
+            QtWidgets.QMessageBox.information(
+                self, "Study Incomplete", "Complete the study first:\n\n• " + "\n• ".join(issues)
+            )
+            return
+        if self._task is not None or self._task_queue:
+            self.statusBar().showMessage("Wait for the geometry preparation to finish.", 8000)
+            return
+        folder = QtWidgets.QFileDialog.getExistingDirectory(
+            self, "Write Input File", str(study.project_dir or Path.home())
+        )
+        if not folder:
+            return
+        worker = StudyRunWorker(study, self.cache, self, input_file_dir=folder)
+        self.worker = worker
+        worker.progress.connect(self._on_progress, QtCore.Qt.QueuedConnection)
+        worker.succeeded.connect(self._on_input_written, QtCore.Qt.QueuedConnection)
+        worker.failed.connect(self._on_failed, QtCore.Qt.QueuedConnection)
+        worker.cancelled.connect(self._on_cancelled, QtCore.Qt.QueuedConnection)
+        worker.finished.connect(self._on_worker_finished, QtCore.Qt.QueuedConnection)
+        self._set_progress("Writing input file")
+        self.statusBar().showMessage("Writing input file…")
+        worker.start()
+        self._update_actions()
+
+    def _on_input_written(self, result) -> None:
+        files = []
+        for payload in result.results.values():
+            for key in ("input_file", "engine_file"):
+                if payload.get(key):
+                    files.append(str(payload[key]))
+        message = "Input written:\n" + "\n".join(files) if files else "No input file was written."
+        self.timeline.add_event(message.replace("\n", " "))
+        self.statusBar().showMessage("Input file written.", 8000)
+        QtWidgets.QMessageBox.information(self, "Write Input File", message)
+
     def stop_study(self) -> None:
         self._run_when_idle = False
         stopped_any = False
@@ -2119,8 +2162,39 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         elif action == "lattice":
             self.topopt_panel._generate_topopt_lattice(node)
         elif action == "fea":
-            self.topopt_panel.update_property("fea_quality", "Mesh Convergence")
             self.topopt_panel._analyse_topopt_fea(node)
+        elif action == "export":
+            self._export_topology_geometry(node)
+
+    def _export_topology_geometry(self, node) -> None:
+        """Save the result geometry in one of the formats the result supports."""
+        from pylcss.cae.design_studio.topology_optimization.geometry.lattice_cad import topopt_export_formats
+
+        result = getattr(node, "_last_result", None)
+        formats = topopt_export_formats(result) if isinstance(result, dict) else ()
+        if not formats:
+            return
+        filters = {"STEP": "STEP Files (*.step *.stp)", "STL": "STL Files (*.stl)", "3MF": "3MF Lattice (*.3mf)"}
+        suffixes = {"STEP": (".step", ".stp"), "STL": (".stl",), "3MF": (".3mf",)}
+        current = str(node.get_property("cad_export_format") or formats[0]).upper()
+        if current not in formats:
+            current = formats[0]
+        name = str(node.get_property("cad_export_filename") or "") or f"{self.study.name or 'topology_optimized'}"
+        name = str(Path(name).with_suffix(suffixes[current][0]))
+        ordered = [current, *(fmt for fmt in formats if fmt != current)]
+        path, chosen = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Export Geometry", name, ";;".join(filters[fmt] for fmt in ordered), filters[current],
+        )
+        if not path:
+            return
+        fmt = next((f for f in formats if path.lower().endswith(suffixes[f])), None)
+        if fmt is None:
+            fmt = next((f for f in formats if filters[f] == chosen), current)
+            path += suffixes[fmt][0]
+        node.set_property("cad_export_format", fmt)
+        node.set_property("cad_export_filename", path)
+        self._set_modified()
+        self.topopt_panel._export_topopt_unified(node, export_format=fmt)
 
     def preview_topology_density(self, cutoff: float) -> None:
         if self.study is None or self.study.kind != "topopt" or self.result is None:

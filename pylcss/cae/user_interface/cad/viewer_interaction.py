@@ -5,7 +5,7 @@
 Three differences account for most of how an interactive viewer *feels* in professional
 CAD and FEA tools, none of them visual:
 
-* the wheel zooms toward the cursor, not the centre of the window;
+* the wheel zooms around the current view centre;
 * standard views ease into place instead of snapping;
 * the entity under the pointer highlights before it is clicked.
 
@@ -15,7 +15,6 @@ Everything here is display-only.
 from __future__ import annotations
 
 import logging
-import time
 
 import numpy as np
 import vtk
@@ -26,8 +25,6 @@ __all__ = ["CadInteractorStyle", "ViewerInteractionMixin"]
 _LOG = logging.getLogger(__name__)
 
 _ZOOM_STEP = 1.12
-_ZOOM_ANCHOR_TTL_S = 0.35
-_ZOOM_ANCHOR_RADIUS_PX = 4
 _ZOOM_SETTLE_MS = 160
 _ANIM_MS = 16
 _ANIM_STEPS = 16
@@ -133,82 +130,23 @@ def _slerp_quaternion(start, end, t):
 
 
 class CadInteractorStyle(vtk.vtkInteractorStyleTrackballCamera):
-    """Trackball camera whose wheel zooms toward the pointer.
+    """Trackball camera with centred wheel zoom and deferred rendering."""
 
-    VTK dollies along the view axis, so zooming in on a detail at the edge of
-    the window pushes it off-screen and forces a pan.  Anchoring the zoom to
-    the point under the cursor is what every CAD package does.
-    """
-
-    def __init__(self, renderer, *, request_render=None, on_wheel_start=None, get_picker=None):
+    def __init__(self, renderer, *, request_render=None, on_wheel_start=None):
         super().__init__()
         self._renderer = renderer
         self._request_render = request_render
         self._on_wheel_start = on_wheel_start
-        self._get_picker = get_picker
-        self._fallback_picker = vtk.vtkCellPicker()
-        self._last_anchor = None
-        self._last_anchor_pos = None
-        self._last_anchor_time = 0.0
         self.AddObserver("MouseWheelForwardEvent", self._on_wheel_forward)
         self.AddObserver("MouseWheelBackwardEvent", self._on_wheel_backward)
 
     def _on_wheel_forward(self, *_args):
-        self._zoom_to_cursor(_ZOOM_STEP)
+        self._zoom_at_view_centre(_ZOOM_STEP)
 
     def _on_wheel_backward(self, *_args):
-        self._zoom_to_cursor(1.0 / _ZOOM_STEP)
+        self._zoom_at_view_centre(1.0 / _ZOOM_STEP)
 
-    def _world_under_cursor(self, renderer, x, y):
-        """World point under the pointer — on geometry if hit, else focal plane."""
-        now = time.monotonic()
-        if (
-            self._last_anchor is not None
-            and self._last_anchor_pos is not None
-            and (now - self._last_anchor_time) <= _ZOOM_ANCHOR_TTL_S
-            and abs(x - self._last_anchor_pos[0]) <= _ZOOM_ANCHOR_RADIUS_PX
-            and abs(y - self._last_anchor_pos[1]) <= _ZOOM_ANCHOR_RADIUS_PX
-        ):
-            self._last_anchor_time = now
-            return self._last_anchor
-
-        # Hardware prop picking re-renders the scene. VTK 9.3's custom
-        # SSAA/SSAO passes bypass selector setup, producing invalid prop IDs
-        # ("Too many props") and missed hits. Intersect geometry directly
-        # using a reused spatial-locator cell picker.
-        picker = self._get_picker() if callable(self._get_picker) else None
-        if picker is None:
-            picker = self._fallback_picker
-        try:
-            if picker.Pick(x, y, 0, renderer) and picker.GetViewProp() is not None:
-                hit = np.asarray(picker.GetPickPosition(), dtype=float)
-                self._last_anchor = hit
-                self._last_anchor_pos = (x, y)
-                self._last_anchor_time = now
-                return hit
-        except Exception:
-            _LOG.debug("Cell pick failed during zoom.", exc_info=True)
-        # Nothing under the pointer: unproject onto the plane through the
-        # focal point so zooming over empty space still behaves predictably.
-        try:
-            camera = renderer.GetActiveCamera()
-            renderer.SetWorldPoint(*camera.GetFocalPoint(), 1.0)
-            renderer.WorldToDisplay()
-            depth = renderer.GetDisplayPoint()[2]
-            renderer.SetDisplayPoint(float(x), float(y), depth)
-            renderer.DisplayToWorld()
-            world = np.asarray(renderer.GetWorldPoint(), dtype=float)
-            if abs(world[3]) > 1e-12:
-                hit = world[:3] / world[3]
-                self._last_anchor = hit
-                self._last_anchor_pos = (x, y)
-                self._last_anchor_time = now
-                return hit
-        except Exception:
-            _LOG.debug("Could not unproject the cursor.", exc_info=True)
-        return None
-
-    def _zoom_to_cursor(self, factor):
+    def _zoom_at_view_centre(self, factor):
         renderer = self._renderer() if callable(self._renderer) else self._renderer
         if renderer is None:
             return
@@ -220,18 +158,10 @@ class CadInteractorStyle(vtk.vtkInteractorStyleTrackballCamera):
                 self._on_wheel_start()
             except Exception:
                 _LOG.debug("Optional wheel quality callback failed.", exc_info=True)
-        camera = renderer.GetActiveCamera()
-        x, y = interactor.GetEventPosition()
-        target = self._world_under_cursor(renderer, x, y)
-
-        position = np.asarray(camera.GetPosition(), dtype=float)
-        focal = np.asarray(camera.GetFocalPoint(), dtype=float)
-        blend = 1.0 - 1.0 / factor
-
         try:
-            if target is not None:
-                camera.SetPosition(*(position + (target - position) * blend))
-                camera.SetFocalPoint(*(focal + (target - focal) * blend))
+            camera = renderer.GetActiveCamera()
+            if camera.GetParallelProjection():
+                camera.SetParallelScale(camera.GetParallelScale() / factor)
             else:
                 camera.Dolly(factor)
             renderer.ResetCameraClippingRange()
@@ -240,7 +170,7 @@ class CadInteractorStyle(vtk.vtkInteractorStyleTrackballCamera):
             else:
                 interactor.Render()
         except Exception:
-            _LOG.debug("Zoom-to-cursor failed.", exc_info=True)
+            _LOG.debug("Wheel zoom failed.", exc_info=True)
 
 
 class ViewerInteractionMixin:
@@ -318,15 +248,12 @@ class ViewerInteractionMixin:
         return picker
 
     def _install_cad_interactor_style(self):
-        """Swap VTK's trackball for the zoom-to-cursor variant."""
+        """Install the CAD trackball with deferred wheel rendering."""
         try:
             style = CadInteractorStyle(
                 self.renderer,
                 request_render=self._request_render,
                 on_wheel_start=self._on_wheel_interaction,
-                get_picker=lambda: self._cached_cell_picker(
-                    getattr(self, "current_actor", None), 0.005
-                ),
             )
             # VTK's built-in keyboard picking uses the interactor's picker.
             # Keep that path independent of the quality render passes too.

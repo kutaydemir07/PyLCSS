@@ -44,7 +44,6 @@ class TopologyOptVoxelResult:
     projection_eta_history: list[float] = field(default_factory=list)
     # Compare compliance within segments of constant SIMP exponent.
     penal_history: list[float] = field(default_factory=list)
-    topology_convergence: dict[str, object] | None = None
     performance: dict[str, object] = field(default_factory=dict)
     # Lattice optimization only: zones of the final design and the cost of
     # snapping the optimized densities to void / graded cells / solid.

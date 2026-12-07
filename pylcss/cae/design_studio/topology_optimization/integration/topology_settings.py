@@ -23,7 +23,7 @@ from ..configuration.voxel_meshing import (
     DEFAULT_MAX_VOXEL_ELEMENTS,
     VOXEL_MESH_ELEMENT_BUDGETS,
 )
-from ..configuration.fea_meshing import FEA_MESH_DEFAULTS, FEA_QUALITY_OPTIONS
+from ..configuration.fea_meshing import DEFAULT_FEA_QUALITY, FEA_MESH_DEFAULTS, FEA_QUALITY_OPTIONS
 from ..optimization.problem import (
     DEFAULT_CONVERGENCE_PATIENCE,
     DEFAULT_MAX_ITERATIONS,
@@ -80,8 +80,6 @@ class TopologyOptimizationSettings(_TopologyExecutionMixin, DensityStudySettings
         self.create_property(
             "max_voxel_elements", DEFAULT_MAX_VOXEL_ELEMENTS, widget_type="int"
         )
-        self.create_property("topology_objective_tolerance", 0.05, widget_type="float")
-        self.create_property("topology_overlap_tolerance", 0.90, widget_type="float")
         self.create_property("advanced_overrides", "[]", widget_type="string")
         self.create_property(
             "design_goal",
@@ -89,19 +87,6 @@ class TopologyOptimizationSettings(_TopologyExecutionMixin, DensityStudySettings
             widget_type="combo",
             items=list(INDUSTRIAL_DESIGN_GOALS),
         )
-        self.create_property(
-            "physics_mode",
-            "Structural",
-            widget_type="combo",
-            items=["Structural"],
-        )
-        self.create_property(
-            "formulation",
-            "Density (SIMP)",
-            widget_type="combo",
-            items=["Density (SIMP)"],
-        )
-        self.create_property("advanced_settings_visible", False, widget_type="bool")
         # These controls mesh the final CAD for independent FEA. They do not
         # select the density optimizer's structured voxel grid.
         for name, default in FEA_MESH_DEFAULTS.items():
@@ -109,8 +94,6 @@ class TopologyOptimizationSettings(_TopologyExecutionMixin, DensityStudySettings
                 self.create_property(
                     name, default, widget_type="combo", items=["C3D10", "C3D4"]
                 )
-            elif name == 'fea_solver_backend':
-                self.create_property(name, default, widget_type='combo', items=['Automatic', 'Sparse Direct', 'CalculiX'])
             else:
                 self.create_property(
                     name,
@@ -119,7 +102,7 @@ class TopologyOptimizationSettings(_TopologyExecutionMixin, DensityStudySettings
                 )
         self.create_property(
             "fea_quality",
-            "Standard",
+            DEFAULT_FEA_QUALITY,
             widget_type="combo",
             items=list(FEA_QUALITY_OPTIONS),
         )
@@ -132,16 +115,6 @@ class TopologyOptimizationSettings(_TopologyExecutionMixin, DensityStudySettings
             "validation_yield_safety_factor",
             1.0,
             widget_type="float",
-        )
-        self.create_property(
-            "topology_convergence_enabled",
-            False,
-            widget_type="bool",
-        )
-        self.create_property(
-            "topology_convergence_levels",
-            3,
-            widget_type="int",
         )
         # Material budget and SIMP settings.
         self.create_property("volfrac", 0.5, widget_type="float")

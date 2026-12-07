@@ -44,7 +44,7 @@
       "name": "Right Roller",
       "settings": {
         "description": "Free to slide along the beam (X).",
-        "support_type": "Block YZ Translation"
+        "support_type": "Constrained YZ"
       },
       "selection": {
         "description": "Right bearing pad (bottom)",

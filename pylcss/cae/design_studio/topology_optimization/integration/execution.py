@@ -11,7 +11,6 @@ from collections.abc import Callable
 from typing import Any
 
 import numpy as np
-from pylcss.input_values import as_bool
 
 from ..configuration.voxel_meshing import estimated_voxel_memory_bytes
 
@@ -20,10 +19,6 @@ from ..optimization.voxel_solver import TopologyOptVoxelSolver
 from .boundary_mapping import _bounds_payload
 from .execution_output import build_topology_output, finalize_topology_output
 from .execution_setup import PreparedTopologyStudy, prepare_topology_study
-from .topology_convergence import (
-    refine_prepared_study,
-    topology_convergence_report,
-)
 from .voxelization import (
     _effective_density_cutoff,
     _source_material_fraction,
@@ -198,28 +193,6 @@ def _solve_study(
             node._active_solver = None
 
 
-def _convergence_settings(node):
-    if not as_bool(node.get_property("topology_convergence_enabled")):
-        return None
-    raw = node.get_property("topology_convergence_levels")
-    levels = float(3 if raw is None else raw)
-    if not np.isfinite(levels) or not levels.is_integer() or levels < 2:
-        raise ValueError(
-            "Topology convergence requires an integer count of at least two resolutions."
-        )
-    raw_objective = node.get_property("topology_objective_tolerance")
-    raw_overlap = node.get_property("topology_overlap_tolerance")
-    objective = float(0.05 if raw_objective is None else raw_objective)
-    overlap = float(0.90 if raw_overlap is None else raw_overlap)
-    if not np.isfinite([objective, overlap]).all() or not (
-        0 <= objective <= 1 and 0 <= overlap <= 1
-    ):
-        raise ValueError(
-            "Topology comparison tolerances must be finite fractions between 0 and 1."
-        )
-    return int(levels), objective, overlap
-
-
 class _TopologyExecutionMixin:
     """Run the validated topology workflow."""
 
@@ -232,20 +205,7 @@ class _TopologyExecutionMixin:
         study = prepare_topology_study(self)
         if study is None:
             return None
-        try:
-            comparison = _convergence_settings(self)
-        except (TypeError, ValueError) as exc:
-            self.set_error(str(exc))
-            return None
 
-        total_levels = comparison[0] if comparison is not None else 1
-        base_max_iter = max(1, int(study.problem.max_iter))
-        total_progress = total_levels * base_max_iter
-        first_stage = (
-            f"Grid convergence level 1/{total_levels}"
-            if total_levels > 1
-            else "Design domain preview"
-        )
         solve_started = time.perf_counter()
         result = _solve_study(
             self,
@@ -253,8 +213,8 @@ class _TopologyExecutionMixin:
             progress_callback,
             cancel_callback,
             progress_offset=0,
-            progress_total=total_progress,
-            preview_stage=first_stage,
+            progress_total=max(1, int(study.problem.max_iter)),
+            preview_stage="Design domain preview",
         )
         if result is None:
             return None
@@ -288,75 +248,6 @@ class _TopologyExecutionMixin:
                     exc_info=True,
                 )
 
-        convergence_report: dict[str, object] | None = None
-        if comparison is not None:
-            levels, objective_tolerance, overlap_tolerance = comparison
-            studies = [study]
-            results = [result]
-            for level in range(1, levels):
-                factor = 1.0 + 0.5 * level
-                if cancel_callback is not None and cancel_callback():
-                    return None
-                try:
-                    refined_study = refine_prepared_study(
-                        study,
-                        factor,
-                        max_voxels=study.max_voxel_elements or None,
-                    )
-                    new_shape = (
-                        refined_study.nelx,
-                        refined_study.nely,
-                        refined_study.nelz,
-                    )
-                    previous_shape = (
-                        studies[-1].nelx,
-                        studies[-1].nely,
-                        studies[-1].nelz,
-                    )
-                    if (
-                        not all(a >= b for a, b in zip(new_shape, previous_shape))
-                        or new_shape == previous_shape
-                    ):
-                        raise ValueError(
-                            "The element limit prevents another finer comparison grid."
-                        )
-                except ValueError as exc:
-                    self.set_error(
-                        f"Topology convergence mesh could not be prepared: {exc} "
-                        "Increase Maximum Elements to allow the requested refinement."
-                    )
-                    return None
-                level_started = time.perf_counter()
-                refined_result = _solve_study(
-                    self,
-                    refined_study,
-                    progress_callback,
-                    cancel_callback,
-                    progress_offset=level * base_max_iter,
-                    progress_total=total_progress,
-                    preview_stage=f"Grid convergence level {level + 1}/{levels}",
-                )
-                if refined_result is None:
-                    return None
-                if (cancel_callback is not None and cancel_callback()) or refined_result.message == "Stopped by user":
-                    logger.info("Topology optimization stopped by user during grid convergence.")
-                    return None
-                refined_result.solve_time_s = time.perf_counter() - level_started
-                studies.append(refined_study)
-                results.append(refined_result)
-            convergence_report = topology_convergence_report(
-                studies,
-                results,
-                maximum_relative_objective_change=objective_tolerance,
-                minimum_topology_jaccard=overlap_tolerance,
-            )
-            study = studies[-1]
-            result = results[-1]
-            result.solve_time_s = float(
-                sum(level_result.solve_time_s for level_result in results)
-            )
-            result.topology_convergence = convergence_report
-
         logger.info("Topology optimization: %s", result.message)
         recovery_started = time.perf_counter()
         output_context = build_topology_output(self, result, study)
@@ -366,8 +257,6 @@ class _TopologyExecutionMixin:
         _emit_recovery_preview(study, output_context, progress_callback)
         finalization_started = time.perf_counter()
         output = finalize_topology_output(self, output_context)
-        if convergence_report is not None:
-            output["topology_convergence"] = convergence_report
         output["voxel_meshing"] = dict(getattr(self, "_resolved_voxel_meshing", {}))
         output["voxel_meshing"].update(
             target_grid=output["voxel_meshing"].get("grid"),

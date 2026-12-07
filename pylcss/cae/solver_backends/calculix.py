@@ -201,7 +201,7 @@ def run_calculix_static(
     if config.run_solver:
         if executable is None:
             raise SolverBackendError(
-                "CalculiX executable not found. Set the solver path in Solver settings, "
+                "CalculiX executable not found. Set it in Tools > Solver Programs, "
                 "add ccx to PATH, define PYLCSS_CALCULIX_CCX, or run scripts/install_solvers.py."
             )
         else:
@@ -351,7 +351,7 @@ def run_calculix_assembly(
     if config.run_solver:
         if executable is None:
             raise SolverBackendError(
-                "CalculiX executable not found. Set the solver path in Solver settings, "
+                "CalculiX executable not found. Set it in Tools > Solver Programs, "
                 "add ccx to PATH, define PYLCSS_CALCULIX_CCX, or run scripts/install_solvers.py."
             )
         exe_dir = str(Path(executable).resolve().parent)

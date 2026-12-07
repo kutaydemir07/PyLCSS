@@ -31,10 +31,13 @@ class StudyRunWorker(QtCore.QThread):
     failed = QtCore.Signal(str)
     cancelled = QtCore.Signal()
 
-    def __init__(self, study, cache: GeometryCache, parent: QtCore.QObject | None = None) -> None:
+    def __init__(self, study, cache: GeometryCache, parent: QtCore.QObject | None = None,
+                 *, input_file_dir: str | None = None) -> None:
         super().__init__(parent)
         self.study = study
         self.cache = cache
+        # Write the solver input to this folder instead of solving.
+        self.input_file_dir = input_file_dir
 
     def run(self) -> None:
         def progress(info, density, step, total):
@@ -61,6 +64,7 @@ class StudyRunWorker(QtCore.QThread):
                 cancel_callback=self.isInterruptionRequested,
                 cache=self.cache,
                 settings_runner=settings_runner,
+                input_file_dir=self.input_file_dir,
             )
         except StudyCancelled:
             self.cancelled.emit()

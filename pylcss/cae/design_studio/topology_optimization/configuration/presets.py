@@ -39,9 +39,7 @@ def industrial_topopt_defaults(
     goal = normalize_design_goal(design_goal)
     settings: dict[str, Any] = {
         "penal": 3.0,
-        "formulation": "Density (SIMP)",
         "optimizer": "Auto",
-        "physics_mode": "Structural",
         "stress_constraint": False,
         "max_iter": DEFAULT_MAX_ITERATIONS,
         "tol": DEFAULT_OBJECTIVE_TOLERANCE,

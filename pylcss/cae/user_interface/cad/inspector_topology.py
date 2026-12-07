@@ -56,155 +56,6 @@ def _topopt_cad_export_error(report):
 
 
 class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
-    def _build_topopt_definition_ui(self, node):
-        """Engineer-facing inspector for TopOpt study-definition nodes.
-
-        These nodes are intentionally small. Numerical penalty parameters stay
-        program-controlled; the panel exposes physical intent, units, and
-        connection status instead of raw backing-property names.
-        """
-
-        def _connected(port_name):
-            try:
-                port = node.get_input(port_name)
-                return len(port.connected_ports()) if port is not None else 0
-            except Exception:
-                return 0
-
-        def _connected_entity_types(port_name):
-            kinds = []
-            try:
-                port = node.get_input(port_name)
-                connected = list(port.connected_ports()) if port is not None else []
-            except Exception:
-                connected = []
-            for connected_port in connected:
-                try:
-                    upstream = connected_port.node()
-                    kind = str(
-                        upstream.get_property("entity_type") or ""
-                    ).title()
-                except Exception:
-                    continue
-                if kind in {"Face", "Edge", "Vertex"} and kind not in kinds:
-                    kinds.append(kind)
-            return kinds
-
-        def _combo(prop, items):
-            widget = QtWidgets.QComboBox()
-            widget.addItems(items)
-            current = str(node.get_property(prop) or items[0])
-            index = widget.findText(current)
-            widget.setCurrentIndex(index if index >= 0 else 0)
-            widget.currentTextChanged.connect(
-                lambda value, name=prop: self.update_property(name, value)
-            )
-            return widget
-
-        def _number(prop, default, *, minimum=-1.0e12, maximum=1.0e12):
-            widget = QtWidgets.QDoubleSpinBox()
-            widget.setDecimals(4)
-            widget.setRange(float(minimum), float(maximum))
-            widget.setValue(float(node.get_property(prop) or default))
-            widget.valueChanged.connect(
-                lambda value, name=prop: self.update_property(name, value)
-            )
-            return widget
-
-        def _text(prop, default):
-            widget = QtWidgets.QLineEdit(str(node.get_property(prop) or default))
-            widget.editingFinished.connect(
-                lambda name=prop, field=widget: self.update_property(
-                    name, field.text()
-                )
-            )
-            return widget
-
-        def _check(prop, label):
-            widget = QtWidgets.QCheckBox(label)
-            widget.setChecked(bool(node.get_property(prop)))
-            widget.toggled.connect(
-                lambda value, name=prop: self.update_property(name, bool(value))
-            )
-            return widget
-
-        node_class = node.__class__.__name__
-        definition = QtWidgets.QGroupBox("Setup")
-        layout = QtWidgets.QFormLayout(definition)
-
-        input_specs = {
-            "TopologySupportNode": [("Selected interface", "target_region")],
-            "TopologyLoadNode": [("Selected load region", "target_region")],
-        }.get(node_class, [])
-        for label, port_name in input_specs:
-            count = _connected(port_name)
-            entity_types = _connected_entity_types(port_name)
-            kind_text = (
-                " · " + "/".join(kind.lower() for kind in entity_types)
-                if entity_types
-                else ""
-            )
-            status = QtWidgets.QLabel(
-                f"{count} connected{kind_text}" if count else "Not connected"
-            )
-            singular_topology_interface = (
-                node_class in {"TopologySupportNode", "TopologyLoadNode"}
-                and any(kind != "Face" for kind in entity_types)
-            )
-            status.setStyleSheet(
-                "color:#ffb35c;"
-                if not count or singular_topology_interface
-                else "color:#72d38a;"
-            )
-            if singular_topology_interface:
-                status.setToolTip(
-                    "Edges and vertices apply line or point conditions without "
-                    "a solid pad. Local stresses near these conditions depend "
-                    "on mesh resolution. Select a face when the physical "
-                    "load/support acts over an area."
-                )
-            layout.addRow(label, status)
-
-        if node_class == "TopologySupportNode":
-            layout.addRow(
-                "Constraint",
-                _combo(
-                    "support_type",
-                    [
-                        "Fixed",
-                        "Block X Translation",
-                        "Block Y Translation",
-                        "Block Z Translation",
-                        "Block XY Translation",
-                        "Block YZ Translation",
-                        "Block XZ Translation",
-                    ],
-                ),
-            )
-            note = (
-                "Fixed locks X, Y, and Z. Use the physical attachment face. "
-                "Edge/point supports are mesh-regularized and are intended only "
-                "for academic benchmarks."
-            )
-        elif node_class == "TopologyLoadNode":
-            for prop, label in (
-                ("force_x", "Fx [N]"),
-                ("force_y", "Fy [N]"),
-                ("force_z", "Fz [N]"),
-            ):
-                layout.addRow(label, _number(prop, 0.0))
-            note = (
-                "Total force is distributed across the selected face. Use the "
-                "real load-introduction face; an edge or point is singular and "
-                "can seed non-physical branching."
-            )
-        else:
-            note = ""
-
-        if note:
-            definition.setToolTip(note)
-        self.props_layout.addWidget(definition)
-
     def _build_topopt_voxel_ui(self, node):
         """Compact inspector for the structured voxel topology optimizer."""
 
@@ -449,6 +300,13 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
                     QtCore.Qt.ToolTipRole,
                 )
         intent_layout.addRow("Objective", objective)
+        stiffness_goal = str(node.get_property("design_goal") or "Lightweight Stiffness") == "Lightweight Stiffness"
+        if not lattice_mode and stiffness_goal and node.has_property("stress_constraint"):
+            # As in Inspire, a stiffness objective may add a global stress
+            # constraint; the mass objective always carries its stress limit.
+            stress = _check("stress_constraint", "Limit von Mises stress to yield")
+            stress.toggled.connect(lambda _checked: _refresh_topopt_later())
+            intent_layout.addRow("Stress constraint", stress)
         study = getattr(self._get_main_app(), "study", None)
         if study is not None and study.load_cases:
             aggregation = _combo("load_aggregation", ["Weighted Sum", "Worst Case"], "Weighted Sum")
@@ -662,169 +520,10 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
             self._build_lattice_geometry_ui(node, _combo, _double)
         self._build_topopt_advanced_ui(node)
 
-        previous_result = getattr(node, "_last_result", None)
-        is_lattice_structure = bool(isinstance(previous_result, dict) and previous_result.get("generated_lattice"))
-
-        view_group = QtWidgets.QGroupBox("Visualization")
-        view_layout = QtWidgets.QFormLayout()
-
-        visualization = QtWidgets.QComboBox()
-        visualization.setObjectName("TopOptViewMode")
-        last_result = getattr(node, "_last_result", None)
-        has_recovered_surface = bool(
-            isinstance(last_result, dict)
-            and isinstance(last_result.get("recovered_shape"), dict)
-            and last_result["recovered_shape"].get("vertices") is not None
-            and last_result["recovered_shape"].get("faces") is not None
-        )
-        from .result_fields import topopt_view_mode
-        geometry_view = "Lattice" if is_lattice_structure else "Recovered Surface"
-        visualization_modes = available_result_fields(last_result)
-        if visualization_modes == ["Default View"]:
-            visualization_modes = ["Density"]
-        visualization.addItems(visualization_modes)
-        current_view = str(
-            (
-                last_result.get("visualization_mode")
-                if isinstance(last_result, dict)
-                else None
-            )
-            or node.get_property("visualization")
-            or geometry_view
-        )
-        current_view = topopt_view_mode(last_result or {}, current_view)
-        if "density" in current_view.lower() or "voxel" in current_view.lower():
-            current_view = "Density"
-        view_index = visualization.findText(current_view)
-        visualization.setCurrentIndex(view_index if view_index >= 0 else 0)
-        visualization.currentTextChanged.connect(
-            lambda v: self._set_topopt_visualization(node, v)
-        )
-        visualization.setToolTip(
-            "Density: solved voxel field\n"
-            "Recovered Surface: preserved material boundary; shows the exported STL when available\n"
-            "CAD: fitted CAD surfaces\n"
-            "FEA: completed independent analysis\n"
-            "Lattice: generated cells with preserved solid regions"
-        )
-        view_layout.addRow("Mode", visualization)
-
-        # A recovered surface is useful while reconstruction runs, but is not
-        # evidence that an editable CAD body has been built.
-        from pylcss.cae.design_studio.topology_optimization.geometry.cad_config import cached_cad_shape
-        has_cad_body = bool(
-            isinstance(last_result, dict)
-            and cached_cad_shape(last_result, "auto") is not None
-        )
-        if has_recovered_surface:
-            triangle_count = len(last_result["recovered_shape"]["faces"])
-            preview_status = QtWidgets.QLabel(
-                f"{triangle_count:,} triangles"
-            )
-            preview_status.setWordWrap(True)
-            preview_status.setStyleSheet("color:#ffb74d; font-size:10px;")
-            view_layout.addRow("Surface", preview_status)
-
-        has_density = bool(
-            isinstance(last_result, dict) and last_result.get("density") is not None
-        )
-        supports_cad = "STEP" in self._topopt_available_formats(node)
-        cad_worker = getattr(self, "_topopt_cad_preview_worker", None)
-        building_cad = cad_worker is not None and cad_worker.isRunning()
-        display_failed = bool(has_cad_body and last_result.get("_cad_display_error"))
-        solid_error = _topopt_cad_export_error((last_result or {}).get("cad_reconstruction"))
-        build_cad = QtWidgets.QPushButton(
-            "Rebuild CAD" if has_cad_body and solid_error else
-            "Retry CAD display" if display_failed else "Build CAD")
-        build_cad.setObjectName("TopOptBuildCad")
-        build_cad.setEnabled(
-            supports_cad and (has_recovered_surface or has_density)
-            and (not has_cad_body or display_failed or bool(solid_error)) and not building_cad
-        )
-        build_cad.clicked.connect(lambda _checked=False: self._preview_topopt_cad(node))
-        if not (is_lattice_structure and not supports_cad):
-            view_layout.addRow(build_cad)
-        else:
-            build_cad.hide()
-        if not supports_cad:
-            cad_hint = "Lattice mesh is ready. Export as STL."
-        elif building_cad:
-            cad_hint = "Building CAD in the background."
-        elif has_cad_body and solid_error:
-            cad_hint = ("Fitted CAD surfaces are available for inspection. STEP solid export is unavailable. "
-                        "Use Rebuild CAD to retry solid construction.\n" + solid_error)
-        elif display_failed:
-            cad_hint = "CAD is built, but its display failed. Retry CAD display to prepare its mesh again."
-        elif has_cad_body:
-            cad_hint = "CAD is ready. Select CAD above to view it or export as STEP."
-        elif not (has_recovered_surface or has_density):
-            cad_hint = "Run TopOpt first, then use Build CAD to create the CAD body."
-        else:
-            cad_hint = "Build CAD creates the CAD body for viewing and STEP export."
-        build_cad.setToolTip(cad_hint)
-        cad_hint_label = QtWidgets.QLabel(cad_hint)
-        cad_hint_label.setObjectName("TopOptCadHint")
-        cad_hint_label.setWordWrap(True)
-        view_layout.addRow(cad_hint_label)
-
-        # Report a lazily cached CAD body or a failed reconstruction.
-        cad_report = (
-            last_result.get("cad_reconstruction")
-            if isinstance(last_result, dict)
-            else None
-        )
-        if isinstance(cad_report, dict) and not cad_report.get("skipped"):
-            method_name = str(cad_report.get("method") or "CAD B-rep")
-            face_count = cad_report.get("cad_face_count_after_feature_healing")
-            if face_count is None:
-                face_count = cad_report.get("cad_face_count")
-            count_label = f", {int(face_count)} faces" if face_count is not None else ""
-            incomplete = cad_report.get("is_solid") is False or cad_report.get("export_ready") is False
-            readiness = ("; surfaces only — STEP solid unavailable" if cad_report.get("is_solid") is False
-                         else "; STEP export unavailable" if incomplete else "")
-            cad_status = QtWidgets.QLabel(f"{method_name}{count_label}{readiness}")
-            cad_status.setWordWrap(True)
-            notes = [str(cad_report["error"])] if cad_report.get("error") else []
-            warnings = cad_report.get("warnings") or ()
-            if isinstance(warnings, str):
-                warnings = [warnings]
-            notes.extend(str(warning) for warning in warnings if warning)
-            if notes:
-                cad_status.setToolTip("\n".join(notes))
-            if incomplete and notes:
-                reason_label = QtWidgets.QLabel("\n".join(notes))
-                reason_label.setWordWrap(True)
-                reason_label.setStyleSheet("color:#ffb74d; font-size:10px;")
-            cad_status.setStyleSheet(
-                "color:#66d17a; font-size:10px;"
-                if cad_report.get("valid") is True and not warnings and not incomplete
-                else "color:#ffb74d; font-size:10px;"
-            )
-            view_layout.addRow("CAD", cad_status)
-            if incomplete and notes:
-                view_layout.addRow("Solid construction", reason_label)
-
-        view_group.setLayout(view_layout)
-        self.props_layout.addWidget(view_group)
-        self._build_topopt_fea_ui(node)
-        pipeline_group = self._build_export_group(
-            node,
-            default_filename=(
-                "topopt_lattice.stl"
-                if is_lattice_structure
-                else "topology_optimized.step"
-            ),
-            is_lattice=is_lattice_structure,
-        )
-        self.props_layout.addWidget(pipeline_group)
-
     def _build_topopt_advanced_ui(self, node):
         """Expose structural study controls within the single default workflow."""
         ordered_names = (
-            "optimizer", "max_iter", "tol", "convergence_patience", "penal",
-            "density_cutoff", "stress_constraint",
-            "topology_convergence_enabled", "topology_convergence_levels",
-            "topology_objective_tolerance", "topology_overlap_tolerance",
+            "optimizer", "max_iter", "tol", "convergence_patience", "penal", "density_cutoff",
         )
         custom_props = set(node.properties().get("custom", {}))
         names = set(ordered_names) & custom_props
@@ -838,8 +537,6 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
             try:
                 from pylcss.cae.user_interface.study.forms import Field
 
-                is_topology = lambda b: str(b.get_property("optimization_type") or "Topology") != "Lattice"  # noqa: E731
-                conv_on = lambda b: bool(b.get_property("topology_convergence_enabled"))  # noqa: E731
                 specs = {
                     "optimizer": Field("optimizer"),
                     "max_iter": Field("max_iter", minimum=1, maximum=10000),
@@ -847,11 +544,6 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
                     "convergence_patience": Field("convergence_patience", minimum=1, maximum=1000),
                     "penal": Field("penal", minimum=1.0, maximum=10.0),
                     "density_cutoff": Field("density_cutoff", minimum=0.01, maximum=0.95),
-                    "stress_constraint": Field("stress_constraint", visible=is_topology),
-                    "topology_convergence_enabled": Field("topology_convergence_enabled"),
-                    "topology_convergence_levels": Field("topology_convergence_levels", visible=conv_on, minimum=2, maximum=6),
-                    "topology_objective_tolerance": Field("topology_objective_tolerance", visible=conv_on, minimum=0.0, maximum=1.0),
-                    "topology_overlap_tolerance": Field("topology_overlap_tolerance", visible=conv_on, minimum=0.0, maximum=1.0),
                 }
                 fields = [specs[name] for name in ordered_names if name in names]
             except Exception:
@@ -887,8 +579,6 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
                             if fresh.has_property(k)
                         }
                         defaults.update(industrial_topopt_defaults(node.get_property("design_goal")))
-                        if str(node.get_property("optimization_type") or "Topology") == "Lattice":
-                            defaults["stress_constraint"] = False
                         for key in names:
                             if key in defaults and node.has_property(key):
                                 self.update_property(key, defaults[key])
@@ -1284,15 +974,6 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
         self.props_layout.addWidget(advanced)
         refresh()
 
-    def _set_topopt_visualization(self, node, mode):
-        """Switch between computed views without starting another operation."""
-        mode = str(mode)
-        result = getattr(node, "_last_result", None)
-        if not isinstance(result, dict) or mode not in available_result_fields(result):
-            return
-        result["visualization_mode"] = mode
-        self.update_property("visualization", mode)
-
     def _build_and_show_lattice_infill(self, node):
         window = self.window()
         window._last_rendered_node = node
@@ -1394,22 +1075,6 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
             parent=self,
         )
         self._topopt_cad_preview_worker = worker
-        if self.current_node is node:
-            button = self.props_widget.findChild(QtWidgets.QPushButton, "TopOptBuildCad")
-            if button is not None:
-                button.setEnabled(False)
-            hint = self.props_widget.findChild(QtWidgets.QLabel, "TopOptCadHint")
-            if hint is not None:
-                hint.setText("Building CAD in the background.")
-
-        def _refresh_cad_inspector():
-            from pylcss.cae.design_studio.topology_optimization.integration.study_identity import (
-                is_density_study,
-            )
-
-            current = self.current_node
-            if current is not None and is_density_study(current):
-                self.display_node(current)
 
         def _finish(shape, report):
             self._topopt_cad_preview_worker = None
@@ -1491,7 +1156,6 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
                     f"{state}{count_text}",
                     12000,
                 )
-            QtCore.QTimer.singleShot(0, _refresh_cad_inspector)
 
         def _fail(message):
             self._topopt_cad_preview_worker = None
@@ -1524,7 +1188,6 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
                 "CAD Error",
                 message,
             )
-            QtCore.QTimer.singleShot(0, _refresh_cad_inspector)
 
         def _cancelled():
             self._topopt_cad_preview_worker = None
@@ -1546,7 +1209,6 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
                 update_actions()
             if hasattr(window, "statusBar") and window.statusBar():
                 window.statusBar().showMessage("CAD reconstruction cancelled.")
-            QtCore.QTimer.singleShot(0, _refresh_cad_inspector)
 
         queued = QtCore.Qt.ConnectionType.QueuedConnection
         worker.preview_finished.connect(_finish, queued)
@@ -1638,105 +1300,6 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
         if callable(getattr(node, "resolve_infill_cell_size", None)):
             return ("STL",)
         return topopt_export_formats(node.get_property("structure_mode"))
-
-    def _build_export_group(
-        self, node, default_filename: str = "topology_optimized.step", is_lattice: bool = False
-    ) -> QtWidgets.QGroupBox:
-        """Create the unified Export panel with File Name, Browse, Export As, and a single Export button."""
-        group = QtWidgets.QGroupBox("Export")
-        layout = QtWidgets.QFormLayout()
-        layout.setFieldGrowthPolicy(QtWidgets.QFormLayout.AllNonFixedFieldsGrow)
-
-        formats = self._topopt_available_formats(node)
-        cur_fmt = str(node.get_property("cad_export_format") or formats[0]).upper()
-        if cur_fmt not in formats:
-            cur_fmt = formats[0]
-            node.set_property("cad_export_format", cur_fmt)
-        ext_map = {"STEP": ".step", "STL": ".stl", "3MF": ".3mf"}
-        cur_ext = ext_map.get(cur_fmt, ".step")
-
-        cur_name = str(node.get_property("cad_export_filename") or default_filename)
-        p_name = Path(cur_name)
-        if p_name.suffix.lower() in [".step", ".stp", ".stl", ".3mf"]:
-            cur_name = str(p_name.with_suffix(cur_ext))
-
-        # 1) File Name row with line edit + Browse button
-        file_container = QtWidgets.QWidget()
-        file_layout = QtWidgets.QHBoxLayout(file_container)
-        file_layout.setContentsMargins(0, 0, 0, 0)
-        file_layout.setSpacing(4)
-
-        file_edit = QtWidgets.QLineEdit(cur_name)
-        file_edit.setToolTip("Destination path and filename for the exported model.")
-        file_edit.editingFinished.connect(
-            lambda: self.update_property("cad_export_filename", file_edit.text().strip())
-        )
-        file_layout.addWidget(file_edit, 1)
-
-        btn_browse = QtWidgets.QPushButton("Browse...")
-        btn_browse.setToolTip("Choose destination directory and filename.")
-        file_layout.addWidget(btn_browse, 0)
-
-        layout.addRow("File name", file_container)
-
-        # 2) Export As combo box
-        format_combo = QtWidgets.QComboBox()
-        format_labels = {"STEP": "STEP (*.step)", "STL": "STL (*.stl)", "3MF": "3MF Lattice (*.3mf)"}
-        for fmt in formats:
-            format_combo.addItem(format_labels[fmt], fmt)
-
-        idx = format_combo.findData(cur_fmt)
-        if idx >= 0:
-            format_combo.setCurrentIndex(idx)
-
-        def _on_format_changed(index):
-            fmt_data = str(format_combo.itemData(index) or "STEP").upper()
-            node.set_property("cad_export_format", fmt_data)
-            new_ext = ext_map.get(fmt_data, ".step")
-            txt = file_edit.text().strip()
-            if txt:
-                p = Path(txt)
-                if p.suffix.lower() in [".step", ".stp", ".stl", ".3mf"]:
-                    updated = str(p.with_suffix(new_ext))
-                else:
-                    updated = txt + new_ext
-                file_edit.setText(updated)
-                self.update_property("cad_export_filename", updated)
-
-        format_combo.currentIndexChanged.connect(_on_format_changed)
-        layout.addRow("Export as", format_combo)
-
-        # Browse handler
-        def _on_browse():
-            fmt_data = str(format_combo.currentData() or "STEP").upper()
-            filters = {
-                "STEP": "STEP Files (*.step *.stp)",
-                "STL": "STL Files (*.stl)",
-                "3MF": "3MF Files (*.3mf)",
-            }
-            filter_str = filters.get(fmt_data, "All Files (*.*)")
-            cur_path = file_edit.text().strip()
-            path, _ = QtWidgets.QFileDialog.getSaveFileName(
-                self, f"Export {fmt_data}", cur_path, filter_str
-            )
-            if path:
-                req_ext = ext_map.get(fmt_data, "")
-                if req_ext and not path.lower().endswith(req_ext):
-                    path += req_ext
-                file_edit.setText(path)
-                self.update_property("cad_export_filename", path)
-
-        btn_browse.clicked.connect(_on_browse)
-
-        # 3) Single unified Export button
-        btn_export = QtWidgets.QPushButton("Export")
-        btn_export.setStyleSheet("font-weight: bold; padding: 5px;")
-        btn_export.setToolTip("Export the model using the selected format and filename.")
-        btn_export.clicked.connect(lambda: self._export_topopt_unified(node, format_combo, file_edit))
-        layout.addRow("", btn_export)
-
-        group.setLayout(layout)
-        return group
 
     def _ensure_recovered_surface(self, node, result: dict) -> dict | None:
         """Ensure result has a recovered surface mesh, computing it on demand if needed."""

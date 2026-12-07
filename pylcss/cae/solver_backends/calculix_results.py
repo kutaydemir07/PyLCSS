@@ -16,7 +16,6 @@ from pylcss.cae.solver_backends.base import SolverBackendError
 from pylcss.cae.solver_backends.mesh import (
     load_vector,
     tet10_connectivity,
-    straight_sided_tetrahedra,
 )
 from pylcss.cae.solver_backends.selection import (
     dict_geometries,
@@ -287,6 +286,29 @@ def _ingest_frd_into_result(
     frd_node_ids = np.asarray(parsed["node_ids"], dtype=int)
     if not np.array_equal(frd_node_ids, np.arange(1, n_points + 1)):
         raise ValueError("CalculiX FRD node IDs do not match the analysis mesh.")
+    result = static_result_from_fields(
+        mesh, parsed, visualization_mode, warnings,
+        deformation_scale=deformation_scale, analysis_type=analysis_type,
+        constraints=constraints, loads=loads, material=material,
+    )
+    result.update(frd_file=str(frd_path), frd_steps=parsed.get("steps", []))
+    return result
+
+
+def static_result_from_fields(
+    mesh: Any,
+    parsed: dict,
+    visualization_mode: str,
+    warnings: list[str],
+    *,
+    deformation_scale: Any = "Auto",
+    analysis_type: str = "Linear",
+    constraints: list[dict] | None = None,
+    loads: list[dict] | None = None,
+    material: dict | None = None,
+) -> dict:
+    """Convert CalculiX nodal fields into the viewer's result dictionary."""
+    n_points = int(np.asarray(mesh.p).shape[1])
     disp_xyz_frd = np.asarray(parsed["displacement"], dtype=float)
     vm_frd = np.asarray(parsed["von_mises"], dtype=float)
     stress_tensor_frd = np.asarray(parsed.get("stress", np.zeros((0, 6))), dtype=float)
@@ -420,24 +442,10 @@ def _ingest_frd_into_result(
         compliance = float(np.sum(external_nodal_force * disp_xyz))
         total_strain_energy = 0.5 * compliance
         compliance_method = "Discrete external force work with homogeneous Dirichlet values"
-    elif analysis_type == 'Linear' and constraints and loads and (
-        all(str(load.get('type') or 'force').lower() in {'force', 'bearing_load', 'bearing'} for load in loads)
-        or straight_sided_tetrahedra(mesh)
-    ):
-        try:
-            from .sparse_static import _boundary_vectors
-            nodal_load, _, prescribed = _boundary_vectors(mesh, material or {}, constraints, loads, [])
-            if not np.any(prescribed):
-                compliance = float(nodal_load@flat_disp)
-                total_strain_energy = .5*compliance
-                compliance_method = 'Discrete external force work with homogeneous Dirichlet values'
-        except (ValueError, NotImplementedError, KeyError, AttributeError, SolverBackendError):
-            pass
 
     logger.debug(
-        "FEA Solver (external): FRD ingest frd_nodes=%d, mesh_nodes=%d, "
+        "FEA result fields: mesh_nodes=%d, "
         "max|u|=%.4e, peak VM=%.4e, compliance=%.4e",
-        frd_node_ids.size,
         n_points,
         max_disp,
         peak_vm,
@@ -552,6 +560,4 @@ def _ingest_frd_into_result(
         "auto_deformation_scale": auto_scale,
         "deformation_scale": resolved_scale,
         "visualization_mode": visualization_mode,
-        "frd_file": str(frd_path),
-        "frd_steps": parsed.get("steps", []),
     }

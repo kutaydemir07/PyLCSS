@@ -1,11 +1,12 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Optimization settings and result tools of a topology or lattice-infill study.
+"""Optimization settings of a topology or lattice-infill study.
 
-The panel shows the topology optimizer controls (objective, volume, mesh,
-non-design space, advanced settings) and, after a solve, the result tools:
-display mode, CAD reconstruction, post lattice, FEA verification and export.
+The panel holds the run setup only, as in Inspire and OptiStruct: objective
+and material budget, non-design space, manufacturing controls, mesh and the
+optimizer settings. The result tools (display, CAD reconstruction, lattice
+generation, FEA verification and export) are on the Results page.
 """
 
 from __future__ import annotations
@@ -32,7 +33,7 @@ logger = logging.getLogger(__name__)
 # Settings whose change keeps the solved density field valid.
 _RESULT_NEUTRAL = frozenset({
     "visualization", "cad_export_filename", "cad_export_format",
-    "advanced_settings_visible", "advanced_overrides",
+    "advanced_overrides",
     *LATTICE_GEOMETRY_DEFAULTS,
 })
 
@@ -129,7 +130,7 @@ class TopOptPanel(TopologyInspectorMixin, QtWidgets.QWidget):
             taken = self.props_layout.takeAt(index)
             if taken is None:
                 continue
-            default_expanded = title in {"Design Intent", "Mesh", "Lattice Geometry", "Unit Cell and Shell", "Visualization"}
+            default_expanded = title in {"Design Intent", "Mesh", "Lattice Geometry", "Unit Cell and Shell"}
             expanded = self._section_states.get(title, default_expanded)
             section = InspectorSection(title, group, expanded, parent=self.props_widget)
             section._state_key = title

@@ -11,12 +11,12 @@ import numpy as np
 
 from ..geometry.cad_gmsh_cli import cad_tet_mesh_cli
 from ..geometry.lattice_cad import topopt_export_formats
-from ..configuration.fea_meshing import CadFeaMeshOptions, FEA_QUALITY_OPTIONS
+from ..configuration.fea_meshing import CadFeaMeshOptions, DEFAULT_FEA_QUALITY, FEA_QUALITY_OPTIONS
 from ._common import validate_boundary_definitions, validated_cad_shape
 
 
 def _lattice_input_fingerprint(geometry_hash, material, supports, loads, options, surface_tolerance=0.):
-    """Only reuse a response when geometry, material, BCs and meshing agree."""
+    """Reuse a CalculiX response when geometry, material, BCs and meshing agree."""
     import hashlib
     import json
     from collections.abc import Mapping
@@ -39,11 +39,10 @@ def _lattice_input_fingerprint(geometry_hash, material, supports, loads, options
     try:
         settings = options.as_dict()
         settings.pop('element_order')  # Same corner mesh can be promoted to quadratic.
-        backend=options.solver_backend
-        if backend=='Automatic':
-            from pylcss.cae.solver_backends.sparse_static import sparse_static_available
-            backend='Sparse Direct' if sparse_static_available() else 'CalculiX'
-        data = canonical(['pylcss-topopt-linear-fea-v3',backend,geometry_hash, material, supports, loads, settings, surface_tolerance])
+        data = canonical([
+            'pylcss-topopt-calculix-fea-v4', geometry_hash,
+            material, supports, loads, settings, surface_tolerance,
+        ])
         return hashlib.sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode()).hexdigest()
     except (TypeError, ValueError, RuntimeError):
         return None  # Unsupported inputs disable reuse, never weaken the key.
@@ -86,7 +85,7 @@ def run_topopt_fea(
     supports,
     loads,
     *,
-    quality="Standard",
+    quality=DEFAULT_FEA_QUALITY,
     mesh_options=None,
     load_cases=None,
     progress_callback=None,
@@ -129,7 +128,6 @@ def run_topopt_fea(
         return dict(governing, case_checks=case_checks)
 
     from pylcss.cae.solver_backends import ExternalRunConfig, run_calculix_static
-    from pylcss.cae.solver_backends.mesh import straight_sided_tetrahedra
 
     reason = topopt_fea_unavailable_reason(result)
     if reason:
@@ -142,7 +140,9 @@ def run_topopt_fea(
     )
     if quality not in FEA_QUALITY_OPTIONS:
         raise ValueError("Choose Standard or Mesh Convergence FEA quality.")
-    options = CadFeaMeshOptions(**(mesh_options or {}))
+    mesh_settings = dict(mesh_options or {})
+    mesh_settings.pop("solver_backend", None)  # Legacy callers could select a backend.
+    options = CadFeaMeshOptions(**mesh_settings)
 
     def cancelled():
         return cancel_callback is not None and cancel_callback()
@@ -181,6 +181,9 @@ def run_topopt_fea(
     reuse_response = False
     if initial_analysis is None:
         initial_analysis=result.get('validation')
+    previous_levels = []
+    if isinstance(initial_analysis, dict):
+        previous_levels = (initial_analysis.get('convergence_study') or {}).get('levels') or []
     if lattice:
         from ..geometry.lattice_tet_mesh import lattice_surface_fingerprint, reuse_lattice_mesh, stress_refinement_elements
         geometry_hash = lattice_surface_fingerprint(shape)
@@ -192,17 +195,21 @@ def run_topopt_fea(
                 and initial_analysis.get('analysis_input_sha256') == input_hash
                 and initial_analysis.get('analysis_geometry_sha256') == geometry_hash
                 and initial_analysis.get('source') == ('topopt_lattice_fea' if lattice else 'topopt_cad_fea')
-                and len((initial_analysis.get('convergence_study') or {}).get('levels', [])) >= 1):
+                and previous_levels):
             possible = initial_analysis.get('mesh')
             mesh_report=getattr(possible,'surface_meshing_report' if lattice else 'cad_meshing_report',{})
+            matches_initial_level = (
+                previous_levels[-1].get('maximum_element_size') == size
+                and (not lattice or mesh_report.get('refinement_level') == 0)
+            )
             if (possible is not None and mesh_report.get('passed')
-                    and (not lattice or mesh_report.get('source_surface_sha256') == geometry_hash)):
+                    and (not lattice or mesh_report.get('source_surface_sha256') == geometry_hash)
+                    and (quality == 'Mesh Convergence' or matches_initial_level)):
                 if lattice:base_mesh = possible
                 reuse_response = initial_analysis.get('element_order') == options.element_order
     analysis = None
     maximum_levels=4 if quality=='Mesh Convergence' else 1
-    reference_size=(initial_analysis['convergence_study']['levels'][-1]['maximum_element_size']
-                    if reuse_response else size)
+    reference_size = previous_levels[-1]['maximum_element_size'] if reuse_response else size
     refinement_stop_reason=None
     with TemporaryDirectory(prefix="pylcss_topopt_cad_fea_") as directory:
         for level in range(maximum_levels):
@@ -215,8 +222,8 @@ def run_topopt_fea(
             level_minimum = minimum_size*level_size/size
             if level == 0 and reuse_response:
                 analysis = dict(initial_analysis)
-                entry = dict(initial_analysis['convergence_study']['levels'][-1])
-                entry['reused_from_previous_study_level_count']=len(initial_analysis['convergence_study']['levels'])
+                entry = dict(previous_levels[-1])
+                entry['reused_from_previous_study_level_count'] = len(previous_levels)
                 entry['refine']=1
                 entry.update(response_reused=True, meshing_seconds=0., solve_seconds=0.)
                 levels.append(entry)
@@ -291,29 +298,19 @@ def run_topopt_fea(
                 }
             if progress_callback is not None:
                 progress_callback(
-                    f"Solving linear solid FEA, level {level + 1} "
+                    f"Solving linear solid FEA with CalculiX, level {level + 1} "
                     f"({mesh.p.shape[1]:,} nodes, {mesh.t.shape[1]:,} elements)"
                 )
             meshing_seconds = perf_counter() - meshing_started
             solve_started = perf_counter()
-            analysis = None
-            curved = options.solver_backend != 'CalculiX' and not straight_sided_tetrahedra(mesh)
-            if options.solver_backend != 'CalculiX' and not curved:
-                from pylcss.cae.solver_backends.sparse_static import run_sparse_static
-                analysis = run_sparse_static(mesh, material, supports, loads, cancel_callback=cancel_callback)
-                if analysis is None and options.solver_backend == 'Sparse Direct':
-                    raise ValueError('Sparse Direct requires MKL PARDISO and supported linear solid loads/constraints. Choose Automatic or CalculiX for other models.')
-            if analysis is None:
-                analysis = run_calculix_static(
-                    mesh, material, supports, loads,
-                    ExternalRunConfig(
-                        run_solver=True,
-                        job_name=f"pylcss_topopt_cad_fea_L{level + 1}",
-                        cancel_callback=cancel_callback,
-                    ),
-                )
-                if curved:
-                    analysis.setdefault("warnings", []).append("Used CalculiX for curved C3D10 geometry.")
+            analysis = run_calculix_static(
+                mesh, material, supports, loads,
+                ExternalRunConfig(
+                    run_solver=True,
+                    job_name=f"pylcss_topopt_cad_fea_L{level + 1}",
+                    cancel_callback=cancel_callback,
+                ),
+            )
             meshing_report = getattr(mesh, 'surface_meshing_report' if lattice else 'cad_meshing_report', {})
             native_warnings = meshing_report.get("native_warnings", [])
             if native_warnings:

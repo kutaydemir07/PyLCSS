@@ -154,13 +154,12 @@ def mesh_layout(study: Study) -> list:
 # -- conditions -----------------------------------------------------------------
 
 def support_layout(study: Study) -> list:
-    items = None
-    if study.kind in {"topopt", "crash"}:
-        from pylcss.cae.studies.conditions import SUPPORT_DOFS
+    from pylcss.cae.studies.conditions import FEA_SUPPORT_TYPES, SUPPORT_LABELS, TOPOPT_SUPPORT_TYPES
 
-        items = list(SUPPORT_DOFS)
+    items = list(FEA_SUPPORT_TYPES if study.kind == "fea" else TOPOPT_SUPPORT_TYPES)
     displacement = _is("support_type", "Displacement")
-    fields: list = [Field("support_type", "Constraint", options={"items": items} if items else {})]
+    fields: list = [Field("support_type", "Constraint",
+                          options={"items": items, "labels": SUPPORT_LABELS})]
     if study.kind == "fea":
         fields.append(Field("cylindrical_axial_fixed", "Restrain axial translation",
                             _is("support_type", "Cylindrical"),
@@ -265,10 +264,8 @@ def fea_solver_layout(study: Study) -> list:
         Field("max_increments", "Maximum number of increments", uses_increments, minimum=1),
     ], visible=uses_increments))
     fields.append(Section("CalculiX", [
-        Field("external_solver_path", "CalculiX program", file_filter=EXECUTABLE_FILTER),
         Field("external_work_dir", "Working folder"),
         Field("external_timeout_s", "Timeout (s)", minimum=1.0),
-        Field("deck_only", "Write input deck only"),
     ]))
     return fields
 
@@ -287,19 +284,13 @@ def crash_solver_layout() -> list:
             Field("time_step_scale", "Time-step safety factor", lambda block: not mass_scaling(block),
                   minimum=0.01, maximum=0.9),
             Field("enable_mass_scaling", "Mass scaling"),
-            Field("mass_scaling_target_dt", "Target time step (ms)", mass_scaling,
-                  minimum=0.0, special_zero="End time ÷ target step count",
-                  tooltip="Mass scaling maintains this target by adding mass. A blank entry uses the end time divided by the target step count."),
-            Field("time_steps", "Target step count",
-                  lambda block: mass_scaling(block) and not block.get_property("mass_scaling_target_dt"),
-                  minimum=1, maximum=100_000_000),
+            Field("mass_scaling_target_dt", "Target time step (ms)", mass_scaling, minimum=0.0,
+                  tooltip="Mass is added to elements whose stable time step is below this "
+                          "target (LS-DYNA DT2MS). Check the added-mass ratio in the results."),
         ]),
         Section("OpenCourant", [
-            Field("opencourant_starter_path", "Starter program", file_filter=EXECUTABLE_FILTER),
-            Field("opencourant_engine_path", "Engine program", file_filter=EXECUTABLE_FILTER),
             Field("external_work_dir", "Run output folder",
                   tooltip="Each run writes its input and results to a new subfolder."),
             Field("external_timeout_s", "Timeout (s)", minimum=1.0),
-            Field("deck_only", "Write input deck only"),
         ]),
     ]
