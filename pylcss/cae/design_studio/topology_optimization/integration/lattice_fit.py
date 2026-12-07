@@ -13,6 +13,9 @@ from ..manufacturing.lattice_families import tpms_specific_surface_area
 LATTICE_QUALITY_BUDGETS = {"Standard": 8_000_000, "High": 64_000_000, "Professional": 128_000_000}
 LATTICE_QUALITY_SCALES = {"Standard": 1.0, "High": 1.5, "Professional": 2.0}
 DEFAULT_LATTICE_QUALITY = "High"
+# Shown names on the Coarse / Medium / Fine / Very Fine scale of the other
+# resolution settings; the stored values stay as they are.
+LATTICE_QUALITY_LABELS = {"Standard": "Medium", "High": "Fine", "Professional": "Very Fine"}
 MAX_LATTICE_VOXELS = LATTICE_QUALITY_BUDGETS[DEFAULT_LATTICE_QUALITY]
 CELLS_ACROSS_FEATURE = 2.0
 

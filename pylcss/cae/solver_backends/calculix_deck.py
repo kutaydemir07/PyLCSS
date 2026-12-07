@@ -1009,7 +1009,7 @@ def _build_input_deck(
     lines.extend(
         _material_block(
             material,
-            include_plasticity=analysis_type == "Nonlinear (Plastic)",
+            include_plasticity=analysis_type == "Nonlinear (Plastic)" and material.get("plastic", True),
         )
     )
     lines.extend(model_lines)

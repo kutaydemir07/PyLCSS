@@ -119,6 +119,50 @@ def boundary_with_force(region: tuple, vector: Any = None, pressure: float | Non
     return boundary
 
 
+def boundaries_with_moment(
+    regions: list[tuple], moment: Any, bounds: tuple[np.ndarray, np.ndarray],
+) -> list[BoundaryMesh]:
+    """Distribute a moment (N mm) over the selected faces with zero net force.
+
+    The same law as the CalculiX deck: an area-weighted linear traction
+    ``f_c = A_c (omega x r_c)`` about the area centroid, with ``J omega = M``
+    for the area inertia tensor ``J`` of the selection. The net force is zero
+    and the net moment is ``M`` exactly, without stiffening the face.
+    """
+    vector = np.asarray(moment, dtype=float)
+    if vector.shape != (3,) or not np.all(np.isfinite(vector)):
+        raise ValueError("Moment needs three finite components.")
+    if float(np.linalg.norm(vector)) <= 1e-12:
+        raise ValueError("Moment magnitude is zero.")
+    if not regions or any(not isinstance(r[0], BoundaryMesh) or r[2] is None for r in regions):
+        raise ValueError("A moment requires selected CAD face geometry.")
+    mins, maxs = (np.asarray(value, dtype=float)[:3] for value in bounds)
+    span = np.maximum(maxs - mins, 1e-12)
+    centroids, areas = [], []
+    for boundary, measures, _area_vectors in regions:
+        cells = np.asarray(boundary.cells, dtype=int)
+        physical = boundary.vertices[cells] * span + mins
+        centroids.append(physical.mean(axis=1))
+        areas.append(np.asarray(measures, dtype=float))
+    points, weights = np.concatenate(centroids), np.concatenate(areas)
+    centre = (weights[:, None] * points).sum(axis=0) / float(weights.sum())
+    r = points - centre
+    inertia = (np.eye(3) * float(np.sum(weights * np.einsum("ij,ij->i", r, r)))
+               - (r * weights[:, None]).T @ r)
+    eigenvalues = np.linalg.eigvalsh(inertia)
+    if float(eigenvalues.max()) <= 1e-16 or float(eigenvalues.min()) <= 1e-10 * float(eigenvalues.max()):
+        raise ValueError("The moment's faces are degenerate; select a planar or cylindrical face.")
+    omega = np.linalg.solve(inertia, vector)
+    forces = weights[:, None] * np.cross(omega[None, :], r)
+    boundaries, offset = [], 0
+    for boundary, measures, _area_vectors in regions:
+        count = len(measures)
+        boundary.cell_forces = forces[offset:offset + count].copy()
+        boundaries.append(boundary)
+        offset += count
+    return boundaries
+
+
 def boundaries_with_bearing_load(regions: list[tuple], vector: Any) -> list[BoundaryMesh]:
     """Apply radial cosine compressive bearing traction ``p(theta) = p_max cos(theta) n_in``.
 

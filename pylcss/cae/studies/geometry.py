@@ -295,7 +295,7 @@ def _load_npz_shell_mesh(settings: GeometrySettings) -> Any:
             "Shell mesh not found. Select a .npz file with points and triangles "
             f"(checked {settings.get_property('filepath')!r})."
         )
-    return load_shell_mesh_npz(path, settings.inputs.get("mesh_settings"))
+    return load_shell_mesh_npz(path)
 
 
 def freecad_document_path(settings: GeometrySettings, part_name: str = "") -> Path:

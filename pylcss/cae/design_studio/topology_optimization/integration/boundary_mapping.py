@@ -53,6 +53,19 @@ def _bc_has_nonzero_load(bc: VoxelBC) -> bool:
     return False
 
 
+def gravity_acceleration(load: dict) -> tuple[float, float, float]:
+    """The body acceleration (mm/s^2) of a gravity load, e.g. 9810 along -Y."""
+    label = str(load.get("direction") or "-Y").strip().upper()
+    if len(label) != 2 or label[0] not in "+-" or label[1] not in "XYZ":
+        raise ValueError(f"Unsupported gravity direction {label!r}.")
+    accel = float(load.get("accel", 9810.0))
+    if not math.isfinite(accel) or accel <= 0.0:
+        raise ValueError("Gravity acceleration must be finite and positive.")
+    vector = [0.0, 0.0, 0.0]
+    vector["XYZ".index(label[1])] = accel if label[0] == "+" else -accel
+    return tuple(vector)
+
+
 def _bc_has_support(bc: VoxelBC) -> bool:
     if any(
         boundary.fixed_dofs

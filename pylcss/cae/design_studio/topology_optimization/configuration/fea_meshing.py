@@ -20,8 +20,8 @@ FEA_MESH_DEFAULTS = {
 DEFAULT_FEA_QUALITY = "Standard"
 FEA_QUALITY_OPTIONS = (DEFAULT_FEA_QUALITY, "Mesh Convergence")
 FEA_ELEMENT_ORDERS = {
-    "Quadratic tetrahedra (C3D10)": "C3D10",
-    "Linear tetrahedra (C3D4)": "C3D4",
+    "Quadratic tetrahedron (Tet10)": "C3D10",
+    "Linear tetrahedron (Tet4)": "C3D4",
 }
 
 

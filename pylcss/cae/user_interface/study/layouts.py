@@ -71,38 +71,46 @@ def geometry_layout(study: Study | None = None) -> list:
 
 # -- material -----------------------------------------------------------------
 
-def _plastic_analysis(study: Study) -> bool:
-    """Whether the study solves the bilinear plastic law (yield + hardening)."""
+def _bilinear_law(study: Study, block) -> bool:
+    """Whether the material solves the bilinear plastic law (yield + hardening)."""
     if study.kind == "crash":
         return True
-    if study.kind != "fea":
-        return False
-    return str(study.solver.get_property("analysis_type")) == "Nonlinear (Plastic)"
+    return study.kind == "fea" and block.get_property("plasticity") == "Bilinear Isotropic Hardening"
 
 
 def material_layout(study: Study) -> list:
+    from pylcss.cae.studies.crash_materials import IMPACT_MATERIAL_PRESETS
+    from pylcss.cae.studies.fem_helpers import MATERIAL_DATABASE
+
     crash = study.kind == "crash"
+    # Impact presets carry rate and failure data; the others are elastic-plastic cards.
+    presets = list(IMPACT_MATERIAL_PRESETS if crash else MATERIAL_DATABASE)
     fields: list = [
-        Field("preset", "Material"),
+        Field("preset", "Material", options={"items": presets}),
         Field("youngs_modulus", "Young's modulus (MPa)", minimum=0.0),
         Field("poissons_ratio", "Poisson's ratio"),
-        Field("density", "Density (t/mm³)", minimum=0.0,
-              options={"quantity": "density"},
-              tooltip="Mass density in tonne/mm³ (steel: 7.85e-9 = 7850 kg/m³)."),
+        Field("density", "Density (kg/m³)", minimum=0.0, options={"scale": 1e12},
+              tooltip="Mass density (steel: 7850 kg/m³). The solvers use tonne/mm³."),
     ]
     if study.kind in {"fea", "topopt", "crash"}:
         fields.append(Field(
             "yield_strength", "Yield strength (MPa)", minimum=0.0, special_zero="Not set",
             tooltip="The stress limit for stress-constrained topology optimization and the basis "
-                    "of the yield safety factor in FEA verification. Nonlinear (Plastic) "
-                    "FEA and impact studies use it as the bilinear yield point.",
+                    "of the yield safety factor in FEA. FEA with bilinear isotropic hardening "
+                    "and impact studies use it as the yield point.",
         ))
+    if study.kind == "fea":
+        fields.append(Field(
+            "plasticity", "Plasticity",
+            tooltip="Bilinear Isotropic Hardening yields at the yield strength and hardens with "
+                    "the tangent modulus; the static analysis then solves in increments.",
+        ))
+    if study.kind in {"fea", "crash"}:
         fields.append(Field(
             "tangent_modulus", "Tangent modulus (MPa)", minimum=0.0,
             visible=lambda block: float(block.get_property("yield_strength") or 0.0) > 0.0
-            and _plastic_analysis(study),
-            tooltip="Post-yield hardening slope of the bilinear law (Nonlinear (Plastic) FEA "
-                    "and impact studies).",
+            and _bilinear_law(study, block),
+            tooltip="Post-yield hardening slope of the bilinear law.",
         ))
     if crash:
         has_yield = lambda block: float(block.get_property("yield_strength") or 0.0) > 0.0
@@ -122,13 +130,15 @@ def material_layout(study: Study) -> list:
                   lambda block: has_yield(block) and bool(block.get_property("strain_rate_sensitive")),
                   minimum=0.0),
         ]))
-        fields.append(Section("Material Validation", [
-            Field("validation_status", "Status"),
+        # Provenance of the material card; it feeds the physical-validation
+        # status of the result and changes no computed value.
+        fields.append(Section("Data Source", [
+            Field("validation_status", "Validation status"),
             Field("material_lot_id", "Material lot"),
             Field("validation_report_path", "Test report"),
             Field("validated_rate_min_per_s", "Validated rate min (1/s)", minimum=0.0),
             Field("validated_rate_max_per_s", "Validated rate max (1/s)", minimum=0.0),
-        ]))
+        ], collapsed=True))
     return fields
 
 
@@ -146,8 +156,14 @@ def mesh_layout(study: Study) -> list:
         *([Field("refinement_size", "Local face size (mm)", minimum=0.0,
                  tooltip="Target size on the selected CAD faces. Zero disables local refinement.")]
           if study.kind == "fea" else []),
-        Field("shell_thickness", "Shell thickness (mm)", _is("mesh_type", "Shell"), minimum=0.01),
-        Field("shell_nip", "Through-thickness points", _is("mesh_type", "Shell"), minimum=1, maximum=10),
+    ]
+
+
+def shell_section_layout() -> list:
+    return [
+        Field("shell_thickness", "Thickness (mm)", minimum=0.01),
+        Field("shell_nip", "Through-thickness points", minimum=1, maximum=10,
+              tooltip="Integration points through the thickness (NIP)."),
     ]
 
 
@@ -193,9 +209,9 @@ def load_layout(study: Study) -> list:
               tooltip="Pressure magnitude [N/mm² = MPa]; Direction sets its sense."),
         Field("direction", "Direction", _is("load_type", "Pressure"),
               tooltip="Inward pushes on the faces (compression); Outward pulls them out (suction)."),
-        Field("gravity_accel", "Acceleration (mm/s²)", _is("load_type", "Gravity"), minimum=0.0,
-              options={"quantity": "accel"},
-              tooltip="Gravitational acceleration in mm/s² (standard gravity: 9810 mm/s² = 9.81 m/s²)."),
+        Field("gravity_accel", "Acceleration (m/s²)", _is("load_type", "Gravity"), minimum=0.0,
+              options={"scale": 1e-3},
+              tooltip="Gravitational acceleration (standard gravity: 9.80665 m/s²). The solvers use mm/s²."),
         Field("gravity_direction", "Direction", _is("load_type", "Gravity"),
               options={"items": ["-Z", "+Z", "-Y", "+Y", "-X", "+X"]}),
     ]
@@ -236,12 +252,17 @@ def fea_solver_layout(study: Study) -> list:
     contact = _is("assembly_connection", "Frictionless Contact", "Frictional Contact")
 
     def uses_increments(block):
-        return (not modal(block) and (block.get_property("analysis_type") != "Linear"
-                or (len(study.parts) > 1 and contact(block))))
+        return not modal(block) and (study.fea_is_nonlinear() or (len(study.parts) > 1 and contact(block)))
+
+    def manual_increments(block):
+        return uses_increments(block) and block.get_property("step_controls") == "Manual"
     # What the result shows (field, mode, deformation scale) is chosen on the
     # Results page and the viewer toolbar, next to the result itself.
     fields: list = [
-        Field("analysis_type", "Analysis type", options={"labels": {"Linear": "Linear Static"}}),
+        Field("analysis_type", "Analysis type"),
+        Field("large_deflection", "Large deflection", lambda block: not modal(block),
+              tooltip="Include geometric nonlinearity (NLGEOM). CalculiX also includes it "
+                      "whenever a part material is plastic."),
         Field("num_modes", "Number of modes", modal, minimum=1, maximum=200,
               tooltip="How many natural frequencies and mode shapes to extract, lowest first."),
     ]
@@ -258,10 +279,13 @@ def fea_solver_layout(study: Study) -> list:
                   lambda block: not modal(block) and contact(block), minimum=0.0, special_zero="Automatic"),
         ]))
     fields.append(Section("Load increments", [
-        Field("initial_increment", "Initial increment", uses_increments, minimum=0.0, maximum=1.0),
-        Field("min_increment", "Minimum increment", uses_increments, minimum=0.0, maximum=1.0),
-        Field("max_increment", "Maximum increment", uses_increments, minimum=0.0, maximum=1.0),
-        Field("max_increments", "Maximum number of increments", uses_increments, minimum=1),
+        Field("step_controls", "Increments",
+              tooltip="Program Controlled uses the default CalculiX increment controls; "
+                      "Manual sets them here."),
+        Field("initial_increment", "Initial increment", manual_increments, minimum=0.0, maximum=1.0),
+        Field("min_increment", "Minimum increment", manual_increments, minimum=0.0, maximum=1.0),
+        Field("max_increment", "Maximum increment", manual_increments, minimum=0.0, maximum=1.0),
+        Field("max_increments", "Maximum number of increments", manual_increments, minimum=1),
     ], visible=uses_increments))
     fields.append(Section("CalculiX", [
         Field("external_work_dir", "Working folder"),
@@ -270,16 +294,22 @@ def fea_solver_layout(study: Study) -> list:
     return fields
 
 
+def crash_filter_layout() -> list:
+    """Channel filtering of a crash result: post-processing, set on the Results page."""
+    hint = ("SAE J211 / ISO 6487 channel frequency class. A change processes the "
+            "stored histories again without solving.")
+    return [Section("Channel Filtering", [
+        Field("force_cfc", "Force CFC", tooltip=f"Rigid-wall force. {hint}"),
+        Field("acceleration_cfc", "Acceleration CFC", tooltip=f"Deceleration pulse. {hint}"),
+    ])]
+
+
 def crash_solver_layout() -> list:
     mass_scaling = _on("enable_mass_scaling")
     return [
         Field("end_time", "End time (ms)", minimum=0.001),
         Field("n_frames", "Result frames", minimum=1, maximum=10000),
         Field("history_samples", "History samples", minimum=2, maximum=1_000_000),
-        Section("CFC filtering", [
-            Field("acceleration_cfc", "Acceleration CFC"),
-            Field("force_cfc", "Force CFC"),
-        ]),
         Section("Time Step", [
             Field("time_step_scale", "Time-step safety factor", lambda block: not mass_scaling(block),
                   minimum=0.01, maximum=0.9),

@@ -125,7 +125,7 @@ PROPERTY_LABELS = {'topology_minimum_solid_size_mm': 'Target Minimum Member Size
  'nu': "Poisson's Ratio",
  'tol': 'Convergence Tolerance',
  'max_iter': 'Maximum Iterations',
- 'density_cutoff': 'Solid/Void Cutoff Density',
+ 'density_cutoff': 'Retained Threshold',
  'yield_stress': 'Allowable Stress (MPa)',
  'load_pnorm_p': 'Load-Case Aggregation (p-norm)',
  'convergence_patience': 'Convergence Patience (iterations)',
@@ -143,10 +143,8 @@ PROPERTY_TOOLTIPS = {'topology_minimum_solid_size_mm': 'Length scale for the den
                      'based on cell size and grid spacing.',
  'infill_allow_pitch_coarsening': 'Allow larger cells if the selected grid resolution cannot '
                                   'resolve the requested size within its sample budget.',
- 'analysis_type': 'Linear           — fastest, valid for small deflections and elastic only.\n'
-                  'Nonlinear (Geometric) — large rotations / deflections (NLGEOM).\n'
-                  'Nonlinear (Plastic)   — plastic yielding too (requires yield_strength on '
-                  'Material).',
+ 'analysis_type': 'Static Structural solves the loads and supports; Large deflection and '
+                  'material plasticity make it nonlinear. Modal extracts natural frequencies.',
  'visualization': 'Field used to colour the result mesh in the 3-D viewer.',
  'deformation_scale': "Multiplier on the displayed displacement (visual only). 'Auto' scales so "
                       'the peak motion is ~5 % of the bounding box.',
@@ -192,11 +190,12 @@ PROPERTY_TOOLTIPS = {'topology_minimum_solid_size_mm': 'Length scale for the den
  'stress_constraint': 'Add a P-norm von Mises stress constraint. Auto selects GCMMA.',
  'strain_rate_sensitive': "Use the material preset's internal strain-rate sensitivity for impact "
                           'runs.',
- 'density_cutoff': 'Iso value the recovered shape is extracted at; material below it is removed. '
-                   "0.3 is the established density-method convention. This is not the solver's "
-                   'internal minimum density, which only exists to keep the stiffness matrix '
-                   'non-singular. A lattice optimization applies it to the existence field that '
-                   'decides where the part has material; the cells inside are graded separately.',
+ 'density_cutoff': 'Elements whose density reaches the retained threshold form the result '
+                   'geometry. It is set on the Results page after the solve, where Apply '
+                   'rebuilds the geometry from the solved densities without optimizing again. '
+                   "It is not the solver's internal minimum density, which only keeps the "
+                   'stiffness matrix non-singular. A lattice optimization uses it as the '
+                   'envelope threshold of its existence field.',
  'max_iter': 'Maximum optimization iterations, not a requested final count. The solve stops '
              'earlier only after the convergence tolerance holds for the configured patience.',
  'tol': 'Relative objective-change convergence tolerance (0.005 = 0.5 %, the OptiStruct OBJTOL '

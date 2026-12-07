@@ -44,7 +44,6 @@ def industrial_topopt_defaults(
         "max_iter": DEFAULT_MAX_ITERATIONS,
         "tol": DEFAULT_OBJECTIVE_TOLERANCE,
         "convergence_patience": DEFAULT_CONVERGENCE_PATIENCE,
-        "density_cutoff": 0.30,
     }
     if goal == "Minimum Mass Under Stress":
         settings.update(optimizer="GCMMA", stress_constraint=True)

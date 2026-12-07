@@ -150,6 +150,7 @@ def _collect_graph_inputs(node: Any) -> TopologyGraphInputs | None:
         bc.box_forces = []
         bc.distributed_forces = []
         bc.boundary_forces = []
+        bc.accelerations = []
     case_inputs = node.get_input_value("load_cases", None) or []
     bc.joints = []
     bc.load_cases = []
@@ -163,9 +164,11 @@ def _collect_graph_inputs(node: Any) -> TopologyGraphInputs | None:
                     case = VoxelBC()
                     node._merge_graph_bcs(case, design_domain_input, [], case_input["loads"])
                     bc.load_cases.append(LoadCase(
-                        name=case_input["name"], point_forces=case.point_forces,
+                        name=case_input["name"], weight=float(case_input.get("weight", 1.0)),
+                        point_forces=case.point_forces,
                         box_forces=case.box_forces, distributed_forces=case.distributed_forces,
                         boundary_forces=case.boundary_forces,
+                        accelerations=case.accelerations,
                     ))
     except (TypeError, ValueError) as exc:
         node.set_error(f"Invalid connected TopOpt boundary condition: {exc}")
@@ -477,6 +480,7 @@ def _build_problem(
             E0=youngs_modulus,
             Emin=minimum_stiffness,
             nu=study_poisson,
+            mass_density=float(material.get("rho", material.get("density", 0.0)) or 0.0),
             penal=material_penal,
             volfrac=float(node.get_property("volfrac") or 0.5),
             rmin=rmin_effective,

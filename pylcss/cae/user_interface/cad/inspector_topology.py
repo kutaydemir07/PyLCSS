@@ -517,13 +517,13 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
                 mesh_layout.addRow("Last solved grid", QtWidgets.QLabel(" × ".join(map(str, solved_grid))))
         self.props_layout.addWidget(mesh_group)
         if lattice_mode:
-            self._build_lattice_geometry_ui(node, _combo, _double)
+            self._build_lattice_geometry_ui(node, _mapped_combo, _double)
         self._build_topopt_advanced_ui(node)
 
     def _build_topopt_advanced_ui(self, node):
         """Expose structural study controls within the single default workflow."""
         ordered_names = (
-            "optimizer", "max_iter", "tol", "convergence_patience", "penal", "density_cutoff",
+            "optimizer", "max_iter", "tol", "convergence_patience", "penal",
         )
         custom_props = set(node.properties().get("custom", {}))
         names = set(ordered_names) & custom_props
@@ -543,7 +543,6 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
                     "tol": Field("tol", minimum=1e-7, maximum=1.0),
                     "convergence_patience": Field("convergence_patience", minimum=1, maximum=1000),
                     "penal": Field("penal", minimum=1.0, maximum=10.0),
-                    "density_cutoff": Field("density_cutoff", minimum=0.01, maximum=0.95),
                 }
                 fields = [specs[name] for name in ordered_names if name in names]
             except Exception:
@@ -605,13 +604,13 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
             )
         self.props_layout.addWidget(section)
 
-    def _build_lattice_geometry_ui(self, node, combo, number):
+    def _build_lattice_geometry_ui(self, node, mapped_combo, number):
         """Set physical dimensions for geometry generated after optimization."""
         from pylcss.cae.design_studio.topology_optimization.integration.lattice_optimization import (
             lattice_generation_unavailable_reason, topology_source,
         )
         from pylcss.cae.design_studio.topology_optimization.integration.lattice_fit import (
-            DEFAULT_LATTICE_QUALITY, LATTICE_QUALITY_BUDGETS,
+            DEFAULT_LATTICE_QUALITY, LATTICE_QUALITY_LABELS,
         )
         from pylcss.cae.design_studio.topology_optimization.manufacturing import family_for
 
@@ -622,10 +621,10 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
         layout = QtWidgets.QFormLayout(group)
         family = family_for(str(optimized.get("family") or node.get_property("lattice_type") or ""))
         member_label = "Minimum strut diameter" if family and family.kind == "strut" else "Minimum wall thickness"
-        quality = combo("lattice_quality", list(LATTICE_QUALITY_BUDGETS), DEFAULT_LATTICE_QUALITY)
+        quality = mapped_combo("lattice_quality", LATTICE_QUALITY_LABELS, DEFAULT_LATTICE_QUALITY)
         quality.setToolTip(
-            "Sampling quality: Standard up to 8 million samples, High up to 64 million, "
-            "Professional up to 128 million. Higher quality uses more memory. "
+            "Sampling quality: Medium up to 8 million samples, Fine up to 64 million, "
+            "Very Fine up to 128 million. Higher quality uses more memory. "
             "Cell size and minimum wall/strut are preserved. If they exceed the selected "
             "sampling budget, generation stops with an explanation."
         )
@@ -965,9 +964,13 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
 
         advanced = QtWidgets.QGroupBox("Advanced")
         advanced_form = QtWidgets.QFormLayout(advanced)
-        advanced_form.addRow("Grid resolution", combo("infill_build_quality", [
-            ("Standard", "Standard"), ("High", "High"), ("Professional", "Very high"),
-        ]))
+        from pylcss.cae.design_studio.topology_optimization.integration.lattice_fit import (
+            LATTICE_QUALITY_LABELS,
+        )
+
+        advanced_form.addRow("Grid resolution", combo(
+            "infill_build_quality", list(LATTICE_QUALITY_LABELS.items()),
+        ))
         if manual:
             advanced_form.addRow(checkbox("infill_allow_pitch_coarsening", "Allow larger cells"))
         advanced_form.addRow(checkbox("repair_lattice_connections", "Join trimmed fragments", needs_refresh=False))

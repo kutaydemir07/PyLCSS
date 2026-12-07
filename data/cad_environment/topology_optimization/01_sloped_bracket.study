@@ -27,8 +27,8 @@
   "solver": {
     "non_design_regions": "[{\"name\": \"Bolt bosses\", \"face_indices\": [44, 45, 46, 47], \"thickness_mm\": 7.8486, \"face_signatures\": [{\"type\": \"PLANE\", \"area\": 111.72899914099811, \"center\": [-74.0283, -13.196569873850002, 7.8486001]}, {\"type\": \"PLANE\", \"area\": 117.58856442928167, \"center\": [-74.0283, 38.87457940074, 7.8486001]}, {\"type\": \"PLANE\", \"area\": 117.58856442928165, \"center\": [74.028299999985, -17.692469103740002, 7.848600100001]}, {\"type\": \"PLANE\", \"area\": 117.58856442928158, \"center\": [74.028299999984, 20.408371828785, 7.848600100001]}]}, {\"name\": \"Clevis bore rings\", \"face_indices\": [56, 57], \"thickness_mm\": 5, \"face_signatures\": [{\"type\": \"CYLINDER\", \"area\": 381.2973780208922, \"center\": [14.287500000000005, -36.37778193102958, 44.72459397099253]}, {\"type\": \"CYLINDER\", \"area\": 381.29737802083133, \"center\": [-14.2875, -36.3777819310294, 44.72459397099233]}]}]",
     "cad_export_filename": "ge_bracket_optimized.step",
-    "topology_minimum_solid_size_mm": 7.5,
-    "volfrac": 0.3
+    "topology_minimum_solid_size_mm": 5.0,
+    "volfrac": 0.15
   },
   "supports": [
     {

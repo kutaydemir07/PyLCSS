@@ -692,7 +692,7 @@ def prepare_calculix_assembly(
             raise SolverBackendError(f"Component {name!r} has no valid material.")
         validate_isotropic_material(
             material,
-            require_yield=analysis_type == "Nonlinear (Plastic)",
+            require_yield=analysis_type == "Nonlinear (Plastic)" and material.get("plastic", True),
         )
         quadratic = tet10_connectivity(mesh) is not None
         if quadratic:
@@ -790,7 +790,9 @@ def prepare_calculix_assembly(
         lines.extend(
             _material_block(
                 part.material,
-                include_plasticity=analysis_type == "Nonlinear (Plastic)",
+                include_plasticity=(
+                    analysis_type == "Nonlinear (Plastic)" and part.material.get("plastic", True)
+                ),
                 material_name=f"MAT_{part.token}"[:72],
                 element_set=part.element_set,
             )

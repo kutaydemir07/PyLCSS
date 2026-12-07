@@ -37,6 +37,15 @@ class MeshSettings(SettingsBlock):
         self.create_property("mesh_type", "Tet10", widget_type="combo", items=MESH_TYPES)
         self.create_property("element_size", 5.0, widget_type="float")
         self.create_property("refinement_size", 0.0, widget_type="float")
+
+
+class ShellSectionSettings(SettingsBlock):
+    """Shell section of a part (LS-DYNA *SECTION_SHELL): thickness and NIP."""
+
+    KIND = "shell_section"
+    TITLE = "Shell Section"
+
+    def declare(self) -> None:
         self.create_property("shell_thickness", 1.5, widget_type="float")
         self.create_property("shell_nip", 5, widget_type="int")
 
@@ -58,41 +67,40 @@ class ShellSurfaceMesh:
         self.shell_nip = int(shell_nip)
 
 
-def _shell_parameters(settings: MeshSettings | None) -> tuple[float, int]:
-    if settings is None:
-        return 1.5, 5
+def _shell_parameters(section: ShellSectionSettings | None) -> tuple[float, int]:
+    if section is None:
+        section = ShellSectionSettings()
     thickness = require_number(
-        settings.get_property("shell_thickness"), "Shell thickness", positive=True
+        section.get_property("shell_thickness"), "Shell thickness", positive=True
     )
-    nip = int(settings.get_property("shell_nip") or 0)
+    nip = int(section.get_property("shell_nip") or 0)
     if nip < 1:
         raise StudyError("Shell integration points must be at least 1.")
     return thickness, nip
 
 
-def load_shell_mesh_npz(path: Path, settings: MeshSettings | None = None) -> ShellSurfaceMesh:
-    """Load a deterministic shell mesh archive with ``points`` and ``triangles``."""
+def apply_shell_section(mesh: Any, section: ShellSectionSettings) -> None:
+    """Give a shell mesh the thickness and integration points of its part."""
+    if isinstance(mesh, ShellSurfaceMesh):
+        mesh.shell_thickness, mesh.shell_nip = _shell_parameters(section)
+
+
+def load_shell_mesh_npz(path: Path) -> ShellSurfaceMesh:
+    """Load a deterministic shell mesh archive with ``points`` and ``triangles``.
+
+    The part's shell section supplies thickness and integration points.
+    """
     from .mesh_quality import attach_mesh_quality
 
     if path.suffix.lower() != ".npz":
         raise StudyError("Shell mesh files must use the .npz format.")
-    default_thickness, default_nip = _shell_parameters(settings)
+    thickness, nip = _shell_parameters(None)
     try:
         with np.load(path, allow_pickle=False) as archive:
             if "points" not in archive or "triangles" not in archive:
                 raise ValueError("the archive must contain 'points' and 'triangles'")
             points = np.asarray(archive["points"], dtype=float)
             triangles = np.asarray(archive["triangles"])
-            thickness = float(
-                np.asarray(archive["shell_thickness"]).reshape(-1)[0]
-                if "shell_thickness" in archive
-                else default_thickness
-            )
-            nip = int(
-                np.asarray(archive["shell_nip"]).reshape(-1)[0]
-                if "shell_nip" in archive
-                else default_nip
-            )
     except Exception as exc:
         raise StudyError(f"Shell mesh import failed: {exc}") from exc
 
@@ -122,16 +130,11 @@ def load_shell_mesh_npz(path: Path, settings: MeshSettings | None = None) -> She
         | (triangles[:, 0] == triangles[:, 2])
     ):
         raise StudyError("Shell connectivity contains repeated-node triangles.")
-    if not np.isfinite(thickness) or thickness <= 0.0 or nip < 1:
-        raise StudyError("Shell thickness must be positive and NIP at least 1.")
 
     mesh = ShellSurfaceMesh(points, triangles, shell_thickness=thickness, shell_nip=nip)
     if not attach_mesh_quality(mesh)["solver_ready"]:
         raise StudyError("The shell mesh contains collapsed or invalid elements.")
-    logger.info(
-        "Loaded shell mesh %s (%d nodes, %d triangles, t=%.4g mm, NIP=%d)",
-        path, mesh.p.shape[1], mesh.t.shape[1], thickness, nip,
-    )
+    logger.info("Loaded shell mesh %s (%d nodes, %d triangles)", path, mesh.p.shape[1], mesh.t.shape[1])
     return mesh
 
 
@@ -262,7 +265,8 @@ def _load_generated_mesh(data, mesh_type: str, settings: MeshSettings):
         triangles = data.cells_dict.get("triangle")
         if triangles is None or not len(triangles):
             raise StudyError("The mesher produced no surface triangles.")
-        thickness, nip = _shell_parameters(settings)
+        # The part's shell section is applied when the study runs.
+        thickness, nip = _shell_parameters(None)
         return ShellSurfaceMesh(data.points, triangles, shell_thickness=thickness, shell_nip=nip)
 
     from skfem import MeshTet2

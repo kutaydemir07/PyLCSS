@@ -664,8 +664,6 @@ def run_opencourant_crash(
         "time_step_scale": time_step_scale,
         "hourglass_ihq": int(hourglass_ihq),
         "hourglass_coefficient": hourglass_coefficient,
-        "acceleration_cfc": acceleration_cfc,
-        "force_cfc": force_cfc,
     }
 
     if config.run_solver:

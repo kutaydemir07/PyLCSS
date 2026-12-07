@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 # Settings whose change keeps the solved density field valid.
 _RESULT_NEUTRAL = frozenset({
     "visualization", "cad_export_filename", "cad_export_format",
-    "advanced_overrides",
+    "advanced_overrides", "density_cutoff",
     *LATTICE_GEOMETRY_DEFAULTS,
 })
 

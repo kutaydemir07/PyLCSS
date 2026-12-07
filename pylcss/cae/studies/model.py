@@ -28,7 +28,7 @@ from .conditions import (
 )
 from .geometry import GeometrySettings
 from .materials import MaterialSettings
-from .meshing import MeshSettings
+from .meshing import MeshSettings, ShellSectionSettings
 from .selection import SelectionSettings
 from .settings import SettingsBlock, StudyError
 from .solvers import CrashSolverSettings, FEASolverSettings
@@ -72,12 +72,13 @@ def solver_settings_class(kind: str) -> type[SettingsBlock]:
 
 @dataclass
 class Part:
-    """One body of the study: its geometry and material."""
+    """One body of the study: its geometry, material and shell section."""
 
     name: str
     geometry: GeometrySettings = field(default_factory=GeometrySettings)
     material: MaterialSettings = field(default_factory=MaterialSettings)
     refinement: SelectionSettings = field(default_factory=SelectionSettings)
+    section: ShellSectionSettings = field(default_factory=ShellSectionSettings)
 
     def to_dict(self) -> dict[str, Any]:
         data = {
@@ -85,6 +86,9 @@ class Part:
             "geometry": self.geometry.to_dict()["settings"],
             "material": self.material.to_dict(),
         }
+        section = self.section.to_dict()["settings"]
+        if section:
+            data["shell_section"] = section
         selection = self.refinement.to_dict()["settings"]
         selection.pop("part", None)  # Owned by this part, including after a rename.
         if selection:
@@ -102,6 +106,7 @@ class Part:
                 str(material.get("name") or "Material"), material.get("settings") or {}
             ),
             refinement=SelectionSettings("Refinement faces", data.get("refinement_faces") or {}),
+            section=ShellSectionSettings("Shell Section", data.get("shell_section") or {}),
         )
 
 
@@ -147,11 +152,15 @@ class MeshControl:
 
 @dataclass
 class LoadCase:
-    """Loads solved together with optional linear scale factors; supports apply to every case."""
+    """Loads solved together with optional linear scale factors; supports apply to every case.
+
+    *weight* scales the case in a weighted-sum topology objective.
+    """
 
     name: str
     loads: list[str] = field(default_factory=list)
     factors: dict[str, float] = field(default_factory=dict)
+    weight: float = 1.0
 
     def factor_for(self, load_name: str) -> float:
         try:
@@ -204,6 +213,15 @@ class Study:
     @property
     def uses_material(self) -> bool:
         return self.kind != "lattice"
+
+    def fea_is_nonlinear(self) -> bool:
+        """A static FEA with large deflection or a plastic part material."""
+        if self.kind != "fea" or self.solver.is_modal:
+            return False
+        return bool(self.solver.get_property("large_deflection")) or any(
+            part.material.get_property("plasticity") == "Bilinear Isotropic Hardening"
+            for part in self.parts
+        )
 
     @property
     def uses_supports(self) -> bool:
@@ -425,13 +443,17 @@ class Study:
                                     f"{load.name()}: {load.load_type} must be applied to CAD faces "
                                     f"(currently {entity})."
                                 )
-            analysis_type = str(self.solver.get_property("analysis_type") or "Linear")
+            from .solvers import FEA_ANALYSIS_TYPES
+
+            if str(self.solver.get_property("analysis_type") or "") not in FEA_ANALYSIS_TYPES:
+                issues.append("Solver: choose Static Structural or Modal as the analysis type.")
             conn_mode = str(self.solver.get_property("assembly_connection") or "Automatic Bonded")
             uses_contact = len(self.parts) > 1 and conn_mode in {
                 "Frictionless Contact",
                 "Frictional Contact",
             }
-            if analysis_type in {"Nonlinear (Geometric)", "Nonlinear (Plastic)"} or uses_contact:
+            manual_steps = str(self.solver.get_property("step_controls") or "") == "Manual"
+            if manual_steps and (self.fea_is_nonlinear() or uses_contact):
                 try:
                     inc_init = float(self.solver.get_property("initial_increment"))
                     inc_min = float(self.solver.get_property("min_increment"))
@@ -605,12 +627,13 @@ class Study:
                 except (TypeError, ValueError):
                     issues.append("Solver: time-step safety factor must be numeric.")
             if str(self.mesh.get_property("mesh_type") or "") == "Shell":
-                try:
-                    thick = float(self.mesh.get_property("shell_thickness") or 0.0)
-                    if not _math.isfinite(thick) or thick <= 0.0:
-                        issues.append("Mesh: shell thickness must be greater than zero.")
-                except (TypeError, ValueError):
-                    issues.append("Mesh: shell thickness must be numeric.")
+                for part in self.parts:
+                    try:
+                        thick = float(part.section.get_property("shell_thickness") or 0.0)
+                        if not _math.isfinite(thick) or thick <= 0.0:
+                            issues.append(f"{part.name}: shell thickness must be greater than zero.")
+                    except (TypeError, ValueError):
+                        issues.append(f"{part.name}: shell thickness must be numeric.")
             for part in self.parts:
                 try:
                     sy = float(part.material.get_property("yield_strength") or 0.0)
@@ -654,6 +677,13 @@ class Study:
                     if self.kind == "topopt" else "Load cases require distinct, non-empty names."
                 )
         for case in ([] if modal else self.load_cases):
+            if self.kind == "topopt":
+                try:
+                    weight_ok = _math.isfinite(float(case.weight)) and float(case.weight) > 0.0
+                except (TypeError, ValueError):
+                    weight_ok = False
+                if not weight_ok:
+                    issues.append(f"Load case {case.name}: the objective weight must be greater than zero.")
             missing = [name for name in case.loads if name not in known_loads]
             if missing:
                 issues.append(f"Load case {case.name}: unknown loads {', '.join(missing)}.")
@@ -720,6 +750,8 @@ class Study:
                 }
                 if non_unit:
                     entry["factors"] = non_unit
+                if abs(float(case.weight) - 1.0) > 1e-12:
+                    entry["weight"] = float(case.weight)
                 encoded_cases.append(entry)
             data["load_cases"] = encoded_cases
         return data
@@ -754,11 +786,16 @@ class Study:
                     factors[str(k)] = float(v)
                 except (TypeError, ValueError):
                     continue
+            try:
+                weight = float(item.get("weight", 1.0))
+            except (TypeError, ValueError):
+                weight = float("nan")
             loaded_cases.append(
                 LoadCase(
                     str(item.get("name") or f"Load Case {index}"),
                     [str(n) for n in item.get("loads") or []],
                     factors,
+                    weight,
                 )
             )
         study.load_cases = loaded_cases

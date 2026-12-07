@@ -34,9 +34,11 @@ from .geometry_mapping import (
 )
 from .boundary_mapping import (
     _pressure_load_patches,
+    gravity_acceleration,
 )
 from .selected_boundary import (
     boundaries_with_bearing_load,
+    boundaries_with_moment,
     boundary_with_force,
     region_measure,
     selection_regions,
@@ -300,6 +302,19 @@ class TopologyOptimizationSettings(_TopologyExecutionMixin, DensityStudySettings
                 bc.boundary_forces.extend(
                     boundaries_with_bearing_load(regions, (fx, fy, fz))
                 )
+                continue
+            elif load_type == "moment":
+                if not (load.get("geometries") or load.get("geometry") is not None):
+                    raise ValueError(
+                        f"Connected moment {index} requires selected CAD face geometry."
+                    )
+                regions = selection_regions(load, bounds, exact_boxes=False)
+                bc.boundary_forces.extend(
+                    boundaries_with_moment(regions, load.get("vector"), bounds)
+                )
+                continue
+            elif load_type == "gravity":
+                bc.accelerations.append(gravity_acceleration(load))
                 continue
             elif load_type == "pressure":
                 if load.get("geometries") or load.get("geometry") is not None:

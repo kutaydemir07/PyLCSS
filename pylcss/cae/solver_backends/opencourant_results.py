@@ -711,6 +711,9 @@ def _generated_result_details(
         metrics=metrics,
     )
     return {
+        # The solver channels stay with the result so that a new CFC choice
+        # can be processed again without solving.
+        "solver_history": solver_history,
         "histories": measurements,
         "crash_metrics": metrics,
         "quality": quality,
@@ -721,6 +724,98 @@ def _generated_result_details(
         "provenance": provenance,
         "manifest_file": str(manifest_path),
     }
+
+
+def _crash_metric_fields(metrics: dict[str, Any]) -> dict[str, float]:
+    """Result values read from the processed crash metrics."""
+    return {
+        "peak_force": float(metrics.get("peak_crushing_force_kN") or 0.0),
+        "mean_force": float(metrics.get("mean_crushing_force_kN") or 0.0),
+        "crush_force_efficiency": float(metrics.get("crush_force_efficiency") or 0.0),
+        "specific_energy_absorption": float(
+            metrics.get("specific_energy_absorption_kJ_kg") or 0.0
+        ),
+        "structural_mass_kg": float(metrics.get("structural_mass_kg") or 0.0),
+        "crush_distance": float(metrics.get("useful_crush_stroke_mm") or 0.0),
+        "peak_acceleration_g": float(metrics.get("peak_acceleration_g") or 0.0),
+        "delta_v": float(metrics.get("delta_v_m_s") or 0.0),
+    }
+
+
+def crash_result_filters(payload: dict[str, Any]) -> tuple[int, int] | None:
+    """Acceleration and force CFC classes the crash histories were processed with."""
+    histories = payload.get("histories")
+    if not isinstance(histories, dict):
+        return None
+    processing = histories.get("processing") or {}
+    try:
+        return (
+            int((processing.get("acceleration_filter") or {})["cfc"]),
+            int((processing.get("force_filter") or {})["cfc"]),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def refilter_crash_result(
+    payload: dict[str, Any], *, acceleration_cfc: int, force_cfc: int
+) -> bool:
+    """Process the crash histories of *payload* again with other CFC classes.
+
+    Channel filtering (SAE J211 / ISO 6487) is post-processing: the solver
+    output stays as it is, and the measurements, metrics and quality checks
+    are rebuilt from the stored channels. Returns False when the result was
+    already processed with these classes or holds no stored channels.
+    """
+    histories = payload.get("histories")
+    if (
+        not isinstance(histories, dict)
+        or not isinstance(histories.get("measurement"), dict)
+        or "solver_history" not in payload
+    ):
+        return False
+    if crash_result_filters(payload) == (int(acceleration_cfc), int(force_cfc)):
+        return False
+    measurements = build_crash_measurements(
+        solver_history=payload.get("solver_history") or {},
+        frames=payload.get("frames") or [],
+        measurement=histories["measurement"],
+        acceleration_cfc=int(acceleration_cfc),
+        force_cfc=int(force_cfc),
+    )
+    quality = evaluate_crash_quality(
+        measurements=measurements,
+        external_status=str(payload.get("external_status") or ""),
+        end_time_ms=float(payload.get("end_time") or 0.0),
+    )
+    stale = set(crash_quality_warnings(payload.get("quality") or {}))
+    warnings = [w for w in payload.get("warnings") or [] if w not in stale]
+    warnings.extend(crash_quality_warnings(quality))
+    metrics = dict(measurements.get("metrics") or {})
+    payload.update(
+        histories=measurements,
+        crash_metrics=metrics,
+        quality=quality,
+        quality_status=quality.get("status"),
+        numerical_status=quality.get("numerical_status"),
+        physical_validation_status=quality.get("physical_validation_status"),
+        ml_eligible=bool(quality.get("ml_eligible")),
+        mass_balance_max_error=quality.get("added_mass_ratio"),
+        warnings=warnings,
+    )
+    if payload.get("type") == "crash":
+        payload.update(_crash_metric_fields(metrics))
+        payload["energy_balance_max_error"] = quality.get("energy_balance_max_error")
+        measurement = measurements.get("measurement") or {}
+        if measurement.get("effective_prescribed_wall"):
+            payload["energy_balance_final_error"] = quality.get("energy_balance_max_error")
+    provenance = payload.get("provenance")
+    work_dir = payload.get("work_dir")
+    if isinstance(provenance, dict) and work_dir and Path(work_dir).is_dir():
+        payload["manifest_file"] = str(
+            write_crash_manifest(work_dir, provenance=provenance, quality=quality, metrics=metrics)
+        )
+    return True
 
 
 def build_generated_crash_result(
@@ -852,16 +947,7 @@ def build_generated_crash_result(
         ),
         "absorbed_energy": absorbed_energy_kj * 1.0e6,
         "absorbed_energy_kj": absorbed_energy_kj,
-        "peak_force": float(metrics.get("peak_crushing_force_kN") or 0.0),
-        "mean_force": float(metrics.get("mean_crushing_force_kN") or 0.0),
-        "crush_force_efficiency": float(metrics.get("crush_force_efficiency") or 0.0),
-        "specific_energy_absorption": float(
-            metrics.get("specific_energy_absorption_kJ_kg") or 0.0
-        ),
-        "structural_mass_kg": float(metrics.get("structural_mass_kg") or 0.0),
-        "crush_distance": float(metrics.get("useful_crush_stroke_mm") or 0.0),
-        "peak_acceleration_g": float(metrics.get("peak_acceleration_g") or 0.0),
-        "delta_v": float(metrics.get("delta_v_m_s") or 0.0),
+        **_crash_metric_fields(metrics),
         "energy_balance_max_error": qualified_energy_error,
         "energy_balance_final_error": (
             qualified_energy_error if prescribed_wall else final_energy_error

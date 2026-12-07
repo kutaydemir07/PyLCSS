@@ -2098,11 +2098,11 @@ class StudyWorkbench(QtWidgets.QMainWindow):
                     return
             self.viewer.render_simulation(preview)
 
-    def _on_succeeded(self, result: StudyResult) -> None:
+    def _on_succeeded(self, result: StudyResult, message: str | None = None) -> None:
         study = self.study
         self.result = result
         self.active_case = next(iter(result.results), None)
-        message = (
+        message = message or (
             f"Lattice generated in {result.elapsed_s:.1f} s."
             if study.kind == "lattice" else f"{study.title} finished in {result.elapsed_s:.1f} s."
         )
@@ -2195,6 +2195,48 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         node.set_property("cad_export_filename", path)
         self._set_modified()
         self.topopt_panel._export_topopt_unified(node, export_format=fmt)
+
+    def apply_retained_threshold(self, cutoff: float) -> None:
+        """Rebuild the result geometry at *cutoff* from the solved densities.
+
+        The optimization is not repeated. Built CAD and FEA verification
+        belong to the old geometry and go with the result it replaces.
+        """
+        study = self.study
+        if study is None or study.kind != "topopt" or self.result is None:
+            return
+        if self._execution_is_active() or self._active_topopt_subworkers():
+            return
+        solved = (self.result.primary or {}).get("solver_result")
+        if solved is None:
+            return
+        if self._task is not None or self._task_queue:
+            self.statusBar().showMessage("Wait for the geometry preparation to finish.", 8000)
+            return
+        study.solver.set_property("density_cutoff", float(cutoff))
+        self._set_modified()
+        solve_time = self.result.elapsed_s
+        worker = StudyRunWorker(study, self.cache, self, solved_result=solved)
+        self.worker = worker
+        worker.progress.connect(self._on_progress, QtCore.Qt.QueuedConnection)
+        worker.succeeded.connect(
+            lambda result: self._on_threshold_applied(result, cutoff, solve_time), QtCore.Qt.QueuedConnection
+        )
+        worker.failed.connect(self._on_failed, QtCore.Qt.QueuedConnection)
+        worker.cancelled.connect(self._on_cancelled, QtCore.Qt.QueuedConnection)
+        worker.finished.connect(self._on_worker_finished, QtCore.Qt.QueuedConnection)
+        self._set_progress("Rebuilding the result geometry")
+        self.statusBar().showMessage(f"Rebuilding the result geometry at retained threshold {cutoff:.2f}…")
+        worker.start()
+        self._update_actions()
+
+    def _on_threshold_applied(self, result: StudyResult, cutoff: float, solve_time: float) -> None:
+        rebuild_time = result.elapsed_s
+        # The page reports the solve this geometry comes from.
+        result.elapsed_s = solve_time
+        self._on_succeeded(
+            result, f"Result geometry rebuilt at retained threshold {cutoff:.2f} in {rebuild_time:.1f} s."
+        )
 
     def preview_topology_density(self, cutoff: float) -> None:
         if self.study is None or self.study.kind != "topopt" or self.result is None:
@@ -2497,6 +2539,41 @@ class StudyWorkbench(QtWidgets.QMainWindow):
             self._crash_curves_viewer.crash_time_changed.disconnect(self._crash_curves_dialog.set_playback_time)
         self._crash_curves_viewer = None
         self._crash_curves_dialog = None
+
+    def refilter_crash_results(self) -> None:
+        """Process the crash result again with the CFC classes set on the Results page."""
+        from pylcss.cae.solver_backends.opencourant_results import refilter_crash_result
+        from pylcss.cae.studies.solvers import parse_cfc
+
+        study, result = self.study, self.result
+        if study is None or study.kind != "crash" or result is None:
+            return
+        self._set_modified()
+        try:
+            acceleration_cfc = parse_cfc(study.solver.get_property("acceleration_cfc"), 60)
+            force_cfc = parse_cfc(study.solver.get_property("force_cfc"), 600)
+        except (TypeError, ValueError):
+            return
+        changed = False
+        for payload in result.results.values():
+            changed |= refilter_crash_result(
+                payload, acceleration_cfc=acceleration_cfc, force_cfc=force_cfc
+            )
+        if not changed:
+            return
+        result.warnings = [str(w) for p in result.results.values() for w in p.get("warnings") or []]
+        curves_open = self._crash_curves_dialog is not None
+        self._close_crash_curves()
+        self.timeline.add_event(f"Crash histories filtered: force CFC {force_cfc}, acceleration CFC {acceleration_cfc}")
+
+        def rebuild() -> None:
+            # The page that sent the change is replaced once its signal returns.
+            if self.result is result:
+                self._show_results_column()
+                if curves_open:
+                    self.show_crash_curves()
+
+        QtCore.QTimer.singleShot(0, rebuild)
 
     def _close_crash_curves(self) -> None:
         if self._crash_curves_dialog is not None:

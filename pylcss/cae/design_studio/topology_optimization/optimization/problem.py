@@ -49,6 +49,8 @@ class TopologyOptVoxelProblem:
     E0: float = 1.0
     Emin: float = 1e-9
     nu: float = 0.3
+    # Material density (tonne/mm^3); the weight of a gravity load uses it.
+    mass_density: float = 0.0
     penal: float = 3.0
     volfrac: float = 0.5  # Upper material budget relative to the source design domain.
     rmin: float = 1.5

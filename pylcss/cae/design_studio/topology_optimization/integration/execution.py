@@ -200,28 +200,42 @@ class _TopologyExecutionMixin:
         self,
         progress_callback: ProgressCallback | None = None,
         cancel_callback: CancelCallback | None = None,
+        *,
+        solved_result: TopologyOptVoxelResult | None = None,
     ) -> dict[str, Any] | None:
+        """Optimize and recover the result geometry.
+
+        *solved_result*, the ``solver_result`` of an earlier output of these
+        same settings, skips the optimization: only the result geometry is
+        rebuilt, for example at a new retained threshold.
+        """
         self.clear_error()
         study = prepare_topology_study(self)
         if study is None:
             return None
 
-        solve_started = time.perf_counter()
-        result = _solve_study(
-            self,
-            study,
-            progress_callback,
-            cancel_callback,
-            progress_offset=0,
-            progress_total=max(1, int(study.problem.max_iter)),
-            preview_stage="Design domain preview",
-        )
-        if result is None:
-            return None
-        if (cancel_callback is not None and cancel_callback()) or result.message == "Stopped by user":
-            logger.info("Topology optimization stopped by user; skipping surface recovery.")
-            return None
-        result.solve_time_s = time.perf_counter() - solve_started
+        if solved_result is not None:
+            if tuple(np.shape(solved_result.density)) != tuple(np.shape(study.design_domain)):
+                self.set_error("The solved densities do not match these settings. Run the study again.")
+                return None
+            result = solved_result
+        else:
+            solve_started = time.perf_counter()
+            result = _solve_study(
+                self,
+                study,
+                progress_callback,
+                cancel_callback,
+                progress_offset=0,
+                progress_total=max(1, int(study.problem.max_iter)),
+                preview_stage="Design domain preview",
+            )
+            if result is None:
+                return None
+            if (cancel_callback is not None and cancel_callback()) or result.message == "Stopped by user":
+                logger.info("Topology optimization stopped by user; skipping surface recovery.")
+                return None
+            result.solve_time_s = time.perf_counter() - solve_started
 
         # Publish the useful engineering result before geometry recovery. The
         # worker remains in the background and replaces this density preview
@@ -273,4 +287,6 @@ class _TopologyExecutionMixin:
             "recovery_s": float(recovery_time_s),
             "validation_and_cad_s": float(time.perf_counter() - finalization_started),
         }
+        # Lets the result geometry be rebuilt later without optimizing again.
+        output["solver_result"] = result
         return output

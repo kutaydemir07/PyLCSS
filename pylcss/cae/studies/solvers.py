@@ -14,7 +14,8 @@ from .settings import SettingsBlock, StudyError
 
 logger = logging.getLogger(__name__)
 
-FEA_ANALYSIS_TYPES = ("Linear", "Nonlinear (Geometric)", "Nonlinear (Plastic)", "Modal")
+FEA_ANALYSIS_TYPES = ("Static Structural", "Modal")
+STEP_CONTROL_MODES = ("Program Controlled", "Manual")
 FEA_VISUALIZATIONS = ("Von Mises Stress", "Displacement", "Safety Factor")
 DEFORMATION_SCALES = ("Auto", "1x", "5x", "10x", "50x", "100x", "200x")
 CRASH_VISUALIZATIONS = ("Von Mises Stress", "Displacement", "Plastic Strain", "Failed Elements")
@@ -34,17 +35,24 @@ def _project_path(value: Any, project_dir: str | None) -> str | None:
 
 
 class FEASolverSettings(SettingsBlock):
-    """CalculiX static (linear or nonlinear) or modal analysis."""
+    """CalculiX static or modal analysis.
+
+    A static analysis is nonlinear when large deflection is on or a part
+    material has bilinear isotropic hardening; CalculiX then solves it in
+    increments.
+    """
 
     KIND = "fea_solver"
     TITLE = "Solver"
 
     def declare(self) -> None:
-        self.create_property("analysis_type", "Linear", widget_type="combo", items=FEA_ANALYSIS_TYPES)
+        self.create_property("analysis_type", "Static Structural", widget_type="combo", items=FEA_ANALYSIS_TYPES)
+        self.create_property("large_deflection", False, widget_type="bool")
         self.create_property("num_modes", 6, widget_type="int")
         self.create_property("active_mode", 1, widget_type="int")
         self.create_property("visualization", "Von Mises Stress", widget_type="combo", items=FEA_VISUALIZATIONS)
         self.create_property("deformation_scale", "Auto", widget_type="combo", items=DEFORMATION_SCALES)
+        self.create_property("step_controls", "Program Controlled", widget_type="combo", items=STEP_CONTROL_MODES)
         self.create_property("initial_increment", 0.1, widget_type="float")
         self.create_property("min_increment", 1e-5, widget_type="float")
         self.create_property("max_increment", 1.0, widget_type="float")
@@ -70,7 +78,22 @@ class FEASolverSettings(SettingsBlock):
 
     @property
     def is_modal(self) -> bool:
-        return str(self.get_property("analysis_type") or "Linear") == "Modal"
+        return str(self.get_property("analysis_type") or "") == "Modal"
+
+    def calculix_analysis_type(self, *, plastic: bool) -> str:
+        """CalculiX step of a static analysis with or without plastic materials."""
+        if plastic:
+            return "Nonlinear (Plastic)"
+        return "Nonlinear (Geometric)" if bool(self.get_property("large_deflection")) else "Linear"
+
+    def step_control_values(self) -> dict[str, Any]:
+        """Manual increment controls, or none for the program-controlled defaults."""
+        if str(self.get_property("step_controls") or "") != "Manual":
+            return {}
+        return {
+            name: self.get_property(name)
+            for name in ("initial_increment", "min_increment", "max_increment", "max_increments")
+        }
 
     def run_config(self, job_name: str, cancel_callback: CancelCallback | None = None):
         from pylcss.cae.solver_backends.base import ExternalRunConfig
@@ -134,13 +157,10 @@ def run_static(
         raise StudyError("Add at least one support.")
     if not loads and not _has_prescribed_displacement(constraints):
         raise StudyError("Add at least one load or a non-zero prescribed displacement.")
-    analysis_type = str(settings.get_property("analysis_type") or "Linear")
-    step_controls = {
-        "initial_increment": settings.get_property("initial_increment"),
-        "min_increment": settings.get_property("min_increment"),
-        "max_increment": settings.get_property("max_increment"),
-        "max_increments": settings.get_property("max_increments"),
-    }
+    analysis_type = settings.calculix_analysis_type(
+        plastic=any(bool(component["material"].get("plastic")) for component in components)
+    )
+    step_controls = settings.step_control_values()
     common = {
         "constraints": constraints,
         "loads": loads,
@@ -198,6 +218,14 @@ def run_modal(
         raise StudyError(str(exc)) from exc
 
 
+def parse_cfc(raw_value: Any, default: int) -> int:
+    """Channel frequency class from a setting such as "600" or "CFC 600"."""
+    text = str(default if raw_value in (None, "") else raw_value).strip().upper()
+    if text.startswith("CFC"):
+        text = text[3:].strip()
+    return int(text)
+
+
 class CrashSolverSettings(SettingsBlock):
     """OpenCourant explicit dynamics: duration, output and time step."""
 
@@ -247,12 +275,6 @@ def run_crash(
     scope = str(impact.get("application_scope") or "").strip().lower()
     if not scope.startswith("moving body") and not scope.startswith("prescribed") and not constraints:
         raise StudyError("A fixed specimen hit by a moving impactor needs a support.")
-    def _parse_cfc(raw_value: Any, default: int) -> int:
-        text = str(default if raw_value in (None, "") else raw_value).strip().upper()
-        if text.startswith("CFC"):
-            text = text[3:].strip()
-        return int(text)
-
     mass_scaling = bool(settings.get_property("enable_mass_scaling"))
     try:
         n_frames = int(settings.get_property("n_frames") or 0)
@@ -260,8 +282,8 @@ def run_crash(
         end_time = float(settings.get_property("end_time") or 0.0)
         timeout_s = float(settings.get_property("external_timeout_s") or 0.0)
         time_step_scale = 0.9 if mass_scaling else float(settings.get_property("time_step_scale"))
-        acceleration_cfc = _parse_cfc(settings.get_property("acceleration_cfc"), 60)
-        force_cfc = _parse_cfc(settings.get_property("force_cfc"), 600)
+        acceleration_cfc = parse_cfc(settings.get_property("acceleration_cfc"), 60)
+        force_cfc = parse_cfc(settings.get_property("force_cfc"), 600)
     except (TypeError, ValueError) as exc:
         raise StudyError("Crash solver settings must be numeric.") from exc
     if not math.isfinite(time_step_scale) or time_step_scale <= 0.0 or time_step_scale > 0.9:

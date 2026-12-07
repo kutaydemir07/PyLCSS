@@ -46,6 +46,11 @@ def _support_dofs(values: Any, label: str, *, allow_empty: bool = False) -> list
     return result
 
 
+def _accelerations(values: Any, label: str) -> list[tuple[float, float, float]]:
+    """Body accelerations in model units (mm/s^2), one XYZ vector each."""
+    return [_finite_tuple(value, 3, label) for value in values]
+
+
 def _box_coordinates(values: Any, label: str) -> tuple[float, ...]:
     result = _finite_tuple(values, 6, label)
     if not all(0.0 <= value <= 1.0 for value in result):
@@ -188,6 +193,9 @@ class LoadCase:
     distributed_forces: List[Tuple[str, float, float, float]] = field(default_factory=list)
     boundary_forces: List[BoundaryMesh] = field(default_factory=list)
     boundary_supports: List[BoundaryMesh] = field(default_factory=list)
+    # Gravity: body accelerations (mm/s^2). Their load is the weight of the
+    # current design, so it changes with the densities.
+    accelerations: List[Tuple[float, float, float]] = field(default_factory=list)
     # Optional supports that are active only in this configuration.  This makes
     # one density field serve several multibody poses without
     # pretending that all pose-dependent joints are fixed simultaneously.
@@ -244,6 +252,10 @@ class LoadCase:
                 raise ValueError(f"Load case {self.name!r} has an invalid distributed force.")
             distributed.append((face, *values))
             has_nonzero_force |= any(v != 0.0 for v in values)
+        self.accelerations = _accelerations(
+            self.accelerations, f"Load case {self.name!r} gravity acceleration"
+        )
+        has_nonzero_force |= any(v != 0.0 for a in self.accelerations for v in a)
         if not has_nonzero_force:
             raise ValueError(f"Load case {self.name!r} must contain a non-zero force.")
 
@@ -302,5 +314,7 @@ class VoxelBC:
     point_forces: List[Tuple[float, float, float, float, float, float]] = field(default_factory=list)
     box_forces:   List[Tuple[float, float, float, float, float, float, float, float, float]] = field(default_factory=list)
     distributed_forces: List[Tuple[str, float, float, float]] = field(default_factory=list)
+    # Gravity of the single scenario: body accelerations (mm/s^2).
+    accelerations: List[Tuple[float, float, float]] = field(default_factory=list)
     joints: List[JointDefinition] = field(default_factory=list)
 

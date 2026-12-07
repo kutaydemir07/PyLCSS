@@ -70,6 +70,8 @@ NUMERIC_CONTROLS: dict[str, dict[str, str]] = {
     },
     "mesh": {
         "element_size": "Element size", "refinement_size": "Refinement size",
+    },
+    "shell_section": {
         "shell_thickness": "Shell thickness", "shell_nip": "Shell integration points",
     },
     "support": {
@@ -95,7 +97,7 @@ NUMERIC_CONTROLS: dict[str, dict[str, str]] = {
         "volfrac": "Target material fraction", "voxel_size": "Element size",
         "topology_minimum_solid_size_mm": "Minimum member size",
         "max_voxel_elements": "Maximum elements", "penal": "SIMP penalty",
-        "density_cutoff": "Density cutoff", "max_iter": "Maximum iterations",
+        "density_cutoff": "Retained threshold", "max_iter": "Maximum iterations",
         "tol": "Convergence tolerance", "convergence_patience": "Convergence patience",
         "load_pnorm_p": "Worst-case p-norm",
     },
@@ -106,7 +108,7 @@ NUMERIC_CONTROLS: dict[str, dict[str, str]] = {
 }
 
 _GROUPS = {
-    "geometry": "Geometry", "material": "Material", "mesh": "Mesh",
+    "geometry": "Geometry", "material": "Material", "shell_section": "Shell section", "mesh": "Mesh",
     "support": "Support", "load": "Load", "impact": "Impact",
     "crash_solver": "Solver", "topopt": "Topology optimization", "lattice": "Lattice infill",
 }
@@ -119,6 +121,8 @@ def _study_items(study) -> list[tuple[str, str, Any]]:
         items.append((f"geometry:{part.name}", part.name, part.geometry))
         if study.uses_material:
             items.append((f"material:{part.name}", f"{part.name} material", part.material))
+        if study.kind == "crash" and str(study.mesh.get_property("mesh_type")) == "Shell":
+            items.append((f"shell_section:{part.name}", f"{part.name} shell section", part.section))
     if study.uses_mesh:
         items.append(("mesh", "Mesh", study.mesh))
     for support in study.supports:

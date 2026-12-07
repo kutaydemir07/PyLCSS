@@ -45,11 +45,12 @@ class Field:
 
 @dataclass(frozen=True)
 class Section:
-    """A titled group of fields."""
+    """A titled group of fields; a collapsed one opens from its header."""
 
     title: str
     fields: Sequence[Field]
     visible: Callable[[SettingsBlock], bool] | None = None
+    collapsed: bool = False
 
 
 def property_label(name: str) -> str:
@@ -79,11 +80,14 @@ class NumberEdit(QtWidgets.QLineEdit):
 
     def __init__(self, value: Any = 0.0, *, minimum: float | None = None,
                  maximum: float | None = None, special_zero: str | None = None,
-                 parent: QtWidgets.QWidget | None = None) -> None:
+                 scale: float = 1.0, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
         self._minimum = minimum
         self._maximum = maximum
         self._special_zero = special_zero
+        # The field shows and accepts value × scale (a display unit such as
+        # kg/m³); value() and committed keep the setting's own unit.
+        self._scale = float(scale)
         validator = QtGui.QDoubleValidator(self)
         validator.setLocale(_C_LOCALE)
         validator.setNotation(QtGui.QDoubleValidator.ScientificNotation)
@@ -105,7 +109,7 @@ class NumberEdit(QtWidgets.QLineEdit):
         if self._special_zero and self._value == 0.0:
             self.setText("")
         else:
-            self.setText(format_number(self._value))
+            self.setText(format_number(self._value * self._scale))
 
     def _commit(self) -> None:
         text = self.text().strip()
@@ -113,7 +117,7 @@ class NumberEdit(QtWidgets.QLineEdit):
             number = 0.0
         else:
             try:
-                number = float(text)
+                number = float(text) / self._scale
             except ValueError:
                 self.set_value(self._value)
                 return
@@ -188,29 +192,9 @@ def format_speed(value: float) -> str:
     return f"{sign}{abs(float(value)) * 3.6:.4g} km/h"
 
 
-def format_density(value: float) -> str:
-    """A density in tonne/mm³ restated in kg/m³ (1 t/mm³ = 1e12 kg/m³)."""
-    val = float(value)
-    if not math.isfinite(val) or val <= 0.0:
-        return ""
-    return f"{val * 1e12:.4g} kg/m³"
-
-
-def format_accel(value: float) -> str:
-    """An acceleration in mm/s² restated in m/s² (and standard g)."""
-    val = float(value)
-    if not math.isfinite(val) or val == 0.0:
-        return ""
-    mps2 = val / 1000.0
-    g_ratio = val / 9806.65
-    return f"{mps2:.4g} m/s² ({g_ratio:.3g} g)"
-
-
 QUANTITY_FORMATTERS: dict[str, Callable[[float], str]] = {
     "force": _force_hint,
     "speed": format_speed,
-    "density": format_density,
-    "accel": format_accel,
 }
 
 
@@ -307,7 +291,7 @@ class SettingsForm(QtWidgets.QWidget):
         self._base_dir = base_dir
         self._code_editor = code_editor
         self._rows: list[tuple[Field, QtWidgets.QFormLayout, QtWidgets.QWidget, QtWidgets.QWidget]] = []
-        self._groups: list[tuple[Section, QtWidgets.QGroupBox]] = []
+        self._groups: list[tuple[Section, QtWidgets.QWidget]] = []
         self.widgets: dict[str, QtWidgets.QWidget] = {}
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -320,10 +304,11 @@ class SettingsForm(QtWidgets.QWidget):
             if loose:
                 layout.addWidget(self._form_widget(loose))
                 loose = []
-            group = QtWidgets.QGroupBox(item.title)
-            group_layout = QtWidgets.QVBoxLayout(group)
-            group_layout.setContentsMargins(8, 6, 8, 8)
-            group_layout.addWidget(self._form_widget(item.fields))
+            group = self._collapsed_group(item) if item.collapsed else QtWidgets.QGroupBox(item.title)
+            if not item.collapsed:
+                group_layout = QtWidgets.QVBoxLayout(group)
+                group_layout.setContentsMargins(8, 6, 8, 8)
+                group_layout.addWidget(self._form_widget(item.fields))
             layout.addWidget(group)
             self._groups.append((item, group))
         if loose:
@@ -331,6 +316,28 @@ class SettingsForm(QtWidgets.QWidget):
         self.refresh_visibility()
 
     # -- construction ------------------------------------------------------
+    def _collapsed_group(self, section: Section) -> QtWidgets.QWidget:
+        host = QtWidgets.QWidget()
+        host_layout = QtWidgets.QVBoxLayout(host)
+        host_layout.setContentsMargins(0, 0, 0, 0)
+        host_layout.setSpacing(4)
+        toggle = QtWidgets.QToolButton()
+        toggle.setText(section.title)
+        toggle.setCheckable(True)
+        toggle.setArrowType(QtCore.Qt.RightArrow)
+        toggle.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
+        toggle.setAutoRaise(True)
+        content = self._form_widget(section.fields)
+        content.setVisible(False)
+        toggle.toggled.connect(content.setVisible)
+        toggle.toggled.connect(lambda expanded: toggle.setArrowType(
+            QtCore.Qt.DownArrow if expanded else QtCore.Qt.RightArrow
+        ))
+        host_layout.addWidget(toggle, alignment=QtCore.Qt.AlignLeft)
+        host_layout.addWidget(content)
+        host.toggle = toggle
+        return host
+
     def _form_widget(self, fields: Sequence[Field]) -> QtWidgets.QWidget:
         host = QtWidgets.QWidget()
         form = QtWidgets.QFormLayout(host)
@@ -406,7 +413,8 @@ class SettingsForm(QtWidgets.QWidget):
             return widget
         if kind == "float":
             widget = NumberEdit(value, minimum=spec.minimum, maximum=spec.maximum,
-                                special_zero=spec.special_zero)
+                                special_zero=spec.special_zero,
+                                scale=float(spec.options.get("scale", 1.0)))
             widget.committed.connect(lambda number, n=spec.name: self._set(n, number))
             return widget
         if kind in {"file", "folder"}:

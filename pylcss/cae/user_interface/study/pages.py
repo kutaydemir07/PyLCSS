@@ -217,6 +217,13 @@ class PartPage(Page):
             self.material_form.changed.connect(lambda *_: workbench.mark_dirty("material"))
             material_layout.addWidget(self.material_form)
             self.body.addWidget(material_group)
+        if self.study.kind == "crash" and str(self.study.mesh.get_property("mesh_type")) == "Shell":
+            section_group = QtWidgets.QGroupBox("Shell Section")
+            section_layout = QtWidgets.QVBoxLayout(section_group)
+            self.section_form = SettingsForm(part.section, layouts.shell_section_layout())
+            self.section_form.changed.connect(lambda *_: workbench.mark_dirty("material"))
+            section_layout.addWidget(self.section_form)
+            self.body.addWidget(section_group)
         if not self.study.single_part and len(self.study.parts) > 1:
             remove = QtWidgets.QPushButton("Remove Part")
             remove.clicked.connect(lambda: workbench.remove_item(part))
@@ -309,12 +316,15 @@ def _selection_fields(study: Study, refinement: bool = False) -> list:
     if not refinement:
         fields.append(Field("entity_type", "Entity"))
     hide_mesh_condition = refinement or study.kind == "topopt"
-    rules = [rule for rule in _RULES if not hide_mesh_condition or rule != "Mesh Condition"]
+    # A face index changes whenever the CAD model is rebuilt, so new selections
+    # use a geometric rule; a saved Index rule still shows as the current value.
+    rules = [rule for rule in _RULES
+             if rule != "Index" and (not hide_mesh_condition or rule != "Mesh Condition")]
     fields += [
         Field("selector_type", "Rule", lambda block: str(block.get_property("selector_type")) != "Picked",
               options={"items": rules, "labels": {"NearestToPoint": "Nearest to Point"}},
               tooltip="A rule follows the geometry when dimensions change. Direction/Box/Point/"
-                      "Range/Index/Largest Area select by position; Tag uses faces named in a "
+                      "Range/Largest Area select by position; Tag uses faces named in a "
                       "CadQuery part; Mesh Condition is a solver-side node expression such as x < 0.001."),
         Field("direction", "Direction", method("Direction"),
               tooltip="CadQuery selector: >Z top, <Z bottom, >X, <X, >Y, <Y, |Z parallel to Z."),
@@ -643,6 +653,21 @@ class LoadCasesPage(Page):
         self.loads_group = QtWidgets.QGroupBox("Loads in This Case")
         group_layout = QtWidgets.QVBoxLayout(self.loads_group)
         group_layout.setContentsMargins(8, 6, 8, 8)
+        self.weight = None
+        if self.study.kind == "topopt":
+            # Weight of the case in the weighted-sum objective (Load cases:
+            # Weighted Sum in the optimization settings).
+            weight_form = QtWidgets.QFormLayout()
+            self.weight = QtWidgets.QDoubleSpinBox()
+            self.weight.setDecimals(3)
+            self.weight.setRange(0.001, 1000.0)
+            self.weight.setSingleStep(0.1)
+            self.weight.setKeyboardTracking(False)
+            self.weight.setToolTip("Weight of this case in the weighted-sum compliance objective. "
+                                   "Equal weights treat every case alike.")
+            self.weight.valueChanged.connect(self._weight_changed)
+            weight_form.addRow("Objective weight", self.weight)
+            group_layout.addLayout(weight_form)
         self.loads = QtWidgets.QListWidget()
         self.loads.itemChanged.connect(self._load_toggled)
         group_layout.addWidget(self.loads)
@@ -680,6 +705,10 @@ class LoadCasesPage(Page):
             return
         case = study.load_cases[row]
         self.loads_group.setTitle(f"Loads in {case.name}")
+        if self.weight is not None:
+            weight_blocker = QtCore.QSignalBlocker(self.weight)
+            self.weight.setValue(float(case.weight))
+            del weight_blocker
         blocker = QtCore.QSignalBlocker(self.loads)
         self.loads.clear()
         for load in study.loads:
@@ -690,6 +719,12 @@ class LoadCasesPage(Page):
             self.loads.addItem(item)
         del blocker
         self._fit(self.loads, self.loads.count())
+
+    def _weight_changed(self, value: float) -> None:
+        row = self.cases.currentRow()
+        if 0 <= row < len(self.study.load_cases):
+            self.study.load_cases[row].weight = float(value)
+            self.workbench.mark_dirty("load_cases")
 
     def _case_renamed(self, item: QtWidgets.QListWidgetItem) -> None:
         row = self.cases.row(item)
@@ -908,6 +943,12 @@ class ResultsPage(Page):
             tables = QtWidgets.QPushButton("Checks && Tables")
             tables.clicked.connect(lambda: workbench.results.open_detailed_results("crash_checks"))
             self.body.addWidget(tables)
+            from pylcss.cae.solver_backends.opencourant_results import crash_result_filters
+
+            if crash_result_filters(payload) is not None:
+                filters = SettingsForm(self.study.solver, layouts.crash_filter_layout())
+                filters.changed.connect(lambda *_: workbench.refilter_crash_results())
+                self.body.addWidget(filters)
         else:
             tables = QtWidgets.QPushButton("Detailed Results")
             tables.clicked.connect(lambda: workbench.results.open_detailed_results("overview"))
@@ -996,6 +1037,7 @@ class ResultsPage(Page):
         self.build_cad.setEnabled(not busy and bool(payload) and cad_enabled)
         self.build_cad.setText("Build Lattice Envelope" if lattice else cad_text)
         self.build_cad.setToolTip(cad_status)
+        self._refresh_threshold_action(busy)
         status_label = getattr(self, "cad_status", None)
         if status_label is not None:
             show = bool(payload) and (not self.build_cad.isHidden() or ready or building)
@@ -1025,18 +1067,22 @@ class ResultsPage(Page):
         )
 
     def _add_density_preview(self, payload):
+        """Retained threshold: preview it in the Density view, Apply rebuilds the geometry."""
         from pylcss.cae.user_interface.cad.result_fields import density_preview_values
 
         values = density_preview_values(payload)
         if values is None:
             return
-        box = QtWidgets.QGroupBox("Density Preview")
+        applied = round(100 * float(payload.get("density_cutoff", .3)))
+        box = QtWidgets.QGroupBox("Retained Threshold")
         form = QtWidgets.QFormLayout(box)
         threshold = QtWidgets.QSlider(QtCore.Qt.Horizontal)
         threshold.setRange(1, 95)
-        threshold.setValue(round(100 * float(payload.get("_density_preview_cutoff", payload.get("density_cutoff", .3)))))
-        threshold.setAccessibleName("Density threshold")
+        threshold.setValue(round(100 * float(payload.get("_density_preview_cutoff", applied / 100))))
+        threshold.setAccessibleName("Retained threshold")
         value_label = QtWidgets.QLabel()
+        self.apply_threshold = QtWidgets.QPushButton("Apply")
+        self._threshold_slider, self._applied_threshold = threshold, applied
 
         def display(percent):
             cutoff = percent / 100
@@ -1050,15 +1096,44 @@ class ResultsPage(Page):
 
         def preview(percent):
             display(percent)
+            self._refresh_threshold_action()
             if not timer.isActive():
                 timer.start()
 
         threshold.valueChanged.connect(preview)
+        self.apply_threshold.clicked.connect(
+            lambda: self.workbench.apply_retained_threshold(threshold.value() / 100)
+        )
         display(threshold.value())
-        form.addRow("Threshold", threshold)
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(threshold, 1)
+        row.addWidget(self.apply_threshold)
+        form.addRow("Threshold", row)
         form.addRow(value_label)
-        box.setToolTip("Hides voxels below the threshold in the Density view. This control only changes the preview.")
+        box.setToolTip(
+            "Elements whose density reaches the retained threshold form the result geometry. "
+            "Moving the slider previews them in the Density view; Apply rebuilds the result "
+            "geometry from the solved densities without optimizing again."
+        )
         self.body.addWidget(box)
+        self._refresh_threshold_action()
+
+    def _refresh_threshold_action(self, busy: bool | None = None) -> None:
+        button = getattr(self, "apply_threshold", None)
+        if button is None:
+            return
+        if busy is None:
+            busy = bool(getattr(self.workbench, "_execution_is_active", lambda: False)()
+                        or getattr(self.workbench, "_active_topopt_subworkers", lambda: [])())
+        result = self.workbench.result
+        solved = result is not None and (result.primary or {}).get("solver_result") is not None
+        changed = self._threshold_slider.value() != self._applied_threshold
+        button.setEnabled(not busy and solved and changed)
+        button.setToolTip(
+            "Run the study again to change the threshold of this result." if not solved
+            else f"Rebuild the result geometry at {self._threshold_slider.value() / 100:.2f}. "
+            "Built CAD and FEA verification of the current geometry are discarded."
+        )
 
     def update_summary(self, payload: dict | None) -> None:
         while self._summary_form.rowCount():

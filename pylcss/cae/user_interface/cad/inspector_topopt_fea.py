@@ -103,15 +103,31 @@ def topopt_fea_settings_group(node, result, *, running, set_property, on_status_
         widget.valueChanged.connect(lambda value: changed(name, value / scale))
         return widget
 
+    order = QtWidgets.QComboBox()
+    order.setObjectName("fea_element_order")
+    for title, value in FEA_ELEMENT_ORDERS.items():
+        order.addItem(title, value)
+    order.setCurrentIndex(
+        max(0, order.findData(node.get_property("fea_element_order") or "C3D10"))
+    )
+    order.setEnabled(not running)
+    order.setToolTip(
+        "Quadratic tetrahedra use ten nodes and are the default for stress "
+        "analysis. Linear tetrahedra use four nodes and fewer solver unknowns."
+    )
+    order.currentIndexChanged.connect(
+        lambda _index: changed("fea_element_order", order.currentData())
+    )
+    mesh_layout.addRow("Element type", order)
     maximum_size = number("fea_element_size_mm")
     maximum_size.setSuffix(" mm")
     maximum_size.setSpecialValueText("Automatic")
     maximum_size.setToolTip(
-        "Global maximum tetrahedron size. Automatic uses the smaller of "
+        "Global tetrahedron size. Automatic uses the smaller of "
         "longest CAD dimension / 20 and shortest dimension / 2. "
         "This is independent of the TopOpt voxel grid."
     )
-    mesh_layout.addRow("Maximum size", maximum_size)
+    mesh_layout.addRow("Element size", maximum_size)
     minimum_size = number("fea_min_element_size_mm")
     minimum_size.setSuffix(" mm")
     minimum_size.setSpecialValueText("Mesher default")
@@ -137,23 +153,7 @@ def topopt_fea_settings_group(node, result, *, running, set_property, on_status_
         "How quickly element sizes change across the mesh. Smaller values "
         "give smoother transitions and can require more elements."
     )
-    mesh_layout.addRow("Grading", grading)
-    order = QtWidgets.QComboBox()
-    order.setObjectName("fea_element_order")
-    for title, value in FEA_ELEMENT_ORDERS.items():
-        order.addItem(title, value)
-    order.setCurrentIndex(
-        max(0, order.findData(node.get_property("fea_element_order") or "C3D10"))
-    )
-    order.setEnabled(not running)
-    order.setToolTip(
-        "Quadratic tetrahedra use ten nodes and are the default for stress "
-        "analysis. Linear tetrahedra use four nodes and fewer solver unknowns."
-    )
-    order.currentIndexChanged.connect(
-        lambda _index: changed("fea_element_order", order.currentData())
-    )
-    mesh_layout.addRow("Elements", order)
+    mesh_layout.addRow("Size grading", grading)
     limit = QtWidgets.QSpinBox()
     limit.setObjectName("fea_max_elements")
     limit.setLocale(QtCore.QLocale(QtCore.QLocale.C))

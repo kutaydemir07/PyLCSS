@@ -23,6 +23,9 @@
           "failure_strain": 0.22,
           "strain_rate_sensitive": false
         }
+      },
+      "shell_section": {
+        "shell_thickness": 0.9
       }
     }
   ],
@@ -35,8 +38,7 @@
     "external_timeout_s": 3600.0
   },
   "mesh": {
-    "mesh_type": "Shell",
-    "shell_thickness": 0.9
+    "mesh_type": "Shell"
   },
   "supports": [
     {

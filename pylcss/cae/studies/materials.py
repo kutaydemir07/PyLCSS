@@ -71,6 +71,10 @@ def _same_number(first: Any, second: Any) -> bool:
     return math.isclose(a, b, rel_tol=1e-12, abs_tol=1e-18)
 
 
+# FEA material law: linear elastic, or yield with a bilinear hardening slope.
+FEA_PLASTICITY_MODELS = ("Linear Elastic", "Bilinear Isotropic Hardening")
+
+
 class MaterialSettings(SettingsBlock):
     """Material of one part. Units: MPa, tonne/mm^3."""
 
@@ -83,9 +87,10 @@ class MaterialSettings(SettingsBlock):
         self.create_property("poissons_ratio", 0.3, widget_type="float")
         self.create_property("density", 7.85e-9, widget_type="float")
         # Yield is an allowable in a linear study. It becomes a bilinear
-        # hardening law only for a Nonlinear (Plastic) FEA or an impact study.
+        # hardening law with FEA plasticity on, and always in an impact study.
         self.create_property("yield_strength", 0.0, widget_type="float")
         self.create_property("tangent_modulus", 0.0, widget_type="float")
+        self.create_property("plasticity", "Linear Elastic", widget_type="combo", items=FEA_PLASTICITY_MODELS)
         add_impact_material_properties(self)
 
     def update(self, values: dict[str, Any]) -> list[str]:
@@ -150,7 +155,11 @@ class MaterialSettings(SettingsBlock):
             raise StudyError("Yield strength and tangent modulus cannot be negative.")
         if sigma_y > 0.0 and Et >= E:
             raise StudyError("Tangent modulus must be smaller than Young's modulus.")
-        payload = {"name": str(self.get_property("preset") or "Custom"), "E": E, "nu": nu, "rho": rho}
+        plastic = str(self.get_property("plasticity") or "") == "Bilinear Isotropic Hardening"
+        if plastic and sigma_y <= 0.0:
+            raise StudyError("Bilinear isotropic hardening needs a yield strength greater than zero.")
+        payload = {"name": str(self.get_property("preset") or "Custom"), "E": E, "nu": nu, "rho": rho,
+                   "plastic": plastic}
         if sigma_y > 0.0:
             payload["yield_strength"] = sigma_y
             payload["tangent_modulus"] = Et

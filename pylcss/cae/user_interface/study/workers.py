@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import traceback
+from functools import partial
 from typing import Any, Callable
 
 from PySide6 import QtCore
@@ -32,12 +33,14 @@ class StudyRunWorker(QtCore.QThread):
     cancelled = QtCore.Signal()
 
     def __init__(self, study, cache: GeometryCache, parent: QtCore.QObject | None = None,
-                 *, input_file_dir: str | None = None) -> None:
+                 *, input_file_dir: str | None = None, solved_result: Any = None) -> None:
         super().__init__(parent)
         self.study = study
         self.cache = cache
         # Write the solver input to this folder instead of solving.
         self.input_file_dir = input_file_dir
+        # A TopOpt solver result: rebuild its result geometry without optimizing.
+        self.solved_result = solved_result
 
     def run(self) -> None:
         def progress(info, density, step, total):
@@ -58,6 +61,8 @@ class StudyRunWorker(QtCore.QThread):
                 from pylcss.cae.user_interface.cad.execution_workers import run_topopt_job
 
                 settings_runner = run_topopt_job
+                if self.solved_result is not None:
+                    settings_runner = partial(run_topopt_job, solved_result=self.solved_result)
             result = run_study(
                 self.study,
                 progress_callback=progress,

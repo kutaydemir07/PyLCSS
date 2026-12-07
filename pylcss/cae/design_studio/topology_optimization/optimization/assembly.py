@@ -25,6 +25,14 @@ def _node_slice(lo: float, hi: float, nmax: int) -> slice:
     return slice(lo_i, hi_i + 1)
 
 
+
+def _total_acceleration(accelerations) -> np.ndarray | None:
+    """Sum of a case's gravity accelerations, or None when it has none."""
+    if not accelerations:
+        return None
+    total = np.sum(np.asarray(accelerations, dtype=float), axis=0)
+    return total if np.any(total != 0.0) else None
+
 class _SolverAssemblyMixin:
     """Assembly operations shared by the topology solver orchestration."""
 
@@ -205,7 +213,8 @@ class _SolverAssemblyMixin:
             case_dofs = self._assemble_case_supports(domain, lc, base_dofs)
             if case_dofs.size:
                 f[case_dofs] = 0.0
-            if np.any(f):
+            acceleration = _total_acceleration(lc.accelerations)
+            if np.any(f) or acceleration is not None:
                 joint_defs = (
                     list(lc.joints) if lc.replace_joints else [*bc.joints, *lc.joints]
                 )
@@ -218,6 +227,7 @@ class _SolverAssemblyMixin:
                         joint_stiffness=self._assemble_joint_stiffness(
                             domain, joint_defs, case_dofs
                         ),
+                        acceleration=acceleration,
                     )
                 )
             elif had_load:
@@ -236,13 +246,15 @@ class _SolverAssemblyMixin:
                 box_forces=list(bc.box_forces),
                 distributed_forces=list(bc.distributed_forces),
                 boundary_forces=list(bc.boundary_forces),
+                accelerations=list(bc.accelerations),
             )
             f = np.zeros(ndof)
             self._apply_load_case_to_force(domain, single_case, f)
             had_load = bool(np.any(f))
             if base_dofs.size:
                 f[base_dofs] = 0.0
-            if np.any(f):
+            acceleration = _total_acceleration(single_case.accelerations)
+            if np.any(f) or acceleration is not None:
                 cases.append(
                     _StructuralCase(
                         name="LC1",
@@ -252,6 +264,7 @@ class _SolverAssemblyMixin:
                         joint_stiffness=self._assemble_joint_stiffness(
                             domain, bc.joints, base_dofs
                         ),
+                        acceleration=acceleration,
                     )
                 )
             elif had_load:

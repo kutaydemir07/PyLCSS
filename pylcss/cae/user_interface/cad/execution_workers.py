@@ -631,8 +631,11 @@ def run_lattice_infill_job(settings, progress_callback=None, cancel_callback=Non
     return _decode_lattice_references(transfer["output"], {"design_domain": design_domain})
 
 
-def _external_run_topopt(name, values, inputs, *, progress_callback=None):
-    """Run topology optimization & surface recovery in an isolated subprocess."""
+def _external_run_topopt(name, values, inputs, solved_result=None, *, progress_callback=None):
+    """Run topology optimization & surface recovery in an isolated subprocess.
+
+    With *solved_result* only the result geometry is rebuilt.
+    """
     from time import monotonic
     from pylcss.cae.design_studio.topology_optimization.integration.topology_settings import (
         TopologyOptimizationSettings,
@@ -670,7 +673,7 @@ def _external_run_topopt(name, values, inputs, *, progress_callback=None):
 
     settings = TopologyOptimizationSettings(name, values)
     settings.inputs = dict(inputs or {})
-    output = settings.run(progress_callback=relay)
+    output = settings.run(progress_callback=relay, solved_result=solved_result)
     if output is None:
         raise ValueError(settings.get_error() or "Topology optimization did not produce a result.")
     design_domain = settings.inputs.get("design_domain")
@@ -682,8 +685,12 @@ def _external_run_topopt(name, values, inputs, *, progress_callback=None):
     }
 
 
-def run_topopt_job(settings, progress_callback=None, cancel_callback=None):
-    """Run Topology Optimization in an isolated worker process off the GUI GIL."""
+def run_topopt_job(settings, progress_callback=None, cancel_callback=None, *, solved_result=None):
+    """Run Topology Optimization in an isolated worker process off the GUI GIL.
+
+    *solved_result*, the ``solver_result`` of an earlier output of the same
+    settings, rebuilds only the result geometry.
+    """
     from .cad_background import CadJobCancelled, run_cad_job
 
     inputs = dict(settings.inputs or {})
@@ -694,6 +701,7 @@ def run_topopt_job(settings, progress_callback=None, cancel_callback=None):
             settings.properties()["name"],
             settings.values(),
             inputs,
+            solved_result,
             progress_callback=progress_callback,
             cancel_callback=cancel_callback,
         )

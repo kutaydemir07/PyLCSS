@@ -132,7 +132,6 @@ class GeometryCache:
     def shape(self, part: Part, mesh_settings: SettingsBlock | None = None) -> Any:
         key = self._shape_key(part, mesh_settings)
         if key not in self._shapes:
-            part.geometry.inputs["mesh_settings"] = mesh_settings
             self._shapes[key] = build_part_geometry(part.geometry)
         return self._shapes[key]
 
@@ -528,9 +527,12 @@ def _run_fea(study, cache, progress_callback, cancel_callback) -> StudyResult:
 def _run_crash(study, cache, progress_callback, cancel_callback) -> StudyResult:
     from .solvers import run_crash
 
+    from .meshing import apply_shell_section
+
     part = study.part()
     _stage(progress_callback, f"Meshing {part.name}")
     mesh = cache.mesh(part, study.mesh, cancel_callback=cancel_callback)
+    apply_shell_section(mesh, part.section)
     material = part.material.impact_payload()
     supports, _loads = condition_payloads(study, cache, use_mesh=True)
     impact = study.impact
@@ -564,7 +566,7 @@ def _density_inputs(study: Study, cache: GeometryCache) -> dict[str, Any]:
         if study.load_cases:
             loads_by_name = {load["name"]: load for load in loads}
             inputs["load_cases"] = [
-                {"name": case.name, "loads": _loads_for_case(case, loads_by_name)}
+                {"name": case.name, "loads": _loads_for_case(case, loads_by_name), "weight": case.weight}
                 for case in study.load_case_list()
             ]
     return inputs

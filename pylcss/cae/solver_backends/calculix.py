@@ -163,7 +163,7 @@ def run_calculix_static(
         )
     validate_isotropic_material(
         material,
-        require_yield=analysis_type == "Nonlinear (Plastic)",
+        require_yield=analysis_type == "Nonlinear (Plastic)" and material.get("plastic", True),
     )
     constraints = record_list(constraints, label="Constraints")
     loads = record_list(loads, label="Loads")

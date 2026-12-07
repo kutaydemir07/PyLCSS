@@ -62,6 +62,8 @@ class _StructuralCase:
     force: np.ndarray
     boundary_dofs: np.ndarray
     joint_stiffness: object | None = None
+    # Gravity of this case (mm/s^2): its load is the weight of the design.
+    acceleration: np.ndarray | None = None
 
 
 
