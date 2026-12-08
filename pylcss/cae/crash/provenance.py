@@ -22,8 +22,11 @@ def mesh_fingerprint(mesh: Any) -> dict[str, object]:
     """Hash source coordinates/connectivity without embedding large arrays."""
     points = np.asarray(getattr(mesh, "p", []))
     connectivity = np.asarray(getattr(mesh, "t", []))
+    # Quad pairs decide which triangles the deck writes as one four-node shell.
+    quad_pairs = np.asarray(getattr(mesh, "shell_quad_triangles", np.empty((0, 2), dtype=int)))
     digest = hashlib.sha256()
-    for array in (points, connectivity):
+    # Meshes without quads keep the fingerprints of earlier runs.
+    for array in (points, connectivity, *((quad_pairs,) if quad_pairs.size else ())):
         contiguous = np.ascontiguousarray(array)
         digest.update(str(contiguous.dtype).encode("ascii", errors="replace"))
         digest.update(str(contiguous.shape).encode("ascii"))
@@ -42,6 +45,7 @@ def mesh_fingerprint(mesh: Any) -> dict[str, object]:
             float(shell_thickness) if shell_thickness is not None else None
         ),
         "shell_integration_points": (int(shell_nip) if shell_nip is not None else None),
+        "quad_shell_count": int(quad_pairs.shape[0]) if quad_pairs.ndim == 2 else 0,
     }
 
 

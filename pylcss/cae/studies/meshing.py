@@ -4,9 +4,11 @@
 """Finite-element meshes for FEA and crash studies.
 
 Solid parts get linear (C3D4) or quadratic (C3D10) tetrahedra. Thin-walled
-crash parts get a triangle shell mesh with an assigned thickness, the usual
-practice for sheet structures. For a solid input the shell is its boundary
-surface, not an extracted mid-surface.
+crash parts get a quad-dominant (or all-triangle) shell mesh with an assigned
+thickness, the usual practice for sheet structures. A surface model is meshed
+as it is. A thin solid of constant wall thickness is reduced to its
+midsurface (see :mod:`.midsurface`); a bulky solid can instead give its outer
+skin, which models a closed hollow shell.
 """
 
 from __future__ import annotations
@@ -25,6 +27,14 @@ from .settings import SettingsBlock, StudyError, require_number
 logger = logging.getLogger(__name__)
 
 MESH_TYPES = ("Tet", "Tet10", "Shell")
+# Shell element shapes. Quad-dominant meshes give the explicit solver four-node
+# shells, which fold with far less artificial stiffness than three-node ones.
+SHELL_ELEMENT_SHAPES = ("Quad-dominant", "Triangles")
+# Which surface of a solid part carries the shells. Automatic takes the
+# midsurface of a thin solid and the outer skin of anything else.
+SHELL_SURFACES = ("Automatic", "Midsurface", "Outer skin")
+# Gmsh Mesh.Algorithm3D codes of the volume mesher choices.
+MESH_ALGORITHMS = ("Delaunay", "Frontal", "HXT")
 
 
 class MeshSettings(SettingsBlock):
@@ -37,10 +47,52 @@ class MeshSettings(SettingsBlock):
         self.create_property("mesh_type", "Tet10", widget_type="combo", items=MESH_TYPES)
         self.create_property("element_size", 5.0, widget_type="float")
         self.create_property("refinement_size", 0.0, widget_type="float")
+        # Zero keeps the Gmsh default for each control, so old meshes stay identical.
+        self.create_property("curvature_elements", 0, widget_type="int")
+        self.create_property("min_element_size", 0.0, widget_type="float")
+        self.create_property("growth_rate", 0.0, widget_type="float")
+        self.create_property("mesh_algorithm", "Delaunay", widget_type="combo", items=MESH_ALGORITHMS)
+        self.create_property("shell_elements", "Quad-dominant", widget_type="combo",
+                             items=SHELL_ELEMENT_SHAPES)
+        self.create_property("shell_surface", "Automatic", widget_type="combo",
+                             items=SHELL_SURFACES)
+
+
+def mesh_controls(settings: SettingsBlock, size: float, min_local_size: float) -> dict[str, Any]:
+    """Validated curvature, minimum size, growth rate and algorithm of *settings*."""
+    curvature = int(settings.get_property("curvature_elements") or 0)
+    if curvature < 0 or 0 < curvature < 3:
+        raise StudyError("Elements per circle must be zero (off) or at least 3.")
+    min_size = require_number(settings.get_property("min_element_size") or 0.0,
+                              "Minimum element size", minimum=0.0)
+    if min_size >= size:
+        raise StudyError(
+            f"Minimum element size ({min_size:g} mm) must be smaller than the element size ({size:g} mm)."
+        )
+    if min_size > min_local_size:
+        raise StudyError(
+            f"Minimum element size ({min_size:g} mm) must not exceed the smallest local "
+            f"face size ({min_local_size:g} mm)."
+        )
+    growth = require_number(settings.get_property("growth_rate") or 0.0, "Growth rate", minimum=0.0)
+    if growth and not 1.0 < growth <= 5.0:
+        raise StudyError("Growth rate must be zero (default) or between 1 and 5.")
+    algorithm = str(settings.get_property("mesh_algorithm") or "Delaunay")
+    if algorithm not in MESH_ALGORITHMS:
+        raise StudyError(f"Unsupported mesh algorithm {algorithm!r}.")
+    return {
+        "curvature_elements": curvature,
+        "min_size": min_size,
+        "growth_rate": growth,
+        "algorithm": algorithm,
+    }
 
 
 class ShellSectionSettings(SettingsBlock):
-    """Shell section of a part (LS-DYNA *SECTION_SHELL): thickness and NIP."""
+    """Shell section of a part (LS-DYNA *SECTION_SHELL): thickness and NIP.
+
+    A thickness of zero takes the wall thickness measured on a midsurface mesh.
+    """
 
     KIND = "shell_section"
     TITLE = "Shell Section"
@@ -51,7 +103,13 @@ class ShellSectionSettings(SettingsBlock):
 
 
 class ShellSurfaceMesh:
-    """A triangle shell mesh in 3-D with ``p``/``t`` arrays like scikit-fem."""
+    """A shell mesh in 3-D with ``p``/``t`` arrays like scikit-fem.
+
+    ``t`` always holds triangles, so selection, display and the implicit
+    solvers see one element type.  Quadrilaterals are stored as the triangle
+    pairs ``(a, b, c)``/``(a, c, d)`` listed in ``shell_quad_triangles``; the
+    explicit deck writer turns each pair back into one four-node shell.
+    """
 
     def __init__(
         self,
@@ -60,11 +118,42 @@ class ShellSurfaceMesh:
         *,
         shell_thickness: float,
         shell_nip: int,
+        quads: ArrayLike | None = None,
     ) -> None:
         self.p = np.ascontiguousarray(np.asarray(points_3d, dtype=float).T)
-        self.t = np.ascontiguousarray(np.asarray(triangles, dtype=int).T)
+        triangle_rows = np.asarray(triangles, dtype=int).reshape(-1, 3)
+        quad_rows = (np.empty((0, 4), dtype=int) if quads is None
+                     else np.asarray(quads, dtype=int).reshape(-1, 4))
+        pairs = np.empty((0, 2), dtype=int)
+        if quad_rows.size:
+            # Split along the shorter diagonal for better display triangles;
+            # a cyclic shift keeps the element and its normal unchanged.
+            xyz = self.p.T
+            ac = np.linalg.norm(xyz[quad_rows[:, 2]] - xyz[quad_rows[:, 0]], axis=1)
+            bd = np.linalg.norm(xyz[quad_rows[:, 3]] - xyz[quad_rows[:, 1]], axis=1)
+            shift = bd < ac
+            quad_rows = quad_rows.copy()
+            quad_rows[shift] = np.roll(quad_rows[shift], -1, axis=1)
+            split = np.empty((2 * quad_rows.shape[0], 3), dtype=int)
+            split[0::2] = quad_rows[:, [0, 1, 2]]
+            split[1::2] = quad_rows[:, [0, 2, 3]]
+            start = triangle_rows.shape[0]
+            first = start + np.arange(0, split.shape[0], 2)
+            pairs = np.column_stack([first, first + 1])
+            triangle_rows = np.vstack([triangle_rows, split])
+        self.t = np.ascontiguousarray(triangle_rows.T)
+        self.shell_quad_triangles = pairs
         self.shell_thickness = float(shell_thickness)
         self.shell_nip = int(shell_nip)
+
+    @property
+    def shell_quads(self) -> np.ndarray:
+        """Four-node connectivity ``(Nq, 4)`` of the stored quadrilaterals."""
+        if not self.shell_quad_triangles.size:
+            return np.empty((0, 4), dtype=int)
+        first = self.t[:, self.shell_quad_triangles[:, 0]].T
+        second = self.t[:, self.shell_quad_triangles[:, 1]].T
+        return np.column_stack([first, second[:, 2]])
 
 
 def _shell_parameters(section: ShellSectionSettings | None) -> tuple[float, int]:
@@ -80,13 +169,71 @@ def _shell_parameters(section: ShellSectionSettings | None) -> tuple[float, int]
 
 
 def apply_shell_section(mesh: Any, section: ShellSectionSettings) -> None:
-    """Give a shell mesh the thickness and integration points of its part."""
-    if isinstance(mesh, ShellSurfaceMesh):
-        mesh.shell_thickness, mesh.shell_nip = _shell_parameters(section)
+    """Give a shell mesh the thickness and integration points of its part.
+
+    A section thickness of zero takes the measured wall thickness of a
+    midsurface mesh.
+    """
+    if not isinstance(mesh, ShellSurfaceMesh):
+        return
+    measured = float(getattr(mesh, "midsurface_thickness_mm", 0.0) or 0.0)
+    raw = section.get_property("shell_thickness")
+    try:
+        from_geometry = float(raw) == 0.0
+    except (TypeError, ValueError):
+        from_geometry = False
+    if from_geometry:
+        if measured <= 0.0:
+            raise StudyError(
+                "Shell thickness \"From geometry\" needs a midsurface mesh of a thin solid. "
+                "Enter the thickness, or mesh a thin solid with the midsurface."
+            )
+        nip = int(section.get_property("shell_nip") or 0)
+        if nip < 1:
+            raise StudyError("Shell integration points must be at least 1.")
+        mesh.shell_thickness, mesh.shell_nip = measured, nip
+        return
+    mesh.shell_thickness, mesh.shell_nip = _shell_parameters(section)
+
+
+def shell_thickness_warning(mesh: Any) -> str | None:
+    """Warn when the section thickness differs from the measured midsurface wall."""
+    measured = float(getattr(mesh, "midsurface_thickness_mm", 0.0) or 0.0)
+    used = float(getattr(mesh, "shell_thickness", 0.0) or 0.0)
+    if measured <= 0.0 or used <= 0.0 or abs(used / measured - 1.0) <= 0.02:
+        return None
+    return (
+        f"The shell thickness ({used:g} mm) differs from the measured wall thickness of the "
+        f"solid ({measured:.3g} mm); the shells' mass and stiffness follow {used:g} mm. Set "
+        "the thickness to zero (From geometry) to use the measured wall."
+    )
+
+
+def _connectivity_rows(values: Any, width: int, label: str, node_count: int) -> np.ndarray:
+    """Validate an ``(M, width)`` or ``(width, M)`` integer connectivity array."""
+    rows = np.asarray(values)
+    if rows.size == 0:
+        return np.empty((0, width), dtype=int)
+    if rows.ndim != 2 or width not in rows.shape:
+        raise StudyError(f"Shell {label} must have shape (M, {width}) or ({width}, M).")
+    if rows.shape[1] != width:
+        rows = rows.T
+    if not np.issubdtype(rows.dtype, np.integer):
+        rounded = np.rint(rows)
+        if not np.all(np.isfinite(rows)) or not np.allclose(rows, rounded):
+            raise StudyError("Shell connectivity must contain integer node ids.")
+        rows = rounded
+    rows = np.asarray(rows, dtype=int)
+    if np.any(rows < 0) or np.any(rows >= node_count):
+        raise StudyError("Shell connectivity references a missing node.")
+    if any(np.any(rows[:, i] == rows[:, j]) for i in range(width) for j in range(i + 1, width)):
+        raise StudyError(f"Shell connectivity contains repeated-node {label}.")
+    return rows
 
 
 def load_shell_mesh_npz(path: Path) -> ShellSurfaceMesh:
-    """Load a deterministic shell mesh archive with ``points`` and ``triangles``.
+    """Load a deterministic shell mesh archive with ``points`` and ``triangles``
+    and/or ``quads`` (four nodes in cyclic order).
 
     The part's shell section supplies thickness and integration points.
     """
@@ -97,10 +244,11 @@ def load_shell_mesh_npz(path: Path) -> ShellSurfaceMesh:
     thickness, nip = _shell_parameters(None)
     try:
         with np.load(path, allow_pickle=False) as archive:
-            if "points" not in archive or "triangles" not in archive:
-                raise ValueError("the archive must contain 'points' and 'triangles'")
+            if "points" not in archive or ("triangles" not in archive and "quads" not in archive):
+                raise ValueError("the archive must contain 'points' and 'triangles' or 'quads'")
             points = np.asarray(archive["points"], dtype=float)
-            triangles = np.asarray(archive["triangles"])
+            triangles = np.asarray(archive["triangles"]) if "triangles" in archive else np.empty((0, 3))
+            quads = np.asarray(archive["quads"]) if "quads" in archive else np.empty((0, 4))
     except Exception as exc:
         raise StudyError(f"Shell mesh import failed: {exc}") from exc
 
@@ -110,31 +258,16 @@ def load_shell_mesh_npz(path: Path) -> ShellSurfaceMesh:
         points = points.T
     if points.shape[0] < 3 or not np.all(np.isfinite(points)):
         raise StudyError("Shell mesh needs at least three finite nodes.")
-    if triangles.ndim != 2 or 3 not in triangles.shape:
-        raise StudyError("Shell triangles must have shape (M, 3) or (3, M).")
-    if triangles.shape[1] != 3:
-        triangles = triangles.T
-    if not np.issubdtype(triangles.dtype, np.integer):
-        rounded = np.rint(triangles)
-        if not np.all(np.isfinite(triangles)) or not np.allclose(triangles, rounded):
-            raise StudyError("Shell connectivity must contain integer node ids.")
-        triangles = rounded
-    triangles = np.asarray(triangles, dtype=int)
-    if triangles.shape[0] < 1:
-        raise StudyError("The shell mesh contains no triangles.")
-    if np.any(triangles < 0) or np.any(triangles >= points.shape[0]):
-        raise StudyError("Shell connectivity references a missing node.")
-    if np.any(
-        (triangles[:, 0] == triangles[:, 1])
-        | (triangles[:, 1] == triangles[:, 2])
-        | (triangles[:, 0] == triangles[:, 2])
-    ):
-        raise StudyError("Shell connectivity contains repeated-node triangles.")
+    triangles = _connectivity_rows(triangles, 3, "triangles", points.shape[0])
+    quads = _connectivity_rows(quads, 4, "quads", points.shape[0])
+    if triangles.shape[0] + quads.shape[0] < 1:
+        raise StudyError("The shell mesh contains no elements.")
 
-    mesh = ShellSurfaceMesh(points, triangles, shell_thickness=thickness, shell_nip=nip)
+    mesh = ShellSurfaceMesh(points, triangles, shell_thickness=thickness, shell_nip=nip, quads=quads)
     if not attach_mesh_quality(mesh)["solver_ready"]:
         raise StudyError("The shell mesh contains collapsed or invalid elements.")
-    logger.info("Loaded shell mesh %s (%d nodes, %d triangles)", path, mesh.p.shape[1], mesh.t.shape[1])
+    logger.info("Loaded shell mesh %s (%d nodes, %d quads, %d triangles)", path, mesh.p.shape[1],
+                quads.shape[0], triangles.shape[0])
     return mesh
 
 
@@ -203,6 +336,13 @@ def generate_mesh(
             raise StudyError("A local face sizing control references face(s) not on the meshed part.")
         normalized_extras.append((grp, local_sz))
         min_local_size = min(min_local_size, local_sz)
+    controls = mesh_controls(settings, size, min_local_size)
+    shell_elements = str(settings.get_property("shell_elements") or "Quad-dominant")
+    if shell_elements not in SHELL_ELEMENT_SHAPES:
+        raise StudyError(f"Unsupported shell element shape {shell_elements!r}.")
+    shell_surface = str(settings.get_property("shell_surface") or "Automatic")
+    if shell_surface not in SHELL_SURFACES:
+        raise StudyError(f"Unsupported shell surface {shell_surface!r}.")
     try:
         with tempfile.TemporaryDirectory(dir=_temporary_directory(), prefix="pylcss_mesh_") as tmp:
             folder = Path(tmp)
@@ -215,8 +355,13 @@ def generate_mesh(
                 refinement_size,
                 extra_refinements=normalized_extras or None,
                 cancel_callback=cancel_callback,
+                quad_dominant=mesh_type == "Shell" and shell_elements == "Quad-dominant",
+                **controls,
             )
-            mesh = _load_generated_mesh(data, mesh_type, settings)
+            if mesh_type == "Shell":
+                mesh = _shell_mesh(data, base, shell_surface)
+            else:
+                mesh = _load_generated_mesh(data, mesh_type, settings)
         report = attach_mesh_quality(mesh)
         if not report["solver_ready"]:
             raise StudyError(f"{report['assessment']}. Refine the mesh or repair the CAD geometry.")
@@ -230,6 +375,75 @@ def generate_mesh(
         raise
     except Exception as exc:
         raise StudyError(f"Mesh generation failed: {exc}") from exc
+
+
+def _solid_volume(base: Any) -> float:
+    """Volume of the closed solids of a CAD shape; zero for a surface model."""
+    try:
+        solids = list(base.Solids()) if callable(getattr(base, "Solids", None)) else []
+        return float(sum(abs(float(solid.Volume())) for solid in solids))
+    except Exception:
+        return 0.0
+
+
+def _shell_mesh(data: Any, base: Any, shell_surface: str) -> "ShellSurfaceMesh":
+    """Shells on a surface model, the midsurface of a thin solid, or a solid's skin.
+
+    Gmsh meshes the boundary of a solid. For a thin solid that skin is reduced
+    to the midsurface unless the outer skin is asked for; a solid that has no
+    midsurface keeps its skin under Automatic and is refused under Midsurface.
+    """
+    from .midsurface import MidsurfaceError, midsurface_from_meshio
+
+    volume = _solid_volume(base)
+    reason = None
+    if volume > 0.0 and shell_surface != "Outer skin":
+        try:
+            mid = midsurface_from_meshio(data)
+        except MidsurfaceError as exc:
+            if shell_surface == "Midsurface":
+                raise StudyError(f"No midsurface: {exc}") from exc
+            reason = str(exc)
+            logger.info("Shell mesh keeps the outer skin: %s", reason)
+        else:
+            thickness, nip = _shell_parameters(None)
+            mesh = ShellSurfaceMesh(mid.points, mid.triangles, shell_thickness=thickness,
+                                    shell_nip=nip, quads=mid.quads)
+            mesh.midsurface_thickness_mm = mid.thickness
+            mesh.midsurface_thickness_scatter = mid.thickness_scatter
+            mesh.midsurface_mass_ratio = mid.area * mid.thickness / volume
+            mesh.midsurface_sheet_count = mid.sheet_count
+            # CAD faces of the wall lie half a thickness off the shell nodes.
+            mesh.geometry_selection_offset_mm = 0.5 * mid.thickness
+            return mesh
+    mesh = _load_generated_mesh(data, "Shell", None)
+    if volume > 0.0:
+        if shell_surface == "Outer skin":
+            mesh.shell_outer_skin = True
+        else:
+            mesh.shell_source_solid_volume_mm3 = volume
+            mesh.midsurface_refusal = reason
+    return mesh
+
+
+def solid_skin_warning(mesh: Any) -> str | None:
+    """Warn when Automatic fell back to the skin of a closed solid, with the mass error."""
+    volume = float(getattr(mesh, "shell_source_solid_volume_mm3", 0.0) or 0.0)
+    if volume <= 0.0:
+        return None
+    points = np.asarray(mesh.p, dtype=float).T
+    triangles = np.asarray(mesh.t, dtype=int).T
+    area = 0.5 * float(np.sum(np.linalg.norm(np.cross(
+        points[triangles[:, 1]] - points[triangles[:, 0]],
+        points[triangles[:, 2]] - points[triangles[:, 0]]), axis=1)))
+    ratio = area * float(getattr(mesh, "shell_thickness", 0.0) or 0.0) / volume
+    reason = getattr(mesh, "midsurface_refusal", None)
+    return (
+        (f"No midsurface: {reason} " if reason else "")
+        + "The shell mesh is the outer skin of the solid, a closed hollow shell: every face "
+        f"carries shells. At this thickness the shells hold {ratio:.2g} × the solid's mass. "
+        "Choose Outer skin if that is intended, or mesh a solid part with tetrahedra."
+    )
 
 
 def _attach_cad_selection_metadata(mesh: Any, effective_size: float) -> None:
@@ -260,14 +474,18 @@ def _attach_cad_selection_metadata(mesh: Any, effective_size: float) -> None:
         mesh.cad_face_corner_tolerance_mm = float(corner_tol)
 
 
-def _load_generated_mesh(data, mesh_type: str, settings: MeshSettings):
+def _load_generated_mesh(data, mesh_type: str, settings: MeshSettings | None):
     if mesh_type == "Shell":
         triangles = data.cells_dict.get("triangle")
-        if triangles is None or not len(triangles):
-            raise StudyError("The mesher produced no surface triangles.")
+        quads = data.cells_dict.get("quad")
+        triangles = np.empty((0, 3), dtype=int) if triangles is None else np.asarray(triangles)
+        quads = np.empty((0, 4), dtype=int) if quads is None else np.asarray(quads)
+        if not len(triangles) and not len(quads):
+            raise StudyError("The mesher produced no surface elements.")
         # The part's shell section is applied when the study runs.
         thickness, nip = _shell_parameters(None)
-        return ShellSurfaceMesh(data.points, triangles, shell_thickness=thickness, shell_nip=nip)
+        return ShellSurfaceMesh(data.points, triangles, shell_thickness=thickness,
+                                shell_nip=nip, quads=quads)
 
     from skfem import MeshTet2
     from skfem.io import from_meshio

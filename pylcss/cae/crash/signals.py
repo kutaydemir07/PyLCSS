@@ -29,6 +29,14 @@ CFC_CUTOFF_HZ = {
     600: 1000.0,
     1000: 1650.0,
 }
+# SAE J211/1 Appendix C designs each two-pole Butterworth pass at
+# 2.0775 x CFC.  Run forward and backward, the combined response is then
+# -3 dB at 1.667 x CFC (100 Hz for CFC 60), the cut-off listed above.
+J211_DESIGN_FACTOR = 2.0775
+# A half-sine pulse as long as one period of the -3 dB frequency loses 4.9 %
+# of its peak to the filter (0.4 % at 1.5 periods, 30 % at half a period), so
+# a shorter contact does not suit the class.
+_MIN_FILTER_PERIODS_PER_PULSE = 1.0
 
 
 def _serialise(value: np.ndarray | Sequence[float]) -> list[float]:
@@ -79,18 +87,31 @@ def cfc_filter(
     time_ms: Iterable[float],
     values: Iterable[float],
     cfc: int,
+    pre_event_value: float | None = None,
 ) -> tuple[np.ndarray, Dict[str, object]]:
     """Apply a phase-neutral Channel Frequency Class low-pass profile.
 
-    A two-pole Butterworth section is run forward and backward, yielding a
-    zero-phase, four-pole-equivalent response.  Irregular histories are first
-    resampled to their median cadence and returned on the original time grid.
+    A two-pole Butterworth section designed at 2.0775 x CFC (SAE J211/1
+    Appendix C) is run forward and backward, yielding a zero-phase response
+    that is -3 dB at the class cut-off.
+
+    A zero-phase filter needs data on both sides of every sample, so the
+    record is extended over three filter time constants.  Before the first
+    sample it continues at ``pre_event_value`` (the known pre-contact state,
+    zero for a wall force or a deceleration) or, when that is None, at its
+    first value; after the last sample it holds its last value.  A crash
+    record usually starts at contact, so mirrored padding would treat the
+    contact spike as a sustained load and report it as the filtered peak.
+    Irregular histories are first resampled to their median cadence and
+    returned on the original time grid.
     """
     t, y = _clean_time_series(time_ms, values)
+    design_hz = J211_DESIGN_FACTOR * float(cfc)
     metadata: Dict[str, object] = {
         "cfc": int(cfc),
         "cutoff_hz": CFC_CUTOFF_HZ.get(int(cfc)),
-        "method": "zero_phase_two_pole_forward_reverse_butterworth",
+        "design_frequency_hz": design_hz,
+        "method": "sae_j211_two_pole_butterworth_forward_reverse",
         "applied": False,
     }
     if t.size < 8 or int(cfc) not in CFC_CUTOFF_HZ:
@@ -104,9 +125,8 @@ def cfc_filter(
         return y.copy(), metadata
     dt_ms = float(np.median(delta_ms))
     sample_rate_hz = 1000.0 / dt_ms
-    cutoff_hz = float(CFC_CUTOFF_HZ[int(cfc)])
     metadata["sample_rate_hz"] = sample_rate_hz
-    if cutoff_hz >= 0.95 * 0.5 * sample_rate_hz:
+    if design_hz >= 0.95 * 0.5 * sample_rate_hz:
         metadata["reason"] = "sample_rate_below_filter_requirement"
         return y.copy(), metadata
 
@@ -115,9 +135,19 @@ def cfc_filter(
         metadata["reason"] = "insufficient_uniform_samples"
         return y.copy(), metadata
     uniform_y = np.interp(uniform_t, t, y)
-    sos = butter(2, cutoff_hz, btype="low", fs=sample_rate_hz, output="sos")
+    sos = butter(2, design_hz, btype="low", fs=sample_rate_hz, output="sos")
+    pad = int(np.ceil(3.0 * sample_rate_hz / design_hz))
+    before = float(uniform_y[0] if pre_event_value is None else pre_event_value)
+    padded = np.concatenate(
+        [np.full(pad, before), uniform_y, np.full(pad, uniform_y[-1])]
+    )
+    metadata["padding"] = {
+        "samples_each_side": pad,
+        "before": "pre-event value" if pre_event_value is not None else "first sample",
+        "after": "last sample",
+    }
     try:
-        filtered_uniform = sosfiltfilt(sos, uniform_y)
+        filtered_uniform = sosfiltfilt(sos, padded, padtype=None)[pad:-pad]
     except ValueError:
         metadata["reason"] = "signal_too_short_for_zero_phase_padding"
         return y.copy(), metadata
@@ -262,6 +292,21 @@ def _frame_rigid_wall_channels(
     }
 
 
+def _compressive(projected: np.ndarray) -> np.ndarray:
+    """Return a wall force as compression-positive.
+
+    A rigid wall can only push.  The dominant sign of the projected channel
+    fixes the sign convention; samples of the opposite sign are numerical
+    artefacts (for example a one-sided difference at the first sample) and
+    are set to zero instead of being folded into compression by abs().
+    """
+    values = np.asarray(projected, dtype=float)
+    if values.size == 0:
+        return values
+    sign = 1.0 if float(np.sum(values)) >= 0.0 else -1.0
+    return np.maximum(sign * values, 0.0)
+
+
 def _project_wall_force(history: Mapping[str, object], axis: np.ndarray) -> np.ndarray:
     force_components = []
     for key in (
@@ -276,7 +321,7 @@ def _project_wall_force(history: Mapping[str, object], axis: np.ndarray) -> np.n
     )
     if n_force > 0:
         vector = np.column_stack([arr[:n_force] for arr in force_components])
-        return np.abs(vector @ axis) * FORCE_DECK_UNIT_TO_KN
+        return _compressive(vector @ axis) * FORCE_DECK_UNIT_TO_KN
 
     impulse_components = [
         _array(history.get(key))
@@ -301,7 +346,9 @@ def _project_wall_force(history: Mapping[str, object], axis: np.ndarray) -> np.n
             time_ms[:n_impulse],
             edge_order=2,
         )
-        return np.abs(projected_force) * FORCE_DECK_UNIT_TO_KN
+        # The net impulse fixes the sign convention of the wall channel.
+        sign = 1.0 if projected_impulse[-1] - projected_impulse[0] >= 0.0 else -1.0
+        return np.maximum(sign * projected_force, 0.0) * FORCE_DECK_UNIT_TO_KN
 
     # Requalification can start from the preserved measurement contract,
     # where the projected force is already stored in kN.
@@ -574,16 +621,26 @@ def build_crash_measurements(
             pulse_source = "impact-face structural acceleration fallback"
             displacement_source = "impact-face structural displacement fallback"
     elif scenario == "fixed_specimen_moving_impactor" and time_ms.size:
+        native_wall_force = force_source != "unavailable" and force_kn.size == time_ms.size
         if independent_wall_kinematics and not effective_prescribed_wall:
             crush_mm = wall_displacement_mm
-            pulse_g = np.maximum(
-                -wall_acceleration_mm_ms2 * 1000.0 / STANDARD_GRAVITY_M_S2,
-                0.0,
-            )
-            pulse_source = "independent OpenCourant rigid-wall main-node acceleration"
             displacement_source = (
                 "independent OpenCourant rigid-wall main-node displacement"
             )
+            if native_wall_force and impactor_mass_kg > 0.0:
+                # The moving wall is a rigid body whose only load is the wall
+                # contact force, so F / M is its exact deceleration.  The
+                # time history resolves it at the history cadence, whereas
+                # the wall node in the animation is sampled once per frame
+                # and misses the contact spike between frames.
+                pulse_g = force_kn * 1000.0 / impactor_mass_kg / STANDARD_GRAVITY_M_S2
+                pulse_source = "OpenCourant rigid-wall force / impactor mass (time history)"
+            else:
+                pulse_g = np.maximum(
+                    -wall_acceleration_mm_ms2 * 1000.0 / STANDARD_GRAVITY_M_S2,
+                    0.0,
+                )
+                pulse_source = "OpenCourant rigid-wall main-node acceleration (animation frames)"
         elif impactor_mass_kg > 0.0 and force_kn.size:
             deceleration_m_s2 = force_kn * 1000.0 / impactor_mass_kg
             impactor_speed = initial_speed - _integrate(time_ms, deceleration_m_s2)
@@ -617,8 +674,14 @@ def build_crash_measurements(
             else "reference acceleration × impactor mass fallback"
         )
 
-    filtered_force, force_filter = cfc_filter(time_ms, force_kn, force_cfc)
-    filtered_pulse, pulse_filter = cfc_filter(time_ms, pulse_g, acceleration_cfc)
+    # The wall force and the deceleration are zero before contact; the
+    # record starts at most one wall gap before it.
+    filtered_force, force_filter = cfc_filter(
+        time_ms, force_kn, force_cfc, pre_event_value=0.0
+    )
+    filtered_pulse, pulse_filter = cfc_filter(
+        time_ms, pulse_g, acceleration_cfc, pre_event_value=0.0
+    )
     filtered_force = np.maximum(filtered_force, 0.0)
     filtered_pulse = np.maximum(filtered_pulse, 0.0)
 
@@ -784,6 +847,27 @@ def build_crash_measurements(
     pulse_duration = (
         float(time_ms[active[-1]] - time_ms[active[0]]) if len(active) >= 2 else 0.0
     )
+    # Contact duration from the force channel, which the acceleration filter
+    # has not widened: the time span in which the wall force exceeds 5 % of
+    # its peak.
+    force_active = (
+        np.flatnonzero(filtered_force >= 0.05 * peak_force) if peak_force > 0.0 else []
+    )
+    contact_duration = (
+        float(time_ms[force_active[-1]] - time_ms[force_active[0]])
+        if len(force_active) >= 2
+        else 0.0
+    )
+    # Velocity of the moving mass along the impact axis at the end of the
+    # record: positive means it is still closing on the structure.
+    if scenario == "moving_body_fixed_wall" and body_velocity_m_s.size:
+        final_closing_speed = float(body_velocity_m_s[-1])
+    elif independent_wall_kinematics and not effective_prescribed_wall and wall_velocity_m_s.size:
+        final_closing_speed = float(wall_velocity_m_s[-1])
+    elif effective_prescribed_wall:
+        final_closing_speed = float(initial_speed)
+    else:
+        final_closing_speed = float(initial_speed - delta_v)
     impactor_ke_loss_kj = (
         0.5 * effective_moving_mass_kg * (v0_ref**2 - final_speed**2) / 1000.0
         if effective_moving_mass_kg > 0.0
@@ -796,6 +880,9 @@ def build_crash_measurements(
         "raw_peak_crushing_force_kN": raw_peak_force,
         "raw_mean_crushing_force_kN": raw_mean_force,
         "crush_force_efficiency": cfe,
+        "raw_crush_force_efficiency": (
+            min(raw_mean_force / raw_peak_force, 1.0) if raw_peak_force > 0.0 else 0.0
+        ),
         "absorbed_energy_kJ": absorbed_energy_kj,
         "force_displacement_energy_kJ": force_energy_kj,
         "loading_force_displacement_energy_kJ": loading_force_energy_kj,
@@ -807,6 +894,9 @@ def build_crash_measurements(
         "peak_acceleration_g": peak_acceleration,
         "delta_v_m_s": delta_v,
         "pulse_duration_ms": pulse_duration,
+        "contact_duration_ms": contact_duration,
+        "initial_speed_m_s": float(initial_speed),
+        "final_closing_speed_m_s": final_closing_speed,
         "force_impulse_N_s": impulse_ns,
     }
     units = {

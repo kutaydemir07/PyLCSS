@@ -65,6 +65,8 @@ def assessment_status(statuses: Iterable[str]) -> str:
         return "fail"
     if "warning" in values:
         return "warning"
-    if any(value != "pass" for value in values):
+    # A check that cannot apply to this model (hourglass energy of elements
+    # without hourglass modes) neither passes evidence nor withholds it.
+    if any(value not in {"pass", "not_applicable"} for value in values):
         return "unverified"
     return "pass"

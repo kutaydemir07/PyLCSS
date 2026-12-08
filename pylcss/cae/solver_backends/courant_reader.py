@@ -664,6 +664,12 @@ def read_animation_frames(
             lambda name: "von" in name or "vonmis" in name,
             reducer="max",
         )
+        # /ANIM/ELEM/THIC: current shell thickness (2DELEM_Thickness).
+        thickness_cell = _extract_cell_scalar(
+            mesh,
+            lambda name: "thickness" in name and "err" not in name,
+            reducer="max",
+        )
         invalid_fields = [
             name
             for name, values in (
@@ -678,6 +684,7 @@ def read_animation_frames(
                 ("failure status", failed_point),
                 ("cell plastic strain", eps_cell),
                 ("cell failure status", failed_cell),
+                ("shell thickness", thickness_cell),
             )
             if values is not None
             and not np.all(np.isfinite(np.asarray(values, dtype=float)))
@@ -750,6 +757,11 @@ def read_animation_frames(
                 "failed_cell": (
                     np.asarray(failed_cell, dtype=float)
                     if failed_cell is not None
+                    else None
+                ),
+                "shell_thickness_cell": (
+                    np.asarray(thickness_cell, dtype=float)
+                    if thickness_cell is not None
                     else None
                 ),
                 "time": float(physical_time),

@@ -119,7 +119,11 @@ def load_entry_for_case(entry: dict[str, Any], case) -> dict[str, Any] | None:
         scoped["magnitude_N"] = magnitude
         if scoped.get("label"):
             quantity = scoped.get("quantity_type")
-            if quantity == "gravity":
+            if quantity == "rotation":
+                # A case factor scales the centrifugal load, which goes with speed squared.
+                rpm = float(scoped.get("rpm") or 0.0) * abs(factor) ** 0.5
+                scoped["label"] = f"ω {rpm:.4g} rpm"
+            elif quantity == "gravity":
                 scoped["label"] = f"g {magnitude / 1000.0:.4g} m/s²"
             elif quantity == "moment":
                 scoped["label"] = f"M {_format_moment(magnitude)}"
@@ -148,7 +152,9 @@ def collect_overlay(study, cache) -> ConditionOverlay:
             continue
         for face in record.get("geometries") or []:
             overlay.constraints.append({"face": face, "viz": record.get("viz") or {}, "part": part.name})
-    modal = study.kind == "fea" and getattr(study.solver, "is_modal", False)
+    # A modal analysis has no loads unless it is prestressed by them.
+    modal = (study.kind == "fea" and getattr(study.solver, "is_modal", False)
+             and not study.solver.get_property("prestressed_modal"))
     for load in study.loads if (study.uses_loads and not modal) else []:
         if not getattr(load, "is_enabled", lambda: True)():
             continue
@@ -174,6 +180,24 @@ def collect_overlay(study, cache) -> ConditionOverlay:
                 "label": f"g {accel / 1000.0:.4g} m/s²",
                 "color": _GRAVITY_COLOR,
                 "part": None,
+                "load_name": load.name(),
+            })
+        elif kind == "rotational_velocity":
+            axis = np.asarray(record["axis"], dtype=float)
+            origin = np.asarray(record["origin"], dtype=float)
+            center = np.asarray(_body_center(study, cache), dtype=float)
+            # Draw the axis where it passes the part.
+            on_axis = origin + float((center - origin) @ axis) * axis
+            overlay.load_vectors.append({
+                "centroid": on_axis.tolist(),
+                "vector": axis.tolist(),
+                "magnitude_N": float(record["rpm"]),
+                "rpm": float(record["rpm"]),
+                "quantity_type": "rotation",
+                "label": f"ω {float(record['rpm']):.4g} rpm",
+                "color": _MOMENT_COLOR,
+                "part": None,
+                "load_case": case,
                 "load_name": load.name(),
             })
         elif kind == "pressure":
@@ -244,6 +268,9 @@ def collect_overlay(study, cache) -> ConditionOverlay:
                     "vector": velocity,
                     "application_scope": record["application_scope"],
                     "wall_gap_mm": record["wall_gap_mm"],
+                    "impactor_shape": record.get("impactor_shape"),
+                    "pole_diameter_mm": record.get("pole_diameter_mm"),
+                    "pole_axis": record.get("pole_axis"),
                 })
                 overlay.load_vectors.append({
                     "centroid": center,

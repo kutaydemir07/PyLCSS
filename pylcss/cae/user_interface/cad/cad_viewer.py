@@ -318,6 +318,7 @@ class CQ3DViewer(
         self._crash_wall_actor = None
         self._crash_wall_outline_actor = None
         self._crash_wall_label_actor = None
+        self._crash_weld_actor = None
         self._crash_wall_info = None
 
         # Crash panel (hidden until crash results arrive)
@@ -591,8 +592,8 @@ class CQ3DViewer(
         self._btn_extrema.setIcon(self._toolbar_icon("fa5s.crosshairs"))
         self._btn_extrema.setCheckable(True)
         self._btn_extrema.setToolTip(
-            "Mark the physical locations of the minimum and maximum active "
-            "result value. Markers update with each impact-animation frame."
+            "Mark where the shown result field is smallest and largest. "
+            "The markers follow the animation frame when one plays."
         )
         self._btn_extrema.toggled.connect(self._toggle_result_extrema)
         self._add_toolbar_widget(self._btn_extrema)
@@ -605,6 +606,21 @@ class CQ3DViewer(
         )
         self._btn_undeformed.toggled.connect(self._toggle_undeformed_overlay)
         self._add_toolbar_widget(self._btn_undeformed)
+
+        self._btn_animate = QtWidgets.QToolButton()
+        self._btn_animate.setIcon(self._toolbar_icon("fa5s.play"))
+        self._btn_animate.setCheckable(True)
+        self._btn_animate.setToolTip(
+            "Animate the deformed shape: a mode shape swings between its two "
+            "extremes, a static result grows from no load to the full load."
+        )
+        self._btn_animate.toggled.connect(self.set_result_animation)
+        self._add_toolbar_widget(self._btn_animate)
+        self._set_toolbar_widget_visible(self._btn_animate, False)
+        self._result_anim = None
+        self._animation_timer = QtCore.QTimer(self)
+        self._animation_timer.setInterval(33)
+        self._animation_timer.timeout.connect(self._step_result_animation)
 
         # Result field switching is managed via the node property inspector.
         self._field_label = QtWidgets.QLabel("Field")
@@ -646,6 +662,7 @@ class CQ3DViewer(
             (self._btn_section, "fa5s.cut"),
             (self._btn_extrema, "fa5s.crosshairs"),
             (self._btn_undeformed, "fa5s.clone"),
+            (self._btn_animate, "fa5s.play"),
         )
 
         self._btn_pick_faces = None
@@ -679,6 +696,7 @@ class CQ3DViewer(
                 "_crash_wall_actor",
                 "_crash_wall_outline_actor",
                 "_crash_wall_label_actor",
+                "_crash_weld_actor",
             )
         )
         for actor in candidates:
@@ -806,6 +824,8 @@ class CQ3DViewer(
                 self._last_result_data = None
                 self._set_toolbar_widget_visible(self._scale_label, False)
                 self._set_toolbar_widget_visible(self._scale_combo, False)
+                self.set_result_animation(False)
+                self._set_toolbar_widget_visible(self._btn_animate, False)
             return
 
         from .result_fields import (
@@ -820,6 +840,8 @@ class CQ3DViewer(
             self._set_toolbar_widget_visible(self._field_combo, False)
             self._set_toolbar_widget_visible(self._scale_label, False)
             self._set_toolbar_widget_visible(self._scale_combo, False)
+            self.set_result_animation(False)
+            self._set_toolbar_widget_visible(self._btn_animate, False)
             return
 
         self._last_result_data = dict(data)
@@ -846,6 +868,10 @@ class CQ3DViewer(
         has_displacement = data.get("displacement") is not None and not data.get("is_envelope")
         self._set_toolbar_widget_visible(self._scale_label, has_displacement)
         self._set_toolbar_widget_visible(self._scale_combo, has_displacement)
+        animated = has_displacement and data.get("type") in {"fea", "external_solver", "modal"}
+        self._set_toolbar_widget_visible(self._btn_animate, animated)
+        if not animated:
+            self.set_result_animation(False)
         if has_displacement and data.get("type") in {"fea", "external_solver", "modal"}:
             scale = result_deformation_scale(data)
             auto = data.get("auto_deformation_scale", 1.0)

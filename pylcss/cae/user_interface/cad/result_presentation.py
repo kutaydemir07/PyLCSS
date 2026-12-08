@@ -45,7 +45,10 @@ def run_status(data: dict[str, Any]) -> str:
         return {"queued": "Queued", "running": "Running", "not_run": "Not run", "not_started": "Not started"}[status]
     if "missing" in status or "unavailable" in status:
         return "Results unavailable"
-    if data.get("converged") is not None:
+    # A linear static solve has no iterations to converge.
+    linear = (str(data.get("type") or "") in {"fea", "external_solver"}
+              and str(data.get("analysis_type") or "Linear") == "Linear")
+    if data.get("converged") is not None and not (linear and data["converged"]):
         return "Converged" if data["converged"] else "Not converged"
     return "Completed"
 
@@ -134,6 +137,7 @@ def crash_status_rows(data: dict[str, Any]) -> list[tuple[str, str]]:
     return [
         ("Solver completion", completion),
         ("Numerical quality", labels.get(quality.get("numerical_status"), "Not evaluated")),
+        ("Event and filters", labels.get(quality.get("measurement_status"), "Not evaluated")),
         ("Physical validation", labels.get(quality.get("physical_validation_status"), "Unverified")),
     ]
 
@@ -156,6 +160,26 @@ def is_lattice_result(data: dict[str, Any]) -> bool:
     )
 
 
+def unit_text(unit: str) -> str:
+    """One spelling per unit: N·mm, not "N mm" or "N-mm"."""
+    return unit.replace("N mm", "N·mm").replace("N-mm", "N·mm")
+
+
+def format_number(number: float) -> str:
+    """Engineering display: 1,648.4, 22.07, 0.01711; scientific only below 1e-3 or from 1e6."""
+    if number == 0.0:
+        return "0"
+    magnitude = abs(number)
+    if magnitude < 1e-3 or magnitude >= 1e6:
+        return f"{number:.3g}"
+    digits = int(np.floor(np.log10(magnitude))) + 1
+    decimals = max(0, (5 if magnitude >= 1e3 else 4) - digits)
+    text = f"{number:,.{decimals}f}"
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text
+
+
 def metric_value(value: Any, unit: str = "", scale: float = 1.0) -> str:
     if value is None:
         return "—"
@@ -169,7 +193,7 @@ def metric_value(value: Any, unit: str = "", scale: float = 1.0) -> str:
         if 0 < abs(number) < 0.05:
             return f"{number:.3g}%"
         return f"{number:.1f}%"
-    return f"{number:.4g} {unit}".strip()
+    return f"{format_number(number)} {unit_text(unit)}".strip()
 
 
 def lattice_material_rows(data: dict[str, Any]) -> list[tuple[str, str, str]]:
@@ -306,7 +330,7 @@ def result_metric_sections(data: dict[str, Any]) -> list[tuple[str, list[tuple[s
         cases = [c for c in source.get("structural_cases") or [] if isinstance(c, dict)]
         displacements = [c["maximum_displacement"] for c in cases if c.get("maximum_displacement") is not None]
         add(rows, "Optimized peak displacement" if lattice_solve else "Peak displacement", max(displacements) if displacements else source.get("peak_displacement"), "mm", "Peak response of the optimized density model across structural cases.")
-        add(rows, "Optimized compliance" if lattice_solve else "Structural compliance", source.get("compliance"), "N mm", "Work done by the applied loads. Lower compliance means greater stiffness under the same loads.")
+        add(rows, "Optimized compliance" if lattice_solve else "Structural compliance", source.get("compliance"), "N·mm", "F·u, the applied loads times their displacements. Lower compliance means greater stiffness under the same loads.")
         add(rows, "Aggregated stress", source.get("stress_pnorm"), "MPa", "Optimization stress constraint measure.")
         add(rows, "Allowable aggregated stress", _mapping(source.get("stress_aggregation")).get("allowable_stress"), "MPa", "Limit applied to the optimizer's stress measure.")
         add(rows, "Objective improvement", source.get("objective_reduction_pct"), "%", "Reduction within the final continuation stage; negative means an increase.")
@@ -346,15 +370,25 @@ def result_metric_sections(data: dict[str, Any]) -> list[tuple[str, list[tuple[s
         add(rows, "Peak von Mises stress", _peak(analysis, "stress", "peak_stress_nodal", "max_stress_gauss"), "MPa", "Peak nodal stress from the FEA solve.")
         add(rows, "Peak displacement", _peak(analysis, "displacement", "peak_displacement", vector=True), "mm", "Maximum displacement magnitude from the FEA solve.")
         add(rows, "Peak equivalent plastic strain", analysis.get("peak_plastic_strain"), meaning="Maximum nodal equivalent plastic strain (PEEQ) from a plastic solve.")
-        add(rows, "Minimum yield safety factor", analysis.get("minimum_yield_safety_factor", analysis.get("min_safety_factor")), meaning="Yield strength divided by peak stress; values below 1 exceed yield.")
+        basis = str(analysis.get("safety_factor_basis") or "Von Mises (Ductile)")
+        if basis.startswith("Maximum Principal"):
+            add(rows, "Minimum safety factor", analysis.get("min_safety_factor"),
+                meaning="Tensile strength divided by the largest principal stress; below 1 the brittle material fractures.")
+        elif basis.startswith("Mohr"):
+            add(rows, "Minimum safety factor", analysis.get("min_safety_factor"),
+                meaning="Mohr-Coulomb: tension against the tensile strength plus compression against the compressive strength; below 1 the brittle material fractures.")
+        else:
+            add(rows, "Minimum yield safety factor", analysis.get("minimum_yield_safety_factor", analysis.get("min_safety_factor")), meaning="Yield strength divided by peak stress; values below 1 exceed yield.")
         if analysis.get("equilibrium_error_pct") is not None:
             add(rows, "Force equilibrium error", analysis.get("equilibrium_error_pct"), "%", "Net resultant imbalance relative to applied/reaction force magnitude.")
         add(rows, "Moment residual", analysis.get("moment_residual_nmm"), "N·mm",
             "Magnitude of the moment imbalance about the global origin.")
         add(rows, "Moment equilibrium error", analysis.get("moment_equilibrium_error_pct"), "%",
             "Residual relative to the sum of applied nodal moment magnitudes about the global origin.")
-        add(rows, "Structural compliance", analysis.get("compliance"), "N mm", "Work done by the applied loads in the FEA model.")
-        add(rows, "Strain energy", analysis.get("strain_energy"), "N mm")
+        add(rows, "Structural compliance", analysis.get("compliance"), "N·mm",
+            "F·u, the applied loads times their displacements; twice the strain energy in a linear solve.")
+        add(rows, "Strain energy", analysis.get("strain_energy"), "N·mm",
+            "Elastic energy stored in the deformed parts.")
         if not topology:
             add(rows, "Volume", analysis.get("volume"), "mm³")
             add(rows, "Mass", analysis.get("mass"), "kg", scale=1000)
@@ -368,6 +402,25 @@ def result_metric_sections(data: dict[str, Any]) -> list[tuple[str, list[tuple[s
             add(rows, "Compliance change on refinement", study.get("compliance_rel_change"), "%", "Difference between the two finest FEA meshes.", 100)
         if rows:
             sections.append(("FEA analysis" if topology else "Structural results", rows))
+        reactions = [r for r in analysis.get("support_reactions") or [] if isinstance(r, dict)]
+        if reactions and not topology:
+            rows = []
+            for reaction in reactions:
+                components = ", ".join(
+                    f"F{axis} {format_number(float(reaction.get(f'f{axis.lower()}', 0.0)))}" for axis in "XYZ"
+                )
+                moment = reaction.get("resultant_moment_centroid_nmm")
+                meaning = f"{components} N"
+                if moment is not None:
+                    meaning += (
+                        f"; moment about the support centroid "
+                        f"{format_number(float(moment))} N·mm"
+                    )
+                if reaction.get("shared_dofs"):
+                    meaning += ". Shares nodes with another support, so the split between them is not unique."
+                rows.append((str(reaction.get("name") or "Support"),
+                             f"{format_number(float(reaction.get('resultant_n', 0.0)))} N", meaning))
+            sections.append(("Support reactions", rows))
 
     return sections
 
@@ -384,16 +437,64 @@ def result_notices(data: dict[str, Any]) -> list[str]:
         error = data.get("fea_analysis_error") or data.get("validation_error")
         if error:
             notices.append(f"FEA analysis: {error}")
+    singularity = support_peak_notice(data)
+    if singularity:
+        notices.append(singularity)
     for warning in data.get("warnings") or []:
         if isinstance(warning, str) and warning and warning not in notices:
             notices.append(warning)
     return notices
 
 
+def support_peak_notice(data: dict[str, Any]) -> str | None:
+    """Warn when the peak stress sits on a support, where it may be a singularity."""
+    if data.get("type") not in {"fea", "external_solver"} or data.get("is_envelope"):
+        return None
+    stress = data.get("stress")
+    supported = data.get("reaction_node_ids")
+    if stress is None or supported is None:
+        return None
+    try:
+        import numpy as np
+
+        values = np.asarray(stress, dtype=float).reshape(-1)
+        nodes = np.asarray(supported, dtype=int).reshape(-1)
+        if not values.size or not nodes.size or not np.isfinite(values).any():
+            return None
+        peak = int(np.nanargmax(values))
+    except (TypeError, ValueError):
+        return None
+    if peak not in set(nodes.tolist()):
+        # Nodal stresses at a clamped edge are extrapolated; the peak often
+        # shows on the first node off the support. Within about one element
+        # of a support it is the same singularity.
+        mesh = data.get("mesh")
+        volumes = data.get("element_volumes")
+        if mesh is None or volumes is None or not np.size(volumes):
+            return None
+        coords = np.asarray(mesh.p, dtype=float).T
+        nodes = nodes[(nodes >= 0) & (nodes < coords.shape[0])]
+        if not nodes.size:
+            return None
+        # Edge length of a regular tetrahedron of the median element volume.
+        size = float((6.0 * np.sqrt(2.0) * float(np.median(volumes))) ** (1.0 / 3.0))
+        distance = float(np.min(np.linalg.norm(coords[nodes] - coords[peak], axis=1)))
+        if distance > 1.5 * size:
+            return None
+    return (
+        "The peak von Mises stress is at a support. A rigid support makes the stress at its "
+        "edges grow as the mesh is refined, so this peak is not a strength value: judge the "
+        "stress a short distance away, or refine the mesh there and see whether it converges."
+    )
+
+
 def crash_check_percent(data: dict[str, Any], check_id: str, fallback_key: str | None = None) -> float | None:
     checks = _mapping(data.get("quality")).get("checks") or []
     for check in checks:
         if isinstance(check, dict) and check.get("id") == check_id and check.get("value") is not None:
+            # A check that cannot apply carries its reason as text.
+            if isinstance(check["value"], str):
+                return None
             return float(check["value"])
     value = data.get(fallback_key) if fallback_key else None
     return float(value) * 100.0 if value is not None else None

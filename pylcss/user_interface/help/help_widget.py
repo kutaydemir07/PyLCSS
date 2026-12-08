@@ -178,15 +178,23 @@ pip install -e ".[mdao,cae]"</pre>
 
     "Meshing": _page("""
 <h1>Meshing</h1>
-<p>PyLCSS uses Gmsh to create solid tetrahedral and triangular shell meshes. You can apply local sizing to selected CAD faces.</p>
+<p>PyLCSS uses Gmsh to create solid tetrahedral and quad-dominant or triangular shell meshes. You can apply local sizing to selected CAD faces.</p>
 <table>
 <tr><th>Mesh Type</th><th>Element Type</th><th>Recommended Application</th></tr>
 <tr><td><b>Tet (Linear)</b></td><td>C3D4</td><td>Fast preliminary checks and coarse screening.</td></tr>
 <tr><td><b>Tet10 (Quadratic)</b></td><td>C3D10</td><td>Static solid stress, bending, and modal frequency analysis.</td></tr>
-<tr><td><b>Shell Triangles</b></td><td>S3 / Thin Shell</td><td>OpenCourant crash models. The CAD input must be a true midsurface.</td></tr>
+<tr><td><b>Shell (quad-dominant)</b></td><td>4-node QEPH shells, triangles only where needed</td><td>OpenCourant crash models. Keep triangles below about 5 %.</td></tr>
+<tr><td><b>Shell (triangles only)</b></td><td>3-node C0 shells</td><td>Quick crash screening; triangles fold stiffer than quads.</td></tr>
 </table>
-<p>The node rejects collapsed elements and calculates mean-ratio quality. Always inspect element quality and perform mesh convergence studies on key design values.</p>
-<div class="warn"><b>Midsurface warning:</b> Meshing the outer skin of a thick solid as a Shell does not extract a physical midsurface. Use dedicated midsurface geometry or import shell sheets.</div>
+<p>The node rejects collapsed elements and calculates mean-ratio quality; quad shells also report Jacobian ratio, warpage and corner angles, and folded quads are rejected. Always inspect element quality and perform mesh convergence studies on key design values. For folding crash parts, use at least five elements per fold wave.</p>
+<h2>Shells from Solid Parts</h2>
+<p>A shell mesh of a sheet part lies on its midsurface. When the CAD part is a thin solid, <b>Solid parts</b> sets what is meshed:</p>
+<ul>
+<li><b>Automatic:</b> the midsurface when the solid is one wall of constant thickness, otherwise the outer skin with a warning.</li>
+<li><b>Midsurface:</b> always the midsurface; a solid without one constant wall is refused with the reason (ribs, T-joints, solid bars or tapered walls).</li>
+<li><b>Outer skin:</b> every face of the solid as a closed hollow shell, for a part that really is a closed sheet body.</li>
+</ul>
+<p>The midsurface sits halfway between the two wall faces. Set the shell thickness to <b>From geometry</b> to use the measured wall; a typed thickness that differs by more than 2 % gets a warning. Selections on the solid faces still find the midsurface nodes, half a wall away. A rounded sheet edge shortens the midsurface by the round radius.</p>
 """, "CAE — CAD and Simulation"),
 
     "Static FEA": _page("""
@@ -237,14 +245,27 @@ pip install -e ".[mdao,cae]"</pre>
 
     "Impact": _page("""
 <h1>Impact and Crashworthiness</h1>
-<p>A <b>Crash</b> study uses OpenCourant to run explicit dynamics for one deformable component.</p>
+<p>A <b>Crash</b> study uses OpenCourant to run explicit dynamics for one deformable part or an assembly of parts.</p>
 <h2>Scenario Setup</h2>
 <ul>
-<li><b>Fixed specimen + moving impactor:</b> Select the impact face and mount the specimen with a support. Positive impactor mass allows deceleration. Zero mass imposes constant wall velocity.</li>
-<li><b>Moving body + fixed wall:</b> Set the body's initial velocity. The body is free to move and can carry optional ballast at its trailing end.</li>
-<li><b>Prescribed moving wall:</b> Select the impact face and set the constant wall velocity. Include external work when interpreting the energy balance.</li>
+<li><b>Moving impactor:</b> Select the impact face and mount the specimen with a support. Positive impactor mass allows deceleration. Zero mass imposes constant wall velocity.</li>
+<li><b>Moving body:</b> Set the body's initial velocity. The body is free to move and can carry optional ballast at its trailing end.</li>
+<li><b>Prescribed wall motion:</b> Select the impact face and set the constant wall velocity. Include external work when interpreting the energy balance.</li>
 </ul>
-<p>Velocity is entered in m/s, mass in kg, and End time in ms. The Solver panel shows output controls. Advanced settings contains CFC filtering, time-step controls, and the run output folder.</p>
+<p>Velocity is entered in m/s, mass in kg, and End time in ms. Run until the impactor has stopped or rebounded. The Solver panel shows output controls. Advanced settings contains CFC filtering, time-step controls, and the run output folder.</p>
+<p>On shells, <b>Fixed</b> clamps translations and rotations, <b>Pinned</b> leaves the rotations free, and a <b>Symmetry</b> support also holds the two rotations about the in-plane axes.</p>
+<h2>Impactor</h2>
+<p>A <b>Flat wall</b> is a rigid plane. A <b>Rigid pole</b> is a cylinder of the given diameter, for side-pole impacts; its axis must cross the velocity. A pole moves on a prescribed path, so it carries no impactor mass: drive it at constant speed, or choose Moving body to drive the part into a fixed pole.</p>
+<h2>Material</h2>
+<p>Plastic hardening is <b>Bilinear</b> (yield strength and tangent modulus) or a <b>Flow curve</b> of true stress against plastic strain, typed in, pasted from a spreadsheet or taken from a preset. Cowper-Symonds adds strain-rate hardening. With element deletion on, the failure model is one of:</p>
+<ul>
+<li><b>Plastic strain:</b> an element is deleted at a fixed equivalent plastic strain.</li>
+<li><b>Triaxiality curve (GISSMO):</b> damage builds up along the strain path against a fracture strain that depends on the stress state; the element is deleted when damage reaches 1.</li>
+<li><b>Principal strain:</b> an element is deleted when its largest principal strain passes a limit.</li>
+</ul>
+<h2>Assemblies and Spot Welds</h2>
+<p>Each part keeps its own material and shell thickness. <b>Self-contact</b> in the impact settings covers the folds of each wall and contact between the parts; with it off, the parts pass through each other. Supports and the impact face select nodes on their own part only.</p>
+<p>Under <b>Solver &rarr; Spot Welds</b>, a row joins two sheet parts where their flanges overlap. Welds are placed at the pitch along the overlap, deepest inside it first, so a narrow flange gets one row. Each weld is a beam of the nugget diameter (<code>*MAT_SPOTWELD</code>) tied to both sheets by <code>*CONTACT_SPOTWELD</code>. A normal or shear failure force breaks the weld. Model flanges that touch: their midsurfaces lie half of both thicknesses apart. The Starter reports that the weld stiffness was adjusted and lists small initial penetrations between touching flanges; both are expected.</p>
 <h2>Crash Performance Indicators (KPIs)</h2>
 <p>The Results panel reports component crashworthiness metrics.</p>
 <ul>
@@ -253,16 +274,18 @@ pip install -e ".[mdao,cae]"</pre>
 <li><b>Peak Crushing Force ($F_{\\text{peak}}$) & Mean Force ($F_{\\text{mean}}$):</b> Displayed in kN.</li>
 <li><b>Crush stroke and internal energy.</b> Maximum reported crush stroke in mm and internal energy at the end of the run in kJ. Review plastic work separately when the solver reports it.</li>
 <li><b>Eroded Elements:</b> Number of failed elements removed by constitutive criteria.</li>
+<li><b>Peak shell thinning and minimum thickness:</b> the largest drop of shell thickness from the nominal sheet. A crushed wall often thickens, so 0 % is a valid result.</li>
+<li><b>Assemblies:</b> the <b>Parts</b> table lists mass, internal energy, peak plastic strain and eroded elements of each part; the <b>Spot Welds</b> table lists each weld and when it broke. In the 3D animation intact welds are green and broken ones red.</li>
 </ul>
 <h2>Solution Quality and Energy Gates</h2>
-<p>Results lists solver completion, numerical quality, and physical validation. Numerical checks screen the run. Physical validation requires correlation with a test.</p>
+<p>Results lists solver completion, numerical quality, event and filter checks, and physical validation. Numerical checks screen the run. The event and filter checks confirm that the impactor stopped before the end time and that the contact lasts at least one period of each CFC cut-off frequency, below which the filter flattens the peak by 5 % or more. Physical validation requires correlation with a test.</p>
 <ul>
 <li><b>Energy Balance Error:</b> Must remain &le; 5% for a qualified solution.</li>
-<li><b>Hourglass Energy Ratio:</b> Must remain &le; 10% of total energy.</li>
+<li><b>Hourglass Energy Ratio:</b> Must remain &le; 10% of total energy. Not applicable to all-triangle shells and tetrahedra, which have no hourglass modes.</li>
 <li><b>Hourglass + Contact Energy:</b> Combined artificial dissipation must remain &le; 15%.</li>
 <li><b>Added mass.</b> The check uses the peak solver-reported percentage relative to the original system mass, including mass added at startup. Up to 1% passes, up to 3% requires review, and values above 3% fail the check.</li>
 </ul>
-<div class="tip">Open <b>Checks &amp; Tables</b> for diagnostics and <b>Crash Curves</b> for force, energy, velocity, and deceleration histories. Click a curve to inspect the nearest saved animation frame. Use <b>Scale</b> in the playback bar to change displayed deformation.</div>
+<div class="tip">Open <b>Checks &amp; Tables</b> (Solution Checks) for diagnostics and <b>Crash Curves</b> for force, energy, velocity, and deceleration histories. Click a curve to inspect the nearest saved animation frame. Use <b>Scale</b> in the playback bar to change displayed deformation. Shell models can also show <b>Shell Thickness</b> and <b>Shell Thinning</b>.</div>
 """, "CAE — CAD and Simulation"),
 
     "Topology Optimization": _page("""

@@ -14,7 +14,7 @@ from pylcss.process_utils import windows_io_path
 
 from pylcss.cae.solver_backends.base import ExternalRunConfig, SolverBackendError
 from pylcss.cae.solver_backends.execution import make_work_dir, tail
-from pylcss.cae.solver_backends.mesh import compact_tet4_mesh
+from pylcss.cae.solver_backends.mesh import compact_tet4_mesh, shell_quad_triangles
 from pylcss.cae.solver_backends.opencourant_deck import (
     _build_engine_deck,
     _build_keyword_deck,
@@ -93,7 +93,8 @@ def _mesh_element_count(mesh: Any) -> int | None:
         return None
     if len(shape) != 2 or shape[1] <= 0:
         return None
-    return int(shape[1])
+    # Each quadrilateral shell is stored as two display triangles.
+    return int(shape[1]) - int(shell_quad_triangles(mesh).shape[0])
 
 
 def _find_engine_deck(work_dir: Path, job_name: str) -> Path:

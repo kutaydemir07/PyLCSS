@@ -13,6 +13,7 @@ from .crash_materials import (
     IMPACT_MATERIAL_PRESETS,
     add_impact_material_properties,
     impact_material_payload,
+    preset_flow_curve,
 )
 from .fem_helpers import MATERIAL_DATABASE
 from .settings import SettingsBlock, StudyError
@@ -31,6 +32,8 @@ PRESET_OWNED_PROPERTIES = frozenset(
         "failure_strain",
         "strain_rate_c",
         "strain_rate_p",
+        "hardening_law",
+        "flow_curve",
     }
 )
 
@@ -73,6 +76,9 @@ def _same_number(first: Any, second: Any) -> bool:
 
 # FEA material law: linear elastic, or yield with a bilinear hardening slope.
 FEA_PLASTICITY_MODELS = ("Linear Elastic", "Bilinear Isotropic Hardening")
+# Basis of the FEA safety factor: yield for ductile metals; the tensile (and
+# compressive) strength for brittle materials such as cast iron or ceramics.
+FAILURE_CRITERIA = ("Von Mises (Ductile)", "Maximum Principal Stress (Brittle)", "Mohr-Coulomb (Brittle)")
 
 
 class MaterialSettings(SettingsBlock):
@@ -91,6 +97,9 @@ class MaterialSettings(SettingsBlock):
         self.create_property("yield_strength", 0.0, widget_type="float")
         self.create_property("tangent_modulus", 0.0, widget_type="float")
         self.create_property("plasticity", "Linear Elastic", widget_type="combo", items=FEA_PLASTICITY_MODELS)
+        self.create_property("failure_criterion", FAILURE_CRITERIA[0], widget_type="combo", items=FAILURE_CRITERIA)
+        self.create_property("tensile_strength", 0.0, widget_type="float")
+        self.create_property("compressive_strength", 0.0, widget_type="float")
         add_impact_material_properties(self)
 
     def update(self, values: dict[str, Any]) -> list[str]:
@@ -106,7 +115,6 @@ class MaterialSettings(SettingsBlock):
     def set_property(self, name: str, value: Any, push_undo: bool = True) -> None:
         super().set_property(name, value, push_undo=push_undo)
         if name == "preset" and value != "Custom":
-            self._dropped_flow_curve_preset: str | None = None
             values = _preset_values(value)
             for field, key in (("youngs_modulus", "E"), ("poissons_ratio", "nu"), ("density", "rho")):
                 if key in values:
@@ -116,14 +124,23 @@ class MaterialSettings(SettingsBlock):
                     super().set_property(field, float(values[field]))
                 elif self.has_property(field):
                     super().set_property(field, self._specs[field].default)
+            if self.has_property("flow_curve"):
+                curve = preset_flow_curve(value)
+                super().set_property("flow_curve", curve)
+                super().set_property("hardening_law", "Flow curve" if curve else "Bilinear")
+            return
+        if name in ("flow_curve", "hardening_law"):
+            preset = self.get_property("preset")
+            curve = preset_flow_curve(preset)
+            expected = curve if name == "flow_curve" else ("Flow curve" if curve else "Bilinear")
+            if preset != "Custom" and value != expected:
+                super().set_property("preset", "Custom")
             return
         if name in PRESET_OWNED_PROPERTIES:
             preset = self.get_property("preset")
             values = _preset_values(preset)
             key = _PRESET_KEY_MAP.get(name, name)
             if key in values and not _same_number(value, values[key]):
-                if values.get("plastic_strain_curve"):
-                    self._dropped_flow_curve_preset = str(preset)
                 super().set_property("preset", "Custom")
 
     def elastic_constants(self) -> tuple[float, float, float]:
@@ -163,6 +180,21 @@ class MaterialSettings(SettingsBlock):
         if sigma_y > 0.0:
             payload["yield_strength"] = sigma_y
             payload["tangent_modulus"] = Et
+        criterion = str(self.get_property("failure_criterion") or FAILURE_CRITERIA[0])
+        if criterion != FAILURE_CRITERIA[0]:
+            try:
+                tensile = float(self.get_property("tensile_strength") or 0.0)
+                compressive = float(self.get_property("compressive_strength") or 0.0)
+            except (TypeError, ValueError) as exc:
+                raise StudyError("Tensile and compressive strength must be numeric.") from exc
+            if tensile <= 0.0:
+                raise StudyError(f"{criterion} needs a tensile strength greater than zero.")
+            if criterion.startswith("Mohr") and compressive <= 0.0:
+                raise StudyError("Mohr-Coulomb needs a compressive strength greater than zero.")
+            payload["failure_criterion"] = criterion
+            payload["tensile_strength"] = tensile
+            if compressive > 0.0:
+                payload["compressive_strength"] = compressive
         return payload
 
     def impact_payload(self) -> dict[str, Any]:
@@ -170,7 +202,4 @@ class MaterialSettings(SettingsBlock):
         payload = impact_material_payload(self, elastic=self.elastic_constants())
         if payload is None:
             raise StudyError(self.get_error() or "Invalid impact material.")
-        dropped = getattr(self, "_dropped_flow_curve_preset", None)
-        if dropped and self.get_property("preset") == "Custom":
-            payload["_dropped_flow_curve_preset"] = dropped
         return payload

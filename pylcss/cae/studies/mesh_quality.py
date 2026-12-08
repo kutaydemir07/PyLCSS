@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
-"""Triangle and tetrahedron mesh quality checks using NumPy.
+"""Triangle, quadrilateral-shell and tetrahedron mesh quality checks using NumPy.
 
 The reported ``mean_ratio`` is dimensionless and equals one for an ideal
 equilateral triangle/tetrahedron and approaches zero for a collapsed element.
@@ -10,7 +10,7 @@ an element formulation's Jacobian checks or a mesh-convergence study.
 
 from __future__ import annotations
 
-from typing import NotRequired, Protocol, TypedDict
+from typing import Any, NotRequired, Protocol, TypedDict
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -39,6 +39,15 @@ class MeshQualityReport(TypedDict):
     assessment: str
     min_jacobian_ratio_bound: NotRequired[float]
     invalid_jacobian_count: NotRequired[int]
+    shell_quad_count: NotRequired[int]
+    shell_triangle_count: NotRequired[int]
+    shell_element_count: NotRequired[int]
+    shell_triangle_share: NotRequired[float]
+    max_quad_warpage_deg: NotRequired[float]
+    min_quad_jacobian_ratio: NotRequired[float]
+    p05_quad_jacobian_ratio: NotRequired[float]
+    min_quad_angle_deg: NotRequired[float]
+    max_quad_angle_deg: NotRequired[float]
 
 
 _TET_EDGES = np.asarray(
@@ -176,6 +185,11 @@ def assess_mesh_quality(mesh: MeshLike) -> MeshQualityReport:
         "solver_ready": bool(solver_ready),
         "assessment": assessment,
     }
+    if kind == "triangle":
+        report.update(_shell_element_metrics(mesh, points, elements))
+        if report.get("min_quad_jacobian_ratio", 1.0) <= 0.0:
+            report["solver_ready"] = False
+            report["assessment"] = "Rejected: concave or folded quadrilateral shells"
     if kind == "tetrahedron":
         from pylcss.cae.solver_backends.mesh import tet10_connectivity
         from pylcss.cae.solver_backends.tet10_geometry import jacobian_ratio_bounds, valid_jacobians
@@ -195,11 +209,77 @@ def assess_mesh_quality(mesh: MeshLike) -> MeshQualityReport:
     return report
 
 
+def _shell_element_metrics(mesh: MeshLike, points: np.ndarray, triangles: int) -> dict[str, Any]:
+    """Quad and triangle counts with the usual crash-mesh quad checks.
+
+    Warpage is the largest angle between the two triangle normals of either
+    diagonal split; the Jacobian ratio is the smallest over the largest corner
+    determinant measured in the element plane, as pre-processors report them.
+    """
+    from pylcss.cae.solver_backends.mesh import shell_quad_triangles
+
+    pairs = shell_quad_triangles(mesh)
+    quads = int(pairs.shape[0])
+    shells = triangles - quads
+    metrics: dict[str, Any] = {
+        "shell_quad_count": quads,
+        "shell_triangle_count": shells - quads,
+        "shell_element_count": shells,
+        "shell_triangle_share": (shells - quads) / shells if shells else 0.0,
+    }
+    if not quads:
+        return metrics
+    t = np.asarray(mesh.t, dtype=int)
+    first, second = t[:, pairs[:, 0]].T, t[:, pairs[:, 1]].T
+    quad = np.column_stack([first, second[:, 2]])
+    xyz = points[:3].T[quad]
+
+    def normal(a: int, b: int, c: int) -> np.ndarray:
+        n = np.cross(xyz[:, b] - xyz[:, a], xyz[:, c] - xyz[:, a])
+        return n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-300)
+
+    def angle(n1: np.ndarray, n2: np.ndarray) -> np.ndarray:
+        return np.degrees(np.arccos(np.clip(np.einsum("ij,ij->i", n1, n2), -1.0, 1.0)))
+
+    warpage = np.maximum(angle(normal(0, 1, 2), normal(0, 2, 3)),
+                         angle(normal(1, 2, 3), normal(1, 3, 0)))
+    plane = np.cross(xyz[:, 2] - xyz[:, 0], xyz[:, 3] - xyz[:, 1])
+    plane /= np.maximum(np.linalg.norm(plane, axis=1, keepdims=True), 1e-300)
+    determinants = np.empty((quads, 4))
+    corner_angles = np.empty((quads, 4))
+    for corner in range(4):
+        e1 = xyz[:, (corner + 1) % 4] - xyz[:, corner]
+        e2 = xyz[:, (corner + 3) % 4] - xyz[:, corner]
+        determinants[:, corner] = np.einsum("ij,ij->i", plane, np.cross(e1, e2))
+        cosine = np.einsum("ij,ij->i", e1, e2) / np.maximum(
+            np.linalg.norm(e1, axis=1) * np.linalg.norm(e2, axis=1), 1e-300)
+        corner_angles[:, corner] = np.degrees(np.arccos(np.clip(cosine, -1.0, 1.0)))
+    largest = np.max(np.abs(determinants), axis=1)
+    jacobian = np.divide(np.min(determinants, axis=1), largest,
+                         out=np.zeros(quads), where=largest > 0.0)
+    metrics.update({
+        "max_quad_warpage_deg": float(np.max(warpage)),
+        "min_quad_jacobian_ratio": float(np.min(jacobian)),
+        "p05_quad_jacobian_ratio": float(np.percentile(jacobian, 5.0)),
+        "min_quad_angle_deg": float(np.min(corner_angles)),
+        "max_quad_angle_deg": float(np.max(corner_angles)),
+    })
+    return metrics
+
+
 def attach_mesh_quality(mesh: MeshLike) -> MeshQualityReport:
     """Assess ``mesh`` and attach the serialisable report for downstream UI."""
     report = assess_mesh_quality(mesh)
     try:
         mesh.quality_report = report
+        if report.get("invalid_jacobian_count") == 0:
+            from pylcss.cae.solver_backends.mesh import tet10_connectivity
+            from pylcss.cae.solver_backends.tet10_geometry import tet10_geometry_stamp
+
+            cells = tet10_connectivity(mesh)
+            mesh.tet10_jacobians_verified = tet10_geometry_stamp(
+                np.asarray(mesh.p, dtype=float).T, cells.T
+            )
     except Exception:
         pass
     return report

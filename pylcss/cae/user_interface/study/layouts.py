@@ -8,6 +8,9 @@ from __future__ import annotations
 from pylcss.cae.studies.geometry import GEOMETRY_SOURCES, MESH_SOURCES
 from pylcss.cae.studies.model import Study
 
+from .contact_pairs import ContactPairTable
+from .curve_table import CurveTable
+from .spot_welds import SpotWeldTable
 from .forms import Field, Section
 
 CAD_FILE_FILTER = "CAD Files (*.step *.stp *.iges *.igs *.brep *.brp);;All Files (*)"
@@ -71,6 +74,26 @@ def geometry_layout(study: Study | None = None) -> list:
 
 # -- material -----------------------------------------------------------------
 
+def _flow_curve_problem(rows) -> str | None:
+    from pylcss.cae.studies.crash_materials import flow_curve_values
+
+    try:
+        flow_curve_values(rows)
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
+def _fracture_curve_problem(rows) -> str | None:
+    from pylcss.cae.studies.crash_materials import fracture_curve_values
+
+    try:
+        fracture_curve_values(rows)
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
 def _bilinear_law(study: Study, block) -> bool:
     """Whether the material solves the bilinear plastic law (yield + hardening)."""
     if study.kind == "crash":
@@ -83,6 +106,7 @@ def material_layout(study: Study) -> list:
     from pylcss.cae.studies.fem_helpers import MATERIAL_DATABASE
 
     crash = study.kind == "crash"
+    flow_curve = lambda block: crash and block.get_property("hardening_law") == "Flow curve"  # noqa: E731
     # Impact presets carry rate and failure data; the others are elastic-plastic cards.
     presets = list(IMPACT_MATERIAL_PRESETS if crash else MATERIAL_DATABASE)
     fields: list = [
@@ -94,34 +118,96 @@ def material_layout(study: Study) -> list:
     ]
     if study.kind in {"fea", "topopt", "crash"}:
         fields.append(Field(
-            "yield_strength", "Yield strength (MPa)", minimum=0.0, special_zero="Not set",
+            "yield_strength", "Yield strength (MPa)", lambda block: not flow_curve(block),
+            minimum=0.0, special_zero="Not set",
             tooltip="The stress limit for stress-constrained topology optimization and the basis "
                     "of the yield safety factor in FEA. FEA with bilinear isotropic hardening "
                     "and impact studies use it as the yield point.",
         ))
     if study.kind == "fea":
+        brittle = lambda block: str(block.get_property("failure_criterion") or "").endswith("(Brittle)")  # noqa: E731
+        fields.append(Field(
+            "failure_criterion", "Safety factor basis",
+            tooltip="Von Mises compares the equivalent stress with the yield strength, for ductile "
+                    "metals. Maximum Principal Stress compares the largest tensile stress with the "
+                    "tensile strength; Mohr-Coulomb also counts compression against the "
+                    "compressive strength. Use the brittle ones for cast iron, glass or ceramics.",
+        ))
+        fields.append(Field("tensile_strength", "Tensile strength (MPa)", brittle, minimum=0.0,
+                            special_zero="Not set",
+                            tooltip="Ultimate tensile strength of the brittle material."))
+        fields.append(Field("compressive_strength", "Compressive strength (MPa)",
+                            lambda block: str(block.get_property("failure_criterion") or "").startswith("Mohr"),
+                            minimum=0.0, special_zero="Not set",
+                            tooltip="Ultimate compressive strength, entered as a positive number."))
         fields.append(Field(
             "plasticity", "Plasticity",
             tooltip="Bilinear Isotropic Hardening yields at the yield strength and hardens with "
                     "the tangent modulus; the static analysis then solves in increments.",
         ))
+    if crash:
+        fields.append(Field(
+            "hardening_law", "Hardening",
+            visible=lambda block: float(block.get_property("yield_strength") or 0.0) > 0.0 or flow_curve(block),
+            tooltip="Bilinear: yield strength and a constant tangent modulus. Flow curve: true "
+                    "stress against equivalent plastic strain from a tensile test, as *MAT_024; "
+                    "beyond its last point the last segment is extended.",
+        ))
+        fields.append(Field(
+            "flow_curve", "Flow curve", flow_curve,
+            options={"span": True, "editor": lambda block, commit: CurveTable(
+                block, "flow_curve", commit,
+                headers=("Plastic strain", "True stress (MPa)"),
+                check=_flow_curve_problem,
+                empty_text="Add points from yield (plastic strain 0) upward, or paste two columns.",
+            )},
+        ))
     if study.kind in {"fea", "crash"}:
         fields.append(Field(
             "tangent_modulus", "Tangent modulus (MPa)", minimum=0.0,
             visible=lambda block: float(block.get_property("yield_strength") or 0.0) > 0.0
-            and _bilinear_law(study, block),
+            and _bilinear_law(study, block) and not flow_curve(block),
             tooltip="Post-yield hardening slope of the bilinear law.",
         ))
     if crash:
-        has_yield = lambda block: float(block.get_property("yield_strength") or 0.0) > 0.0
+        has_yield = lambda block: float(block.get_property("yield_strength") or 0.0) > 0.0 or flow_curve(block)  # noqa: E731
+        fracture = lambda block: has_yield(block) and bool(block.get_property("enable_fracture"))  # noqa: E731
+        model = lambda block: str(block.get_property("failure_model") or "")  # noqa: E731
         fields.append(Section("Impact Behaviour", [
             Field("enable_fracture", "Delete failed elements", has_yield,
-                  tooltip="Erode elements when equivalent plastic strain exceeds Failure strain."),
+                  tooltip="Delete elements once the failure model says they have broken."),
+            Field("failure_model", "Failure model", fracture,
+                  tooltip="Plastic strain: delete at one equivalent plastic strain, whatever the stress "
+                          "state. Triaxiality curve (GISSMO): damage builds up along the strain path "
+                          "against a fracture strain that depends on stress triaxiality; the element "
+                          "is deleted when damage reaches 1. Principal strain: delete when the largest "
+                          "principal strain passes a limit."),
             Field("failure_strain", "Failure strain",
-                  lambda block: has_yield(block) and bool(block.get_property("enable_fracture")),
+                  lambda block: fracture(block) and model(block) == "Plastic strain",
                   minimum=0.0),
+            Field("fracture_curve", "Fracture curve",
+                  lambda block: fracture(block) and model(block) == "Triaxiality curve (GISSMO)",
+                  options={"span": True, "editor": lambda block, commit: CurveTable(
+                      block, "fracture_curve", commit,
+                      headers=("Triaxiality", "Failure strain"),
+                      check=_fracture_curve_problem,
+                  )},
+                  tooltip="Equivalent plastic strain at fracture against stress triaxiality: "
+                          "-1/3 uniaxial compression, 0 shear, 1/3 uniaxial tension, 0.577 plane "
+                          "strain, 2/3 equibiaxial tension. The default is a generic ductile "
+                          "sheet-metal shape; calibrate it for the material and element size."),
+            Field("damage_exponent", "Damage exponent",
+                  lambda block: fracture(block) and model(block) == "Triaxiality curve (GISSMO)",
+                  minimum=1.0,
+                  tooltip="n in the damage rate dD = n D^(1-1/n) d(eps_p) / eps_f. 1 is linear "
+                          "accumulation; 2 is the usual GISSMO value."),
+            Field("principal_strain_limit", "Principal strain limit",
+                  lambda block: fracture(block) and model(block) == "Principal strain",
+                  minimum=0.0,
+                  tooltip="Largest principal strain at which an element is deleted."),
             Field("strain_rate_sensitive", "Strain-rate sensitive", has_yield,
-                  tooltip="Enable Cowper-Symonds rate hardening (ignored on elastic or 8-point *MAT_024 curves)."),
+                  tooltip="Cowper-Symonds rate hardening: the flow stress is scaled by 1 + (rate / C)^(1/p). "
+                          "It applies to the bilinear law and to a flow curve."),
             Field("strain_rate_c", "Cowper-Symonds C (1/s)",
                   lambda block: has_yield(block) and bool(block.get_property("strain_rate_sensitive")),
                   minimum=0.0,
@@ -149,19 +235,60 @@ def mesh_layout(study: Study) -> list:
     return [
         Field("mesh_type", "Element type", options={"items": items, "labels": {
             "Tet": "Linear tetrahedron (Tet4)", "Tet10": "Quadratic tetrahedron (Tet10)",
-        }}, tooltip=("Shell uses the exterior CAD surface or an imported NPZ midsurface. "
-                     "Tet4 uses four nodes per solid element." if study.kind == "crash"
+        }}, tooltip=("Shell meshes a surface model as it is, a thin solid at its midsurface, or "
+                     "uses an imported NPZ midsurface. Tet4 uses one-point tetrahedra with "
+                     "averaged nodal pressure." if study.kind == "crash"
                      else "Tet4 and Tet10 use four and ten nodes per element, respectively.")),
+        *([Field("shell_elements", "Shell elements", _is("mesh_type", "Shell"), options={
+            "labels": {"Quad-dominant": "Quad-dominant (recommended)",
+                       "Triangles": "Triangles only"},
+        }, tooltip="Quad-dominant meshes give four-node shells (QEPH, with hourglass control) and "
+                   "triangles only where the surface needs them. Four-node shells fold more "
+                   "softly and accurately than three-node shells; keep triangles below about 5 %."),
+            Field("shell_surface", "Solid parts", _is("mesh_type", "Shell"), options={
+                "labels": {"Automatic": "Automatic (midsurface if thin)",
+                           "Midsurface": "Midsurface",
+                           "Outer skin": "Outer skin (hollow shell)"},
+            }, tooltip="Where a solid part gets its shells. Midsurface: one layer halfway through "
+                       "a thin wall of constant thickness, with that wall thickness measured; "
+                       "the usual model of sheet metal drawn as a solid. Outer skin: shells on "
+                       "every face, a closed hollow shell. Automatic takes the midsurface when "
+                       "the solid is a thin wall and the outer skin otherwise. Surface models "
+                       "are meshed as they are.")]
+          if study.kind == "crash" else []),
         Field("element_size", "Element size (mm)", minimum=0.0),
         *([Field("refinement_size", "Local face size (mm)", minimum=0.0,
                  tooltip="Target size on the selected CAD faces. Zero disables local refinement.")]
           if study.kind == "fea" else []),
+        Section("Sizing and algorithm", [
+            Field("curvature_elements", "Elements per circle", minimum=0, maximum=360,
+                  special_zero="Off",
+                  tooltip="Refines curved faces so that a full circle of the curvature carries at "
+                          "least this many elements. 12 to 36 resolves fillets and holes; "
+                          "Off sizes curved faces by the element size alone."),
+            Field("min_element_size", "Minimum size (mm)", minimum=0.0, special_zero="None",
+                  tooltip="Smallest element the curvature sizing may create. It must not exceed "
+                          "the element size or any local face size."),
+            *([Field("growth_rate", "Growth rate", minimum=0.0, maximum=5.0,
+                     special_zero="Default",
+                     tooltip="Size ratio between neighbouring elements in the transition from a "
+                             "local face size to the element size, for example 1.2. Default "
+                             "spreads the transition over two element sizes.")]
+              if study.kind == "fea" else []),
+            Field("mesh_algorithm", "Volume mesher", _not("mesh_type", "Shell"), options={
+                "labels": {"Delaunay": "Delaunay", "Frontal": "Frontal",
+                           "HXT": "HXT (parallel Delaunay)"},
+            }, tooltip="Gmsh 3-D algorithm. Delaunay is robust; Frontal often gives better shaped "
+                       "elements; HXT is a fast parallel Delaunay for large parts."),
+        ], collapsed=True),
     ]
 
 
 def shell_section_layout() -> list:
     return [
-        Field("shell_thickness", "Thickness (mm)", minimum=0.01),
+        Field("shell_thickness", "Thickness (mm)", minimum=0.0, special_zero="From geometry",
+              tooltip="Shell thickness. Zero takes the wall thickness measured when a thin "
+                      "solid is meshed at its midsurface."),
         Field("shell_nip", "Through-thickness points", minimum=1, maximum=10,
               tooltip="Integration points through the thickness (NIP)."),
     ]
@@ -170,16 +297,37 @@ def shell_section_layout() -> list:
 # -- conditions -----------------------------------------------------------------
 
 def support_layout(study: Study) -> list:
-    from pylcss.cae.studies.conditions import FEA_SUPPORT_TYPES, SUPPORT_LABELS, TOPOPT_SUPPORT_TYPES
+    from pylcss.cae.studies.conditions import (
+        CRASH_SUPPORT_LABELS,
+        CRASH_SUPPORT_TYPES,
+        FEA_SUPPORT_TYPES,
+        SUPPORT_LABELS,
+        TOPOPT_SUPPORT_TYPES,
+    )
 
-    items = list(FEA_SUPPORT_TYPES if study.kind == "fea" else TOPOPT_SUPPORT_TYPES)
+    if study.kind == "crash":
+        items, labels = list(CRASH_SUPPORT_TYPES), CRASH_SUPPORT_LABELS
+    else:
+        items = list(FEA_SUPPORT_TYPES if study.kind == "fea" else TOPOPT_SUPPORT_TYPES)
+        labels = SUPPORT_LABELS
     displacement = _is("support_type", "Displacement")
-    fields: list = [Field("support_type", "Constraint",
-                          options={"items": items, "labels": SUPPORT_LABELS})]
+    cylindrical = _is("support_type", "Cylindrical")
+    fields: list = [Field("support_type", "Type",
+                          options={"items": items, "labels": labels})]
     if study.kind == "fea":
-        fields.append(Field("cylindrical_axial_fixed", "Restrain axial translation",
-                            _is("support_type", "Cylindrical"),
-                            tooltip="Radial translation is restrained. Enable this to also restrain translation along the cylinder axis."))
+        for name, label, tip in (
+            ("radial", "Radial", "Hold the face at its radius: no growth or shrinkage of the bore or shaft."),
+            ("axial", "Axial", "Hold the face against sliding along the cylinder axis."),
+            ("tangential", "Tangential", "Hold the face against turning about the cylinder axis."),
+        ):
+            fields.append(Field(f"cylindrical_{name}_fixed", f"{label} fixed", cylindrical, tooltip=tip))
+        fields.append(Field(
+            "foundation_stiffness", "Foundation stiffness (N/mm³)", _is("support_type", "Elastic Support"),
+            minimum=0.0,
+            tooltip="Force per unit area per mm of normal movement, as a bed of springs under the "
+                    "faces (a Winkler foundation). It acts normal to flat faces, or radially on "
+                    "coaxial cylindrical faces; the faces slide freely along themselves.",
+        ))
     for axis in "xyz":
         fields.append(Field(f"displacement_{axis}_enabled", f"Prescribe {axis.upper()}", displacement))
         fields.append(Field(
@@ -191,20 +339,57 @@ def support_layout(study: Study) -> list:
 
 
 def load_layout(study: Study) -> list:
-    items = ["Force", "Pressure", "Bearing Load"] if study.kind == "topopt" else None
-    force = _is("load_type", "Force", "Bearing Load")
-    return [
-        Field("load_type", "Load type", options={"items": items} if items else {},
+    from pylcss.cae.studies.conditions import LOAD_TYPES
+
+    by_components = lambda block: (  # noqa: E731
+        str(block.get_property("load_type")) in {"Force", "Bearing Load"}
+        and (str(block.get_property("load_type")) == "Bearing Load"
+             or str(block.get_property("force_definition") or "Components") == "Components")
+    )
+    by_magnitude = lambda block: (  # noqa: E731
+        str(block.get_property("load_type")) == "Force"
+        and str(block.get_property("force_definition") or "Components") == "Magnitude and Direction"
+    )
+    rotation = _is("load_type", "Rotational Velocity")
+    fea = study.kind == "fea"
+    items = list(LOAD_TYPES if fea else [t for t in LOAD_TYPES if t != "Rotational Velocity"])
+    gravity_note = (" In topology optimization it is the weight of the current design and "
+                    "needs another load.") if study.kind == "topopt" else ""
+    fields = [
+        Field("load_type", "Load type", options={"items": items},
               tooltip="Force is distributed over the selection. Pressure acts normal to faces. "
                       "Bearing load represents a pin on a cylindrical face. Moment applies a "
-                      "couple to selected faces. Gravity acts on every part."),
-        *(Field(f"force_{axis}", f"F{axis} (N)", force, options={"quantity": "force"},
+                      "couple to selected faces. Gravity acts on every part."
+                      + (" Rotational velocity spins the part about an axis." if fea else "")
+                      + gravity_note),
+    ]
+    if fea:
+        fields.append(Field("force_definition", "Define by", _is("load_type", "Force"),
+                            tooltip="Components gives the force along X, Y and Z. Magnitude and "
+                                    "Direction gives its size and an axis or the face normal."))
+        fields.append(Field("force_magnitude", "Magnitude (N)", by_magnitude, minimum=0.0,
+                            options={"quantity": "force"},
+                            tooltip="Total force on the selection, shared among its entities."))
+        fields.append(Field("force_direction", "Direction", by_magnitude,
+                            tooltip="A global axis, or the average normal of the selected faces."))
+    fields += [
+        *(Field(f"force_{axis}", f"F{axis} (N)", by_components if fea else _is("load_type", "Force", "Bearing Load"),
+                options={"quantity": "force"},
                 tooltip=f"Force component along global {axis.upper()} [N]: the total on the "
                         "selection, shared among its entities.")
           for axis in "xyz"),
         *(Field(f"moment_{axis}", f"M{axis} (N·mm)", _is("load_type", "Moment"),
                 tooltip=f"Moment about global {axis.upper()} in N·mm.")
-          for axis in "xyz" if study.kind == "fea"),
+          for axis in "xyz" if study.kind in {"fea", "topopt"}),
+    ]
+    if fea:
+        fields.append(Field(
+            "moment_behavior", "Behavior", _is("load_type", "Moment"),
+            tooltip="Deformable spreads the moment over the faces, which stay free to deform. "
+                    "Rigid ties the faces to a rigid body that carries the moment, so they "
+                    "rotate without changing shape and the faces are stiffened.",
+        ))
+    fields += [
         Field("pressure", "Pressure (MPa)", _is("load_type", "Pressure"), minimum=0.0,
               tooltip="Pressure magnitude [N/mm² = MPa]; Direction sets its sense."),
         Field("direction", "Direction", _is("load_type", "Pressure"),
@@ -215,23 +400,53 @@ def load_layout(study: Study) -> list:
         Field("gravity_direction", "Direction", _is("load_type", "Gravity"),
               options={"items": ["-Z", "+Z", "-Y", "+Y", "-X", "+X"]}),
     ]
+    if fea:
+        fields += [
+            Field("rotational_speed_rpm", "Speed (rpm)", rotation, minimum=0.0,
+                  tooltip="Rotational speed of the part about the axis. The part's mass turns it "
+                          "into a centrifugal load that grows with the square of the speed."),
+            Field("rotation_axis", "Axis", rotation, tooltip="Global axis the part spins about."),
+            *(Field(f"rotation_origin_{axis}", f"Axis point {axis.upper()} (mm)", rotation,
+                    tooltip="A point on the axis of rotation.")
+              for axis in "xyz"),
+        ]
+    return fields
 
 
 def impact_layout() -> list:
     moving_body = _is("application_scope", "Moving body + fixed wall")
+    pole = _is("impactor_shape", "Rigid pole")
     has_mass = _is(
         "application_scope",
         "Fixed specimen + moving impactor",
         "Moving body + fixed wall",
     )
     return [
-        Field("application_scope", "Scenario"),
+        Field("application_scope", "Scenario", options={"labels": {
+            "Fixed specimen + moving impactor": "Moving impactor",
+            "Moving body + fixed wall": "Moving body",
+            "Prescribed moving wall": "Prescribed wall motion",
+        }}, tooltip="Moving impactor: a rigid wall with mass strikes the supported part. "
+                    "Moving body: the part travels into a fixed rigid wall. "
+                    "Prescribed wall motion: the wall moves at constant speed whatever the "
+                    "resistance."),
         *(Field(f"velocity_{axis}", f"Velocity {axis.upper()} (m/s)", options={"quantity": "speed"},
                 tooltip=f"Initial velocity along global {axis.upper()} [m/s = mm/ms].")
           for axis in "xyz"),
         Field("impactor_mass_kg", "Impactor or ballast mass (kg)", has_mass, minimum=0.0,
               tooltip="Moving impactor: rigid sled mass (0 = constant imposed wall velocity). "
                       "Moving body + fixed wall: optional rear ballast mass distributed on the trailing face."),
+        Field("impactor_shape", "Impactor shape",
+              tooltip="Flat wall: a rigid plane normal to the velocity. Rigid pole: a rigid cylinder "
+                      "of unlimited length across the direction of travel, as in side-pole tests. "
+                      "The pole is fixed for Moving body and moves at constant speed otherwise; "
+                      "it has no mass."),
+        Field("pole_diameter_mm", "Pole diameter (mm)", pole, minimum=0.0,
+              tooltip="FMVSS 214 and Euro NCAP side-pole tests use 254 mm."),
+        Field("pole_axis", "Pole axis", pole,
+              tooltip="Global axis along the pole; it must run across the direction of travel. "
+                      "The pole passes through the centroid of the selected impact face, "
+                      "or of the part when no face is selected."),
         Section("Contact", [
             Field("wall_friction", "Wall friction", minimum=0.0),
             Field("wall_gap_mm", "Wall gap (mm)", minimum=0.0,
@@ -249,7 +464,24 @@ def impact_layout() -> list:
 
 def fea_solver_layout(study: Study) -> list:
     modal = _is("analysis_type", "Modal")
-    contact = _is("assembly_connection", "Frictionless Contact", "Frictional Contact")
+
+    def pair_types(block) -> set[str]:
+        return {
+            str(pair.get("type"))
+            for pair in block.get_property("contact_pairs") or []
+            if isinstance(pair, dict)
+        }
+
+    def contact(block):
+        return block.get_property("assembly_connection") in {
+            "Frictionless Contact", "Frictional Contact",
+        } or bool(pair_types(block) & {"Frictionless", "Frictional"})
+
+    def connected(block):
+        return not modal(block) and (
+            block.get_property("assembly_connection") != "None (Disconnected)"
+            or bool(pair_types(block) - {"None"})
+        )
 
     def uses_increments(block):
         return not modal(block) and (study.fea_is_nonlinear() or (len(study.parts) > 1 and contact(block)))
@@ -265,18 +497,28 @@ def fea_solver_layout(study: Study) -> list:
                       "whenever a part material is plastic."),
         Field("num_modes", "Number of modes", modal, minimum=1, maximum=200,
               tooltip="How many natural frequencies and mode shapes to extract, lowest first."),
+        Field("min_frequency_hz", "Range minimum (Hz)", modal, minimum=0.0, special_zero="None",
+              tooltip="Report only modes at or above this frequency. The solver still extracts the "
+                      "lowest modes, so the number of modes must reach into the range."),
+        Field("max_frequency_hz", "Range maximum (Hz)", modal, minimum=0.0, special_zero="None",
+              tooltip="Report only modes at or below this frequency."),
+        Field("prestressed_modal", "Prestressed", modal,
+              tooltip="Find the modes of the part as the loads of the first load case stress it, "
+                      "with stress stiffening (tension raises frequencies, compression lowers them)."),
     ]
     if len(study.parts) > 1:
         fields.append(Section("Assembly connections", [
             Field("assembly_connection", "Connection type", _not("analysis_type", "Modal")),
-            Field("connection_tolerance_mm", "Search tolerance (mm)",
-                  lambda block: not modal(block) and block.get_property("assembly_connection") != "None (Disconnected)",
+            Field("connection_tolerance_mm", "Search tolerance (mm)", connected,
                   minimum=0.0, tooltip="Maximum gap used to search for automatic interfaces."),
             Field("contact_friction", "Friction coefficient",
                   lambda block: not modal(block) and block.get_property("assembly_connection") == "Frictional Contact",
                   minimum=0.0),
             Field("contact_stiffness", "Contact stiffness (N/mm³)",
                   lambda block: not modal(block) and contact(block), minimum=0.0, special_zero="Automatic"),
+            Field("contact_pairs", "Pair overrides", _not("analysis_type", "Modal"),
+                  options={"span": True, "editor": lambda block, commit: ContactPairTable(
+                      block, [part.name for part in study.parts], commit)}),
         ]))
     fields.append(Section("Load increments", [
         Field("step_controls", "Increments",
@@ -304,10 +546,18 @@ def crash_filter_layout() -> list:
     ])]
 
 
-def crash_solver_layout() -> list:
+def crash_solver_layout(study: Study | None = None) -> list:
     mass_scaling = _on("enable_mass_scaling")
-    return [
-        Field("end_time", "End time (ms)", minimum=0.001),
+    welds = []
+    if study is not None and len(study.parts) > 1:
+        welds.append(Section("Spot Welds", [
+            Field("spot_welds", "Welded part pairs", options={"span": True, "editor": lambda block, commit: SpotWeldTable(
+                block, [part.name for part in study.parts], commit)}),
+        ]))
+    return welds + [
+        Field("end_time", "End time (ms)", minimum=0.001,
+              tooltip="Run until the impactor has stopped or rebounded; the Closing Speed "
+                      "check in the results flags an event cut short."),
         Field("n_frames", "Result frames", minimum=1, maximum=10000),
         Field("history_samples", "History samples", minimum=2, maximum=1_000_000),
         Section("Time Step", [
@@ -315,8 +565,9 @@ def crash_solver_layout() -> list:
                   minimum=0.01, maximum=0.9),
             Field("enable_mass_scaling", "Mass scaling"),
             Field("mass_scaling_target_dt", "Target time step (ms)", mass_scaling, minimum=0.0,
-                  tooltip="Mass is added to elements whose stable time step is below this "
-                          "target (LS-DYNA DT2MS). Check the added-mass ratio in the results."),
+                  tooltip="Mass is added to nodes whose stable time step is below this target "
+                          "(Radioss /DT/NODA/CST). Check the added-mass ratio in the results; "
+                          "about 1 % of the model mass is the usual limit."),
         ]),
         Section("OpenCourant", [
             Field("external_work_dir", "Run output folder",

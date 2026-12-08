@@ -22,11 +22,14 @@ from pylcss.cae.solver_backends.calculix import (
 )
 from pylcss.cae.solver_backends.calculix_deck import (
     _resolve_constraint_dofs_and_transform,
+    elastic_support_deck_lines,
+    elastic_support_springs,
+    is_elastic_support,
 )
 from pylcss.cae.solver_backends.calculix_results import _resolve_deformation_scale
-from pylcss.cae.solver_backends.calculix_runtime import calculix_thread_environment
+from pylcss.cae.solver_backends.calculix_runtime import calculix_thread_environment, model_node_count
 from pylcss.cae.solver_backends.execution import make_work_dir, run_process, tail
-from pylcss.cae.solver_backends.frd_reader import _parse_data_record
+from pylcss.cae.solver_backends.frd_reader import header_count, read_record_block
 from pylcss.cae.solver_backends.mesh import (
     id_lines,
     mesh_to_tet4,
@@ -48,12 +51,65 @@ from pylcss.cae.solver_backends.validation import (
 logger = logging.getLogger(__name__)
 
 
+def _frequency_data_line(num_modes: int, min_hz: float = 0.0, max_hz: float = 0.0) -> str:
+    """Second line of *FREQUENCY: mode count, then the optional band in cycles/time.
+
+    CalculiX extracts the ``num_modes`` lowest modes and reports those inside
+    the band, keeping their mode numbers.
+    """
+    count = str(max(1, int(num_modes)))
+    if max_hz > 0.0:
+        return f"{count}, {max(0.0, min_hz):.12g}, {max_hz:.12g}"
+    if min_hz > 0.0:
+        return f"{count}, {min_hz:.12g}"
+    return count
+
+
+def _build_prestressed_modal_deck(
+    mesh: Any,
+    material: dict,
+    constraints: list[dict],
+    loads: list[dict],
+    num_modes: int,
+    warnings: list[str],
+    *,
+    min_hz: float = 0.0,
+    max_hz: float = 0.0,
+) -> str:
+    """Static preload step, then natural frequencies about the loaded state.
+
+    The static step is geometrically nonlinear so its stress stiffness enters
+    the perturbation *FREQUENCY step, which CalculiX bases on the last *STATIC
+    step.
+    """
+    from pylcss.cae.solver_backends.calculix_deck import _build_input_deck, _el_file_outputs
+
+    analysis = "Nonlinear (Geometric)"
+    deck = _build_input_deck(mesh, material, constraints, loads, warnings, analysis_type=analysis)
+    static_output = f"*NODE FILE\nU, RF\n*EL FILE\n{_el_file_outputs(analysis)}\n*END STEP\n"
+    if not deck.endswith(static_output):
+        raise SolverBackendError("Could not build the preload step of the prestressed modal analysis.")
+    # The preload state is not reported; the mode shapes are.
+    deck = deck[: -len(static_output)] + "*END STEP\n"
+    return deck + "\n".join([
+        "*STEP, PERTURBATION",
+        "*FREQUENCY, SOLVER=SPOOLES",
+        _frequency_data_line(num_modes, min_hz, max_hz),
+        "*NODE FILE",
+        "U",
+        "*END STEP",
+    ]) + "\n"
+
+
 def _build_modal_deck(
     mesh: Any,
     material: dict,
     constraints: list[dict],
     num_modes: int,
     warnings: list[str],
+    *,
+    min_hz: float = 0.0,
+    max_hz: float = 0.0,
 ) -> str:
     """Generate a CalculiX input deck for natural frequency extraction."""
     validate_isotropic_material(material)
@@ -105,9 +161,23 @@ def _build_modal_deck(
     # Boundary conditions
     boundary_lines: list[str] = []
     transformed_nodes: set[int] = set()
+    next_element = len(cells) + 1
+    spring_count = 0
     for idx, constraint in enumerate(constraints, start=1):
         geoms = dict_geometries(constraint)
         condition = str(constraint.get("condition", "") or "").strip()
+        if is_elastic_support(constraint):
+            if not geoms:
+                raise SolverBackendError(f"Constraint {idx}: Elastic Support needs CAD faces.")
+            node_ids = nodes_matching_geometries(mesh, geoms) + 1
+            if len(node_ids) == 0:
+                raise SolverBackendError(f"Constraint {idx} matches no mesh nodes.")
+            set_name = f"BC_{idx}"
+            springs = elastic_support_springs(mesh, node_ids, geoms, constraint, f"Constraint {idx}")
+            lines.extend(elastic_support_deck_lines(springs, set_name, idx, next_element))
+            next_element += int(springs["nodes0"].size)
+            spring_count += int(springs["nodes0"].size)
+            continue
         if geoms:
             node_ids = nodes_matching_geometries(mesh, geoms) + 1
         elif condition:
@@ -147,11 +217,11 @@ def _build_modal_deck(
     # Keep SPOOLES for *FREQUENCY: the bundled default solver (PaStiX mixed
     # precision) can emit spurious negative eigenvalues on singular free-free
     # models.
-    lines.extend(["*STEP", "*FREQUENCY, SOLVER=SPOOLES", str(max(1, int(num_modes)))])
+    lines.extend(["*STEP", "*FREQUENCY, SOLVER=SPOOLES", _frequency_data_line(num_modes, min_hz, max_hz)])
     if boundary_lines:
         lines.append("*BOUNDARY")
         lines.extend(boundary_lines)
-    else:
+    elif not spring_count:
         warnings.append(
             "No boundary constraints specified: running free-free modal analysis "
             "(first 6 modes will be rigid-body modes with ~0 Hz)."
@@ -194,7 +264,9 @@ def _parse_modal_dat(dat_path: Path) -> list[dict[str, Any]]:
             if len(tokens) >= 4 and tokens[0].isdigit():
                 try:
                     mode_no = int(tokens[0])
-                    if mode_no != len(modes) + 1:
+                    # A frequency band skips the modes outside it, so the
+                    # numbers rise but need not start at 1.
+                    if modes and mode_no <= modes[-1]["mode"]:
                         # Reached another section with mode numbers
                         break
                     eigenvalue = float(tokens[1].replace("D", "E").replace("d", "e"))
@@ -335,13 +407,16 @@ def _parse_modal_frd(frd_path: Path, n_points: int) -> dict[int, np.ndarray]:
 
     mode_shapes: dict[int, np.ndarray] = {}
     current_mode: int | None = None
-    reading_disp = False
-    disp_dict: dict[int, list[float]] = {}
+    current_count = 0
 
     idx = 0
     while idx < len(lines):
-        line = lines[idx]
-        stripped = line.strip()
+        stripped = lines[idx].strip()
+
+        if stripped.startswith("100C"):
+            current_count = header_count(stripped, 3)
+            idx += 1
+            continue
 
         if stripped.startswith("1PMODE"):
             tokens = stripped.split()
@@ -362,31 +437,18 @@ def _parse_modal_frd(frd_path: Path, n_points: int) -> dict[int, np.ndarray]:
                     pass
 
         if stripped.startswith("-4") and "DISP" in stripped.upper():
-            reading_disp = True
-            disp_dict = {}
             idx += 1
-            continue
-
-        if reading_disp:
-            if stripped.startswith("-3"):
-                reading_disp = False
-                mode_idx = (
-                    current_mode if current_mode is not None else (len(mode_shapes) + 1)
-                )
-                # Scatter by 1-based node id into (n_points, 3) array
-                shape_arr = np.zeros((n_points, 3), dtype=float)
-                for nid, uvw in disp_dict.items():
-                    if 1 <= nid <= n_points:
-                        shape_arr[nid - 1] = uvw[:3]
-                mode_shapes[mode_idx] = shape_arr
-                current_mode = None
+            while idx < len(lines) and lines[idx].lstrip().startswith("-5"):
                 idx += 1
-                continue
-
-            if stripped.startswith("-1"):
-                nid, vals = _parse_data_record(line)
-                if nid > 0 and len(vals) >= 3:
-                    disp_dict[nid] = vals[:3]
+            block, idx = read_record_block(lines, idx, 3, current_count)
+            mode_idx = current_mode if current_mode is not None else (len(mode_shapes) + 1)
+            # Scatter by 1-based node id into an (n_points, 3) array.
+            shape_arr = np.zeros((n_points, 3), dtype=float)
+            keep = (block.lengths >= 3) & (block.ids >= 1) & (block.ids <= n_points)
+            shape_arr[block.ids[keep] - 1] = block.values[keep, :3]
+            mode_shapes[mode_idx] = shape_arr
+            current_mode = None
+            continue
         idx += 1
 
     return mode_shapes
@@ -400,19 +462,44 @@ def run_calculix_modal(
     active_mode: int = 1,
     config: ExternalRunConfig | None = None,
     deformation_scale: Any = "Auto",
+    *,
+    loads: list[dict] | None = None,
+    min_frequency_hz: float = 0.0,
+    max_frequency_hz: float = 0.0,
 ) -> dict[str, Any]:
-    """Execute CalculiX modal analysis (*FREQUENCY) and return frequencies and mode shapes."""
+    """Execute CalculiX modal analysis (*FREQUENCY) and return frequencies and mode shapes.
+
+    ``loads`` makes the analysis prestressed: the modes are found about the
+    state the loads put the part in. ``min/max_frequency_hz`` limit the
+    reported modes to a band (zero leaves that end open); CalculiX still
+    extracts the ``num_modes`` lowest modes.
+    """
     if config is None:
         config = ExternalRunConfig(run_solver=True)
     warnings: list[str] = []
     constraints_list = record_list(constraints or [], label="Constraints")
+    loads_list = record_list(loads or [], label="Loads")
+    min_hz = max(0.0, float(min_frequency_hz or 0.0))
+    max_hz = max(0.0, float(max_frequency_hz or 0.0))
+    if max_hz > 0.0 and max_hz <= min_hz:
+        raise SolverBackendError("The upper frequency must be above the lower frequency.")
 
     job_name = config.validated_job_name(default="pylcss_modal")
     timeout_s = config.validated_timeout() if config.run_solver else config.timeout_s
     work_dir = make_work_dir("pylcss_modal_", config.work_dir)
     inp_path = work_dir / f"{job_name}.inp"
 
-    deck_str = _build_modal_deck(mesh, material, constraints_list, num_modes, warnings)
+    if loads_list:
+        if not constraints_list:
+            raise SolverBackendError("A prestressed modal analysis needs supports to carry its loads.")
+        deck_str = _build_prestressed_modal_deck(
+            mesh, material, constraints_list, loads_list, num_modes, warnings,
+            min_hz=min_hz, max_hz=max_hz,
+        )
+    else:
+        deck_str = _build_modal_deck(
+            mesh, material, constraints_list, num_modes, warnings, min_hz=min_hz, max_hz=max_hz,
+        )
     try:
         inp_path.write_text(deck_str, encoding="utf-8")
     except OSError as exc:
@@ -439,7 +526,9 @@ def run_calculix_modal(
                 "add ccx to PATH, or run scripts/install_solvers.py."
             )
         exe_dir = str(Path(executable).resolve().parent)
-        thread_env = calculix_thread_environment(warnings, serial_equation_solver=True)
+        thread_env = calculix_thread_environment(
+            warnings, serial_equation_solver=True, node_count=model_node_count(mesh)
+        )
         solver_threads = int(thread_env["OMP_NUM_THREADS"])
         equation_solver_threads = int(thread_env["CCX_NPROC_EQUATION_SOLVER"])
         started = time.perf_counter()
@@ -471,11 +560,28 @@ def run_calculix_modal(
         modes, modal_mass_totals, modal_mass_fractions = _parse_modal_dat_details(dat_path)
         n_points = int(np.asarray(mesh.p).shape[1])
         mode_shapes = _parse_modal_frd(frd_path, n_points)
+        banded = min_hz > 0.0 or max_hz > 0.0
+        if not modes and banded:
+            raise SolverBackendError(
+                f"None of the {int(num_modes)} lowest modes lies between "
+                f"{min_hz:g} and {max_hz or float('inf'):g} Hz. Raise the number of modes "
+                "or widen the frequency range."
+            )
         if not modes:
             raise SolverBackendError(
                 "CalculiX returned no natural frequencies. Inspect the solver files in "
                 + str(work_dir)
             )
+        if banded:
+            # The band holds every mode only when a mode above it was extracted.
+            if max_hz > 0.0 and modes[-1]["mode"] >= int(num_modes) and modes[-1]["frequency_hz"] < max_hz:
+                warnings.append(
+                    f"All {int(num_modes)} extracted modes up to {modes[-1]['frequency_hz']:.1f} Hz "
+                    "lie in the range; more modes may lie above it. Raise the number of modes "
+                    "to find them."
+                )
+            # The CalculiX totals count every extracted mode, not only those in the band.
+            modal_mass_fractions = None
         _reject_negative_eigenvalues(modes, work_dir)
         missing =[m["mode"] for m in modes if m["mode"] not in mode_shapes]
         if missing:
@@ -492,7 +598,10 @@ def run_calculix_modal(
             mode_displacements_flat[m_idx] = flat
 
     n_points = int(np.asarray(mesh.p).shape[1])
-    active_m = int(np.clip(active_mode, 1, max(1, len(modes) or 1)))
+    # Mode numbers are those of CalculiX; a frequency band can skip the lowest.
+    numbers = [int(m["mode"]) for m in modes]
+    active_m = int(active_mode) if int(active_mode) in numbers else (numbers[0] if numbers else 1)
+    by_number = {int(m["mode"]): m for m in modes}
     active_disp_flat = mode_displacements_flat.get(
         active_m, np.zeros(3 * n_points, dtype=float)
     )
@@ -512,16 +621,14 @@ def run_calculix_modal(
 
     resolved_scale = _resolve_deformation_scale(deformation_scale, auto_scale, warnings)
 
-    freq_hz = (
-        modes[active_m - 1]["frequency_hz"]
-        if (modes and active_m <= len(modes))
-        else 0.0
-    )
+    freq_hz = by_number[active_m]["frequency_hz"] if active_m in by_number else 0.0
 
     return {
         "type": "modal",
         "backend": "CalculiX",
-        "analysis_type": "Modal / Natural Frequencies",
+        "analysis_type": "Prestressed Modal" if loads_list else "Modal",
+        "prestressed": bool(loads_list),
+        "frequency_range_hz": [min_hz, max_hz] if (min_hz > 0.0 or max_hz > 0.0) else None,
         "input_deck": str(inp_path),
         "mesh": mesh,
         "external_status": status,

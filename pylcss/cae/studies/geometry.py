@@ -292,7 +292,7 @@ def _load_npz_shell_mesh(settings: GeometrySettings) -> Any:
     path = settings.resolved_path()
     if path is None:
         raise StudyError(
-            "Shell mesh not found. Select a .npz file with points and triangles "
+            "Shell mesh not found. Select a .npz file with points and triangles or quads "
             f"(checked {settings.get_property('filepath')!r})."
         )
     return load_shell_mesh_npz(path)

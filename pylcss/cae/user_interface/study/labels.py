@@ -11,39 +11,33 @@ PROPERTY_LABELS = {'topology_minimum_solid_size_mm': 'Target Minimum Member Size
  'width': 'Width (mm)',
  'height': 'Height (mm)',
  'diameter': 'Diameter (mm)',
- 'outer_diameter': 'Outer Diameter (mm)',
- 'wall_thickness': 'Wall Thickness (mm)',
  'centered': 'Center on Origin',
  'axis': 'Axis',
  'operation': 'Operation',
- 'edge_selection': 'Edges',
  'radius': 'Radius (mm)',
- 'count': 'Instance Count',
- 'spacing': 'Spacing (mm)',
  'fuse': 'Fuse Instances',
  'translate_x': 'Move X (mm)',
  'translate_y': 'Move Y (mm)',
  'translate_z': 'Move Z (mm)',
- 'rotate_x': 'Rotate X (deg)',
- 'rotate_y': 'Rotate Y (deg)',
- 'rotate_z': 'Rotate Z (deg)',
- 'exposed_name': 'Exposed Parameter Name',
- 'variable_name': 'Parameter Name',
- 'value_input': 'Value',
  'filepath': 'Source File',
- 'fcstd_filename': 'FreeCAD File',
  'cad_export_filename': 'File Name',
  'cad_export_format': 'Export As',
- 'cad_reconstruction_method': 'CAD Recovery Method',
  'element_size': 'Element Size (mm)',
  'refinement_size': 'Local Element Size (mm)',
+ 'curvature_elements': 'Elements per Circle',
+ 'min_element_size': 'Minimum Element Size (mm)',
+ 'growth_rate': 'Growth Rate',
+ 'mesh_algorithm': 'Volume Mesher',
+ 'shell_elements': 'Shell Elements',
+ 'shell_surface': 'Shell Surface',
  'shell_thickness': 'Shell Thickness (mm)',
  'shell_nip': 'Through-Thickness Points',
  'mesh_type': 'Element Formulation',
  'analysis_type': 'Analysis Type',
  'assembly_connection': 'Assembly Interfaces',
  'connection_tolerance_mm': 'Bond Tolerance (mm)',
- 'component_name': 'Component Name',
+ 'contact_pairs': 'Pair Overrides',
+ 'spot_welds': 'Spot Welds',
  'visualization': 'Result Display',
  'deformation_scale': 'Deformation Scale',
  'application_scope': 'Scenario Type',
@@ -54,12 +48,20 @@ PROPERTY_LABELS = {'topology_minimum_solid_size_mm': 'Target Minimum Member Size
  'wall_friction': 'Wall Friction',
  'wall_gap_mm': 'Wall Gap (mm)',
  'impactor_mass_kg': 'Impactor Mass (kg)',
+ 'impactor_shape': 'Impactor Shape',
+ 'hardening_law': 'Hardening',
+ 'flow_curve': 'Flow Curve',
+ 'failure_model': 'Failure Model',
+ 'fracture_curve': 'Fracture Curve',
+ 'damage_exponent': 'Damage Exponent',
+ 'principal_strain_limit': 'Principal Strain Limit',
+ 'pole_diameter_mm': 'Pole Diameter (mm)',
+ 'pole_axis': 'Pole Axis',
  'self_contact_enabled': 'Enable Self-Contact',
  'self_contact_friction': 'Self-Contact Friction',
  'end_time': 'End Time (ms)',
  'n_frames': 'Result Frames',
  'disp_scale': 'Deformation Scale',
- 'stress_scale_to_mpa': 'Native Stress to MPa',
  'enable_mass_scaling': 'Mass Scaling',
  'external_timeout_s': 'Solver Timeout (s)',
  'external_work_dir': 'Work Directory',
@@ -70,26 +72,16 @@ PROPERTY_LABELS = {'topology_minimum_solid_size_mm': 'Target Minimum Member Size
  'tangent_modulus': 'Tangent Modulus (MPa)',
  'failure_strain': 'Failure Strain',
  'strain_rate_sensitive': 'Strain-Rate Sensitive',
- 'geometry_source': 'Source',
  'element_order': 'Order',
- 'close_holes': 'Cap Open Boundaries',
- 'max_surface_faces': 'Surface Triangle Limit',
- 'fuse_parts': 'Boolean Union Bodies',
  'force_x': 'Force X (N)',
  'force_y': 'Force Y (N)',
  'force_z': 'Force Z (N)',
- 'gravity_accel': 'Gravity Acceleration (mm/s²)',
+ 'gravity_accel': 'Gravity Acceleration (m/s²)',
  'gravity_direction': 'Gravity Direction',
  'pressure': 'Pressure (MPa)',
  'displacement_x': 'Prescribed Displacement X (mm)',
  'displacement_y': 'Prescribed Displacement Y (mm)',
  'displacement_z': 'Prescribed Displacement Z (mm)',
- 'displacement_x_enabled': 'Prescribe X',
- 'displacement_y_enabled': 'Prescribe Y',
- 'displacement_z_enabled': 'Prescribe Z',
- 'center_x': 'Hole Center X (mm)',
- 'center_y': 'Hole Center Y (mm)',
- 'center_z': 'Hole Center Z (mm)',
  'near_x': 'Near Point X (mm)',
  'near_y': 'Near Point Y (mm)',
  'near_z': 'Near Point Z (mm)',
@@ -99,16 +91,13 @@ PROPERTY_LABELS = {'topology_minimum_solid_size_mm': 'Target Minimum Member Size
  'box_max_y': 'Box Max Y (mm)',
  'box_min_z': 'Box Min Z (mm)',
  'box_max_z': 'Box Max Z (mm)',
- 'contact_stiffness': 'Contact Stiffness (N/mm)',
- 'contact_thickness': 'Contact Thickness (mm)',
+ 'contact_stiffness': 'Contact Stiffness (N/mm³)',
  'entity_type': 'Entity Type',
  'selector_type': 'Selection Rule',
  'range_expr': 'Coordinate Range',
  'face_index': 'Face Index',
  'condition': 'Coordinate Condition',
  'tag': 'Selection Name',
- 'selection_label': 'Selection Name',
- 'expression': 'Expression',
  'weight': 'Load-Case Weight',
  'relative_stiffness': 'Joint Stiffness (relative)',
  'acceleration_cfc': 'Acceleration Filter (CFC)',
@@ -150,33 +139,33 @@ PROPERTY_TOOLTIPS = {'topology_minimum_solid_size_mm': 'Length scale for the den
                       'the peak motion is ~5 % of the bounding box.',
  'disp_scale': 'Multiplier on the displayed displacement (visual only).',
  'n_frames': 'Number of animation frames recorded for playback.',
- 'end_time': 'Simulation duration. For impact: milliseconds.',
- 'enable_mass_scaling': 'Hold the explicit time step at the target time step by adding mass to\n'
-                        'nodes whose CFL bound is below that value (Courant /DT/NODA/CST).\n'
-                        "Prevents the 'estimated remaining time' from drifting upward during\n"
-                        'the run.  Slight artificial inertia is added — turn off for inertia-\n'
-                        'sensitive impact studies.',
+ 'end_time': 'Simulation duration. For impact: milliseconds; run until the impactor has stopped '
+             'or rebounded.',
+ 'enable_mass_scaling': 'Hold the explicit time step at the target by adding mass to nodes whose\n'
+                        'stable time step is smaller (Radioss /DT/NODA/CST). Faster runs, but the\n'
+                        'added mass changes the inertia: keep it below about 1 % of the model mass\n'
+                        'and check the added-mass ratio in the results.',
  'external_work_dir': 'Solver working directory.  Empty = a temp dir is created per run.',
  'external_timeout_s': 'Wall-clock timeout for the external solver run (seconds).',
- 'assembly_connection': 'Automatic Bonded searches component pairs whose bounding boxes are within '
-                        'the specified tolerance and writes CalculiX tie constraints. Every '
-                        'detected interface must be reviewed; this is not frictional contact.',
- 'connection_tolerance_mm': 'Largest gap allowed for bonded interfaces.',
- 'component_name': 'Name used in solver output.',
- 'stress_scale_to_mpa': "Multiplier from anim_to_vtk's native deck stress unit to MPa. Use 1e6 for "
-                        'tonne-mm-ms decks, 1000 for kg-mm-ms, or 1 when the converted stress is '
-                        'already MPa.',
+ 'assembly_connection': 'Type of every part pair the automatic search finds within the search '
+                        'tolerance: Automatic Bonded writes a CalculiX tie, Frictionless and '
+                        'Frictional Contact a surface-to-surface penalty contact, None leaves the '
+                        'parts unconnected. Pair overrides set another type for named pairs. '
+                        'Review every detected interface.',
+ 'connection_tolerance_mm': 'Largest gap at which the automatic search connects two parts.',
+ 'spot_welds': 'Spot welds between two sheet parts, placed at a pitch where their flanges '
+                'overlap: *MAT_SPOTWELD beams tied to both sheets by *CONTACT_SPOTWELD.',
+ 'contact_pairs': 'Connection type of named part pairs, as Ansys contact regions: Bonded, '
+                  'Frictionless, Frictional (with its own friction coefficient) or None. '
+                  'Pairs not listed use the connection type above. A listed pair must touch '
+                  'within the search tolerance.',
  'preset': "Pick a material from the built-in database, or 'Custom' to set fields manually.",
  'youngs_modulus': "Young's modulus E (MPa in the standard mm/t/s unit system).",
  'poissons_ratio': "Poisson's ratio ν (typical 0.27–0.34 for metals).",
  'density': 'Mass density ρ (tonne/mm³ — 7.85e-9 for steel).',
- 'yield_strength': 'Initial yield stress (MPa). Linear studies use it as an allowable; the plastic '
-                   'law is active only when Analysis Type is Nonlinear (Plastic).',
+ 'yield_strength': 'Initial yield stress (MPa). Linear studies use it as the allowable of the safety factor; the plastic law uses it when Plasticity is Bilinear Isotropic Hardening.',
  'tangent_modulus': 'Bilinear hardening slope after yield (MPa).  Set to 0 for perfectly plastic.',
  'failure_strain': 'Equivalent plastic strain at element deletion (explicit impact only).',
- 'exposed_name': 'Name this Number/Variable becomes when the .cad file is called from\n'
-                 'the system-modeling tab via cad.fea(...)/cad.impact(...)/cad.topopt(...).\n'
-                 "Empty = not exposed; for VariableNode it defaults to 'variable_name'.",
  'parameters': 'JSON list of upstream-shape property names to optimize, e.g.\n'
                '    ["wall_thickness", "fillet_r"]',
  'bounds': 'JSON dict of (min, max) per parameter, e.g.\n'
@@ -229,32 +218,19 @@ PROPERTY_TOOLTIPS = {'topology_minimum_solid_size_mm': 'Length scale for the den
                           'more time and memory.',
  'repair_lattice_connections': 'Try to join disconnected fragments within the source body. '
                                 'Repair adds material outside the periodic cell pattern.',
- 'lattice_member_thickness_mm': 'Thinnest strut or TPMS wall, in model units. 0 falls back to the '
-                                'voxel value.',
  'lattice_skin_thickness_mm': 'Solid skin over the lattice, in model units. 0 adds no skin.',
- 'structure_cell_size_voxels': 'Lattice repeat size in recovered-grid voxels.',
- 'structure_member_thickness_voxels': 'Minimum explicit strut diameter or TPMS wall thickness in '
-                                      'recovered-grid voxels. The cell size must be at least four '
-                                      'times this value.',
- 'structure_skin_thickness_voxels': 'Outer conformal skin thickness in recovered-grid voxels.',
- 'lattice_variable_density': 'Grade the explicit lattice using the optimized density field.',
- 'lattice_min_relative_density': 'Lowest relative density mapped into a variable-density lattice.',
- 'lattice_max_relative_density': 'Highest relative density before the solid-transition threshold.',
- 'lattice_solid_transition_density': 'Density above which the recovered region remains solid '
-                                     'instead of lattice.',
  'design_goal': 'Engineering objective for structural stiffness or stress-constrained minimum '
                 'mass.',
  'load_aggregation': 'Weighted Sum optimizes average weighted performance. Worst Case protects the '
                      'least favourable connected load or operating case.',
  'load_pnorm_p': 'Smooth maximum exponent for multiple load cases. Higher approaches a hard worst '
                  'case but can make optimization less smooth.',
- 'E0': 'Solid material modulus used by the voxel optimizer (normally derived from the connected '
-       'material).',
+ 'E0': 'Solid material modulus used by the voxel optimizer, taken from the part material.',
  'Emin': 'Small void stiffness used to keep the voxel system solvable.',
  'nu': "Poisson's ratio used by the structured voxel analysis.",
- 'force_x': 'Total force component in X (N), distributed over the connected target region.',
- 'force_y': 'Total force component in Y (N), distributed over the connected target region.',
- 'force_z': 'Total force component in Z (N), distributed over the connected target region.',
+ 'force_x': 'Total force component in X (N), distributed over the selection.',
+ 'force_y': 'Total force component in Y (N), distributed over the selection.',
+ 'force_z': 'Total force component in Z (N), distributed over the selection.',
  'support_type': 'Constraint type applied to the selected topology interface.',
  'region_type': 'Keep Material creates a prescribed solid; Keep Void creates an obstacle/exclusion '
                 'volume.',
@@ -262,12 +238,8 @@ PROPERTY_TOOLTIPS = {'topology_minimum_solid_size_mm': 'Length scale for the den
  'relative_stiffness': 'Penalty stiffness relative to the surrounding topology material. Use the '
                        'default unless a joint-stiffness sensitivity study is available.',
  'weight': 'Relative importance of this operating load case.',
- 'replace_base_supports': "Use this case's supports instead of the global supports.",
- 'replace_global_joints': "Use this case's joints instead of the global joints.",
  'time_step_scale': 'OpenCourant stability scale on the automatic CFL time step. The default 0.9 '
                     'retains margin.',
- 'run_external_solver': 'Run the configured external solver. When disabled, only the solver deck '
-                        'is generated.',
  'history_samples': 'Requested number of history samples used for impact quality and response '
                     'metrics.',
  'force_cfc': 'SAE channel-frequency-class filter applied to force history before reporting peaks.',
@@ -278,47 +250,46 @@ PROPERTY_TOOLTIPS = {'topology_minimum_solid_size_mm': 'Length scale for the den
                       'validate an impact model.',
  'validated_rate_min_per_s': 'Lowest strain rate covered by the material validation evidence.',
  'validated_rate_max_per_s': 'Highest strain rate covered by the material validation evidence.',
- 'damping_alpha': 'Legacy mass-proportional damping coefficient. Keep zero unless a calibrated '
-                  'damping model requires it.',
- 'damping_beta': 'Legacy stiffness-proportional damping coefficient. Keep zero unless a calibrated '
-                 'damping model requires it.',
- 'enable_corotation': 'Legacy internal-solver geometric nonlinearity switch; OpenCourant uses its '
-                      'native finite-deformation formulation.',
- 'enable_contact': 'Enable contact in the selected explicit solver configuration.',
- 'contact_stiffness': 'Legacy internal contact penalty scale. OpenCourant uses the generated '
-                      'native contact settings.',
- 'contact_thickness': 'Legacy internal contact search thickness (mm). OpenCourant derives contact '
-                      'from the shell/deck definition.',
- 'contact_update_interval': 'Legacy internal contact-neighbour update interval in explicit time '
-                            'steps.',
- 'mass_scaling_threshold': 'Legacy mass-scaling activation threshold. OpenCourant exposes a '
-                           'physical target time step instead.',
+ 'contact_stiffness': "Penalty stiffness of the contact: contact pressure per mm of penetration (N/mm³). Automatic uses 50 × the softer part's Young's modulus per mm.",
  'mesh_type': 'Tet: linear C3D4 (fast). Tet10: quadratic C3D10 (more accurate, often several times '
-              'slower). Shell: 3-node reference-surface triangles for explicit impact.',
+              'slower). Shell: quad-dominant or triangle reference-surface shells for explicit impact.',
  'refinement_size': 'Local element size at refinement zones [mm].  0 = no local refinement.',
- 'shell_thickness': 'Physical shell thickness [mm] written to the OpenCourant shell property. The '
-                    'CAD geometry must represent the intended reference surface; PyLCSS does not '
-                    'extract a midsurface from a solid.',
+ 'curvature_elements': 'Minimum number of elements around a full circle of face curvature. 0 = off.',
+ 'min_element_size': 'Smallest element the curvature sizing may create [mm]. 0 = no lower bound.',
+ 'growth_rate': 'Size ratio between neighbouring elements in a local-size transition. 0 = default.',
+ 'mesh_algorithm': 'Gmsh 3-D algorithm: Delaunay, Frontal or HXT (parallel Delaunay).',
+ 'shell_elements': 'Quad-dominant: four-node shells with triangles only where needed. '
+                   'Triangles only: three-node shells everywhere.',
+ 'shell_surface': 'Which surface of a solid part carries the shells. Automatic takes the '
+                  'midsurface of a thin solid and the outer skin of anything else. A surface '
+                  'model is meshed as it is.',
+ 'shell_thickness': 'Physical shell thickness [mm] written to the OpenCourant shell property. '
+                    'Zero (From geometry) takes the wall thickness measured on a midsurface mesh.',
  'shell_nip': 'Through-thickness shell integration points. Five is a practical starting value for '
               'elasto-plastic bending; verify convergence.',
- 'close_holes': 'Explicitly cap open surface boundaries before remeshing. Leave off when openings, '
-                'bores, or powder escape paths are intentional; enable only to repair a diagnosed '
-                'surface defect.',
- 'repair_surface': 'Run topological repair before remeshing.',
  'mesh_quality': 'Target mesh-quality factor for remeshing.',
  'velocity_x': 'Initial impactor velocity along X [mm/ms = m/s].',
  'velocity_y': 'Initial impactor velocity along Y [mm/ms = m/s].',
  'velocity_z': 'Initial impactor velocity along Z [mm/ms = m/s].',
- 'application_scope': 'Fixed specimen + moving impactor: selected face is hit by a moving\n'
+ 'application_scope': 'Moving impactor: selected face is hit by a moving\n'
                       'finite-mass impactor/wall; connected constraints stay active.\n'
-                      'Moving body + fixed wall: the mesh receives initial velocity and\n'
+                      'Moving body: the mesh receives initial velocity and\n'
                       'hits a generated fixed wall; disconnect support constraints.\n'
-                      'Prescribed moving wall: selected face is driven by a massless platen\n'
+                      'Prescribed wall motion: selected face is driven by a massless platen\n'
                       'with imposed velocity, useful for controlled crush.',
  'node_tolerance': 'Distance [mm] within which a mesh node is treated as belonging to the impact '
                    'face.',
  'wall_friction': 'Rigid-wall Coulomb friction coefficient. Zero is frictionless.',
- 'self_contact_enabled': 'Add contact between deforming surfaces of the crash body.',
+ 'impactor_shape': 'Flat wall: a rigid plane normal to the velocity.\n'
+                   'Rigid pole: a rigid cylinder of unlimited length across the\n'
+                   'direction of travel, as in side-pole tests. The pole is fixed for\n'
+                   'Moving body and moves at constant speed otherwise; it has no mass.',
+ 'pole_diameter_mm': 'Pole diameter [mm]. FMVSS 214 and Euro NCAP side-pole tests use 254 mm.',
+ 'pole_axis': 'Global axis along the pole; it must run across the direction of travel.\n'
+              'The pole passes through the centroid of the selected impact face,\n'
+              'or of the part when no face is selected.',
+ 'self_contact_enabled': 'Contact between deforming surfaces: the folds of a crushed wall and, '
+                         'in an assembly, the parts with each other.',
  'self_contact_friction': 'Coulomb friction coefficient for enabled body self-contact.',
  'wall_gap_mm': 'Initial clearance from wall to selected/leading face [mm].\n'
                 'Use 0 for automatic clearance based on model size.',
@@ -331,17 +302,15 @@ PROPERTY_TOOLTIPS = {'topology_minimum_solid_size_mm': 'Length scale for the den
                   'hardening.',
  'strain_rate_p': 'Custom Cowper-Symonds exponent P. Named impact presets supply their own '
                   'constants.',
- 'condition': 'Optional NumPy boolean expression over the mesh-node coordinates\n'
-              'x, y, z (mm).  Used only when no SelectFace node is connected.\n'
-              'Example:  z < 0.01   or   (x < 1) & (y > 9).',
- 'displacement_x': 'Prescribed X-displacement [mm] (only when constraint_type = Displacement).',
- 'displacement_y': 'Prescribed Y-displacement [mm] (only when constraint_type = Displacement).',
- 'displacement_z': 'Prescribed Z-displacement [mm] (only when constraint_type = Displacement).',
- 'gravity_accel': 'Gravity magnitude [mm/s²].  9810 = standard Earth gravity.',
+ 'condition': 'Boolean expression over the mesh-node coordinates x, y, z (mm), e.g. z < 0.01 or (x < 1) & (y > 9).',
+ 'displacement_x': 'Prescribed displacement along X [mm].',
+ 'displacement_y': 'Prescribed displacement along Y [mm].',
+ 'displacement_z': 'Prescribed displacement along Z [mm].',
+ 'gravity_accel': 'Gravity magnitude [m/s²]; standard gravity is 9.80665 m/s².',
  'gravity_direction': 'Sign and axis of the gravity vector.',
  'pressure': 'Surface pressure magnitude [N/mm² = MPa]. Use Direction (Inward pushes '
              'into the solid as compression; Outward pulls away as suction).',
- 'selector_type': "How this node picks faces (see the dropdown's own tooltip).",
+ 'selector_type': 'How the rule selects entities: by direction, position, box, coordinate range, tag or a mesh-node expression.',
  'direction': 'Outward-normal direction the selected face(s) must point in.',
  'entity_type': 'Geometric entity to select: face, edge, or vertex.',
  'near_x': 'X coordinate [mm] of the point used by Nearest To Point.',
@@ -355,30 +324,22 @@ PROPERTY_TOOLTIPS = {'topology_minimum_solid_size_mm': 'Length scale for the den
  'box_max_z': 'Maximum Z coordinate [mm] of the selection box.',
  'range_expr': 'Boolean coordinate expression used to select entities, for example (x > 0) & (z < '
                '10).',
- 'face_index': 'Zero-based entity index. Index selection is sensitive to upstream geometry '
-               'changes.',
- 'tag': 'CadQuery tag assigned upstream. Prefer tags when a stable semantic selection is '
-        'available.',
+ 'face_index': 'Zero-based entity index. It changes whenever the CAD model is rebuilt.',
+ 'tag': 'Face tag set in the CadQuery script; it survives dimension changes.',
  'picked_entity_indices': 'Stored entity IDs chosen in the 3-D viewer. Use the Pick control '
                           'instead of editing this list.',
- 'selection_label': 'Read-only summary of the entities selected in the 3-D viewer.',
  'length_x': 'Box length along X [mm].',
  'width_y': 'Box width along Y [mm].',
  'height_z': 'Box height along Z [mm].',
- 'length': 'Length or axial dimension [mm]. A connected numeric input overrides this value.',
- 'width': 'Width [mm]. A connected numeric input overrides this value.',
- 'height': 'Height [mm]. A connected numeric input overrides this value.',
+ 'length': 'Length or axial dimension [mm].',
+ 'width': 'Width [mm].',
+ 'height': 'Height [mm].',
  'param_count': 'Number of parameter input ports exposed on the node.',
- 'diameter': 'Diameter [mm]. A connected numeric input overrides this value.',
- 'outer_diameter': 'Tube outside diameter [mm].',
- 'wall_thickness': 'Tube wall thickness [mm]; must be less than half the outside diameter.',
+ 'diameter': 'Diameter [mm].',
  'axis': 'Principal axis used for creation or orientation.',
  'centered': 'Center the primitive on the origin instead of starting at zero.',
  'operation': 'Union joins material, Cut subtracts Tool from Base, and Intersect keeps their '
               'overlap.',
- 'center_x': 'Feature-center X coordinate [mm].',
- 'center_y': 'Feature-center Y coordinate [mm].',
- 'center_z': 'Feature-center Z coordinate [mm].',
  'radius': 'Fillet radius [mm]. It must fit the selected edge geometry.',
  'edges': 'CadQuery edge selector. All rounds every eligible edge; use a selector to scope the '
           'operation.',
@@ -387,58 +348,18 @@ PROPERTY_TOOLTIPS = {'topology_minimum_solid_size_mm': 'Length scale for the den
  'translate_z': 'Translation along Z [mm].',
  'rotation_axis': 'Axis about which the shape is rotated.',
  'rotation_angle_deg': 'Right-hand-rule rotation angle [degrees].',
- 'count': 'Total number of pattern instances, including the original.',
- 'spacing': 'Distance between adjacent pattern instances [mm].',
  'fuse': 'Boolean-union pattern instances. Leave off when separate bodies are required.',
- 'assembly_name': 'Human-readable assembly name used in outputs.',
- 'fuse_parts': 'Boolean-union the connected parts; leave off to retain a multi-body assembly.',
- 'expression': 'Safe arithmetic expression over connected x, y, and z inputs.',
  'filepath': 'Source file. Relative paths are resolved from the saved project and repository.',
- 'filename': 'Output file. Relative paths are written beside the saved project.',
  'smoothing': 'Taubin smoothing iterations for exported STL meshes. Zero preserves the recovered '
               'geometry.',
  'code': 'CadQuery Python body. It must assign the final geometry to result.',
- 'param_1_name': 'Variable name assigned to Code Part input 1.',
- 'param_1_value': 'Fallback numeric value for Code Part input 1 when unconnected.',
- 'param_2_name': 'Variable name assigned to Code Part input 2.',
- 'param_2_value': 'Fallback numeric value for Code Part input 2 when unconnected.',
- 'param_3_name': 'Variable name assigned to Code Part input 3.',
- 'param_3_value': 'Fallback numeric value for Code Part input 3 when unconnected.',
- 'param_4_name': 'Variable name assigned to Code Part input 4.',
- 'param_4_value': 'Fallback numeric value for Code Part input 4 when unconnected.',
- 'param_5_name': 'Variable name assigned to Code Part input 5.',
- 'param_5_value': 'Fallback numeric value for Code Part input 5 when unconnected.',
- 'param_6_name': 'Variable name assigned to Code Part input 6.',
- 'param_6_value': 'Fallback numeric value for Code Part input 6 when unconnected.',
- 'fcstd_filename': 'FreeCAD document used by this node. Relative paths resolve from the saved '
-                   'project.',
- 'auto_open_on_double_click': 'Open this part in FreeCAD when the node is double-clicked.',
- 'value_input': 'Numeric value produced by this node.',
  'value': 'Fallback numeric value used when the node has no connected input.',
- 'variable_name': 'Stable parameter name used in formulas and system-modeling mappings.',
  'constraint_type': 'Fixed blocks all translations; directional and displacement options constrain '
                     'only selected DOFs.',
- 'displacement_x_enabled': 'Apply the entered prescribed displacement in X.',
- 'displacement_y_enabled': 'Apply the entered prescribed displacement in Y.',
- 'displacement_z_enabled': 'Apply the entered prescribed displacement in Z.',
  'load_type': 'Force distributes the entered total vector; Gravity applies body acceleration.',
- 'joint_name': 'Human-readable joint identifier used in diagnostics.',
- 'case_name': 'Human-readable operating-case identifier used in result reporting.',
- 'max_surface_faces': 'Recovered-surface triangle budget used before volume remeshing.',
- 'geometry_source': 'Voxels are robust; Surface follows the exported shape.',
  'element_order': 'Linear for impact; Quadratic for static FEA.',
  'material_lot_id': 'Optional material batch/lot identifier used for impact traceability.',
- 'deck_path': 'OpenCourant starter deck (.rad) or keyword deck (.k/.key).',
- 'engine_path': 'Optional matching OpenCourant engine control file.',
- 'starter_path': 'Override the auto-discovered OpenCourant starter executable.',
- 'engine_executable_path': 'Override the auto-discovered OpenCourant engine executable.',
  'work_dir': 'Solver working directory. Empty creates an isolated temporary run directory.',
- 'timeout_s': 'Maximum external-solver wall time [s] before PyLCSS stops waiting.',
- 'cad_reconstruction_method': 'Auto recovers analytic solids when possible and fits spline CAD to '
-                              'other closed boundaries, including TPMS, sheet and honeycomb '
-                              'lattices. Beam lattices use cylinders/cones; Fused beam lattice '
-                              'requests a checked union. STEP output must pass geometry and '
-                              'transfer validation.',
  'cad_export_filename': 'Destination path and filename for the exported model.',
  'cad_export_format': 'File format to export (STEP, STL, or 3MF).',
  'nelx': 'Voxel grid cells in X.',

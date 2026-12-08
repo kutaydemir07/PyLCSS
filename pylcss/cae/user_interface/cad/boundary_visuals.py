@@ -18,6 +18,7 @@ BC_PALETTE = {
     "force": (1.00, 0.78, 0.20),
     "pressure": (1.00, 0.24, 0.73),
     "gravity": (0.72, 0.46, 1.00),
+    "rotation": (0.96, 0.62, 0.04),
     "velocity": (0.00, 0.90, 1.00),
     "impact": (1.00, 0.46, 0.12),
     "joint": (1.00, 0.62, 0.11),
@@ -254,3 +255,27 @@ def direction_from_label(label: str | None) -> np.ndarray:
         "-Z": (0.0, 0.0, -1.0),
     }
     return np.asarray(mapping.get(str(label or "").strip().upper(), (0.0, -1.0, 0.0)))
+
+
+def pole_surface(
+    center: Sequence[float],
+    axis: Sequence[float],
+    radius: float,
+    half_length: float,
+    segments: int = 48,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Points and quads of an open cylinder: the rigid pole drawn in the viewer."""
+    axis_vector = np.asarray(axis, dtype=float).reshape(3)
+    axis_vector = axis_vector / float(np.linalg.norm(axis_vector))
+    seed = np.array([1.0, 0.0, 0.0]) if abs(axis_vector[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+    first = np.cross(axis_vector, seed)
+    first /= float(np.linalg.norm(first))
+    second = np.cross(axis_vector, first)
+    angles = np.linspace(0.0, 2.0 * np.pi, segments, endpoint=False)
+    ring = float(radius) * (np.cos(angles)[:, None] * first + np.sin(angles)[:, None] * second)
+    middle = np.asarray(center, dtype=float).reshape(3)
+    points = np.vstack([middle - axis_vector * half_length + ring, middle + axis_vector * half_length + ring])
+    index = np.arange(segments)
+    following = (index + 1) % segments
+    quads = np.column_stack([index, following, following + segments, index + segments])
+    return points, quads

@@ -17,6 +17,7 @@ from .boundary_visuals import (
     legend_caption,
     merge_magnitude_range,
     overlay_scale,
+    pole_surface,
 )
 
 __all__ = ["BoundaryOverlayMixin"]
@@ -1000,6 +1001,51 @@ class BoundaryOverlayMixin:
                 label += f" · {axis_name}"
             _add_bc_label(midpoint, label, color)
 
+        def _add_impact_pole(item, normal, body_center, half_extents, scope, gap):
+            axis = {"X": (1.0, 0.0, 0.0), "Y": (0.0, 1.0, 0.0)}.get(
+                str(item.get("pole_axis") or "Z").upper(), (0.0, 0.0, 1.0)
+            )
+            axis = np.asarray(axis, dtype=float)
+            radius = 0.5 * abs(float(item.get("pole_diameter_mm") or 0.0))
+            if radius <= 0.0 or abs(float(axis @ normal)) > 0.9:
+                return
+            if scope.startswith("moving body"):
+                projection_radius = float(np.dot(np.abs(normal), half_extents))
+                center = body_center + normal * (projection_radius + gap + radius)
+                label = "FIXED POLE"
+            else:
+                center = np.asarray(item.get("centroid") or body_center, dtype=float)
+                center = center - normal * (gap + radius)
+                label = "MOVING POLE"
+            # Centre the pole on the part along its own axis.
+            center = center + axis * float((body_center - center) @ axis)
+            half_length = 1.08 * float(np.dot(np.abs(axis), half_extents)) + radius
+            points, quads = pole_surface(center, axis, radius, half_length)
+            vtk_points = vtk.vtkPoints()
+            for point in points:
+                vtk_points.InsertNextPoint(*(float(value) for value in point))
+            cells = vtk.vtkCellArray()
+            for quad in quads:
+                cell = vtk.vtkQuad()
+                for corner, point_id in enumerate(quad):
+                    cell.GetPointIds().SetId(corner, int(point_id))
+                cells.InsertNextCell(cell)
+            polydata = vtk.vtkPolyData()
+            polydata.SetPoints(vtk_points)
+            polydata.SetPolys(cells)
+            mapper = vtk.vtkPolyDataMapper()
+            mapper.SetInputData(polydata)
+            actor = vtk.vtkActor()
+            actor.SetMapper(mapper)
+            actor.GetProperty().SetColor(*BC_PALETTE["impact"])
+            actor.GetProperty().SetOpacity(0.22)
+            actor.GetProperty().LightingOff()
+            _track_actor(actor, foreground=False)
+            segments = len(quads)
+            for ring in (points[:segments], points[segments:]):
+                _add_polyline([*ring, ring[0]], BC_PALETTE["impact"], line_width=2.5)
+            _add_bc_label(center + axis * 0.92 * half_length, label, BC_PALETTE["impact"])
+
         def _add_impact_wall(item):
             if getattr(self, "_crash_wall_info", None):
                 return
@@ -1032,6 +1078,9 @@ class BoundaryOverlayMixin:
             gap = abs(float(item.get("wall_gap_mm") or 0.0))
             if gap <= 1e-12:
                 gap = 0.35 * _overlay_scale()
+            if str(item.get("impactor_shape") or "") == "Rigid pole":
+                _add_impact_pole(item, normal, body_center, half_extents, scope, gap)
+                return
             if scope.startswith("moving body"):
                 projection_radius = float(np.dot(np.abs(normal), half_extents))
                 center = body_center + normal * (projection_radius + gap)

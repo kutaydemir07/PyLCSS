@@ -362,7 +362,12 @@ class SettingsForm(QtWidgets.QWidget):
                 label = QtWidgets.QLabel(spec.label or property_label(spec.name))
                 if tooltip:
                     label.setToolTip(str(tooltip))
-            form.addRow(label, editor)
+            if spec.options.get("span"):
+                # A wide editor (a table) gets the full row under its label.
+                form.addRow(label)
+                form.addRow(editor)
+            else:
+                form.addRow(label, editor)
             self.widgets[spec.name] = editor
             self._rows.append((spec, form, label, editor))
         return host
@@ -372,6 +377,11 @@ class SettingsForm(QtWidgets.QWidget):
         declared = block.spec(spec.name)
         value = block.get_property(spec.name)
         kind = declared.widget_type
+        # A layout may supply its own editor: editor(block, commit) returns a
+        # widget with set_value(value) and calls commit(value) on a change.
+        factory = spec.options.get("editor")
+        if factory is not None:
+            return factory(block, lambda new_value, n=spec.name: self._set(n, new_value))
         if kind in {"bool", "checkbox"}:
             widget = QtWidgets.QCheckBox(spec.label or property_label(spec.name))
             widget.setChecked(bool(value))
@@ -477,6 +487,8 @@ class SettingsForm(QtWidgets.QWidget):
                         editor._committed_text = editor.toPlainText()
                 elif isinstance(editor, QtWidgets.QLineEdit):
                     editor.setText(str(value if value is not None else ""))
+                elif callable(getattr(editor, "set_value", None)):
+                    editor.set_value(value)
             finally:
                 del blocker
 
@@ -489,6 +501,8 @@ class SettingsForm(QtWidgets.QWidget):
                 except Exception:
                     logger.debug("Visibility rule of %s failed.", spec.name, exc_info=True)
             form.setRowVisible(editor, shown)
+            if spec.options.get("span"):
+                form.setRowVisible(label, shown)
             if shown:
                 self.widgets[spec.name] = editor
         for section, group in self._groups:

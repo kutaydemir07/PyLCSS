@@ -241,9 +241,14 @@ def mesh_to_tet10(
         )
 
     if check_jacobians:
-        from .tet10_geometry import jacobian_ratio_bounds, valid_jacobians
+        from .tet10_geometry import jacobian_ratio_bounds, tet10_geometry_stamp, valid_jacobians
 
-        valid = valid_jacobians(jacobian_ratio_bounds(points, cells))
+        # The mesh quality check already verified this exact geometry.
+        stamp = getattr(mesh, "tet10_jacobians_verified", None)
+        if stamp is not None and stamp == tet10_geometry_stamp(points, cells):
+            valid = np.ones(len(cells), dtype=bool)
+        else:
+            valid = valid_jacobians(jacobian_ratio_bounds(points, cells))
         if not valid.all():
             raise SolverBackendError(
                 f"C3D10 mesh has {np.count_nonzero(~valid)} element(s) without a positive "
@@ -280,6 +285,36 @@ def straight_sided_tetrahedra(mesh: Any) -> bool:
     return True
 
 
+def crash_part_of_nodes(mesh: Any, node_index: Any) -> IntArray:
+    """Index into ``mesh.crash_parts`` of each zero-based node; zeros for one part."""
+    parts = getattr(mesh, "crash_parts", None)
+    node_index = np.asarray(node_index, dtype=int)
+    if not parts:
+        return np.zeros(node_index.shape, dtype=int)
+    starts = np.array([part.node_start for part in parts])
+    return np.searchsorted(starts, node_index, side="right") - 1
+
+
+def element_density_thickness(mesh: Any, material: dict[str, Any],
+                              first_nodes: Any) -> tuple[FloatArray, FloatArray]:
+    """Density and shell thickness of elements given by their first node.
+
+    One part uses *material* and ``mesh.shell_thickness``; an assembled crash
+    model takes both from the part that owns each element.
+    """
+    density = float(material.get("rho", material.get("density", 7.85e-9)))
+    thickness = float(getattr(mesh, "shell_thickness", 1.5) or 1.5)
+    first_nodes = np.asarray(first_nodes, dtype=int)
+    parts = getattr(mesh, "crash_parts", None)
+    if not parts:
+        return np.full(first_nodes.shape, density), np.full(first_nodes.shape, thickness)
+    owner = crash_part_of_nodes(mesh, first_nodes)
+    densities = np.array([float(part.material.get("rho", part.material.get("density", density)))
+                          for part in parts])
+    thicknesses = np.array([float(part.thickness or thickness) for part in parts])
+    return densities[owner], thicknesses[owner]
+
+
 def is_shell_mesh(mesh: Any) -> bool:
     """Return whether a mesh exposes triangle surface connectivity."""
     if mesh is None or not hasattr(mesh, "t"):
@@ -288,11 +323,103 @@ def is_shell_mesh(mesh: Any) -> bool:
     return connectivity.ndim == 2 and connectivity.shape[0] == 3
 
 
+def shell_quad_triangles(mesh: Any) -> IntArray:
+    """Return the ``(Nq, 2)`` triangle pairs that split the mesh's quadrilaterals.
+
+    A quad-dominant shell mesh is stored as triangles so that selection, the
+    viewer and the implicit solvers keep one element type; each quadrilateral
+    ``(a, b, c, d)`` is the triangle pair ``(a, b, c)`` and ``(a, c, d)``.
+    """
+    pairs = getattr(mesh, "shell_quad_triangles", None)
+    if pairs is None:
+        return np.empty((0, 2), dtype=int)
+    pairs = np.asarray(pairs, dtype=int)
+    if pairs.size == 0:
+        return np.empty((0, 2), dtype=int)
+    return pairs.reshape(-1, 2)
+
+
+def shell_deck_elements(
+    mesh: Any,
+    warnings: list[str],
+) -> tuple[FloatArray, IntArray, IntArray, int]:
+    """Return the shell elements of an explicit deck.
+
+    Paired triangles become one four-node shell; every other triangle is a
+    three-node shell written with ``n4 = n3``.  An element keeps the 1-based
+    index of its first triangle as its id, so the solver's element ids address
+    ``mesh.t`` columns directly.  Returns ``(points, elements, ids, quads)``
+    with ``elements`` of shape ``(N, 4)``.
+    """
+    points, triangles, kept = _shell_triangles(mesh, warnings)
+    triangle_ids = np.flatnonzero(kept)
+    pairs = shell_quad_triangles(mesh)
+    rows = np.full(kept.size, -1, dtype=int)
+    rows[triangle_ids] = np.arange(triangle_ids.size)
+    second = np.zeros(kept.size, dtype=bool)
+    quad_of_first: dict[int, IntArray] = {}
+    if pairs.size:
+        connectivity = _connectivity(mesh, rows=3, label="Shell deck writer").T
+        valid = (
+            (pairs >= 0).all(axis=1)
+            & (pairs < kept.size).all(axis=1)
+            & (pairs[:, 0] != pairs[:, 1])
+        )
+        for first, other in pairs[valid]:
+            if not (kept[first] and kept[other]) or second[first] or second[other]:
+                continue
+            a, b, c = connectivity[first]
+            a2, c2, d = connectivity[other]
+            if a2 != a or c2 != c or d in (a, b, c):
+                continue
+            quad_of_first[int(first)] = np.array([a, b, c, d], dtype=int)
+            second[other] = True
+    elements: list[IntArray] = []
+    ids: list[int] = []
+    for index in triangle_ids:
+        if second[index]:
+            continue
+        quad = quad_of_first.get(int(index))
+        if quad is not None:
+            elements.append(quad)
+        else:
+            a, b, c = triangles[rows[index]]
+            elements.append(np.array([a, b, c, c], dtype=int))
+        ids.append(int(index) + 1)
+    return (
+        points,
+        np.asarray(elements, dtype=int).reshape(-1, 4),
+        np.asarray(ids, dtype=int),
+        len(quad_of_first),
+    )
+
+
+def spread_quad_cell_values(mesh: Any, values: FloatArray | None) -> FloatArray | None:
+    """Copy each quadrilateral's value from its first to its second triangle."""
+    if values is None:
+        return None
+    pairs = shell_quad_triangles(mesh)
+    if pairs.size == 0:
+        return values
+    valid = (pairs >= 0).all(axis=1) & (pairs < values.size).all(axis=1)
+    pairs = pairs[valid]
+    values[pairs[:, 1]] = values[pairs[:, 0]]
+    return values
+
+
 def mesh_to_shell(
     mesh: Any,
     warnings: list[str],
 ) -> tuple[FloatArray, IntArray]:
     """Return validated three-node shell triangles, dropping zero-area cells."""
+    points, triangles, _ = _shell_triangles(mesh, warnings)
+    return points, triangles
+
+
+def _shell_triangles(
+    mesh: Any,
+    warnings: list[str],
+) -> tuple[FloatArray, IntArray, NDArray[np.bool_]]:
     points = _points(mesh, label="Shell deck writer")
     connectivity = _connectivity(mesh, rows=3, label="Shell deck writer")
     if connectivity.shape[0] != 3:
@@ -325,7 +452,7 @@ def mesh_to_shell(
         triangles = triangles[keep]
     if triangles.shape[0] == 0:
         raise SolverBackendError("Shell mesh contains no non-degenerate elements.")
-    return points, triangles
+    return points, triangles, keep
 
 
 def id_lines(ids: Iterable[int], per_line: int = 12) -> list[str]:

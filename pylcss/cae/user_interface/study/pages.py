@@ -150,8 +150,9 @@ class StudyPage(Page):
         return {
             "fea": "Define the parts, mesh, supports and loads. A static study solves "
                    "each load case; a modal study finds natural frequencies.",
-            "crash": "Define the part, its shell or solid mesh, supports and the impact "
-                     "event. OpenCourant solves the explicit dynamics.",
+            "crash": "Define the parts, their shell or solid mesh, supports and the impact "
+                     "event; spot welds on the Solver page join sheet parts. OpenCourant "
+                     "solves the explicit dynamics.",
             "topopt": "Define the design space, supports and loads, then set the target "
                       "volume. The optimizer keeps the stiffest material layout.",
             "lattice": "Choose a source body, unit cell, cell size, and target relative density.",
@@ -366,8 +367,10 @@ class SelectionEditor(QtWidgets.QGroupBox):
         layout.setSpacing(6)
         if optional_text:
             layout.addWidget(_hint(optional_text))
-        self.scope = SegmentedControl(["Pick in Viewer", "Rule"])
-        self.scope.setToolTip("Pick: click entities in the 3D view.\n"
+        # Picked entities that a rule now overrides; they come back with Picked.
+        self._replaced_picks = 0
+        self.scope = SegmentedControl(["Picked", "Rule"])
+        self.scope.setToolTip("Picked: entities clicked in the 3D view.\n"
                               "Rule: select by direction, position, tag or a mesh expression.")
         self.scope.index_changed.connect(self._scope_changed)
         layout.addWidget(self.scope)
@@ -381,7 +384,6 @@ class SelectionEditor(QtWidgets.QGroupBox):
         layout.addWidget(self.form)
         self.status = QtWidgets.QLabel()
         self.status.setWordWrap(True)
-        layout.addWidget(self.status)
         self.pick_row = QtWidgets.QWidget()
         row = QtWidgets.QHBoxLayout(self.pick_row)
         row.setContentsMargins(0, 0, 0, 0)
@@ -392,6 +394,9 @@ class SelectionEditor(QtWidgets.QGroupBox):
         row.addWidget(self.pick_button, 1)
         row.addWidget(self.clear_button)
         layout.addWidget(self.pick_row)
+        # The selection count below the buttons: its text changes as the
+        # selection resolves and must not move the buttons.
+        layout.addWidget(self.status)
         workbench.selection_resolved.connect(self._resolved)
         self.set_picking(False)
         self.refresh()
@@ -413,6 +418,16 @@ class SelectionEditor(QtWidgets.QGroupBox):
         if str(self.selection.get_property("selector_type")) == target:
             return
         self.workbench.cancel_pick()
+        self._replaced_picks = 0
+        if index == 1 and self.selection.picked_indices():
+            # Start the rule from the picked faces when one direction selects
+            # exactly them; otherwise say that the rule replaces the pick.
+            direction = self.workbench.rule_from_picked(self.selection)
+            if direction is not None:
+                target = "Direction"
+                self.selection.set_property("direction", direction)
+            else:
+                self._replaced_picks = len(self.selection.picked_indices())
         self.selection.set_property("selector_type", target)
         self.form.refresh_values()
         self.form.refresh_visibility()
@@ -452,14 +467,10 @@ class SelectionEditor(QtWidgets.QGroupBox):
 
     def set_picking(self, active: bool) -> None:
         self._picking = bool(active)
-        if active:
-            self.pick_button.setText("Done")
-            self.pick_button.setStyleSheet(
-                "QPushButton { background: #27ae60; color: white; font-weight: bold; }"
-            )
-        else:
+        # While picking, the bar above the 3D view holds Done and Cancel.
+        self.pick_button.setVisible(not active)
+        if not active:
             self.pick_button.setText("Select in Viewer")
-            self.pick_button.setStyleSheet("")
             self.refresh()
 
     def show_live_count(self, indices) -> None:
@@ -482,6 +493,11 @@ class SelectionEditor(QtWidgets.QGroupBox):
                                  f"{self.selection.get_property('condition')}.")
             elif count == 0:
                 self._set_status(f"The rule matches no {noun}.", _ERROR_STYLE)
+            elif self._replaced_picks:
+                self._set_status(
+                    f"Rule matches {_count_text(count, noun)}. It replaces the "
+                    f"{_count_text(self._replaced_picks, self._entity())} picked before; "
+                    "Picked restores them.", _WARN_STYLE)
             else:
                 self._set_status(f"Rule matches {_count_text(count, noun)}.", _OK_STYLE)
         except RuntimeError:
@@ -514,6 +530,7 @@ class ConditionPage(Page):
         kind = {SupportSettings: "Support", LoadSettings: "Load", ImpactSettings: "Impact"}[type(condition)]
         super().__init__(workbench, kind)
         self.condition = condition
+        self._type_name = condition.type_name() if hasattr(condition, "type_name") else ""
         if not isinstance(condition, ImpactSettings):
             self.name_edit(condition.name(), self._rename)
         study = self.study
@@ -525,9 +542,10 @@ class ConditionPage(Page):
             sections = layouts.impact_layout()
         self.settings_form = self.form(condition, sections)
         self.settings_form.changed.connect(self._settings_changed)
+        # The scenario summary goes below every control: it turns into a
+        # longer warning as values are edited, and above the Impact Face
+        # controls it would move them under the pointer.
         self._impact_summary = _hint("") if isinstance(condition, ImpactSettings) else None
-        if self._impact_summary is not None:
-            self.body.addWidget(self._impact_summary)
         self.selection_editor = SelectionEditor(
             workbench, condition.selection,
             title="Impact Face" if isinstance(condition, ImpactSettings) else "Applies To",
@@ -538,6 +556,8 @@ class ConditionPage(Page):
         self._face_only_hint = _hint("This load type applies to CAD faces only.")
         self._face_only_hint.setVisible(False)
         self.body.addWidget(self._face_only_hint)
+        if self._impact_summary is not None:
+            self.body.addWidget(self._impact_summary)
         self._update_selection_visibility()
         if not isinstance(condition, ImpactSettings):
             remove = QtWidgets.QPushButton(f"Remove {kind}")
@@ -548,9 +568,16 @@ class ConditionPage(Page):
         self.workbench.rename_condition(self.condition, edit.text())
         edit.setText(self.condition.name())
 
-    def _settings_changed(self, _name, _value) -> None:
+    def _settings_changed(self, name, _value) -> None:
         self._update_selection_visibility()
         self.workbench.mark_dirty("condition")
+        if name in {"support_type", "load_type"}:
+            old, self._type_name = self._type_name, self.condition.type_name()
+            # "Force 2" becomes "Pressure" when its type changes; a name the
+            # user typed is kept.
+            if old and old != self._type_name and self.condition.has_default_name(old):
+                QtCore.QTimer.singleShot(0, lambda: self.workbench.rename_condition(
+                    self.condition, self.condition.default_name()))
 
     def _selection_resolved(self, selection, _count, _noun, _problem) -> None:
         if selection is self.condition.selection:
@@ -567,12 +594,23 @@ class ConditionPage(Page):
         except (TypeError, ValueError):
             self._impact_summary.setText("Enter numeric impact velocity and mass values.")
             return
-        if scope == "Prescribed moving wall" or (
+        pole = condition.get_property("impactor_shape") == "Rigid pole"
+        if scope == "Moving body + fixed wall":
+            text = (
+                ("The body starts with the specified velocity and strikes a fixed rigid pole."
+                 if pole else "The body starts with the specified velocity.")
+                + " Optional ballast is applied at its trailing end."
+            )
+        elif pole and scope == "Fixed specimen + moving impactor" and mass > 0:
+            text = "A rigid pole has no mass: set Impactor mass to 0 to press it at constant speed."
+        elif scope == "Prescribed moving wall" or (
             scope == "Fixed specimen + moving impactor" and mass == 0
-        ):
-            text = "The rigid wall moves at the specified constant velocity throughout the event."
-        elif scope == "Moving body + fixed wall":
-            text = "The body starts with the specified velocity. Optional ballast is applied at its trailing end."
+        ) or pole:
+            text = (
+                "The rigid pole moves at the specified constant velocity throughout the event."
+                if pole else
+                "The rigid wall moves at the specified constant velocity throughout the event."
+            )
         else:
             text = "The rigid impactor starts with the specified velocity and decelerates on contact."
         issue = condition.direction_issue(velocity) or self.workbench.cached_crash_impact_issue()
@@ -693,7 +731,8 @@ class LoadCasesPage(Page):
         self._fit(self.cases, self.cases.count())
         has_cases = bool(study.load_cases)
         self.cases.setVisible(has_cases)
-        self.remove_button.setEnabled(has_cases)
+        # The dark theme draws a disabled button like an enabled one.
+        self.remove_button.setVisible(has_cases)
         self.loads_group.setVisible(has_cases)
         if has_cases:
             self.cases.setCurrentRow(min(max(row, 0), len(study.load_cases) - 1))
@@ -777,8 +816,13 @@ class SolverPage(Page):
             form = self.form(study.solver, layouts.fea_solver_layout(study))
             form.changed.connect(self._changed)
         else:
-            sections = layouts.crash_solver_layout()
-            form = self.form(study.solver, [item for item in sections if isinstance(item, Field)])
+            sections = layouts.crash_solver_layout(study)
+            # Spot welds join the parts; they stay in view, not under Advanced.
+            welds = [item for item in sections
+                     if isinstance(item, Section) and item.title == "Spot Welds"]
+            sections = [item for item in sections if item not in welds]
+            form = self.form(study.solver,
+                             [item for item in sections if isinstance(item, Field)] + welds)
             form.changed.connect(self._changed)
             toggle = QtWidgets.QToolButton()
             toggle.setText("Advanced settings")
@@ -804,9 +848,13 @@ class SolverPage(Page):
         if name in {"visualization", "deformation_scale", "disp_scale"}:
             self.workbench.apply_display_settings()
             return
-        self.workbench.mark_dirty("solver")
-        if name == "analysis_type":
+        if name in {"analysis_type", "prestressed_modal"}:
+            # Loads and load cases appear or leave the outline and the 3D view.
+            self.workbench.mark_dirty("analysis")
+            self.workbench._current_key = ("solver", None)
             self.workbench.refresh_outline()
+        else:
+            self.workbench.mark_dirty("solver")
 
 
 # -- results -------------------------------------------------------------------------
@@ -1201,13 +1249,25 @@ class ResultsPage(Page):
             if stroke is not None:
                 rows.append(("Crush stroke", metric_value(stroke, "mm")))
             if peak_g is not None and float(peak_g) > 0.0:
-                measurement = (payload.get("histories") or {}).get("measurement") or {}
+                histories = payload.get("histories") or {}
+                measurement = histories.get("measurement") or {}
                 label = "Peak impact-face acceleration" if measurement.get("effective_prescribed_wall") else "Peak deceleration"
-                rows.append((label, metric_value(peak_g, "g")))
+                accel_filter = histories.get("processing", {}).get("acceleration_filter", {})
+                suffix = f" · CFC {accel_filter['cfc']}" if accel_filter.get("applied") else " · unfiltered"
+                rows.append((label, metric_value(peak_g, "g") + suffix))
             if payload.get("peak_stress") is not None:
                 rows.append(("Peak von Mises", metric_value(payload["peak_stress"], "MPa")))
+            if payload.get("peak_thinning_percent") is not None:
+                rows.append(("Peak shell thinning", f"{float(payload['peak_thinning_percent']):.1f} %"))
             if n_failed is not None:
                 rows.append(("Eroded elements", str(int(n_failed))))
+            if payload.get("spot_weld_count"):
+                rows.append(("Broken spot welds", f"{int(payload.get('failed_spot_welds') or 0)} of "
+                                                  f"{int(payload['spot_weld_count'])}"))
+            for part in payload.get("part_results") or []:
+                if isinstance(part, dict) and part.get("absorbed_energy_kj") is not None:
+                    rows.append((f"{part.get('name')}: internal energy",
+                                 metric_value(part["absorbed_energy_kj"], "kJ")))
         elif rtype in {"fea", "external_solver"}:
             if payload.get("peak_stress_nodal") is not None:
                 rows.append(("Peak von Mises stress", metric_value(payload["peak_stress_nodal"], "MPa")))

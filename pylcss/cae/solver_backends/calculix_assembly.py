@@ -185,6 +185,67 @@ def _faces_near_bbox(
     return kept
 
 
+# Interface types of one component pair, as Ansys names its contact types,
+# limited to what CalculiX represents: a tie, penalty contact with or without
+# Coulomb friction, or no interface.
+PAIR_CONNECTION_TYPES = ("Bonded", "Frictionless", "Frictional", "None")
+DEFAULT_PAIR_TYPE = {
+    "Automatic Bonded": "Bonded",
+    "Frictionless Contact": "Frictionless",
+    "Frictional Contact": "Frictional",
+    "None (Disconnected)": "None",
+}
+
+
+def _pair_key(first: str, second: str) -> frozenset[str]:
+    return frozenset((str(first).strip().casefold(), str(second).strip().casefold()))
+
+
+def _contact_pair_overrides(
+    contact_pairs: list[dict[str, Any]] | None,
+    part_names: list[str],
+) -> dict[frozenset[str], dict[str, Any]]:
+    """Validate user-defined pair connections and key them by the part-name pair."""
+    known = {name.casefold(): name for name in part_names}
+    overrides: dict[frozenset[str], dict[str, Any]] = {}
+    for index, entry in enumerate(contact_pairs or [], start=1):
+        if not isinstance(entry, dict):
+            raise SolverBackendError(f"Contact pair {index} is not a pair definition.")
+        names = entry.get("parts")
+        if not isinstance(names, (list, tuple)) or len(names) != 2:
+            raise SolverBackendError(f"Contact pair {index} must name two components.")
+        first, second = (str(name).strip() for name in names)
+        for name in (first, second):
+            if name.casefold() not in known:
+                raise SolverBackendError(
+                    f"Contact pair {index} names an unknown component: {name!r}."
+                )
+        if first.casefold() == second.casefold():
+            raise SolverBackendError(f"Contact pair {index} names {first!r} twice.")
+        key = _pair_key(first, second)
+        if key in overrides:
+            raise SolverBackendError(
+                f"The pair {first!r} - {second!r} is defined more than once."
+            )
+        pair_type = str(entry.get("type") or "")
+        if pair_type not in PAIR_CONNECTION_TYPES:
+            raise SolverBackendError(
+                f"The pair {first!r} - {second!r} has an unsupported type: {pair_type!r}."
+            )
+        friction = 0.0
+        if pair_type == "Frictional":
+            friction = nonnegative_float(
+                entry.get("friction", 0.0),
+                label=f"Friction coefficient of {first!r} - {second!r}",
+            )
+        overrides[key] = {
+            "parts": (known[first.casefold()], known[second.casefold()]),
+            "type": pair_type,
+            "friction": friction,
+        }
+    return overrides
+
+
 def _build_connections(
     parts: list[PartLayout],
     *,
@@ -193,24 +254,32 @@ def _build_connections(
     warnings: list[str],
     contact_friction: float = 0.0,
     contact_stiffness: float = 0.0,
+    contact_pairs: list[dict[str, Any]] | None = None,
 ) -> tuple[list[str], list[dict[str, Any]]]:
+    """Tie or contact every touching component pair.
+
+    ``connection_mode`` sets the type of the pairs that the search finds;
+    ``contact_pairs`` overrides the type of named pairs, as Ansys contact
+    regions do. A pair named there must touch within ``tolerance``.
+    """
     if len(parts) < 2:
         return [], []
-    if connection_mode == "None (Disconnected)":
-        warnings.append(
-            "The assembly contains no interfaces. Disconnected components can "
-            "produce rigid-body modes unless every component is independently supported."
-        )
-        return [], []
-    valid_modes = {"Automatic Bonded", "Frictionless Contact", "Frictional Contact"}
-    if connection_mode not in valid_modes:
+    default_type = DEFAULT_PAIR_TYPE.get(connection_mode)
+    if default_type is None:
         raise SolverBackendError(
             f"Unsupported assembly connection mode: {connection_mode!r}."
         )
-    is_contact = connection_mode in {"Frictionless Contact", "Frictional Contact"}
-    mu = 0.0
-    if connection_mode == "Frictional Contact":
-        mu = nonnegative_float(contact_friction, label="Contact friction coefficient")
+    overrides = _contact_pair_overrides(contact_pairs, [part.name for part in parts])
+    disconnected_warning = (
+        "The assembly contains no interfaces. Disconnected components can "
+        "produce rigid-body modes unless every component is independently supported."
+    )
+    if default_type == "None" and all(o["type"] == "None" for o in overrides.values()):
+        warnings.append(disconnected_warning)
+        return [], []
+    default_mu = 0.0
+    if default_type == "Frictional":
+        default_mu = nonnegative_float(contact_friction, label="Contact friction coefficient")
 
     ext_faces = {}
     bboxes = {}
@@ -224,27 +293,38 @@ def _build_connections(
         pts = np.asarray(part.mesh.p, dtype=float)
         bboxes[part.token] = (np.min(pts, axis=1), np.max(pts, axis=1))
 
+    min_e = min(float(p.material.get("E", 210000.0) or 210000.0) for p in parts)
+    k_normal = (
+        float(contact_stiffness)
+        if float(contact_stiffness or 0.0) > 0.0
+        else max(50.0 * min_e, 1e3)
+    )
+    # One surface interaction per friction coefficient.
+    interactions: dict[float, str] = {}
+    interaction_lines: list[str] = []
+
+    def interaction(mu: float) -> str:
+        if mu not in interactions:
+            frictional = sum(1 for value in interactions if value > 0.0)
+            name = "PYLCSS_CONTACT" if mu == 0.0 else f"PYLCSS_FRICTION_{frictional + 1}"
+            interactions[mu] = name
+            interaction_lines.extend(
+                [
+                    f"*SURFACE INTERACTION, NAME={name}",
+                    "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=LINEAR",
+                    f"{k_normal:.12g}",
+                ]
+            )
+            if mu > 0.0:
+                k_stick = max(0.1 * k_normal, 1e2)
+                interaction_lines.extend(["*FRICTION", f"{mu:.12g}, {k_stick:.12g}"])
+        return interactions[mu]
+
     surface_lines: list[str] = []
     conn_lines: list[str] = []
     reports: list[dict[str, Any]] = []
-    if is_contact:
-        min_e = min(float(p.material.get("E", 210000.0) or 210000.0) for p in parts)
-        k_normal = (
-            float(contact_stiffness)
-            if float(contact_stiffness or 0.0) > 0.0
-            else max(50.0 * min_e, 1e3)
-        )
-        conn_lines.extend(
-            [
-                "*SURFACE INTERACTION, NAME=PYLCSS_CONTACT",
-                "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=LINEAR",
-                f"{k_normal:.12g}",
-            ]
-        )
-        if connection_mode == "Frictional Contact" and mu > 0.0:
-            k_stick = max(0.1 * k_normal, 1e2)
-            conn_lines.extend(["*FRICTION", f"{mu:.12g}, {k_stick:.12g}"])
-
+    excluded: list[str] = []
+    touching: set[frozenset[str]] = set()
     pair_index = 0
     for first_index, first in enumerate(parts):
         a_min, a_max = bboxes[first.token]
@@ -258,6 +338,14 @@ def _build_connections(
             faces_b = _faces_near_bbox(second.mesh, ext_faces[second.token], a_min, a_max, margin)
             if not faces_a or not faces_b:
                 continue
+            key = _pair_key(first.name, second.name)
+            touching.add(key)
+            override = overrides.get(key)
+            pair_type = override["type"] if override else default_type
+            if pair_type == "None":
+                if override:
+                    excluded.append(f"{first.name} - {second.name}")
+                continue
             pair_index += 1
             surf_a = f"SA_{pair_index}_{first.token}"[:72]
             surf_b = f"SB_{pair_index}_{second.token}"[:72]
@@ -269,65 +357,73 @@ def _build_connections(
             surface_lines.extend(
                 f"{second.element_start + local_el + 1}, S{fid}" for local_el, fid in faces_b
             )
-            if is_contact:
-                cname = f"CNT_{first.token}_{second.token}"[:72]
-                conn_lines.append(
-                    f"*CONTACT PAIR, INTERACTION=PYLCSS_CONTACT, TYPE=SURFACE TO SURFACE"
-                )
-                conn_lines.append(f"{surf_b}, {surf_a}")
-                reports.append(
-                    {
-                        "name": cname,
-                        "component_a": first.name,
-                        "component_b": second.name,
-                        "type": "frictional_contact" if mu > 0.0 else "frictionless_contact",
-                        "label": f"Frictional (mu={mu:g})" if mu > 0.0 else "Frictionless",
-                        "friction": mu,
-                        "search_tolerance_mm": tolerance,
-                        "bounding_box_gap_mm": gap,
-                        "faces_a": len(faces_a),
-                        "faces_b": len(faces_b),
-                        "review_status": "automatic_requires_review",
-                    }
-                )
-            else:
+            report = {
+                "component_a": first.name,
+                "component_b": second.name,
+                "search_tolerance_mm": tolerance,
+                "bounding_box_gap_mm": gap,
+                "faces_a": len(faces_a),
+                "faces_b": len(faces_b),
+                "review_status": "user_defined" if override else "automatic_requires_review",
+            }
+            if pair_type == "Bonded":
                 tie_name = f"BOND_{first.token}_{second.token}"[:72]
                 conn_lines.append(
                     f"*TIE, NAME={tie_name}, POSITION TOLERANCE={tolerance:.12g}, ADJUST=NO"
                 )
                 conn_lines.append(f"{surf_b}, {surf_a}")
-                reports.append(
-                    {
-                        "name": tie_name,
-                        "component_a": first.name,
-                        "component_b": second.name,
-                        "type": "bonded_tie",
-                        "label": "Bonded (Tie)",
-                        "search_tolerance_mm": tolerance,
-                        "bounding_box_gap_mm": gap,
-                        "faces_a": len(faces_a),
-                        "faces_b": len(faces_b),
-                        "review_status": "automatic_requires_review",
-                    }
+                report.update(name=tie_name, type="bonded_tie", label="Bonded (Tie)")
+            else:
+                mu = 0.0
+                if pair_type == "Frictional":
+                    mu = override["friction"] if override else default_mu
+                conn_lines.append(
+                    f"*CONTACT PAIR, INTERACTION={interaction(mu)}, TYPE=SURFACE TO SURFACE"
                 )
-    if not reports:
+                conn_lines.append(f"{surf_b}, {surf_a}")
+                report.update(
+                    name=f"CNT_{first.token}_{second.token}"[:72],
+                    type="frictional_contact" if mu > 0.0 else "frictionless_contact",
+                    label=f"Frictional (mu={mu:g})" if mu > 0.0 else "Frictionless",
+                    friction=mu,
+                )
+            reports.append(report)
+
+    for key, override in overrides.items():
+        if override["type"] != "None" and key not in touching:
+            first, second = override["parts"]
+            raise SolverBackendError(
+                f"The pair {first!r} - {second!r} has no mating faces within "
+                f"{tolerance:g} mm. Move the faces together, increase the search "
+                "tolerance, or remove the pair."
+            )
+    if not touching:
         raise SolverBackendError(
             f"Automatic interface search found no mating component faces within "
             f"{tolerance:g} mm. Move mating faces together or increase the "
             "connection tolerance after checking the intended geometry."
         )
-    if is_contact:
-        kind_desc = f"frictional (mu={mu:g})" if mu > 0.0 else "frictionless"
+    if excluded:
+        warnings.append("No interface, as defined: " + "; ".join(excluded) + ".")
+    if not reports:
+        warnings.append(disconnected_warning)
+        return [], []
+    counts: dict[str, int] = {}
+    for report in reports:
+        counts[report["label"]] = counts.get(report["label"], 0) + 1
+    summary = ", ".join(f"{count} {label}" for label, count in counts.items())
+    warnings.append(
+        f"Created {len(reports)} interface(s): {summary}. Review the connection report."
+    )
+    if any(report["type"] == "bonded_tie" for report in reports):
         warnings.append(
-            f"Created {len(reports)} automatic {kind_desc} surface-to-surface contact pair(s). "
-            "Ensure every body is constrained against rigid-body motion."
+            "Bonded interfaces do not represent friction, separation, or bolt preload."
         )
-    else:
+    if any(report["type"] != "bonded_tie" for report in reports):
         warnings.append(
-            f"Created {len(reports)} automatic bonded interface(s). Review the "
-            "connection report; friction, separation, and bolt preload are not represented."
+            "Contact pairs need every body constrained against rigid-body motion."
         )
-    return surface_lines + conn_lines, reports
+    return surface_lines + interaction_lines + conn_lines, reports
 
 
 def _build_assembly_sets_and_step(
@@ -479,6 +575,23 @@ def _build_assembly_sets_and_step(
                 node_slice = slice(target_part.node_start, target_part.node_start + target_part.node_count)
                 external_nodal_force[node_slice] += (nodal_vol * rho)[:, None] * accel_vec[None, :]
             continue
+
+        if load_type == "rotational_velocity":
+            from pylcss.cae.solver_backends.calculix_deck import centrif_dload_line, rotational_nodal_loads
+
+            # A spinning assembly turns as one body about the same axis.
+            for target_part in parts:
+                dload_lines.append(centrif_dload_line(target_part.element_set, load))
+                rho = float(
+                    target_part.material.get("rho", target_part.material.get("density", 7.85e-9))
+                )
+                node_slice = slice(target_part.node_start, target_part.node_start + target_part.node_count)
+                external_nodal_force[node_slice] += rotational_nodal_loads(target_part.mesh, load, rho)
+            continue
+        if load_type == "moment" and str(load.get("behavior") or "Deformable") == "Rigid":
+            raise SolverBackendError(
+                f"{load.get('name') or f'Load {index}'}: a rigid moment works in single-part studies."
+            )
 
         part = _part_for_record(load, parts, f"Load {index}")
         if load_type == "force":
@@ -650,9 +763,10 @@ def prepare_calculix_assembly(
     connection_tolerance_mm: float,
     contact_friction: float = 0.0,
     contact_stiffness: float = 0.0,
+    contact_pairs: list[dict[str, Any]] | None = None,
     step_controls: dict[str, Any] | None = None,
 ) -> PreparedAssembly:
-    """Validate components and build a bonded CalculiX assembly deck."""
+    """Validate components and build a bonded or contacting CalculiX assembly deck."""
     if len(components) < 2:
         raise SolverBackendError(
             "A multi-component study requires at least two FEA Component inputs."
@@ -661,9 +775,10 @@ def prepare_calculix_assembly(
         tolerance = float(connection_tolerance_mm)
     except (TypeError, ValueError) as exc:
         raise SolverBackendError("Connection tolerance must be numeric.") from exc
-    if not math.isfinite(tolerance) or (
-        tolerance < 0.0 if connection_mode == "None (Disconnected)" else tolerance <= 0.0
-    ):
+    disconnected = connection_mode == "None (Disconnected)" and not any(
+        isinstance(pair, dict) and pair.get("type") != "None" for pair in contact_pairs or []
+    )
+    if not math.isfinite(tolerance) or (tolerance < 0.0 if disconnected else tolerance <= 0.0):
         raise SolverBackendError(
             "Connection tolerance must be finite and greater than zero."
         )
@@ -747,8 +862,10 @@ def prepare_calculix_assembly(
         warnings=warnings,
         contact_friction=contact_friction,
         contact_stiffness=contact_stiffness,
+        contact_pairs=contact_pairs,
     )
-    is_contact = connection_mode in {"Frictionless Contact", "Frictional Contact"}
+    connection_types = {report["type"] for report in connection_reports}
+    is_contact = bool(connection_types - {"bonded_tie"})
     (
         model_lines,
         step_lines,
@@ -766,12 +883,16 @@ def prepare_calculix_assembly(
         step_controls=step_controls,
         force_incremented=is_contact,
     )
-    assembly_model = {
-        "None (Disconnected)": "disconnected",
-        "Automatic Bonded": "automatic_bonded_tie",
-        "Frictionless Contact": "frictionless_contact",
-        "Frictional Contact": "frictional_contact",
-    }.get(connection_mode, "automatic_bonded_tie")
+    if not connection_types:
+        assembly_model = "disconnected"
+    elif len(connection_types) > 1:
+        assembly_model = "mixed_connections"
+    else:
+        assembly_model = {
+            "bonded_tie": "automatic_bonded_tie",
+            "frictionless_contact": "frictionless_contact",
+            "frictional_contact": "frictional_contact",
+        }[next(iter(connection_types))]
 
     element_type = "C3D10" if expected_order == 10 else "C3D4"
     lines = [
@@ -875,7 +996,14 @@ def assembly_result_summary(
     reaction_magnitude = float(np.linalg.norm(reaction_force))
     residual_force = applied_force + reaction_force
     residual_magnitude = float(np.linalg.norm(residual_force))
-    ref_mag = max(applied_magnitude, reaction_magnitude, 1e-12)
+    # A pure moment has no resultant force; the sum of the nodal load sizes
+    # then scales the residual instead of a near-zero resultant.
+    nodal_load_scale = (
+        float(np.linalg.norm(ext_force, axis=1).sum())
+        if ext_force.ndim == 2 and ext_force.size
+        else 0.0
+    )
+    ref_mag = max(applied_magnitude, reaction_magnitude, nodal_load_scale, 1e-12)
     equilibrium_error_pct = (
         float((residual_magnitude / ref_mag) * 100.0) if ref_mag > 1e-9 else 0.0
     )
@@ -983,6 +1111,8 @@ def assembly_result_summary(
 
 __all__ = [
     "CombinedMesh",
+    "DEFAULT_PAIR_TYPE",
+    "PAIR_CONNECTION_TYPES",
     "PartLayout",
     "PreparedAssembly",
     "assembly_result_summary",

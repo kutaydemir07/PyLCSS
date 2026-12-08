@@ -119,6 +119,29 @@ def boundary_with_force(region: tuple, vector: Any = None, pressure: float | Non
     return boundary
 
 
+def _subdivided(boundary: BoundaryMesh, span: np.ndarray, target: float) -> BoundaryMesh:
+    """Split every triangle into n x n similar ones with edges of about *target*."""
+    vertices_out, cells_out = [], []
+    count = 0
+    for cell in np.asarray(boundary.cells, dtype=int):
+        a, b, c = boundary.vertices[cell]
+        longest = max(np.linalg.norm((b - a) * span), np.linalg.norm((c - a) * span),
+                      np.linalg.norm((c - b) * span))
+        n = max(1, int(np.ceil(longest / target)))
+        index = {}
+        for i in range(n + 1):
+            for j in range(n + 1 - i):
+                index[i, j] = count + len(index)
+                vertices_out.append(a + (i / n) * (b - a) + (j / n) * (c - a))
+        for i in range(n):
+            for j in range(n - i):
+                cells_out.append((index[i, j], index[i + 1, j], index[i, j + 1]))
+                if i + j < n - 1:
+                    cells_out.append((index[i + 1, j], index[i + 1, j + 1], index[i, j + 1]))
+        count += len(index)
+    return BoundaryMesh(vertices=np.clip(np.asarray(vertices_out), 0.0, 1.0), cells=np.asarray(cells_out))
+
+
 def boundaries_with_moment(
     regions: list[tuple], moment: Any, bounds: tuple[np.ndarray, np.ndarray],
 ) -> list[BoundaryMesh]:
@@ -127,7 +150,9 @@ def boundaries_with_moment(
     The same law as the CalculiX deck: an area-weighted linear traction
     ``f_c = A_c (omega x r_c)`` about the area centroid, with ``J omega = M``
     for the area inertia tensor ``J`` of the selection. The net force is zero
-    and the net moment is ``M`` exactly, without stiffening the face.
+    and the net moment is ``M`` exactly, without stiffening the face. The
+    faces are subdivided first: a CAD tessellation can be two triangles, too
+    few to carry a linear traction.
     """
     vector = np.asarray(moment, dtype=float)
     if vector.shape != (3,) or not np.all(np.isfinite(vector)):
@@ -138,12 +163,19 @@ def boundaries_with_moment(
         raise ValueError("A moment requires selected CAD face geometry.")
     mins, maxs = (np.asarray(value, dtype=float)[:3] for value in bounds)
     span = np.maximum(maxs - mins, 1e-12)
-    centroids, areas = [], []
-    for boundary, measures, _area_vectors in regions:
-        cells = np.asarray(boundary.cells, dtype=int)
-        physical = boundary.vertices[cells] * span + mins
-        centroids.append(physical.mean(axis=1))
-        areas.append(np.asarray(measures, dtype=float))
+    corners = np.concatenate([r[0].vertices for r in regions]) * span + mins
+    target = float(np.linalg.norm(corners.max(axis=0) - corners.min(axis=0))) / 16.0
+    boundaries, centroids, areas = [], [], []
+    for region in regions:
+        boundary = _subdivided(region[0], span, max(target, 1e-9))
+        physical = boundary.vertices[boundary.cells] * span + mins
+        area = 0.5 * np.linalg.norm(np.cross(physical[:, 1] - physical[:, 0],
+                                             physical[:, 2] - physical[:, 0]), axis=1)
+        keep = area > 1e-15
+        boundary.cells = boundary.cells[keep]
+        boundaries.append(boundary)
+        centroids.append(physical[keep].mean(axis=1))
+        areas.append(area[keep])
     points, weights = np.concatenate(centroids), np.concatenate(areas)
     centre = (weights[:, None] * points).sum(axis=0) / float(weights.sum())
     r = points - centre
@@ -154,11 +186,10 @@ def boundaries_with_moment(
         raise ValueError("The moment's faces are degenerate; select a planar or cylindrical face.")
     omega = np.linalg.solve(inertia, vector)
     forces = weights[:, None] * np.cross(omega[None, :], r)
-    boundaries, offset = [], 0
-    for boundary, measures, _area_vectors in regions:
-        count = len(measures)
+    offset = 0
+    for boundary in boundaries:
+        count = len(boundary.cells)
         boundary.cell_forces = forces[offset:offset + count].copy()
-        boundaries.append(boundary)
         offset += count
     return boundaries
 

@@ -308,7 +308,13 @@ def make_elastic_solve_module(pym):
                 self.force[self.elasticity.fixed] = 0.0
             self.solution = None
 
-        def __call__(self, material):
+        def __call__(self, material, force=None):
+            # A second input is a load that depends on the design (gravity).
+            self.dynamic_force = force is not None
+            if self.dynamic_force:
+                self.force = np.asarray(force, dtype=float).copy()
+                if len(self.elasticity.fixed):
+                    self.force[self.elasticity.fixed] = 0.0
             self.elasticity.update(material)
             self.solution = self.elasticity.solve(self.force, self.solution)
             return self.solution
@@ -323,5 +329,11 @@ def make_elastic_solve_module(pym):
             else:
                 adjoint = self.elasticity.solve(derivative)
             gradient = self.elasticity.gradient(adjoint, self.solution)
-            return [gradient[0] if self.single_basis else gradient]
+            material_gradient = gradient[0] if self.single_basis else gradient
+            if getattr(self, "dynamic_force", False):
+                force_gradient = np.asarray(adjoint, dtype=float).copy()
+                if len(self.elasticity.fixed):
+                    force_gradient[self.elasticity.fixed] = 0.0
+                return [material_gradient, force_gradient]
+            return [material_gradient]
     return ElasticSolve

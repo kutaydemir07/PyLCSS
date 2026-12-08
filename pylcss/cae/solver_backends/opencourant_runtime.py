@@ -94,7 +94,10 @@ def read_courant_diagnostics(
         text = io_path.read_text(encoding="utf-8", errors="replace")
         errors = re.findall(r"(?mi)^\s*(\d+)\s+ERROR\(S\)\s*$", text)
         warnings = re.findall(r"(?mi)^\s*(\d+)\s+WARNING\(S\)\s*$", text)
-        normal_termination = "NORMAL TERMINATION" in text.upper()
+        # A Starter with warnings ends "TERMINATION WITH WARNING": a normal end
+        # whose warnings the summary counts.
+        upper = text.upper()
+        normal_termination = "NORMAL TERMINATION" in upper or "TERMINATION WITH WARNING" in upper
         return {
             "path": str(path.resolve()),
             "available": True,

@@ -14,7 +14,7 @@ force (``FORC``), and strain-energy density (``ENER``).
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TypedDict
+from typing import NamedTuple, TypedDict
 
 import numpy as np
 
@@ -112,48 +112,139 @@ def _parse_data_record(line: str) -> tuple[int, list[float]]:
     return -1, []
 
 
-def _parse_node_block(
-    lines: list[str], start: int
-) -> tuple[dict[int, tuple[float, float, float]], int]:
-    """Read a nodal-coordinate block (header ``2C``) returning {nid: (x,y,z)}."""
-    coords: dict[int, tuple[float, float, float]] = {}
-    idx = start
-    while idx < len(lines):
-        line = lines[idx]
-        stripped = line.strip()
-        if stripped.startswith("-3"):
-            return coords, idx + 1
-        if stripped.startswith("-1"):
-            nid, values = _parse_data_record(line)
-            if nid > 0 and len(values) >= 3:
-                coords[nid] = (values[0], values[1], values[2])
-        idx += 1
-    return coords, idx
+class RecordBlock(NamedTuple):
+    """The ``-1`` records of one FRD block, in file order.
+
+    ``values`` is padded with NaN where a record carries fewer values than the
+    widest one; ``lengths`` gives each record's own value count, so padding is
+    never mistaken for data.
+    """
+
+    ids: np.ndarray
+    values: np.ndarray
+    lengths: np.ndarray
 
 
-def _parse_result_block(
-    lines: list[str], start: int, num_components: int
-) -> tuple[dict[int, list[float]], int]:
-    """Read per-node data rows until the closing ``-3`` record.
+def _fixed_records(rows: list[str]) -> tuple[np.ndarray, np.ndarray] | None:
+    """Vectorised parse of equal-width ``(A3, I10, nE12.5)`` records.
+
+    Returns None when the rows are not all in that layout (a different width,
+    another key, a value numpy cannot read such as ``1.2-003``), so the caller
+    falls back to the line-by-line parser.
+    """
+    width = len(rows[0])
+    if width < 25 or (width - 13) % 12:
+        return None
+    if np.any(np.fromiter(map(len, rows), dtype=np.int64, count=len(rows)) != width):
+        return None
+    try:
+        chars = np.frombuffer("".join(rows).encode("ascii"), dtype="S1").reshape(len(rows), width)
+        keys = np.ascontiguousarray(chars[:, :3]).view("S3").ravel()
+        if not np.all(keys == b" -1"):
+            return None
+        ids = np.ascontiguousarray(chars[:, 3:13]).view("S10").ravel().astype(np.int64)
+        values = (
+            np.ascontiguousarray(chars[:, 13:])
+            .view("S12")
+            .reshape(len(rows), (width - 13) // 12)
+            .astype(float)
+        )
+    except (UnicodeEncodeError, ValueError):
+        return None
+    if ids.size and ids.min() <= 0:
+        return None
+    return ids, values
+
+
+def _fixed_block(ids: np.ndarray, values: np.ndarray, num_components: int) -> RecordBlock:
+    if num_components > 0:
+        values = values[:, :num_components]
+    lengths = np.full(ids.size, values.shape[1], dtype=np.int64)
+    return RecordBlock(ids, np.ascontiguousarray(values), lengths)
+
+
+def header_count(stripped: str, position: int) -> int:
+    """The integer token at *position* of a block header, or 0."""
+    tokens = stripped.split()
+    try:
+        return max(0, int(tokens[position]))
+    except (IndexError, ValueError):
+        return 0
+
+
+def read_record_block(
+    lines: list[str], start: int, num_components: int = 0, expected: int = 0
+) -> tuple[RecordBlock, int]:
+    """Read the ``-1`` records from *start* to the closing ``-3`` record.
 
     CCX writes the ``-4`` header with N+1 components when it includes the
     synthetic ``ALL`` channel.  Data lines only carry the physical components,
-    so accept any record that yields at least one value and store up to
-    ``num_components`` of them.
+    so accept any record that yields at least one value and keep up to
+    ``num_components`` of them.  *expected* is the record count the block
+    header announces; when the ``-3`` record sits right after that many
+    lines, the block is read without scanning it line by line.  Returns the
+    block and the index after ``-3``.
     """
-    data: dict[int, list[float]] = {}
+    count = len(lines)
+    end = start + expected
+    if expected > 0 and end < count and lines[end].lstrip().startswith("-3"):
+        fixed = _fixed_records(lines[start:end])
+        if fixed is not None:
+            return _fixed_block(*fixed, num_components), end + 1
+
+    rows: list[str] = []
     idx = start
-    while idx < len(lines):
-        line = lines[idx]
-        stripped = line.strip()
-        if stripped.startswith("-3"):
-            return data, idx + 1
-        if stripped.startswith("-1"):
-            nid, values = _parse_data_record(line)
-            if nid > 0 and values:
-                data[nid] = values[:num_components] if num_components > 0 else values
+    while idx < count:
+        stripped = lines[idx].lstrip()
         idx += 1
-    return data, idx
+        if stripped.startswith("-3"):
+            break
+        if stripped.startswith("-1"):
+            rows.append(lines[idx - 1])
+    if not rows:
+        empty = np.zeros(0, dtype=np.int64)
+        return RecordBlock(empty, np.zeros((0, 0), dtype=float), empty.copy()), idx
+
+    fixed = _fixed_records(rows)
+    if fixed is not None:
+        return _fixed_block(*fixed, num_components), idx
+
+    parsed_ids: list[int] = []
+    parsed_values: list[list[float]] = []
+    for row in rows:
+        nid, values = _parse_data_record(row)
+        if nid > 0 and values:
+            parsed_ids.append(nid)
+            parsed_values.append(values[:num_components] if num_components > 0 else values)
+    lengths = np.asarray([len(v) for v in parsed_values], dtype=np.int64)
+    table = np.full((len(parsed_values), int(lengths.max()) if lengths.size else 0), np.nan)
+    for row_index, values in enumerate(parsed_values):
+        table[row_index, : len(values)] = values
+    return RecordBlock(np.asarray(parsed_ids, dtype=np.int64), table, lengths), idx
+
+
+def gather_records(block: RecordBlock | None, node_ids: np.ndarray, width: int) -> tuple[np.ndarray, np.ndarray]:
+    """Values of *block* for *node_ids*: an ``(n, width)`` array and a found mask.
+
+    A node is found when it has a record with at least *width* values; when a
+    node appears twice the later record wins, as in the file.  Missing nodes
+    read as zero.
+    """
+    node_ids = np.asarray(node_ids, dtype=np.int64)
+    out = np.zeros((node_ids.size, width), dtype=float)
+    found = np.zeros(node_ids.size, dtype=bool)
+    if block is None or block.ids.size == 0 or block.values.shape[1] < width:
+        return out, found
+    order = np.argsort(block.ids, kind="stable")
+    sorted_ids = block.ids[order]
+    pos = np.searchsorted(sorted_ids, node_ids, side="right") - 1
+    hit = pos >= 0
+    hit[hit] = sorted_ids[pos[hit]] == node_ids[hit]
+    rows = order[pos[hit]]
+    usable = block.lengths[rows] >= width
+    found[np.flatnonzero(hit)[usable]] = True
+    out[found] = block.values[rows[usable], :width]
+    return out, found
 
 
 def read_frd(path: str | Path, *, required_fields: tuple[str, ...] = ()) -> FrdResult:
@@ -176,14 +267,14 @@ def read_frd(path: str | Path, *, required_fields: tuple[str, ...] = ()) -> FrdR
     text = path.read_text(encoding="utf-8", errors="replace")
     lines = text.splitlines()
 
-    coords: dict[int, tuple[float, float, float]] = {}
-    last_disp: dict[int, list[float]] = {}
-    last_stress: dict[int, list[float]] = {}
-    last_strain: dict[int, list[float]] = {}
-    last_error: dict[int, list[float]] = {}
-    last_force: dict[int, list[float]] = {}
-    last_ener: dict[int, list[float]] = {}
-    last_peeq: dict[int, list[float]] = {}
+    coords: RecordBlock | None = None
+    last_disp: RecordBlock | None = None
+    last_stress: RecordBlock | None = None
+    last_strain: RecordBlock | None = None
+    last_error: RecordBlock | None = None
+    last_force: RecordBlock | None = None
+    last_ener: RecordBlock | None = None
+    last_peeq: RecordBlock | None = None
     required = {
         "DISP": (3, "displacement"),
         "STRESS": (6, "stress"),
@@ -192,7 +283,7 @@ def read_frd(path: str | Path, *, required_fields: tuple[str, ...] = ()) -> FrdR
         "ENER": (1, "strain-energy density"),
         "PEEQ": (1, "equivalent plastic strain"),
     }
-    checked_blocks: dict[str, tuple[float, dict[int, list[float]]]] = {}
+    checked_blocks: dict[str, tuple[float, RecordBlock]] = {}
     steps: list[FrdStep] = []
 
     idx = 0
@@ -200,6 +291,7 @@ def read_frd(path: str | Path, *, required_fields: tuple[str, ...] = ()) -> FrdR
     current_components: int = 0
     current_time: float = 0.0
     current_step: int = 0
+    current_count: int = 0
 
     while idx < len(lines):
         line = lines[idx]
@@ -209,7 +301,7 @@ def read_frd(path: str | Path, *, required_fields: tuple[str, ...] = ()) -> FrdR
             continue
 
         if stripped.startswith("2C"):
-            coords, idx = _parse_node_block(lines, idx + 1)
+            coords, idx = read_record_block(lines, idx + 1, expected=header_count(stripped, 1))
             continue
 
         if stripped.startswith("100C"):
@@ -219,6 +311,7 @@ def read_frd(path: str | Path, *, required_fields: tuple[str, ...] = ()) -> FrdR
                 current_time = float(tokens[2])
             except (IndexError, ValueError):
                 current_time = 0.0
+            current_count = header_count(stripped, 3)
             current_step = len(steps) + 1
             idx += 1
             continue
@@ -240,7 +333,7 @@ def read_frd(path: str | Path, *, required_fields: tuple[str, ...] = ()) -> FrdR
 
         if stripped.startswith("-1") and current_block:
             num_components = current_components or _guess_component_count(current_block)
-            block_data, idx = _parse_result_block(lines, idx, num_components)
+            block_data, idx = read_record_block(lines, idx, num_components, current_count)
             field = current_block
             if field in {"TOSTRAIN", "MESTRAIN", "ELSTRAIN"}:
                 field = "STRAIN"
@@ -275,41 +368,30 @@ def read_frd(path: str | Path, *, required_fields: tuple[str, ...] = ()) -> FrdR
 
         idx += 1
 
-    if not coords:
+    if coords is not None:
+        keep = coords.lengths >= 3
+        # The later record of a repeated node wins, as in the file.
+        reversed_ids = coords.ids[keep][::-1]
+        node_ids, first = np.unique(reversed_ids, return_index=True)
+        nodes = np.ascontiguousarray(coords.values[keep][::-1][first, :3])
+    if coords is None or node_ids.size == 0:
         raise ValueError(f"FRD file {path} contained no nodal coordinates.")
 
     final_time = max((step["time"] for step in steps), default=0.0)
     for field in required_fields:
         width, label = required[field]
-        time, records = checked_blocks.get(field, (None, {}))
+        time, records = checked_blocks.get(field, (None, None))
         if time != final_time:
             raise ValueError(f"CalculiX FRD is missing {label} ({field}) at the final increment.")
-        if any(len(records.get(node_id, ())) < width for node_id in coords):
+        if not gather_records(records, node_ids, width)[1].all():
             raise ValueError(f"CalculiX FRD has incomplete {label} ({field}) at the final increment.")
 
-    node_ids_sorted = sorted(coords.keys())
-    node_ids = np.asarray(node_ids_sorted, dtype=int)
     n_nodes = node_ids.size
-    nodes = np.zeros((n_nodes, 3), dtype=float)
-    for i, nid in enumerate(node_ids_sorted):
-        nodes[i] = coords[nid]
+    displacement = gather_records(last_disp, node_ids, 3)[0]
 
-    displacement = np.zeros((n_nodes, 3), dtype=float)
-    if last_disp:
-        for i, nid in enumerate(node_ids_sorted):
-            row = last_disp.get(nid)
-            if row and len(row) >= 3:
-                displacement[i, 0] = row[0]
-                displacement[i, 1] = row[1]
-                displacement[i, 2] = row[2]
-
-    stress = np.zeros((n_nodes, 6), dtype=float)
+    stress = gather_records(last_stress, node_ids, 6)[0]
     von_mises = np.zeros(n_nodes, dtype=float)
-    if last_stress:
-        for i, nid in enumerate(node_ids_sorted):
-            row = last_stress.get(nid)
-            if row and len(row) >= 6:
-                stress[i] = row[:6]
+    if last_stress is not None and last_stress.ids.size:
         sxx, syy, szz, sxy, syz, szx = (stress[:, k] for k in range(6))
         von_mises = np.sqrt(
             0.5
@@ -323,12 +405,8 @@ def read_frd(path: str | Path, *, required_fields: tuple[str, ...] = ()) -> FrdR
 
     strain = np.zeros((0, 6), dtype=float)
     equiv_strain = np.zeros(0, dtype=float)
-    if last_strain:
-        strain = np.zeros((n_nodes, 6), dtype=float)
-        for i, nid in enumerate(node_ids_sorted):
-            row = last_strain.get(nid)
-            if row and len(row) >= 6:
-                strain[i] = row[:6]
+    if last_strain is not None and last_strain.ids.size:
+        strain = gather_records(last_strain, node_ids, 6)[0]
         # CalculiX FRD TOSTRAIN stores tensorial shear components (e_xy = gamma_xy / 2).
         exx, eyy, ezz, exy, eyz, ezx = (strain[:, k] for k in range(6))
         equiv_strain = np.sqrt(
@@ -338,34 +416,15 @@ def read_frd(path: str | Path, *, required_fields: tuple[str, ...] = ()) -> FrdR
         )
 
     stress_error_pct = np.zeros(0, dtype=float)
-    if last_error:
-        stress_error_pct = np.zeros(n_nodes, dtype=float)
-        for i, nid in enumerate(node_ids_sorted):
-            row = last_error.get(nid)
-            if row:
-                stress_error_pct[i] = float(row[0])
+    if last_error is not None and last_error.ids.size:
+        stress_error_pct = gather_records(last_error, node_ids, 1)[0][:, 0]
 
-    ener = np.zeros(n_nodes, dtype=float)
-    if last_ener:
-        for i, nid in enumerate(node_ids_sorted):
-            row = last_ener.get(nid)
-            if row:
-                ener[i] = float(row[0])
-
-    nodal_force = np.zeros((n_nodes, 3), dtype=float)
-    if last_force:
-        for i, nid in enumerate(node_ids_sorted):
-            row = last_force.get(nid)
-            if row and len(row) >= 3:
-                nodal_force[i] = row[:3]
+    ener = gather_records(last_ener, node_ids, 1)[0][:, 0]
+    nodal_force = gather_records(last_force, node_ids, 3)[0]
 
     peeq = np.zeros(0, dtype=float)
-    if last_peeq:
-        peeq = np.zeros(n_nodes, dtype=float)
-        for i, nid in enumerate(node_ids_sorted):
-            row = last_peeq.get(nid)
-            if row:
-                peeq[i] = float(row[0])
+    if last_peeq is not None and last_peeq.ids.size:
+        peeq = gather_records(last_peeq, node_ids, 1)[0][:, 0]
 
     return {
         "nodes": nodes,

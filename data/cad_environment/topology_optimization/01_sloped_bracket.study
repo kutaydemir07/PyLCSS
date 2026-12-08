@@ -27,7 +27,7 @@
   "solver": {
     "non_design_regions": "[{\"name\": \"Bolt bosses\", \"face_indices\": [44, 45, 46, 47], \"thickness_mm\": 7.8486, \"face_signatures\": [{\"type\": \"PLANE\", \"area\": 111.72899914099811, \"center\": [-74.0283, -13.196569873850002, 7.8486001]}, {\"type\": \"PLANE\", \"area\": 117.58856442928167, \"center\": [-74.0283, 38.87457940074, 7.8486001]}, {\"type\": \"PLANE\", \"area\": 117.58856442928165, \"center\": [74.028299999985, -17.692469103740002, 7.848600100001]}, {\"type\": \"PLANE\", \"area\": 117.58856442928158, \"center\": [74.028299999984, 20.408371828785, 7.848600100001]}]}, {\"name\": \"Clevis bore rings\", \"face_indices\": [56, 57], \"thickness_mm\": 5, \"face_signatures\": [{\"type\": \"CYLINDER\", \"area\": 381.2973780208922, \"center\": [14.287500000000005, -36.37778193102958, 44.72459397099253]}, {\"type\": \"CYLINDER\", \"area\": 381.29737802083133, \"center\": [-14.2875, -36.3777819310294, 44.72459397099233]}]}]",
     "cad_export_filename": "ge_bracket_optimized.step",
-    "topology_minimum_solid_size_mm": 5.0,
+    "topology_minimum_solid_size_mm": 7.5,
     "volfrac": 0.15
   },
   "supports": [
@@ -124,10 +124,10 @@
     "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
     "title": "GE Jet-Engine Bracket — Four Challenge Load Cases",
     "purpose": "Remove material from the GE jet-engine bracket benchmark while keeping the bolt and pin interfaces, for the four pin load cases of the original challenge: 8,000 lbf vertical, 8,500 lbf horizontal, 9,500 lbf at 42° from vertical and 5,000 lbf·in torsion about the vertical axis.",
-    "engineering_decision": "Find one stiff load path from the clevis to the four bolts, with 30 % of the material, that carries all four challenge load cases.",
+    "engineering_decision": "Find one stiff load path from the clevis to the four bolts, with 15 % of the material (about the mass of the winning challenge entries), that carries all four challenge load cases.",
     "baseline": "Ready to run: bolt holes fixed, four pin load cases set. Kept solid: the bolt bosses (nut face area through the 7.85 mm flange, the bolt volumes of the source STEP) and a 5 mm ring around each clevis bore.",
     "design_variables": [
-      "Material fraction (30 %)",
+      "Material fraction (15 %; at 30 % the optimum is a closed shell with no branches)",
       "Minimum member size (7.5 mm, giving 2.5 mm voxels)"
     ],
     "load_cases": [
@@ -137,8 +137,8 @@
       "42°: 42.3 kN (9,500 lbf) tilted 42° from vertical toward -Y.",
       "Torsion: 565 N·m (5,000 lbf·in) about the vertical axis, applied as opposite 19.8 kN bearing loads along ±Y on the two lugs (bore centres 28.6 mm apart)."
     ],
-    "fidelity": "Linear-elastic SIMP compliance optimisation on a voxel grid; Ti-6Al-4V with E = 113.8 GPa. The four load cases are combined as a weighted sum of their compliances (equal weights). Bolts and pin are represented by fixed hole walls and bearing loads, not as rigid bodies; bolt preload and pin contact are not modelled. The challenge judged entries by the von Mises stress under each case against the 131 ksi (903 MPa) yield strength.",
-    "visual_target": "The clevis lugs sit on a roof-like shell that slopes down to the four bolt bosses; underneath, a flat rim along the base joins the bosses around a recessed centre. The bolt bosses and the clevis bore rings stay solid.",
+    "fidelity": "Linear-elastic SIMP compliance optimisation on a voxel grid; Ti-6Al-4V with E = 113.8 GPa. The four load cases are combined as a weighted sum of their compliances (equal weights). Bolts and pin are represented by fixed hole walls and bearing loads, not as rigid bodies; bolt preload and pin contact are not modelled. The challenge judged entries by the von Mises stress under each case against the 131 ksi (903 MPa) yield strength. The minimum member size sets the filter radius and the grid but is not a hard lower bound: at 15 % the legs come out about 2.5-5 mm thick.",
+    "visual_target": "The clevis lugs sit on a thin, perforated roof that carries the torsion; from it, separate legs branch down to each of the four bolt bosses with open space between them. The bolt bosses and the clevis bore rings stay solid.",
     "workflow": [
       "Show the geometry and check the bolt holes, clevis bores and kept regions.",
       "Run the optimisation.",
@@ -147,7 +147,7 @@
     ],
     "acceptance_criteria": [
       "One connected part joining both clevis bores to all four bolt holes.",
-      "Final material fraction close to 30 % (reference run 29.1 %).",
+      "Final material fraction close to 15 % (reference run 14.1 %, converged in 32 iterations, about 7 minutes).",
       "FEA check: von Mises below 903 MPa / 1.5 = 602 MPa away from the hole edges."
     ],
     "geometry_source": "https://github.com/fenics-dolfiny/dolfiny/blob/8d3b71645ee1ac44ea78ebe19ad9bbe672575a9f/demo/structural_optimisation/ge_bracket_rotated_nonds.step",

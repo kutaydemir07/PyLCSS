@@ -8,6 +8,9 @@ import numpy as np
 
 from .settings import StudyError
 
+# Gmsh Mesh.Algorithm3D codes of the volume mesher choices.
+GMSH_ALGORITHM_3D = {"Delaunay": 1, "Frontal": 4, "HXT": 10}
+
 
 def _match_faces(selected, imported):
     """STEP import may renumber faces. Match area and centroid, rejecting ambiguity."""
@@ -34,6 +37,11 @@ def mesh_with_gmsh(
     *,
     extra_refinements=None,
     cancel_callback=None,
+    curvature_elements=0,
+    min_size=0.0,
+    growth_rate=0.0,
+    algorithm="Delaunay",
+    quad_dominant=False,
 ):
     import meshio
     from pylcss.cae.design_studio.topology_optimization.geometry.cad_gmsh_cli import resolve_gmsh_executable
@@ -82,11 +90,16 @@ def mesh_with_gmsh(
             surfaces = ",".join(map(str, tags))
             dist_id, thr_id = fid, fid + 1
             fid += 2
+            # A geometric size progression s, s*g, s*g^2, ... reaches the global size
+            # after a distance of (size - s) / (g - 1); without a growth rate the
+            # transition spans two global element sizes.
+            dist_max = (grp_size + (size - grp_size) / (growth_rate - 1.0)
+                        if growth_rate > 1.0 else 2 * size)
             field_lines.append(
                 f"Field[{dist_id}] = Distance; Field[{dist_id}].SurfacesList = {{{surfaces}}};\n"
                 f"Field[{thr_id}] = Threshold; Field[{thr_id}].InField = {dist_id};\n"
                 f"Field[{thr_id}].SizeMin = {grp_size}; Field[{thr_id}].SizeMax = {size};\n"
-                f"Field[{thr_id}].DistMin = {grp_size}; Field[{thr_id}].DistMax = {2 * size};\n"
+                f"Field[{thr_id}].DistMin = {grp_size}; Field[{thr_id}].DistMax = {dist_max:.12g};\n"
             )
             threshold_ids.append(thr_id)
         if len(threshold_ids) == 1:
@@ -99,7 +112,20 @@ def mesh_with_gmsh(
             )
         local_field = "".join(field_lines)
     order = 2 if mesh_type == "Tet10" else 1
+    # Controls left at zero keep the Gmsh defaults, so earlier meshes are unchanged.
+    options = ""
+    if min_size > 0:
+        options += f"Mesh.MeshSizeMin = {min_size};\n"
+    if curvature_elements > 0:
+        options += f"Mesh.MeshSizeFromCurvature = {int(curvature_elements)};\n"
+    if algorithm != "Delaunay":
+        options += f"Mesh.Algorithm3D = {GMSH_ALGORITHM_3D[algorithm]};\n"
+    if quad_dominant:
+        # Frontal-Delaunay for quads, then Blossom recombination: the usual
+        # quad-dominant sheet-metal mesh, with triangles only where needed.
+        options += ("Mesh.Algorithm = 8;\nMesh.RecombineAll = 1;\n"
+                    "Mesh.RecombinationAlgorithm = 1;\n")
     run(f"Mesh.MeshSizeMax = {size}; Mesh.ElementOrder = {order};\n"
-        "Mesh.SecondOrderLinear = 0; Mesh.MshFileVersion = 2.2;\n" + local_field,
+        "Mesh.SecondOrderLinear = 0; Mesh.MshFileVersion = 2.2;\n" + options + local_field,
         ["-2" if mesh_type == "Shell" else "-3", "-o", "mesh.msh"])
     return meshio.read(folder / "mesh.msh")

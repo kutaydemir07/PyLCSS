@@ -21,6 +21,7 @@ from pylcss.cae.solver_backends.selection import (
 from pylcss.cae.solver_backends.validation import (
     integer,
     nonnegative_float,
+    positive_float,
 )
 
 
@@ -65,6 +66,13 @@ class _ImpactState:
     prescribed_wall: bool
     wall_friction: float
     wall_gap: float
+    # A rigid pole (geometric cylinder wall); radius 0 means a flat wall.
+    pole_radius: float = 0.0
+    pole_axis: np.ndarray | None = None
+
+    @property
+    def pole(self) -> bool:
+        return self.pole_radius > 0.0
 
 
 def _node_set(lines: list[str], set_id: int, nodes_1based: np.ndarray) -> None:
@@ -85,10 +93,33 @@ def _normalise_crash_scenario(value: Any) -> str:
 
 def _scenario_label(scenario: str) -> str:
     if scenario == "moving_body_fixed_wall":
-        return "Moving body + fixed wall"
+        return "Moving body"
     if scenario == "prescribed_moving_wall":
-        return "Prescribed moving wall"
-    return "Fixed specimen + moving impactor"
+        return "Prescribed wall motion"
+    return "Moving impactor"
+
+
+_POLE_AXES = {
+    "X": np.array([1.0, 0.0, 0.0]),
+    "Y": np.array([0.0, 1.0, 0.0]),
+    "Z": np.array([0.0, 0.0, 1.0]),
+}
+
+
+def _pole_settings(impact: dict[str, Any], direction: np.ndarray, speed: float) -> tuple[float, np.ndarray | None]:
+    shape = str(impact.get("impactor_shape") or "").strip().lower()
+    if not shape.startswith(("rigid pole", "pole", "cylinder")):
+        return 0.0, None
+    diameter = positive_float(impact.get("pole_diameter_mm", 254.0), label="Pole diameter")
+    axis = _POLE_AXES.get(str(impact.get("pole_axis") or "Z").strip().upper())
+    if axis is None:
+        raise SolverBackendError("Pole axis must be X, Y or Z.")
+    if speed > 0.0 and abs(float(axis @ direction)) > 0.9:
+        raise SolverBackendError(
+            "The pole axis is nearly parallel to the impact velocity. "
+            "Choose a pole axis across the direction of travel."
+        )
+    return 0.5 * diameter, axis
 
 
 def _impact_state(impact: dict[str, Any]) -> _ImpactState:
@@ -112,6 +143,7 @@ def _impact_state(impact: dict[str, Any]) -> _ImpactState:
         impact.get("wall_gap_mm", 0.0) or 0.0,
         label="Wall gap",
     )
+    pole_radius, pole_axis = _pole_settings(impact, direction, speed)
 
     return _ImpactState(
         velocity=velocity,
@@ -123,6 +155,8 @@ def _impact_state(impact: dict[str, Any]) -> _ImpactState:
         prescribed_wall=scenario == "prescribed_moving_wall",
         wall_friction=nonnegative_float(impact.get("wall_friction", 0.0), label="Wall friction"),
         wall_gap=wall_gap,
+        pole_radius=pole_radius,
+        pole_axis=pole_axis,
     )
 
 
@@ -139,8 +173,8 @@ def _append_constraints(
     if moving_body:
         if constraints:
             raise SolverBackendError(
-                "Moving body + fixed wall requires a free body. Remove the "
-                "support constraints or choose Fixed specimen + moving impactor."
+                "Moving body requires a free body. Remove the "
+                "support constraints or choose Moving impactor."
             )
         return next_set_id, constrained_node_ids
 
@@ -192,7 +226,9 @@ def _append_constraints(
             raise SolverBackendError(
                 f"Crash constraint {idx} fixed_dofs may only contain 0, 1, or 2."
             )
-        clamp_rot = int(shell_mesh and fixed_dofs == {0, 1, 2})
+        fixed_rotations = _shell_rotations(
+            str(constraint.get("support_type") or ""), fixed_dofs
+        ) if shell_mesh else set()
         lines.extend(
             [
                 "*BOUNDARY_SPC_SET",
@@ -200,12 +236,29 @@ def _append_constraints(
                 (
                     f"{set_id}, 0, {int(0 in fixed_dofs)}, "
                     f"{int(1 in fixed_dofs)}, {int(2 in fixed_dofs)}, "
-                    f"{clamp_rot}, {clamp_rot}, {clamp_rot}"
+                    f"{int(0 in fixed_rotations)}, {int(1 in fixed_rotations)}, "
+                    f"{int(2 in fixed_rotations)}"
                 ),
             ]
         )
 
     return next_set_id, constrained_node_ids
+
+
+def _shell_rotations(support_type: str, fixed_dofs: set[int]) -> set[int]:
+    """Rotational shell DOFs a support holds, by the usual SPC conventions.
+
+    A clamp holds all three rotations and a pin none.  A symmetry plane with
+    normal i holds the translation along i and the rotations about the two
+    in-plane axes; leaving those free would let the shell kink at the plane.
+    """
+    if support_type == "Pinned":
+        return set()
+    if fixed_dofs == {0, 1, 2}:
+        return {0, 1, 2}
+    if support_type.startswith("Symmetry") and len(fixed_dofs) == 1:
+        return {0, 1, 2} - fixed_dofs
+    return set()
 
 
 def _impact_nodes(
@@ -287,23 +340,23 @@ def _warn_about_requested_travel(
                 available = float(np.min(downstream))
                 if travel > 0.85 * available:
                     warnings.append(
-                        "Fixed specimen + moving impactor: |velocity| * end_time is "
+                        "Moving impactor: |velocity| * end_time is "
                         f"{travel:.1f} mm, but the nearest constrained "
                         f"support is only {available:.1f} mm along the "
                         "impact direction.  The moving wall can overrun "
                         "the supported end in the animation.  "
                         "Reduce end_time, velocity, or sled mass, or use "
-                        "Moving body + fixed wall for a free-body barrier impact."
+                        "Moving body for a free-body barrier impact."
                     )
         return
 
     bbox_span = float(np.ptp(points @ direction))
     if bbox_span > 0.0 and travel > 0.85 * bbox_span:
         warnings.append(
-            "Fixed specimen + moving impactor has no active constraints and the "
+            "Moving impactor has no active constraints and the "
             f"requested stroke ({travel:.1f} mm) is close to or "
             "larger than the part length in the impact direction.  "
-            "For a wall/barrier event, use Moving body + fixed wall."
+            "For a wall/barrier event, use Moving body."
         )
 
 
@@ -375,18 +428,126 @@ def _append_velocity(
         )
 
 
-def _append_self_contact(lines: list[str], friction: float) -> None:
+def _append_self_contact(lines: list[str], friction: float, part_count: int = 0) -> None:
+    """Single-surface contact of the structure.
+
+    An assembly lists its parts, so that spot-weld beams, which sit between
+    the sheets, stay out of the contact.
+    """
+    surface = "0"
+    if part_count > 1:
+        lines.extend(["*SET_PART_LIST", "9003",
+                      ", ".join(str(pid) for pid in range(1, part_count + 1))])
+        surface = "9003, 0, 2"
     lines.extend(
         [
             "*CONTACT_AUTOMATIC_SINGLE_SURFACE",
             "$#    ssid      msid     sstyp     mstyp    sboxid    mboxid       spr       mpr",
-            "0",
+            surface,
             "$#      fs        fd        dc        vc       vdc    penchk        bt        dt",
             f"{friction:.12g}, {friction:.12g}",
             "$#     sfs       sfm       sst       mst      sfst      sfmt       fsf       vsf",
             "1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0",
         ]
     )
+
+
+def _pole_center(
+    nodes_xyz: np.ndarray,
+    through: np.ndarray,
+    state: _ImpactState,
+    gap: float,
+    *,
+    ahead: bool,
+) -> np.ndarray:
+    """Axis point of a pole that first touches a node after exactly ``gap`` of travel.
+
+    Rigid walls act on nodes, so the first contact is found from the nodes:
+    a node at lateral offset e from the axis plane meets the pole surface
+    sqrt(r^2 - e^2) ahead of the axis; nodes farther out than r pass by.
+    """
+    direction = state.direction
+    across = np.cross(state.pole_axis, direction)
+    across /= float(np.linalg.norm(across))
+    lateral = (nodes_xyz - through) @ across
+    inside = np.abs(lateral) < state.pole_radius
+    if not np.any(inside):
+        raise SolverBackendError(
+            "The pole misses the part: no node lies within the pole radius of its axis. "
+            "Select an impact face in line with the pole, or check the pole axis."
+        )
+    reach = np.sqrt(state.pole_radius**2 - lateral[inside] ** 2)
+    along = nodes_xyz[inside] @ direction
+    if ahead:
+        target = float(np.max(along + reach)) + gap
+    else:
+        target = float(np.min(along - reach)) - gap
+    center = through + direction * (target - float(through @ direction))
+    # Centre the (infinite) pole on the part along its axis for display.
+    body_mid = 0.5 * (np.min(nodes_xyz @ state.pole_axis) + np.max(nodes_xyz @ state.pole_axis))
+    return center + state.pole_axis * (body_mid - float(center @ state.pole_axis))
+
+
+def _warn_coarse_pole_mesh(mesh: Any, points: np.ndarray, state: _ImpactState, warnings: list[str]) -> None:
+    elements = np.asarray(getattr(mesh, "t", np.empty((0, 0))), dtype=int)
+    if elements.ndim != 2 or elements.shape[1] == 0:
+        return
+    corners = elements[:3]
+    edges = np.concatenate([
+        np.linalg.norm(points[corners[i]] - points[corners[(i + 1) % 3]], axis=1) for i in range(3)
+    ])
+    size = float(np.median(edges)) if edges.size else 0.0
+    if size > 0.0 and state.pole_radius < 2.0 * size:
+        warnings.append(
+            f"The pole radius ({state.pole_radius:.3g} mm) is under twice the typical element size "
+            f"({size:.3g} mm). A rigid wall acts on nodes, so a thin pole can pass between them; "
+            "refine the mesh where the pole strikes."
+        )
+
+
+def _append_pole_wall(
+    lines: list[str],
+    *,
+    node_set_id: int,
+    center: np.ndarray,
+    state: _ImpactState,
+    curve_id: int | None,
+) -> None:
+    """A rigid pole: an infinite cylinder wall, fixed or on a constant-velocity path."""
+    head = center + state.pole_axis
+    keyword = "*RIGIDWALL_GEOMETRIC_CYLINDER" + ("_MOTION" if curve_id is not None else "")
+    lines.extend(
+        [
+            keyword,
+            "$#    nsid    nsidex     boxid     birth     death",
+            f"{node_set_id}, 0, 0, 0.0, 0.0",
+            "$#      xt        yt        zt        xh        yh        zh      fric",
+            _keyword_card(
+                center[0], center[1], center[2],
+                head[0], head[1], head[2],
+                state.wall_friction,
+            ),
+            "$#  radcyl    lencyl     nsegs",
+            # LENCYL = 0: a pole of unlimited length.
+            _keyword_card(state.pole_radius, 0.0, 0),
+        ]
+    )
+    if curve_id is not None:
+        lines.extend(
+            [
+                "$#    lcid       opt        vx        vy        vz",
+                _keyword_card(curve_id, 0, *state.direction),
+            ]
+        )
+
+
+def _pole_meta(center: np.ndarray, points: np.ndarray, state: _ImpactState) -> dict[str, Any]:
+    return {
+        "shape": "pole",
+        "radius": float(state.pole_radius),
+        "axis": [float(value) for value in state.pole_axis],
+        "half_length": float(0.6 * np.ptp(points @ state.pole_axis)) + float(state.pole_radius),
+    }
 
 
 def _append_stationary_wall(
@@ -424,6 +585,22 @@ def _append_stationary_wall(
         wall_slave_set_id,
         np.arange(1, points.shape[0] + 1, dtype=int),
     )
+    if state.pole:
+        face_nodes = nodes_matching_geometries(mesh, impact_faces) if impact_faces else []
+        through = np.mean(points[face_nodes], axis=0) if len(face_nodes) else centroid
+        pole_center = _pole_center(points, through, state, gap, ahead=True)
+        _append_pole_wall(lines, node_set_id=wall_slave_set_id, center=pole_center, state=state, curve_id=None)
+        if out_meta is not None:
+            out_meta["wall"] = {
+                "type": "stationary",
+                "pt": [float(value) for value in pole_center],
+                "normal": [float(value) for value in wall_normal],
+                "half_extent": float(0.6 * bbox_diagonal),
+                "v0_mm_per_ms": 0.0,
+                "velocity_dir": [0.0, 0.0, 0.0],
+                **_pole_meta(pole_center, points, state),
+            }
+        return next_set_id
     lines.extend(
         [
             "*RIGIDWALL_PLANAR",
@@ -461,7 +638,7 @@ def _append_stationary_wall(
             face_projection = float(np.max(points[face_node_indices] @ state.direction))
             if leading_projection - face_projection > bbox_diagonal * 0.2:
                 warnings.append(
-                    "Moving body + fixed wall: the named impact face is at the TRAILING "
+                    "Moving body: the named impact face is at the TRAILING "
                     "edge in the velocity direction - the rear of the body will hit "
                     "the wall first, not the intended impact face.  For a frontal "
                     "crash where the +X face hits the barrier first, set "
@@ -532,6 +709,37 @@ def _append_moving_wall(
         wall_slave_set_id,
         wall_candidate_ids,
     )
+    if state.pole:
+        # A geometric wall has no mass in keyword input: the pole always moves
+        # on a prescribed path (append_crash_event_cards refuses a mass).
+        curve_id = next_set_id
+        next_set_id += 1
+        lines.extend(
+            [
+                "*DEFINE_CURVE",
+                f"{curve_id}, 0, 1.0, 1.0",
+                f"0.0, {state.speed:.12g}",
+                # Constant velocity well past the end of the run.
+                f"{1.0e6:.6g}, {state.speed:.12g}",
+            ]
+        )
+        pole_center = _pole_center(
+            points[wall_candidate_ids - 1], face_centroid, state, gap, ahead=False
+        )
+        _append_pole_wall(
+            lines, node_set_id=wall_slave_set_id, center=pole_center, state=state, curve_id=curve_id
+        )
+        if out_meta is not None:
+            out_meta["wall"] = {
+                "type": "prescribed",
+                "pt": [float(value) for value in pole_center],
+                "normal": [float(value) for value in wall_normal],
+                "half_extent": float(0.6 * bbox_diagonal),
+                "v0_mm_per_ms": state.speed,
+                "velocity_dir": [float(value) for value in state.direction],
+                **_pole_meta(pole_center, points, state),
+            }
+        return next_set_id
     lines.extend(
         [
             "*RIGIDWALL_PLANAR_MOVING",
@@ -549,19 +757,19 @@ def _append_moving_wall(
     )
     if state.prescribed_wall and float(impactor_mass) > 0.0:
         warnings.append(
-            "Prescribed moving wall scenario ignores impactor_mass_kg. "
+            "Prescribed wall motion scenario ignores impactor_mass_kg. "
             "OpenCourant uses Mass=0 so V0 is an imposed velocity."
         )
     if not constrained_node_ids and not state.prescribed_wall:
         warnings.append(
-            "Fixed specimen + moving impactor has no active supports. "
+            "Moving impactor has no active supports. "
             "The specimen can translate after contact; add a Support "
-            "for a fixed-rear crush test or use Moving body + fixed wall."
+            "for a fixed-rear crush test or use Moving body."
         )
     effective_prescribed = state.prescribed_wall or wall_mass <= 0.0
     if wall_mass <= 0.0 and not state.prescribed_wall:
         warnings.append(
-            "Fixed specimen + moving impactor has Impactor mass = 0 kg. "
+            "Moving impactor has Impactor mass = 0 kg. "
             "OpenCourant treats V0 as an imposed constant velocity (prescribed wall), "
             "not a decelerating finite-mass impactor. Set Impactor mass > 0 kg "
             "in Impact for an inertial sled impact."
@@ -691,6 +899,14 @@ def append_crash_event_cards(
 ) -> None:
     """Append boundary, contact, wall, gravity, and sled-mass cards."""
     state = _impact_state(impact)
+    if state.pole and not state.moving_body and not state.prescribed_wall and float(impactor_mass) > 0.0:
+        raise SolverBackendError(
+            "A rigid pole moves on a prescribed path and cannot carry impactor mass. "
+            "Set Impactor mass to 0 to press the pole at constant speed, or choose "
+            "Moving body to drive the part into a fixed pole."
+        )
+    if state.pole:
+        _warn_coarse_pole_mesh(mesh, points, state, warnings)
     logger.info(
         "OpenCourant deck: velocity=%r mm/ms, magnitude=%.3f m/s, scenario=%s",
         state.velocity.tolist(),
@@ -728,11 +944,13 @@ def append_crash_event_cards(
         friction = nonnegative_float(
             impact.get("self_contact_friction", 0.0), label="Self-contact friction",
         )
-        _append_self_contact(lines, friction)
+        _append_self_contact(lines, friction, len(getattr(mesh, "crash_parts", None) or ()))
+    # Walls and ballast act on structure nodes, never on spot-weld beam ends.
+    structure_nodes = int(np.asarray(mesh.p).shape[1]) if hasattr(mesh, "p") else points.shape[0]
     next_set_id = _append_stationary_wall(
         lines,
         mesh=mesh,
-        points=points,
+        points=points[:structure_nodes],
         impact_faces=impact_faces,
         impact_nodes=impact_nodes,
         state=state,
@@ -742,7 +960,7 @@ def append_crash_event_cards(
     )
     next_set_id = _append_moving_wall(
         lines,
-        points=points,
+        points=points[:structure_nodes],
         impact_nodes=impact_nodes,
         state=state,
         moving_rigid_wall=moving_rigid_wall,
@@ -760,13 +978,13 @@ def append_crash_event_cards(
     )
     _append_impactor_mass(
         lines,
-        points=points,
+        points=points[:structure_nodes],
         state=state,
         impactor_mass=impactor_mass,
     )
     if out_meta is not None:
         effective_prescribed = state.prescribed_wall or (
-            moving_rigid_wall and float(impactor_mass) <= 0.0
+            moving_rigid_wall and (float(impactor_mass) <= 0.0 or state.pole)
         )
         reference_nodes = (
             constrained_node_ids if effective_prescribed else impact_nodes
@@ -786,4 +1004,6 @@ def append_crash_event_cards(
             "reference_node_ids": [int(value) for value in reference_nodes],
             "support_node_ids": [int(value) for value in constrained_node_ids],
             "coordinate_system": "global Cartesian",
+            "impactor_shape": "pole" if state.pole else "flat",
+            "pole_diameter_mm": 2.0 * state.pole_radius if state.pole else None,
         }

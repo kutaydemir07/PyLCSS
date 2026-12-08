@@ -303,6 +303,15 @@ def _scale_load_payload(record: dict[str, Any], factor: float) -> dict[str, Any]
         scaled["vector"] = [float(v) * f for v in scaled["vector"]]
     elif kind == "pressure":
         scaled["pressure"] = float(scaled["pressure"]) * f
+    elif kind == "rotational_velocity":
+        # The centrifugal load goes with the speed squared; a case factor scales the load.
+        if f < 0.0:
+            raise StudyError(
+                f"{scaled.get('name') or 'Rotational velocity'}: a load case cannot reverse a "
+                "centrifugal load; use a positive factor."
+            )
+        scaled["omega"] = float(scaled["omega"]) * f ** 0.5
+        scaled["rpm"] = float(scaled.get("rpm") or 0.0) * f ** 0.5
     elif kind == "gravity":
         accel = float(scaled["accel"]) * f
         if accel < 0.0:
@@ -489,25 +498,35 @@ def _run_fea(study, cache, progress_callback, cancel_callback) -> StudyResult:
             "mesh": cache.mesh(part, study.mesh, controls=controls, cancel_callback=cancel_callback),
             "material": part.material.structural_payload(),
         })
-    _stage(progress_callback, "Applying supports" if settings.is_modal else "Applying supports and loads")
-    supports, loads = condition_payloads(
-        study, cache, use_mesh=True, include_loads=not settings.is_modal
-    )
+    prestressed = settings.is_modal and bool(settings.get_property("prestressed_modal"))
+    with_loads = not settings.is_modal or prestressed
+    _stage(progress_callback, "Applying supports and loads" if with_loads else "Applying supports")
+    supports, loads = condition_payloads(study, cache, use_mesh=True, include_loads=with_loads)
     result = StudyResult("fea")
-    if settings.is_modal:
-        _stage(progress_callback, "Solving natural frequencies (CalculiX)")
-        result.results["Modal"] = run_modal(components[0], supports, settings, cancel_callback)
-        return result
     active_loads = study.enabled_loads()
     loads_by_name = dict(zip((load.name() for load in active_loads), loads))
     cases = study.load_case_list()
+    if settings.is_modal:
+        # A prestressed modal analysis is stressed by the first load case.
+        prestress = _loads_for_case(cases[0], loads_by_name) if prestressed and cases else None
+        _stage(progress_callback, "Solving natural frequencies (CalculiX)")
+        result.results["Modal"] = run_modal(components[0], supports, settings, cancel_callback, prestress)
+        return result
     solved_items: list[tuple[str, dict[str, Any]]] = []
+    # A shared folder (written input files or a chosen work folder) keeps one set of
+    # files per load case instead of each case overwriting the previous one.
+    shared_folder = bool(settings.input_file_dir or str(settings.get_property("external_work_dir") or "").strip())
+    used_jobs: set[str] = set()
     for index, case in enumerate(cases, start=1):
         _check_cancel(cancel_callback)
         _stage(progress_callback, f"Solving {case.name} ({index}/{len(cases)}, CalculiX)")
         case_loads = _loads_for_case(case, loads_by_name)
-        # Written input files keep one file per load case.
-        job_name = _input_job_name(case.name) if settings.input_file_dir else "pylcss_calculix"
+        job_name = "pylcss_calculix"
+        if shared_folder:
+            job_name = _input_job_name(case.name)
+            if job_name.lower() in used_jobs:
+                job_name = f"{job_name[:120]}_{index}"
+            used_jobs.add(job_name.lower())
         payload = run_static(components, supports, case_loads, settings, cancel_callback, job_name)
         payload["load_case"] = case.name
         result.results[case.name] = payload
@@ -529,15 +548,19 @@ def _run_crash(study, cache, progress_callback, cancel_callback) -> StudyResult:
 
     from .meshing import apply_shell_section
 
-    part = study.part()
-    _stage(progress_callback, f"Meshing {part.name}")
-    mesh = cache.mesh(part, study.mesh, cancel_callback=cancel_callback)
-    apply_shell_section(mesh, part.section)
-    material = part.material.impact_payload()
-    supports, _loads = condition_payloads(study, cache, use_mesh=True)
-    impact = study.impact
-    _part, target, _mesh = _selection_target(study, impact, cache, use_mesh=False)
-    impact_payload = impact.payload(_resolve(impact, target))
+    if len(study.parts) > 1:
+        mesh, material, supports, impact_payload = _crash_assembly_inputs(
+            study, cache, progress_callback, cancel_callback)
+    else:
+        part = study.part()
+        _stage(progress_callback, f"Meshing {part.name}")
+        mesh = cache.mesh(part, study.mesh, cancel_callback=cancel_callback)
+        apply_shell_section(mesh, part.section)
+        material = part.material.impact_payload()
+        supports, _loads = condition_payloads(study, cache, use_mesh=True)
+        impact = study.impact
+        _part, target, _mesh = _selection_target(study, impact, cache, use_mesh=False)
+        impact_payload = impact.payload(_resolve(impact, target))
     _check_cancel(cancel_callback)
     end_time = float(study.solver.get_property("end_time"))
 
@@ -552,7 +575,57 @@ def _run_crash(study, cache, progress_callback, cancel_callback) -> StudyResult:
     result.results["Impact"] = run_crash(mesh, material, supports, impact_payload,
                                          study.solver, cancel_callback,
                                          report if progress_callback is not None else None)
+    impact_result = result.results["Impact"]
+    if (len(study.parts) > 1 and isinstance(impact_result, dict)
+            and not study.impact.get_property("self_contact_enabled")):
+        impact_result.setdefault("warnings", []).append(
+            "Self-contact is off, so the parts of the assembly pass through each other "
+            "where they meet; only spot welds join them.")
     return result
+
+
+def _crash_assembly_inputs(study, cache, progress_callback, cancel_callback):
+    """Mesh, first material, supports and impact of a crash model of several parts.
+
+    Every condition selects nodes on the mesh of its own part, so a face does
+    not pick up nodes of a neighbouring part that touches it.
+    """
+    from .crash_assembly import assemble_crash_meshes, localize_condition, spot_weld_groups
+    from .meshing import apply_shell_section
+
+    names = [part.name for part in study.parts]
+    meshes = []
+    for part in study.parts:
+        _stage(progress_callback, f"Meshing {part.name}")
+        mesh = cache.mesh(part, study.mesh, controls=part_mesh_controls(study, part),
+                          cancel_callback=cancel_callback)
+        apply_shell_section(mesh, part.section)
+        meshes.append(mesh)
+        _check_cancel(cancel_callback)
+    materials = [part.material.impact_payload() for part in study.parts]
+    assembly = assemble_crash_meshes(names, meshes, materials)
+    mesh_of = dict(zip(names, meshes))
+    offset_of = {info.name: info.node_start for info in assembly.crash_parts}
+    supports = []
+    for support in study.supports:
+        if not getattr(support, "is_enabled", lambda: True)():
+            continue
+        part, target, _mesh = _selection_target(study, support, cache, use_mesh=False)
+        record = support.payload(_resolve(support, target), mesh_of[part.name])
+        supports.append(localize_condition(record, mesh_of[part.name], offset_of[part.name],
+                                           label=support.name()))
+    impact = study.impact
+    part, target, _mesh = _selection_target(study, impact, cache, use_mesh=False)
+    impact_payload = impact.payload(_resolve(impact, target))
+    impact_payload = localize_condition(
+        impact_payload, mesh_of[part.name], offset_of[part.name], key="face_list",
+        tolerance=float(impact_payload.get("node_tolerance", 2.0)),
+        cap_to_mesh_tolerance=False, label="Impact face",
+    )
+    _stage(progress_callback, "Placing spot welds")
+    assembly.crash_spot_welds = spot_weld_groups(
+        study.solver.get_property("spot_welds") or [], names, meshes)
+    return assembly, materials[0], supports, impact_payload
 
 
 def _density_inputs(study: Study, cache: GeometryCache) -> dict[str, Any]:

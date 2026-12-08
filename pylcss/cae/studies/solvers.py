@@ -49,6 +49,11 @@ class FEASolverSettings(SettingsBlock):
         self.create_property("analysis_type", "Static Structural", widget_type="combo", items=FEA_ANALYSIS_TYPES)
         self.create_property("large_deflection", False, widget_type="bool")
         self.create_property("num_modes", 6, widget_type="int")
+        # Modal search band in Hz; zero leaves that end open.
+        self.create_property("min_frequency_hz", 0.0, widget_type="float")
+        self.create_property("max_frequency_hz", 0.0, widget_type="float")
+        # Modal analysis about the state the loads of the first load case put the part in.
+        self.create_property("prestressed_modal", False, widget_type="bool")
         self.create_property("active_mode", 1, widget_type="int")
         self.create_property("visualization", "Von Mises Stress", widget_type="combo", items=FEA_VISUALIZATIONS)
         self.create_property("deformation_scale", "Auto", widget_type="combo", items=DEFORMATION_SCALES)
@@ -69,6 +74,10 @@ class FEASolverSettings(SettingsBlock):
         self.create_property("connection_tolerance_mm", 0.25, widget_type="float")
         self.create_property("contact_friction", 0.15, widget_type="float")
         self.create_property("contact_stiffness", 0.0, widget_type="float")
+        # Per-pair overrides of the connection type, as Ansys contact regions:
+        # [{"parts": [a, b], "type": "Bonded" | "Frictionless" | "Frictional"
+        # | "None", "friction": mu}]. Other touching pairs use assembly_connection.
+        self.create_property("contact_pairs", [], widget_type="contact_pairs")
         self.create_property("external_work_dir", "", widget_type="folder")
         self.create_property("external_timeout_s", 3600.0, widget_type="float")
 
@@ -94,6 +103,26 @@ class FEASolverSettings(SettingsBlock):
             name: self.get_property(name)
             for name in ("initial_increment", "min_increment", "max_increment", "max_increments")
         }
+
+    def rename_contact_part(self, old: str, new: str) -> None:
+        """Follow a part rename in the per-pair connections."""
+        pairs = []
+        for pair in self.get_property("contact_pairs") or []:
+            pair = dict(pair)
+            pair["parts"] = [new if name == old else name for name in pair.get("parts", [])]
+            pairs.append(pair)
+        self.set_property("contact_pairs", pairs)
+
+    def remove_contact_part(self, name: str) -> None:
+        """Drop the per-pair connections of a deleted part."""
+        self.set_property(
+            "contact_pairs",
+            [
+                dict(pair)
+                for pair in self.get_property("contact_pairs") or []
+                if name not in pair.get("parts", [])
+            ],
+        )
 
     def run_config(self, job_name: str, cancel_callback: CancelCallback | None = None):
         from pylcss.cae.solver_backends.base import ExternalRunConfig
@@ -182,6 +211,7 @@ def run_static(
             connection_tolerance_mm=0.25 if raw_tol is None else float(raw_tol),
             contact_friction=float(settings.get_property("contact_friction") or 0.0),
             contact_stiffness=float(settings.get_property("contact_stiffness") or 0.0),
+            contact_pairs=list(settings.get_property("contact_pairs") or []),
             **common,
         )
     except SolverBackendError as exc:
@@ -193,8 +223,12 @@ def run_modal(
     constraints: list[dict[str, Any]],
     settings: FEASolverSettings,
     cancel_callback: CancelCallback | None = None,
+    loads: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Natural frequencies and mode shapes of one part."""
+    """Natural frequencies and mode shapes of one part.
+
+    ``loads`` prestress the part: the modes are those of the loaded state.
+    """
     from pylcss.cae.solver_backends import SolverBackendError
     from pylcss.cae.solver_backends.calculix_modal import run_calculix_modal
     from pylcss.cae.solver_backends.validation import integer
@@ -204,6 +238,9 @@ def run_modal(
     rho = float(material.get("rho", 0.0) or 0.0)
     if not math.isfinite(rho) or rho <= 0.0:
         raise StudyError("Modal analysis needs a material density greater than zero.")
+    prestress = list(loads or []) if bool(settings.get_property("prestressed_modal")) else []
+    if bool(settings.get_property("prestressed_modal")) and not prestress:
+        raise StudyError("Prestressed modal analysis needs a load to stress the part.")
     try:
         return run_calculix_modal(
             mesh=component["mesh"],
@@ -213,6 +250,9 @@ def run_modal(
             active_mode=integer(settings.get_property("active_mode"), label="Active mode", minimum=1),
             config=settings.run_config("pylcss_modal", cancel_callback),
             deformation_scale=settings.get_property("deformation_scale"),
+            loads=prestress or None,
+            min_frequency_hz=float(settings.get_property("min_frequency_hz") or 0.0),
+            max_frequency_hz=float(settings.get_property("max_frequency_hz") or 0.0),
         )
     except SolverBackendError as exc:
         raise StudyError(str(exc)) from exc
@@ -233,25 +273,47 @@ class CrashSolverSettings(SettingsBlock):
     TITLE = "Solver"
 
     def declare(self) -> None:
-        self.create_property("end_time", 2.0, widget_type="float")
-        self.create_property("n_frames", 30, widget_type="int")
+        # 10 ms lets a 10 m/s impactor travel 100 mm; crush events usually
+        # need 10 to 60 ms to bring the impactor to rest.
+        self.create_property("end_time", 10.0, widget_type="float")
+        self.create_property("n_frames", 50, widget_type="int")
         # Time histories resolve force and acceleration peaks more finely
         # than the animation frames.
         self.create_property("history_samples", 1001, widget_type="int")
         self.create_property("acceleration_cfc", "60", widget_type="combo", items=CFC_CLASSES)
         self.create_property("force_cfc", "600", widget_type="combo", items=CFC_CLASSES)
-        self.create_property("visualization", "Von Mises Stress", widget_type="combo", items=CRASH_VISUALIZATIONS)
+        # Effective plastic strain shows where a crash part folds and absorbs energy.
+        self.create_property("visualization", "Plastic Strain", widget_type="combo", items=CRASH_VISUALIZATIONS)
         self.create_property("disp_scale", 1.0, widget_type="float")
         self.create_property("enable_mass_scaling", False, widget_type="bool")
-        # Explicit target time step of selective mass scaling (LS-DYNA DT2MS).
+        # Target time step of nodal mass scaling (Radioss /DT/NODA/CST).
         self.create_property("mass_scaling_target_dt", 0.0, widget_type="float")
         # Courant safety factor of the mass-neutral time-step policy.
         self.create_property("time_step_scale", 0.9, widget_type="float")
         self.create_property("external_work_dir", "", widget_type="folder")
         self.create_property("external_timeout_s", 1800.0, widget_type="float")
+        # Spot-weld connections of a multi-part model: rows of {"parts": [A, B],
+        # "pitch_mm", "diameter_mm", "normal_failure_kN", "shear_failure_kN"}.
+        self.create_property("spot_welds", [], widget_type="spot_welds")
 
     # Folder of a Write Input File request; see FEASolverSettings.
     input_file_dir: str | None = None
+
+    def rename_contact_part(self, old: str, new: str) -> None:
+        """Keep the spot-weld connections of a renamed part."""
+        rows = []
+        for row in self.get_property("spot_welds") or []:
+            parts = [new if str(name) == old else name for name in row.get("parts") or []]
+            rows.append({**row, "parts": parts})
+        self.set_property("spot_welds", rows)
+
+    def remove_contact_part(self, name: str) -> None:
+        """Drop the spot-weld connections of a removed part."""
+        self.set_property(
+            "spot_welds",
+            [row for row in self.get_property("spot_welds") or []
+             if name not in [str(part) for part in row.get("parts") or []]],
+        )
 
 
 def run_crash(
@@ -296,15 +358,13 @@ def run_crash(
         raise StudyError("The OpenCourant timeout must be greater than zero.")
     warnings = []
     material_card = dict(material)
-    dropped_preset = material_card.pop("_dropped_flow_curve_preset", None)
-    if dropped_preset:
-        warnings.append(
-            f"Material preset {dropped_preset!r} switched to Custom after editing "
-            "a property; its 8-point saturating flow curve (*MAT_024) was replaced "
-            "by the bilinear yield/tangent law (*MAT_003)."
-        )
     if history_samples < 50:
         warnings.append("Low time-history resolution; peaks may be unresolved.")
+    from .meshing import shell_thickness_warning, solid_skin_warning
+
+    for mesh_warning in (solid_skin_warning(mesh), shell_thickness_warning(mesh)):
+        if mesh_warning:
+            warnings.append(mesh_warning)
 
     mass_scaling_dt = 0.0
     if mass_scaling:

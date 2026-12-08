@@ -6,6 +6,48 @@ import numpy as np
 
 PLASTIC_STRAIN_FIELD = "Equivalent Plastic Strain"
 
+DISPLACEMENT_COMPONENT_FIELDS = ("Displacement X", "Displacement Y", "Displacement Z")
+# Tensor columns as CalculiX writes them: xx, yy, zz, xy, yz, zx.
+STRESS_COMPONENT_FIELDS = {
+    "Stress XX": (0, "Normal Stress XX (MPa)"),
+    "Stress YY": (1, "Normal Stress YY (MPa)"),
+    "Stress ZZ": (2, "Normal Stress ZZ (MPa)"),
+    "Stress XY": (3, "Shear Stress XY (MPa)"),
+    "Stress YZ": (4, "Shear Stress YZ (MPa)"),
+    "Stress ZX": (5, "Shear Stress ZX (MPa)"),
+}
+STRESS_PRINCIPAL_FIELDS = (
+    "Maximum Principal Stress", "Middle Principal Stress", "Minimum Principal Stress",
+    "Stress Intensity (Tresca)",
+)
+EQUIVALENT_STRAIN_FIELD = "Equivalent Strain"
+# CalculiX writes the tensorial shear strain; the shear fields show the
+# engineering shear strain (twice the tensor component), as Ansys does.
+STRAIN_COMPONENT_FIELDS = {
+    "Strain XX": (0, 1.0, "Normal Strain XX"),
+    "Strain YY": (1, 1.0, "Normal Strain YY"),
+    "Strain ZZ": (2, 1.0, "Normal Strain ZZ"),
+    "Shear Strain XY": (3, 2.0, "Engineering Shear Strain XY"),
+    "Shear Strain YZ": (4, 2.0, "Engineering Shear Strain YZ"),
+    "Shear Strain ZX": (5, 2.0, "Engineering Shear Strain ZX"),
+}
+STRAIN_PRINCIPAL_FIELDS = ("Maximum Principal Strain", "Minimum Principal Strain")
+# Crash playback fields: frame key, legend array name and legend title.
+CRASH_FIELDS = {
+    "Von Mises Stress": ("stress_vm", "VonMises", "Von Mises Stress (MPa)"),
+    "Displacement": ("displacement", "Displacement", "Displacement (mm)"),
+    "Plastic Strain": ("eps_p", "CrashPlasticStrain", "Equivalent Plastic Strain"),
+    "Shell Thickness": ("shell_thickness", "ShellThickness", "Shell Thickness (mm)"),
+    "Shell Thinning": ("thinning", "ShellThinning", "Shell Thinning (% of nominal)"),
+    "Failed Elements": ("failed", "VonMises", "Element Failure (0=intact, 1=failed)"),
+}
+FIELD_UNITS = {
+    "DisplacementX": "mm", "DisplacementY": "mm", "DisplacementZ": "mm",
+    "MaxPrincipal": "MPa", "MidPrincipal": "MPa", "MinPrincipal": "MPa", "StressIntensity": "MPa",
+    "StressXX": "MPa", "StressYY": "MPa", "StressZZ": "MPa",
+    "StressXY": "MPa", "StressYZ": "MPa", "StressZX": "MPa",
+}
+
 
 def result_field_name(data, field):
     """Translate legacy FEA field labels while keeping crash fields intact."""
@@ -13,6 +55,8 @@ def result_field_name(data, field):
         return PLASTIC_STRAIN_FIELD
     if data.get("type") == "topopt_voxel" and field == "STL Shape":
         return "Recovered Surface"
+    if data.get("type") == "crash" and field == "Deformed Animation":
+        return "Deformed Shape"
     for prefix in ("FEA ", "FEA Solid ", "FEA Lattice "):
         if field == prefix + "Plastic Strain":
             return prefix + PLASTIC_STRAIN_FIELD
@@ -52,6 +96,77 @@ def density_preview_values(data):
     return np.sort(density.ravel()) if density.size else None
 
 
+def _nodal_tensor(data, key, n_points):
+    tensor = np.asarray(data.get(key) if data.get(key) is not None else [], dtype=float)
+    if tensor.ndim == 2 and tensor.shape[1] >= 6 and tensor.shape[0] == n_points and n_points:
+        return tensor
+    return None
+
+
+def _principal_values(tensor):
+    """Principal values, ascending, of symmetric tensors stored as xx, yy, zz, xy, yz, zx."""
+    matrices = np.zeros((tensor.shape[0], 3, 3), dtype=float)
+    matrices[:, 0, 0] = tensor[:, 0]
+    matrices[:, 1, 1] = tensor[:, 1]
+    matrices[:, 2, 2] = tensor[:, 2]
+    matrices[:, 0, 1] = matrices[:, 1, 0] = tensor[:, 3]
+    matrices[:, 1, 2] = matrices[:, 2, 1] = tensor[:, 4]
+    matrices[:, 2, 0] = matrices[:, 0, 2] = tensor[:, 5]
+    return np.linalg.eigvalsh(matrices)
+
+
+def derived_nodal_field(data, field):
+    """``(values, array_name, legend_title)`` of a field derived from cached nodal results.
+
+    Returns None for a field that is not derived here (von Mises stress,
+    displacement magnitude, safety factor, plastic strain) or whose data is missing.
+    """
+    mesh = data.get("mesh")
+    if mesh is None or not hasattr(mesh, "p"):
+        return None
+    n_points = int(np.asarray(mesh.p).shape[1])
+    if field in DISPLACEMENT_COMPONENT_FIELDS:
+        displacement = np.asarray(data.get("displacement") if data.get("displacement") is not None else [], dtype=float).reshape(-1)
+        if displacement.size != 3 * n_points:
+            return None
+        axis = field[-1]
+        values = displacement.reshape((3, n_points), order="F")["XYZ".index(axis)]
+        return values, f"Displacement{axis}", f"Directional Displacement {axis} (mm)"
+    if field in STRESS_COMPONENT_FIELDS or field in STRESS_PRINCIPAL_FIELDS:
+        stress = _nodal_tensor(data, "stress_tensor", n_points)
+        if stress is None:
+            return None
+        if field in STRESS_COMPONENT_FIELDS:
+            column, title = STRESS_COMPONENT_FIELDS[field]
+            return stress[:, column], field.replace(" ", ""), title
+        principal = _principal_values(stress)
+        return {
+            "Maximum Principal Stress": (principal[:, 2], "MaxPrincipal", "Maximum Principal Stress (MPa)"),
+            "Middle Principal Stress": (principal[:, 1], "MidPrincipal", "Middle Principal Stress (MPa)"),
+            "Minimum Principal Stress": (principal[:, 0], "MinPrincipal", "Minimum Principal Stress (MPa)"),
+            "Stress Intensity (Tresca)": (
+                principal[:, 2] - principal[:, 0], "StressIntensity", "Stress Intensity, Tresca (MPa)"
+            ),
+        }[field]
+    if field == EQUIVALENT_STRAIN_FIELD:
+        values = np.asarray(data.get("equiv_strain") if data.get("equiv_strain") is not None else [], dtype=float).reshape(-1)
+        if values.size != n_points:
+            return None
+        return values, "EquivalentStrain", "Equivalent Strain (von Mises)"
+    if field in STRAIN_COMPONENT_FIELDS or field in STRAIN_PRINCIPAL_FIELDS:
+        strain = _nodal_tensor(data, "strain_tensor", n_points)
+        if strain is None:
+            return None
+        if field in STRAIN_COMPONENT_FIELDS:
+            column, factor, title = STRAIN_COMPONENT_FIELDS[field]
+            return factor * strain[:, column], field.replace(" ", ""), title
+        principal = _principal_values(strain)
+        if field == "Maximum Principal Strain":
+            return principal[:, 2], "MaxPrincipalStrain", "Maximum Principal Strain"
+        return principal[:, 0], "MinPrincipalStrain", "Minimum Principal Strain"
+    return None
+
+
 def available_result_fields(data):
     if not isinstance(data, dict):
         return ["Default View"]
@@ -62,18 +177,24 @@ def available_result_fields(data):
             fields.append("Von Mises Stress")
         if has_field(data, "displacement"):
             fields.append("Displacement")
+            if not data.get("is_envelope"):
+                fields.extend(DISPLACEMENT_COMPONENT_FIELDS)
         if has_field(data, "safety_factor") or (
             has_field(data, "stress") and float(data.get("yield_strength") or 0) > 0
         ):
             fields.append("Safety Factor")
+        tensor = np.asarray(data.get("stress_tensor") if data.get("stress_tensor") is not None else [])
+        if tensor.ndim == 2 and tensor.shape[0] and tensor.shape[1] >= 6:
+            fields.extend(STRESS_PRINCIPAL_FIELDS)
+            fields.extend(STRESS_COMPONENT_FIELDS)
+        if has_field(data, "equiv_strain"):
+            fields.append(EQUIVALENT_STRAIN_FIELD)
+        strain = np.asarray(data.get("strain_tensor") if data.get("strain_tensor") is not None else [])
+        if strain.ndim == 2 and strain.shape[0] and strain.shape[1] >= 6:
+            fields.extend(STRAIN_PRINCIPAL_FIELDS)
+            fields.extend(STRAIN_COMPONENT_FIELDS)
         if has_field(data, "plastic_strain"):
             fields.append(PLASTIC_STRAIN_FIELD)
-        tensor = np.asarray(data.get("stress_tensor", []))
-        if tensor.ndim == 2 and tensor.shape[0] and tensor.shape[1] >= 6:
-            fields.extend([
-                "Maximum Principal Stress", "Minimum Principal Stress",
-                "Stress XX", "Stress YY", "Stress ZZ", "Stress XY", "Stress YZ", "Stress ZX",
-            ])
     elif kind == "topopt_voxel":
         source = data.get("topology_source") or data
         generated = bool(data.get("generated_lattice"))
@@ -103,8 +224,8 @@ def available_result_fields(data):
     elif kind == "crash":
         frames = data.get("frames") or []
         if frames:
-            fields.append("Deformed Animation")
-            for key, label in (("stress_vm", "Von Mises Stress"), ("displacement", "Displacement"), ("eps_p", "Plastic Strain"), ("failed", "Failed Elements")):
+            fields.append("Deformed Shape")
+            for label, (key, _, _) in CRASH_FIELDS.items():
                 if any(has_field(frame, key) for frame in frames):
                     fields.append(label)
     return fields or ["Default View"]

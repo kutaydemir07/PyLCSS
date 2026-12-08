@@ -106,6 +106,104 @@ def _energy_error_percent(
     return float(np.max(np.abs(error))), "reconstructed KE+RKE+IE balance"
 
 
+_PHYSICAL_CHECK_IDS = {"material_validation", "physical_benchmark"}
+_MEASUREMENT_CHECK_IDS = {"filter_class_suitability", "event_completion"}
+
+
+def _shortest_pulse_ms(cfc: int) -> float | None:
+    """Shortest pulse a channel class reports with at most 5 % peak loss."""
+    from pylcss.cae.crash.signals import CFC_CUTOFF_HZ, _MIN_FILTER_PERIODS_PER_PULSE
+
+    cutoff = CFC_CUTOFF_HZ.get(int(cfc))
+    if not cutoff:
+        return None
+    return 1000.0 * _MIN_FILTER_PERIODS_PER_PULSE / cutoff
+
+
+def _filter_suitability_check(
+    metrics: Mapping[str, object],
+    processing: Mapping[str, object],
+    prescribed_wall: bool,
+) -> Dict[str, object]:
+    """Compare the contact duration with the response time of each CFC filter."""
+    from pylcss.cae.crash.signals import CFC_CUTOFF_HZ
+
+    duration = float(metrics.get("contact_duration_ms") or 0.0)
+    channels = [("force", processing.get("force_filter", {}))]
+    if not prescribed_wall:
+        channels.append(("acceleration", processing.get("acceleration_filter", {})))
+    if duration <= 0.0:
+        return _check(
+            "filter_class_suitability", "not_evaluated", None,
+            "contact lasts at least one period of the -3 dB frequency",
+            "The contact duration could not be read from the wall force.",
+            "SAE J211/1 channel class selection",
+        )
+    too_coarse = []
+    for name, flt in channels:
+        cfc = flt.get("cfc") if isinstance(flt, Mapping) else None
+        shortest = _shortest_pulse_ms(int(cfc)) if cfc else None
+        if shortest is not None and duration < shortest:
+            fitting = [
+                c for c in sorted(CFC_CUTOFF_HZ)
+                if (_shortest_pulse_ms(c) or 0.0) <= duration
+            ]
+            hint = f"CFC {fitting[0]} or higher" if fitting else "a higher sampling rate"
+            too_coarse.append(f"{name} CFC {int(cfc)} needs {shortest:.0f} ms; use {hint}")
+    return _check(
+        "filter_class_suitability",
+        "warning" if too_coarse else "pass",
+        {"contact_duration_ms": duration, "too_coarse": too_coarse},
+        "contact lasts at least one period of the -3 dB frequency",
+        (
+            f"The contact lasts {duration:.1f} ms, too short for: "
+            + "; ".join(too_coarse)
+            + ". The filter flattens the pulse, so the reported peak is low by 5 % or more."
+            if too_coarse
+            else "Each channel class resolves the contact pulse."
+        ),
+        "SAE J211/1 channel class selection",
+    )
+
+
+def _event_completion_check(
+    metrics: Mapping[str, object],
+    prescribed_wall: bool,
+) -> Dict[str, object]:
+    """Warn when the moving mass is still closing on the structure at the end."""
+    if prescribed_wall:
+        return _check(
+            "event_completion", "not_applicable", None, "not applicable to a prescribed-speed wall",
+            "A prescribed-speed wall keeps its speed by definition.",
+            "PyLCSS crash measurement contract",
+        )
+    initial = abs(float(metrics.get("initial_speed_m_s") or 0.0))
+    final = metrics.get("final_closing_speed_m_s")
+    if initial <= 0.0 or final is None:
+        return _check(
+            "event_completion", "not_evaluated", None,
+            "closing speed at end time <= 5 % of the impact speed",
+            "The impactor speed at the end time is unavailable.",
+            "PyLCSS crash measurement contract",
+        )
+    ratio = float(final) / initial
+    still_moving = ratio > 0.05
+    return _check(
+        "event_completion",
+        "warning" if still_moving else "pass",
+        100.0 * ratio,
+        "closing speed at end time <= 5 % of the impact speed",
+        (
+            f"The impactor still closes at {float(final):.2f} m/s at the end time "
+            f"({100.0 * ratio:.0f} % of the impact speed). Increase the end time: "
+            "stroke, absorbed energy and peak values are not final."
+            if still_moving
+            else "The impactor has stopped or rebounds before the end time."
+        ),
+        "PyLCSS crash measurement contract",
+    )
+
+
 def evaluate_crash_quality(
     measurements: Mapping[str, object],
     external_status: str,
@@ -124,6 +222,7 @@ def evaluate_crash_quality(
             "schema_version": "1.2.0",
             "status": "not_evaluated",
             "numerical_status": "not_evaluated",
+            "measurement_status": "not_evaluated",
             "physical_validation_status": "not_evaluated",
             "ml_eligible": False,
             "checks": [],
@@ -482,7 +581,16 @@ def evaluate_crash_quality(
         active_energy_mask = denominator >= active_floor
         denominator = np.maximum(denominator, 1.0e-12)
 
-    if denominator.size and he.size >= denominator.size and np.any(active_energy_mask):
+    hourglass_modes = measurement_meta.get("hourglass_modes")
+    physical_stabilization = measurement_meta.get("hourglass_stabilization") == "physical"
+    if hourglass_modes is False or physical_stabilization:
+        # Three-node shells and one-point tetrahedra have no hourglass modes;
+        # QEPH quads stabilize them physically and the solver books that
+        # energy as internal energy.  Either way the hourglass channel stays
+        # zero, which proves nothing about the model.
+        hourglass_ratio = None
+        hg_status = "not_applicable"
+    elif denominator.size and he.size >= denominator.size and np.any(active_energy_mask):
         hourglass_ratio = 100.0 * float(
             np.max(
                 np.abs(he[: denominator.size][active_energy_mask])
@@ -500,9 +608,22 @@ def evaluate_crash_quality(
         _check(
             "hourglass_energy",
             hg_status,
-            hourglass_ratio,
+            (
+                "QEPH physical stabilization" if physical_stabilization
+                else "No hourglass modes"
+            ) if hg_status == "not_applicable" else hourglass_ratio,
             "<= 10% pass; <= 15% warning",
-            "Hourglass energy must remain a small part of system energy.",
+            (
+                "Not applicable: the QEPH quadrilateral shells stabilize hourglass "
+                "modes physically and the solver counts that energy as internal "
+                "energy, so no hourglass energy is reported. Inspect the deformed "
+                "shape for zig-zag patterns instead."
+                if physical_stabilization
+                else "Not applicable: the mesh has no under-integrated quadrilateral "
+                "shells, so no hourglass modes exist."
+                if hg_status == "not_applicable"
+                else "Hourglass energy must remain a small part of system energy."
+            ),
             "Explicit-solver computation checks",
         )
     )
@@ -679,6 +800,9 @@ def evaluate_crash_quality(
         )
     )
 
+    checks.append(_filter_suitability_check(metrics, processing, prescribed_wall))
+    checks.append(_event_completion_check(metrics, prescribed_wall))
+
     checks.append(
         _check(
             "physical_benchmark", "unverified", None, "correlation to a physical impact test",
@@ -688,13 +812,19 @@ def evaluate_crash_quality(
     )
     overall = assessment_status(str(check["status"]) for check in checks)
     numerical_checks = [
-        check for check in checks if check["id"] not in {"material_validation", "physical_benchmark"}
+        check for check in checks
+        if check["id"] not in _PHYSICAL_CHECK_IDS | _MEASUREMENT_CHECK_IDS
     ]
     numerical_status = assessment_status(
         str(check["status"]) for check in numerical_checks
     )
+    # Whether the event length and filter classes suit the reported KPIs; a
+    # sound solution can still be cut short or filtered too hard.
+    measurement_status = assessment_status(
+        str(check["status"]) for check in checks if check["id"] in _MEASUREMENT_CHECK_IDS
+    )
     physical_validation_status = assessment_status(
-        str(check["status"]) for check in checks if check["id"] in {"material_validation", "physical_benchmark"}
+        str(check["status"]) for check in checks if check["id"] in _PHYSICAL_CHECK_IDS
     )
     failed = [check["id"] for check in checks if check["status"] == "fail"]
     warned = [check["id"] for check in checks if check["status"] == "warning"]
@@ -708,6 +838,7 @@ def evaluate_crash_quality(
         "schema_version": "1.2.0",
         "status": overall,
         "numerical_status": numerical_status,
+        "measurement_status": measurement_status,
         "physical_validation_status": physical_validation_status,
         "ml_eligible": overall == "pass" and physical_validation_status == "pass",
         "checks": checks,

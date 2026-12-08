@@ -20,8 +20,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 from .result_presentation import (
-    analysis_label, crash_check_percent, fea_result, result_metric_sections,
-    result_notices, result_state_rows, run_status,
+    analysis_label, crash_check_percent, fea_result, format_number, result_metric_sections,
+    result_notices, result_state_rows, run_status, unit_text,
 )
 
 try:
@@ -386,11 +386,7 @@ def _fmt(value: Any, unit: str = "") -> str:
         return str(value)
     if not np.isfinite(v):
         return "—"
-    if v == 0.0:
-        return f"0 {unit}".strip()
-    if abs(v) >= 1e3 or abs(v) < 1e-2:
-        return f"{v:.3e} {unit}".strip()
-    return f"{v:.4g} {unit}".strip()
+    return f"{format_number(v)} {unit_text(unit)}".strip()
 
 
 class DetailedResultsWidget(QtWidgets.QWidget):
@@ -857,7 +853,7 @@ class DetailedResultsWidget(QtWidgets.QWidget):
         self._tabs.setCurrentWidget(widget if self._tabs.isTabVisible(index) else self._tab_summary)
         if tab_name == "crash_checks":
             for index in range(self._subtabs_tables.count()):
-                if self._subtabs_tables.tabText(index) == "Numerical Checks":
+                if self._subtabs_tables.tabText(index) == "Solution Checks":
                     self._subtabs_tables.setCurrentIndex(index)
                     break
 
@@ -917,7 +913,7 @@ class DetailedResultsWidget(QtWidgets.QWidget):
         self._lbl_scale.setVisible(use_panel_scale)
         self._scale_combo.setVisible(use_panel_scale)
         self._chk_undeformed.setVisible(has_disp)
-        self._chk_extrema.setVisible(mode not in {"Default View", "CAD", "Recovered Surface", "Lattice", "Manufactured Mesh", "Deformed Animation"})
+        self._chk_extrema.setVisible(mode not in {"Default View", "CAD", "Recovered Surface", "Lattice", "Manufactured Mesh", "Deformed Shape", "Deformed Animation"})
         self._field_controls_widget.setVisible(has_disp or not self._chk_extrema.isHidden())
 
     def _on_3d_combo_changed(self, mode: str):
@@ -1001,8 +997,29 @@ class DetailedResultsWidget(QtWidgets.QWidget):
             self._subtabs_tables.addTab(table, "Load cases")
 
         if rtype == "modal" and data.get("modes"):
-            rows = [[m["mode"], _fmt(m.get("frequency_hz")), _fmt(m.get("frequency_rad_s")), _fmt(m.get("period_s"))] for m in data["modes"]]
-            self._subtabs_tables.addTab(self._create_table(["Mode", "Frequency (Hz)", "Angular Frequency (rad/s)", "Period (s)"], rows, is_dark=self._is_dark()), "Natural Frequencies")
+            modes = data["modes"]
+            cols = ["Mode", "Frequency (Hz)", "Angular Frequency (rad/s)", "Period (s)"]
+            with_mass = any(m.get("effective_mass_pct") for m in modes)
+            if with_mass:
+                cols += ["Eff. Mass X (%)", "Eff. Mass Y (%)", "Eff. Mass Z (%)",
+                         "Cumulative X (%)", "Cumulative Y (%)", "Cumulative Z (%)"]
+            rows = []
+            cumulative = [0.0, 0.0, 0.0]
+            for m in modes:
+                row = [m["mode"], _fmt(m.get("frequency_hz")), _fmt(m.get("frequency_rad_s")), _fmt(m.get("period_s"))]
+                if with_mass:
+                    pct = list(m.get("effective_mass_pct") or [0.0] * 6)[:3]
+                    cumulative = [c + float(p) for c, p in zip(cumulative, pct)]
+                    row += [_fmt(p) for p in pct] + [_fmt(c) for c in cumulative]
+                rows.append(row)
+            table = self._create_table(cols, rows, is_dark=self._is_dark())
+            if with_mass:
+                for col in range(4, 10):
+                    table.horizontalHeaderItem(col).setToolTip(
+                        "Effective modal mass in that direction as a share of the total mass. "
+                        "Modes with a large share are the ones a base excitation in that direction drives."
+                    )
+            self._subtabs_tables.addTab(table, "Natural Frequencies")
 
         for title, rows in result_metric_sections(data):
             self._subtabs_tables.addTab(
@@ -1040,15 +1057,17 @@ class DetailedResultsWidget(QtWidgets.QWidget):
         # 2. Assembly Interfaces Table (Tied contact)
         connections = detail_data.get("connections")
         if isinstance(connections, list) and connections:
-            cols = ["Component Pair", "Connection Type", "Search Tolerance", "Interface Status"]
+            cols = ["Component Pair", "Connection Type", "Search Tolerance", "Defined By"]
             rows = []
             for conn in connections:
                 if not isinstance(conn, dict):
                     continue
                 pair = f"{conn.get('component_a', '?')} ↔ {conn.get('component_b', '?')}"
                 tol = _fmt(conn.get("search_tolerance_mm"), "mm")
-                rows.append([pair, "Bonded", tol, "Active"])
-            self._subtabs_tables.addTab(self._create_table(cols, rows, is_dark=self._is_dark()), "Assembly Ties")
+                status = ("User defined" if conn.get("review_status") == "user_defined"
+                          else "Automatic (review)")
+                rows.append([pair, str(conn.get("label") or "Bonded"), tol, status])
+            self._subtabs_tables.addTab(self._create_table(cols, rows, is_dark=self._is_dark()), "Assembly Interfaces")
 
         # 3. Load Cases Table (TopOpt Multi-load & Cases)
         optimization = data.get("topology_source") or data
@@ -1074,23 +1093,45 @@ class DetailedResultsWidget(QtWidgets.QWidget):
                     for entry in checks]
             self._subtabs_tables.addTab(self._create_table(cols, rows, is_dark=self._is_dark()), "FEA load cases")
 
-        # 4. Reaction Forces Table
+        # 4. Reactions: force and moment of each support, then the total.
         rx = detail_data.get("reaction_force")
         if rx is not None:
             try:
                 rx_arr = np.asarray(rx, dtype=float).reshape(-1)
                 if rx_arr.size >= 3:
-                    cols = ["Support Component / Axis", "Reaction Force (N)", "Direction"]
-                    total = float(np.linalg.norm(rx_arr[:3]))
-                    rows = [
-                        ["Support Reaction FX", _fmt(rx_arr[0], "N"), "Global X"],
-                        ["Support Reaction FY", _fmt(rx_arr[1], "N"), "Global Y"],
-                        ["Support Reaction FZ", _fmt(rx_arr[2], "N"), "Global Z"],
-                        ["Resultant Magnitude", _fmt(total, "N"), "Resultant Total"],
-                    ]
-                    self._subtabs_tables.addTab(self._create_table(cols, rows, is_dark=self._is_dark()), "Reaction Forces")
+                    mx_arr = np.asarray(detail_data.get("reaction_moment", [np.nan] * 3), dtype=float).reshape(-1)
+                    cols = ["Support", "FX (N)", "FY (N)", "FZ (N)", "|F| (N)",
+                            "MX (N·mm)", "MY (N·mm)", "MZ (N·mm)", "|M| (N·mm)"]
+
+                    def numbers(values):
+                        return ["—" if v is None or not np.isfinite(v) else format_number(float(v)) for v in values]
+
+                    rows = []
+                    for reaction in detail_data.get("support_reactions") or []:
+                        if not isinstance(reaction, dict):
+                            continue
+                        force = [reaction.get("fx"), reaction.get("fy"), reaction.get("fz"), reaction.get("resultant_n")]
+                        moment = [reaction.get("mx_centroid"), reaction.get("my_centroid"),
+                                  reaction.get("mz_centroid"), reaction.get("resultant_moment_centroid_nmm")]
+                        name = str(reaction.get("name") or "Support")
+                        if reaction.get("shared_dofs"):
+                            name += " *"
+                        rows.append([name] + numbers(force) + numbers(moment))
+                    total_moment = list(mx_arr[:3]) + [float(np.linalg.norm(mx_arr[:3]))] if mx_arr.size >= 3 else [None] * 4
+                    rows.append(["Total"] + numbers(list(rx_arr[:3]) + [float(np.linalg.norm(rx_arr[:3]))])
+                                + numbers(total_moment))
+                    table = self._create_table(cols, rows, is_dark=self._is_dark())
+                    for col in range(5, 9):
+                        table.horizontalHeaderItem(col).setToolTip(
+                            "Each support: moment about the centroid of its nodes. "
+                            "Total: moment about the global origin."
+                        )
+                    if any(isinstance(r, dict) and r.get("shared_dofs") for r in detail_data.get("support_reactions") or []):
+                        table.setToolTip("* Shares nodes with another support; the split of the reaction "
+                                         "between them is not unique, the total is.")
+                    self._subtabs_tables.addTab(table, "Reactions")
             except Exception:
-                pass
+                logger.debug("Could not build the reaction table.", exc_info=True)
 
         # 5. Mesh Quality Metrics Table
         quality = detail_data.get("mesh_quality")
@@ -1099,10 +1140,12 @@ class DetailedResultsWidget(QtWidgets.QWidget):
             quality = getattr(mesh_obj, "quality_report", None)
         if isinstance(quality, dict):
             cols = ["Mesh Metric", "Value"]
+            # Quad-dominant shells are rated on the triangles each quad splits into.
+            split = " (Triangle Split)" if quality.get("shell_quad_count") else ""
             rows = [
-                ["Minimum Mean-Ratio", _fmt(quality.get("min_mean_ratio"))],
-                ["5th Percentile Mean-Ratio", _fmt(quality.get("p05_mean_ratio"))],
-                ["Average Mean-Ratio", _fmt(quality.get("mean_mean_ratio"))],
+                [f"Minimum Mean-Ratio{split}", _fmt(quality.get("min_mean_ratio"))],
+                [f"5th Percentile Mean-Ratio{split}", _fmt(quality.get("p05_mean_ratio"))],
+                [f"Average Mean-Ratio{split}", _fmt(quality.get("mean_mean_ratio"))],
                 ["Maximum Edge Ratio", _fmt(quality.get("max_edge_ratio"))],
                 ["Collapsed Elements", _fmt(quality.get("degenerate_element_count", quality.get("degenerate_elements")))],
             ]
@@ -1110,6 +1153,16 @@ class DetailedResultsWidget(QtWidgets.QWidget):
                 rows.extend([
                     ["Minimum Tet10 Jacobian Ratio (Lower Bound)", _fmt(quality["min_jacobian_ratio_bound"])],
                     ["Tet10 Elements Failing Jacobian Check", str(quality["invalid_jacobian_count"])],
+                ])
+            if quality.get("shell_quad_count"):
+                rows.extend([
+                    ["Quadrilateral Shells", str(quality["shell_quad_count"])],
+                    ["Triangular Shells", f"{quality['shell_triangle_count']} "
+                                          f"({100.0 * quality['shell_triangle_share']:.1f} %)"],
+                    ["Minimum Quad Jacobian Ratio", _fmt(quality.get("min_quad_jacobian_ratio"))],
+                    ["Maximum Quad Warpage (deg)", _fmt(quality.get("max_quad_warpage_deg"))],
+                    ["Quad Corner Angles (deg)", f"{_fmt(quality.get('min_quad_angle_deg'))} – "
+                                                 f"{_fmt(quality.get('max_quad_angle_deg'))}"],
                 ])
             self._subtabs_tables.addTab(self._create_table(cols, rows, is_dark=self._is_dark()), "Mesh Quality")
 
@@ -1120,19 +1173,49 @@ class DetailedResultsWidget(QtWidgets.QWidget):
             for k, lbl, u, scale in [
                 ("peak_force", "Peak Crushing Force", "kN", 1.0),
                 ("mean_force", "Mean Crushing Force", "kN", 1.0),
-                ("crush_force_efficiency", "Crush-Force Efficiency (CFE)", "%", 100.0),
+                ("crush_force_efficiency", "Crush-Force Efficiency (CFE, filtered peak)", "%", 100.0),
+                ("raw_crush_force_efficiency", "Crush-Force Efficiency (CFE, raw peak)", "%", 100.0),
                 ("specific_energy_absorption", "Specific Energy Absorption (SEA)", "kJ/kg", 1.0),
                 ("structural_mass_kg", "Deformable Structure Mass", "kg", 1.0),
                 ("crush_distance", "Useful Crush Distance", "mm", 1.0),
                 ("peak_acceleration_g", "Peak Deceleration Pulse", "g", 1.0),
+                ("contact_duration_ms", "Contact Duration", "ms", 1.0),
                 ("delta_v", "Impact Velocity Change (Δv)", "m/s", 1.0),
                 ("absorbed_energy_kj", "Internal Energy at End", "kJ", 1.0),
+                ("peak_thinning_percent", "Peak Shell Thinning", "%", 1.0),
+                ("min_shell_thickness_mm", "Minimum Shell Thickness", "mm", 1.0),
                 ("n_failed", "Failed Elements Count", "elements", 1.0),
+                ("spot_weld_count", "Spot Welds", "welds", 1.0),
+                ("failed_spot_welds", "Broken Spot Welds", "welds", 1.0),
             ]:
                 if data.get(k) is not None:
                     rows.append([lbl, _fmt(float(data[k]) * scale), u])
             if rows:
                 self._subtabs_tables.addTab(self._create_table(cols, rows, is_dark=self._is_dark()), "Crash KPIs")
+            part_rows = [
+                [str(part.get("name", "")), _fmt(part.get("mass_kg")),
+                 _fmt(part.get("absorbed_energy_kj")), _fmt(part.get("peak_plastic_strain")),
+                 str(int(part.get("failed_elements") or 0))]
+                for part in data.get("part_results") or [] if isinstance(part, dict)
+            ]
+            if part_rows:
+                self._subtabs_tables.addTab(self._create_table(
+                    ["Part", "Mass (kg)", "Internal Energy at End (kJ)", "Peak Plastic Strain",
+                     "Eroded Elements"], part_rows, is_dark=self._is_dark()), "Parts")
+            weld_rows = []
+            for weld in data.get("spot_welds") or []:
+                if not isinstance(weld, dict):
+                    continue
+                position = ", ".join(f"{float(value):.1f}" for value in weld.get("position") or [])
+                broke = weld.get("failure_time_ms")
+                weld_rows.append([" – ".join(str(name) for name in weld.get("parts") or []),
+                                  f"({position})",
+                                  f"Broken at {float(broke):.3g} ms" if weld.get("failed") and broke is not None
+                                  else "Broken" if weld.get("failed") else "Intact"])
+            if weld_rows:
+                self._subtabs_tables.addTab(self._create_table(
+                    ["Parts", "Position (mm)", "State"], weld_rows, is_dark=self._is_dark()),
+                    "Spot Welds")
 
         # 6b. Crash Solution Quality & Energy Gates Table
         if rtype == "crash" or data.get("backend") == "OpenCourant":
@@ -1148,7 +1231,10 @@ class DetailedResultsWidget(QtWidgets.QWidget):
 
             hg_chk = checks.get("hourglass_energy", {})
             hg_val = hg_chk.get("value")
-            if hg_val is not None:
+            if hg_chk.get("status") == "not_applicable":
+                reason = hg_val if isinstance(hg_val, str) else "No hourglass modes"
+                q_rows.append(["Hourglass Energy Ratio", reason, "Not Applicable"])
+            elif hg_val is not None:
                 q_rows.append(["Hourglass Energy Ratio", f"{float(hg_val):.2f}%", str(hg_chk.get("status") or "—").replace("_", " ").title()])
 
             art_chk = checks.get("hourglass_plus_contact_energy", {})
@@ -1175,6 +1261,17 @@ class DetailedResultsWidget(QtWidgets.QWidget):
             if dt_chk and dt_chk.get("value") is not None:
                 q_rows.append(["Min / Initial Time Step", f"{float(dt_chk['value']):.3f}", str(dt_chk.get("status") or "—").replace("_", " ").title()])
 
+            fc_chk = checks.get("filter_class_suitability", {})
+            if fc_chk:
+                fc_val = fc_chk.get("value")
+                duration = fc_val.get("contact_duration_ms") if isinstance(fc_val, dict) else None
+                q_rows.append(["Contact Duration vs. CFC Filter", f"{float(duration):.1f} ms" if duration is not None else "—", str(fc_chk.get("status") or "—").replace("_", " ").title()])
+
+            ec_chk = checks.get("event_completion", {})
+            if ec_chk:
+                ec_val = ec_chk.get("value")
+                q_rows.append(["Closing Speed at End Time", f"{float(ec_val):.1f}% of impact" if ec_val is not None else "—", str(ec_chk.get("status") or "—").replace("_", " ").title()])
+
             for check_id, title in (
                 ("normal_termination", "Engine Termination"),
                 ("solver_model_check", "Starter and Engine Diagnostics"),
@@ -1190,7 +1287,8 @@ class DetailedResultsWidget(QtWidgets.QWidget):
                     q_rows.append([title, "—", check["status"].replace("_", " ").title()])
 
             if q_rows:
-                self._subtabs_tables.addTab(self._create_table(q_cols, q_rows, is_dark=self._is_dark()), "Numerical Checks")
+                # Numerical integrity plus the event-length and filter checks.
+                self._subtabs_tables.addTab(self._create_table(q_cols, q_rows, is_dark=self._is_dark()), "Solution Checks")
             validation = []
             for check_id, title in (("material_validation", "Material traceability"),
                                     ("physical_benchmark", "Physical impact test correlation")):
@@ -1432,7 +1530,28 @@ class DetailedResultsWidget(QtWidgets.QWidget):
             self._configure_plot(plot, "Mode", "Natural Frequency (Hz)")
             modes = data["modes"]
             plot.addItem(pg.BarGraphItem(x=[m["mode"] for m in modes], height=[m["frequency_hz"] for m in modes], width=0.6, brush="#58a6ff" if is_dark else "#0969da"))
+            # Modes are whole numbers; label every bar with its mode number.
+            plot.getAxis("bottom").setTicks([[(m["mode"], str(m["mode"])) for m in modes]])
+            plot.showGrid(x=False, y=True, alpha=0.25)
             self._subtabs_graphs.addTab(plot, "Frequency Spectrum")
+            fractions = [m for m in modes if m.get("effective_mass_pct")]
+            if fractions:
+                mass_plot = pg.PlotWidget(background=plot_bg)
+                self._configure_plot(mass_plot, "Mode", "Cumulative effective mass (%)")
+                colors = {"X": "#58a6ff", "Y": "#3fb950", "Z": "#d29922"}
+                # effective_mass_pct holds [X, Y, Z, RX, RY, RZ] in % of the total mass.
+                for index, axis in enumerate("XYZ"):
+                    values = np.cumsum([float((m.get("effective_mass_pct") or [0.0] * 6)[index]) for m in modes])
+                    mass_plot.plot([m["mode"] for m in modes], values, pen=pg.mkPen(colors[axis], width=2),
+                                   symbol="o", symbolSize=6, symbolBrush=colors[axis], name=f"Translation {axis}")
+                # Seismic codes (Eurocode 8, ASCE 7) ask for 90 % of the mass in each direction.
+                mass_plot.addItem(pg.InfiniteLine(
+                    pos=90.0, angle=0, pen=pg.mkPen("#8b949e", width=1, style=QtCore.Qt.DashLine),
+                    label="90 %", labelOpts={"position": 0.05, "color": "#8b949e"},
+                ))
+                mass_plot.setYRange(0.0, 105.0)
+                mass_plot.getAxis("bottom").setTicks([[(m["mode"], str(m["mode"])) for m in modes]])
+                self._subtabs_graphs.addTab(mass_plot, "Effective Mass")
             has_any_plot = True
         self._no_graphs_label.setVisible(not has_any_plot)
         self._tabs.setTabVisible(self._tabs.indexOf(self._tab_graphs), has_any_plot)
@@ -1510,7 +1629,10 @@ class DetailedResultsWidget(QtWidgets.QWidget):
         self._add_overview_section("Run status", result_state_rows(data))
         sections.sort(key=lambda section: section[0] != "FEA analysis")
         for title, rows in sections:
-            self._add_overview_section(title, rows)
+            # The cards above already show the highlighted values.
+            rows = [row for row in rows if row[0] not in highlights]
+            if rows:
+                self._add_overview_section(title, rows)
         for notice in result_notices(data):
             label = QtWidgets.QLabel(notice)
             label.setTextFormat(QtCore.Qt.PlainText)
@@ -1583,7 +1705,9 @@ class DetailedResultsWidget(QtWidgets.QWidget):
                 ("delta_v", "delta_v_m_s", "Velocity Change", "m/s", 1.0),
                 ("peak_displacement", "peak_displacement_mm", "Peak Displacement", "mm", 1.0),
                 ("peak_stress", "peak_stress_mpa", "Peak Stress", "MPa", 1.0),
+                ("peak_thinning_percent", "peak_thinning_percent", "Peak Shell Thinning", "%", 1.0),
                 ("n_failed", "n_failed", "Eroded Elements", "", 1.0),
+                ("failed_spot_welds", "failed_spot_welds", "Broken Spot Welds", "", 1.0),
             )
             for key, metric_key, label, unit, scale in specifications:
                 value = data.get(key)
@@ -1605,6 +1729,10 @@ class DetailedResultsWidget(QtWidgets.QWidget):
                 value = crash_check_percent(data, check_id, fallback)
                 if value is not None:
                     numerical_rows.append((label, _fmt(value, "%")))
+                elif any(isinstance(c, dict) and c.get("id") == check_id
+                         and c.get("status") == "not_applicable"
+                         for c in (data.get("quality") or {}).get("checks", [])):
+                    numerical_rows.append((label, "Not applicable"))
             q_checks = {
                 c.get("id"): c
                 for c in (data.get("quality") or {}).get("checks", [])
@@ -1641,18 +1769,35 @@ class DetailedResultsWidget(QtWidgets.QWidget):
             if data.get("peak_stress_nodal") is not None:
                 res_rows.append(("Peak Stress (Nodal)", _fmt(data["peak_stress_nodal"], "MPa")))
             if rtype.lower() == "modal":
+                modes = data.get("modes") or []
                 res_rows.extend([
-                    ("Extracted Modes", str(len(data.get("modes") or []))),
-                    ("Active Mode", str(data.get("active_mode", "—"))),
-                    ("Active Natural Frequency", _fmt(data.get("frequency_hz"), "Hz")),
+                    ("Analysis", str(data.get("analysis_type") or "Modal")),
+                    ("Modes Found", str(len(modes))),
                 ])
+                band = data.get("frequency_range_hz")
+                if band:
+                    low, high = band
+                    res_rows.append(("Frequency Range", f"{format_number(low)} – {format_number(high) if high else '∞'} Hz"))
+                if modes:
+                    res_rows.append(("Lowest Natural Frequency", _fmt(modes[0].get("frequency_hz"), "Hz")))
+                res_rows.extend([
+                    ("Shown Mode", str(data.get("active_mode", "—"))),
+                    ("Shown Mode Frequency", _fmt(data.get("frequency_hz"), "Hz")),
+                ])
+                if any(m.get("effective_mass_pct") for m in modes):
+                    sums = [sum(float((m.get("effective_mass_pct") or [0.0] * 6)[k]) for m in modes) for k in range(3)]
+                    res_rows.append((
+                        "Effective Mass Captured X / Y / Z",
+                        " / ".join(format_number(s) for s in sums) + " %",
+                    ))
             if data.get("peak_displacement") is not None and rtype.lower() != "modal":
                 res_rows.append(("Peak Displacement", _fmt(data["peak_displacement"], "mm")))
             if data.get("peak_plastic_strain") is not None:
                 res_rows.append(("Peak Plastic Strain (PEEQ)", _fmt(data["peak_plastic_strain"])))
             min_safety = data.get("minimum_yield_safety_factor", data.get("min_safety_factor"))
             if min_safety is not None:
-                res_rows.append(("Minimum Yield Safety Factor", _fmt(min_safety)))
+                brittle = str(data.get("safety_factor_basis") or "").endswith("(Brittle)")
+                res_rows.append(("Minimum Safety Factor" if brittle else "Minimum Yield Safety Factor", _fmt(min_safety)))
             if data.get("equilibrium_error_pct") is not None and rtype.lower() != "modal":
                 res_rows.append(("Force Equilibrium Error", _fmt(data["equilibrium_error_pct"], "%")))
             if data.get("compliance") is not None:
@@ -1735,7 +1880,9 @@ class DetailedResultsWidget(QtWidgets.QWidget):
                 ("crush_distance", "Useful Crush Stroke", "mm"),
                 ("peak_acceleration_g", "Peak Deceleration", "g"),
                 ("delta_v", "Velocity Change", "m/s"),
+                ("peak_thinning_percent", "Peak Shell Thinning", "%"),
                 ("n_failed", "Eroded Elements", ""),
+                ("failed_spot_welds", "Broken Spot Welds", ""),
             ]:
                 val = data.get(k) or metrics.get(k)
                 if val is not None:

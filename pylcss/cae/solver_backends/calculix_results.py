@@ -219,6 +219,10 @@ def compute_support_reactions(
         local_rx = np.where(mask, nodal_force - ext, 0.0)
         f_vec = local_rx.sum(axis=0)
         m_vec = np.cross(coords, local_rx).sum(axis=0)
+        # Moments about the centroid of the supported nodes, as commercial
+        # codes report a support reaction; the origin moments feed the balance.
+        centroid = coords[mask.any(axis=1)].mean(axis=0)
+        m_centroid = m_vec - np.cross(centroid, f_vec)
         rows.append(
             {
                 "name": str(name or "Support"),
@@ -232,10 +236,40 @@ def compute_support_reactions(
                 "my": float(m_vec[1]),
                 "mz": float(m_vec[2]),
                 "resultant_moment_nmm": float(np.linalg.norm(m_vec)),
+                "centroid": [float(v) for v in centroid],
+                "mx_centroid": float(m_centroid[0]),
+                "my_centroid": float(m_centroid[1]),
+                "mz_centroid": float(m_centroid[2]),
+                "resultant_moment_centroid_nmm": float(np.linalg.norm(m_centroid)),
                 "shared_dofs": shared,
             }
         )
     return rows, total_force, total_moment, combined
+
+
+def brittle_safety_factor(stress_tensor: np.ndarray, material: dict) -> tuple[np.ndarray, float | None]:
+    """Nodal safety factor of a brittle material and its minimum.
+
+    Maximum principal stress: n = S_t / sigma_1. Mohr-Coulomb (brittle
+    Coulomb-Mohr): 1/n = max(sigma_1, 0)/S_t + max(-sigma_3, 0)/S_c, which
+    reduces to the maximum principal rule in tension and to S_c/|sigma_3| in
+    compression.
+    """
+    tensile = float(material.get("tensile_strength") or 0.0)
+    compressive = float(material.get("compressive_strength") or 0.0)
+    tensor = np.asarray(stress_tensor, dtype=float)
+    matrices = np.zeros((tensor.shape[0], 3, 3), dtype=float)
+    matrices[:, 0, 0], matrices[:, 1, 1], matrices[:, 2, 2] = tensor[:, 0], tensor[:, 1], tensor[:, 2]
+    matrices[:, 0, 1] = matrices[:, 1, 0] = tensor[:, 3]
+    matrices[:, 1, 2] = matrices[:, 2, 1] = tensor[:, 4]
+    matrices[:, 2, 0] = matrices[:, 0, 2] = tensor[:, 5]
+    principal = np.linalg.eigvalsh(matrices)
+    ratio = np.maximum(principal[:, 2], 0.0) / tensile
+    if str(material.get("failure_criterion") or "").startswith("Mohr") and compressive > 0.0:
+        ratio = ratio + np.maximum(-principal[:, 0], 0.0) / compressive
+    factor = np.where(ratio > 1e-12, np.clip(1.0 / np.maximum(ratio, 1e-12), 0.01, 100.0), 100.0)
+    peak = float(np.max(ratio)) if ratio.size else 0.0
+    return factor, (1.0 / peak if peak > 1e-12 else None)
 
 
 def compute_moment_equilibrium(
@@ -391,6 +425,41 @@ def static_result_from_fields(
         )
     )
     constrained_node_ids = np.flatnonzero(constrained_dofs.any(axis=1))
+    # Elastic supports react through their springs: F = -k (u . n) n per node.
+    from pylcss.cae.solver_backends.calculix_deck import (
+        elastic_support_reaction,
+        elastic_support_springs,
+        is_elastic_support,
+    )
+
+    for idx_c, constraint in enumerate(constraints or [], start=1):
+        if not is_elastic_support(constraint):
+            continue
+        geoms = dict_geometries(constraint)
+        node_ids = nodes_matching_geometries(mesh, geoms) + 1
+        springs = elastic_support_springs(mesh, node_ids, geoms, constraint, f"Support {idx_c}")
+        spring_forces, spring_nodes = elastic_support_reaction(springs, disp_xyz, eq_coords)
+        f_vec = spring_forces.sum(axis=0)
+        m_vec = np.cross(eq_coords, spring_forces).sum(axis=0)
+        centroid = eq_coords[spring_nodes].mean(axis=0)
+        m_centroid = m_vec - np.cross(centroid, f_vec)
+        reaction_force = reaction_force + f_vec
+        reaction_moment = reaction_moment + m_vec
+        support_reactions.append({
+            "name": str(constraint.get("name") or f"Support {idx_c}"),
+            "support_type": "Elastic Support",
+            "node_count": int(spring_nodes.size),
+            "fx": float(f_vec[0]), "fy": float(f_vec[1]), "fz": float(f_vec[2]),
+            "resultant_n": float(np.linalg.norm(f_vec)),
+            "mx": float(m_vec[0]), "my": float(m_vec[1]), "mz": float(m_vec[2]),
+            "resultant_moment_nmm": float(np.linalg.norm(m_vec)),
+            "centroid": [float(v) for v in centroid],
+            "mx_centroid": float(m_centroid[0]),
+            "my_centroid": float(m_centroid[1]),
+            "mz_centroid": float(m_centroid[2]),
+            "resultant_moment_centroid_nmm": float(np.linalg.norm(m_centroid)),
+            "shared_dofs": False,
+        })
 
     # Viewer expects flat (3*N,) reshaping to (3, N) with order='F'.
     flat_disp: np.ndarray = np.zeros(3 * n_points, dtype=float)
@@ -437,7 +506,15 @@ def static_result_from_fields(
         )
         for constraint in (constraints or [])
     )
-    if analysis_type == "Linear" and external_nodal_force is not None and not has_prescribed_nonzero:
+    # A rigid moment works through a rigid body and a spinning part through a
+    # lumped body force, so their nodal forces give the work only approximately.
+    approximate_work = any(
+        (str(load.get("type") or "") == "moment" and str(load.get("behavior") or "") == "Rigid")
+        or str(load.get("type") or "") == "rotational_velocity"
+        for load in (loads or [])
+    )
+    if (analysis_type == "Linear" and external_nodal_force is not None
+            and not has_prescribed_nonzero and not approximate_work):
         # Exact discrete external force work C = f^T u for Force, Bearing, Moment, Gravity, and Pressure.
         compliance = float(np.sum(external_nodal_force * disp_xyz))
         total_strain_energy = 0.5 * compliance
@@ -455,6 +532,15 @@ def static_result_from_fields(
     # Auto deformation scale so deformed shape is visible without misleading.
     bbox = np.ptp(np.asarray(mesh.p), axis=1)
     char_len = max(float(np.max(bbox)), 1e-9)
+    if analysis_type == "Linear" and max_disp > 10.0 * char_len:
+        # A linear solve this far beyond the part size means a stiffness of
+        # round-off size: some rigid-body motion is left free.
+        warnings.append(
+            f"The largest displacement ({max_disp:.3g} mm) is {max_disp / char_len:.3g} times the "
+            "part size: the supports leave the part free to move or turn in some direction "
+            "(for example rotation about a cylindrical support with Tangential free). "
+            "Add or change supports so they hold the part in every direction."
+        )
     auto_scale = (0.05 * char_len / max_disp) if max_disp > 1e-9 else 1.0
     auto_scale = float(np.clip(auto_scale, 1.0, 200.0))
     resolved_scale = _resolve_deformation_scale(deformation_scale, auto_scale, warnings)
@@ -471,7 +557,14 @@ def static_result_from_fields(
     reaction_magnitude = float(np.linalg.norm(reaction_force))
     residual_force = applied_force + reaction_force
     residual_magnitude = float(np.linalg.norm(residual_force))
-    ref_mag = max(applied_magnitude, reaction_magnitude, 1e-12)
+    # A pure moment has no resultant force; the sum of the nodal load sizes
+    # then scales the residual instead of a near-zero resultant.
+    nodal_load_scale = (
+        float(np.linalg.norm(external_nodal_force, axis=1).sum())
+        if external_nodal_force is not None and np.size(external_nodal_force)
+        else 0.0
+    )
+    ref_mag = max(applied_magnitude, reaction_magnitude, nodal_load_scale, 1e-12)
     equilibrium_error_pct = (
         float((residual_magnitude / ref_mag) * 100.0) if ref_mag > 1e-9 else 0.0
     )
@@ -492,7 +585,11 @@ def static_result_from_fields(
 
     safety_factor: np.ndarray | None = None
     min_safety_factor: float | None = None
-    if yield_strength > 0.0 and vm.size:
+    criterion = str((material or {}).get("failure_criterion") or "Von Mises (Ductile)")
+    brittle = criterion.endswith("(Brittle)") and stress_tensor.ndim == 2 and stress_tensor.shape[0] == n_points
+    if brittle:
+        safety_factor, min_safety_factor = brittle_safety_factor(stress_tensor, material or {})
+    elif yield_strength > 0.0 and vm.size:
         safety_factor = np.where(
             vm > 1e-12,
             np.clip(yield_strength / np.maximum(vm, 1e-12), 0.01, 100.0),
@@ -530,6 +627,7 @@ def static_result_from_fields(
         "peak_plastic_strain": peak_plastic_strain,
         "safety_factor": safety_factor,
         "min_safety_factor": min_safety_factor,
+        "safety_factor_basis": criterion if brittle else "Von Mises (Ductile)",
         "yield_strength": yield_strength,
         "applied_force": applied_force,
         "applied_magnitude": applied_magnitude,

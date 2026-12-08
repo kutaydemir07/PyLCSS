@@ -65,6 +65,22 @@ def valid_jacobians(bounds):
     return np.isfinite(bounds) & (bounds > _TOL)
 
 
+def tet10_geometry_stamp(points, cells):
+    """Digest of node coordinates (N, 3) and Tet10 cells (E, 10).
+
+    A mesh whose Jacobians were verified carries this stamp, so the solver
+    deck writers skip a second check of the very same geometry.
+    """
+    import hashlib
+
+    digest = hashlib.blake2b(digest_size=16)
+    for array in (np.ascontiguousarray(points, dtype=np.float64),
+                  np.ascontiguousarray(cells, dtype=np.int64)):
+        digest.update(repr(array.shape).encode("ascii"))
+        digest.update(memoryview(array).cast("B"))
+    return digest.hexdigest()
+
+
 def straighten_folded_tet10(points, cells):
     """Move midside nodes of folded curved elements to their edge midpoints.
 

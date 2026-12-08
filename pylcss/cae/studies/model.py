@@ -47,7 +47,7 @@ STUDY_KINDS = {
 # Names for lists where the full type name is too long.
 STUDY_SHORT_NAMES = {"fea": "FEA", "crash": "Crash", "topopt": "TopOpt", "lattice": "Lattice"}
 # Study types that analyse exactly one body.
-SINGLE_PART_KINDS = frozenset({"crash", "topopt", "lattice"})
+SINGLE_PART_KINDS = frozenset({"topopt", "lattice"})
 
 
 def solver_settings_class(kind: str) -> type[SettingsBlock]:
@@ -344,6 +344,92 @@ class Study:
                     continue
         return False
 
+    def _contact_pair_types(self, issues: list[str]) -> set[str]:
+        """Check the per-pair connections; return the types they use."""
+        import math as _math
+
+        from pylcss.cae.solver_backends.calculix_assembly import PAIR_CONNECTION_TYPES
+
+        part_names = {part.name.casefold() for part in self.parts}
+        seen: set[frozenset[str]] = set()
+        types: set[str] = set()
+        for index, pair in enumerate(self.solver.get_property("contact_pairs") or [], start=1):
+            names = pair.get("parts") if isinstance(pair, dict) else None
+            if not isinstance(names, (list, tuple)) or len(names) != 2:
+                issues.append(f"Connections: contact pair {index} must name two parts.")
+                continue
+            first, second = (str(name).strip() for name in names)
+            label = f"Connections: {first} - {second}"
+            unknown = [name for name in (first, second) if name.casefold() not in part_names]
+            if unknown:
+                issues.append(f"{label}: the study has no part named {unknown[0]!r}.")
+                continue
+            if first.casefold() == second.casefold():
+                issues.append(f"{label}: choose two different parts.")
+                continue
+            key = frozenset((first.casefold(), second.casefold()))
+            if key in seen:
+                issues.append(f"{label}: the pair is defined more than once.")
+                continue
+            seen.add(key)
+            pair_type = str(pair.get("type") or "")
+            if pair_type not in PAIR_CONNECTION_TYPES:
+                issues.append(f"{label}: choose Bonded, Frictionless, Frictional or None.")
+                continue
+            types.add(pair_type)
+            if pair_type == "Frictional":
+                try:
+                    mu = float(pair.get("friction", 0.0))
+                except (TypeError, ValueError):
+                    issues.append(f"{label}: the friction coefficient must be numeric.")
+                    continue
+                if not _math.isfinite(mu) or mu < 0.0:
+                    issues.append(f"{label}: the friction coefficient cannot be negative.")
+        return types
+
+    def _spot_weld_issues(self, issues: list[str]) -> None:
+        """Check the spot-weld connections of a crash assembly."""
+        import math as _math
+
+        rows = self.solver.get_property("spot_welds") or [] if self.solver.has_property("spot_welds") else []
+        if not rows:
+            return
+        if str(self.mesh.get_property("mesh_type") or "") != "Shell":
+            issues.append("Spot welds join sheet parts: set the mesh type to Shell.")
+        part_names = {part.name.casefold() for part in self.parts}
+        seen: set[frozenset[str]] = set()
+        for index, row in enumerate(rows, start=1):
+            names = row.get("parts") if isinstance(row, dict) else None
+            if not isinstance(names, (list, tuple)) or len(names) != 2:
+                issues.append(f"Spot welds: row {index} must name two parts.")
+                continue
+            first, second = (str(name).strip() for name in names)
+            label = f"Spot welds {first} - {second}"
+            unknown = [name for name in (first, second) if name.casefold() not in part_names]
+            if unknown:
+                issues.append(f"{label}: the study has no part named {unknown[0]!r}.")
+                continue
+            if first.casefold() == second.casefold():
+                issues.append(f"{label}: choose two different parts.")
+                continue
+            key = frozenset((first.casefold(), second.casefold()))
+            if key in seen:
+                issues.append(f"{label}: the pair is welded more than once.")
+                continue
+            seen.add(key)
+            for name, text, positive in (("pitch_mm", "pitch", True),
+                                         ("diameter_mm", "diameter", True),
+                                         ("normal_failure_kN", "normal failure force", False),
+                                         ("shear_failure_kN", "shear failure force", False)):
+                try:
+                    value = float(row.get(name, 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    issues.append(f"{label}: the {text} must be numeric.")
+                    continue
+                if not _math.isfinite(value) or value < 0.0 or (positive and value <= 0.0):
+                    issues.append(f"{label}: the {text} must be "
+                                  f"{'greater than zero' if positive else 'zero or more'}.")
+
     def issues(self) -> list[str]:
         """Missing inputs that keep the study from running."""
         import math as _math
@@ -371,6 +457,22 @@ class Study:
                     )
         if modal and len(self.parts) > 1:
             issues.append("Modal analysis runs on one part.")
+        prestressed = modal and bool(self.solver.get_property("prestressed_modal"))
+        if prestressed:
+            if not active_supports:
+                issues.append("Prestressed modal analysis needs a support to carry its loads.")
+            if not active_loads:
+                issues.append("Prestressed modal analysis needs a load to stress the part.")
+        if modal:
+            try:
+                low = float(self.solver.get_property("min_frequency_hz") or 0.0)
+                high = float(self.solver.get_property("max_frequency_hz") or 0.0)
+            except (TypeError, ValueError):
+                low = high = 0.0
+            if low < 0.0 or high < 0.0:
+                issues.append("Solver: frequencies of the search range cannot be negative.")
+            elif high > 0.0 and high <= low:
+                issues.append("Solver: the upper frequency must be above the lower frequency.")
         # Free-free modal analysis is valid with no supports (6 rigid-body modes).
         if self.uses_supports and not active_supports and self.kind != "crash" and not modal:
             issues.append("Add a support.")
@@ -428,7 +530,7 @@ class Study:
                                 f"{sup.name()}: {stype} must be applied to CAD faces "
                                 f"(currently {entity})."
                             )
-            if not modal:
+            if not modal or prestressed:
                 for load in active_loads:
                     if load.load_type in FACE_ONLY_LOAD_TYPES:
                         if load.selection.is_condition():
@@ -443,15 +545,28 @@ class Study:
                                     f"{load.name()}: {load.load_type} must be applied to CAD faces "
                                     f"(currently {entity})."
                                 )
+            if len(self.parts) > 1:
+                for part in self.parts:
+                    if str(part.material.get_property("failure_criterion") or "").endswith("(Brittle)"):
+                        issues.append(f"{part.name}: brittle safety factors work in single-part studies.")
+                for sup in active_supports:
+                    if sup.get_property("support_type") == "Elastic Support":
+                        issues.append(f"{sup.name()}: Elastic Support works in single-part studies.")
+                for load in active_loads:
+                    if load.load_type == "Moment" and load.get_property("moment_behavior") == "Rigid":
+                        issues.append(f"{load.name()}: a rigid moment works in single-part studies.")
             from .solvers import FEA_ANALYSIS_TYPES
 
             if str(self.solver.get_property("analysis_type") or "") not in FEA_ANALYSIS_TYPES:
                 issues.append("Solver: choose Static Structural or Modal as the analysis type.")
             conn_mode = str(self.solver.get_property("assembly_connection") or "Automatic Bonded")
-            uses_contact = len(self.parts) > 1 and conn_mode in {
-                "Frictionless Contact",
-                "Frictional Contact",
-            }
+            pair_types = set()
+            if len(self.parts) > 1 and not modal:
+                pair_types = self._contact_pair_types(issues)
+            uses_contact = len(self.parts) > 1 and (
+                conn_mode in {"Frictionless Contact", "Frictional Contact"}
+                or bool(pair_types & {"Frictionless", "Frictional"})
+            )
             manual_steps = str(self.solver.get_property("step_controls") or "") == "Manual"
             if manual_steps and (self.fea_is_nonlinear() or uses_contact):
                 try:
@@ -490,20 +605,29 @@ class Study:
                 issues.append("Topology optimization supports cannot prescribe a displacement.")
             if any(s.get_property("support_type") in LOCAL_FRAME_SUPPORT_TYPES for s in active_supports):
                 issues.append(
-                    "Topology optimization does not support Roller / Frictionless or Cylindrical supports."
+                    "Topology optimization does not support Roller / Frictionless, Cylindrical "
+                    "or Elastic supports."
                 )
             if any(load.load_type == "Gravity" for load in active_loads):
-                issues.append("Topology optimization does not support gravity loads.")
-            if any(load.load_type == "Moment" for load in active_loads):
-                issues.append("Topology optimization does not support moment loads.")
+                # Bruyneel & Duysinx (2005): with self-weight alone the empty
+                # design is feasible and optimal.
+                if all(load.load_type == "Gravity" for load in active_loads):
+                    issues.append(
+                        "Gravity: under its own weight alone the empty design is optimal. "
+                        "Add a force, pressure or moment."
+                    )
+                if self.solver is not None and str(self.solver.get_property("optimization_type") or "") == "Lattice":
+                    issues.append("Lattice optimization does not support gravity loads.")
             for condition in (*active_supports, *active_loads):
+                if not getattr(condition, "needs_selection", lambda: True)():
+                    continue
                 if str(condition.selection.get_property("selector_type") or "") == "Mesh Condition":
                     issues.append(
                         f"{condition.name()}: Topology optimization requires a CAD selection rule "
                         "or picked geometry, not a Mesh Condition."
                     )
             for load in active_loads:
-                if load.load_type in {"Pressure", "Bearing Load"}:
+                if load.load_type in FACE_ONLY_LOAD_TYPES:
                     entity = str(load.selection.get_property("entity_type") or "Face").title()
                     if entity != "Face":
                         issues.append(
@@ -578,12 +702,12 @@ class Study:
             prescribed = scope_raw.startswith("prescribed")
             if moving_body and active_supports:
                 issues.append(
-                    "Remove supports for a Moving body + fixed wall study, "
-                    "or switch the scenario to Fixed specimen + moving impactor."
+                    "Remove supports for a Moving body study, "
+                    "or switch the scenario to Moving impactor."
                 )
             elif not moving_body and not prescribed and not active_supports:
                 issues.append(
-                    "Add a support for a Fixed specimen + moving impactor study."
+                    "Add a support for a Moving impactor study."
                 )
             for sup in active_supports:
                 if sup.get_property("support_type") == "Displacement":
@@ -630,10 +754,12 @@ class Study:
                 for part in self.parts:
                     try:
                         thick = float(part.section.get_property("shell_thickness") or 0.0)
-                        if not _math.isfinite(thick) or thick <= 0.0:
-                            issues.append(f"{part.name}: shell thickness must be greater than zero.")
+                        # Zero takes the measured wall of a midsurface mesh.
+                        if not _math.isfinite(thick) or thick < 0.0:
+                            issues.append(f"{part.name}: shell thickness must not be negative.")
                     except (TypeError, ValueError):
                         issues.append(f"{part.name}: shell thickness must be numeric.")
+            self._spot_weld_issues(issues)
             for part in self.parts:
                 try:
                     sy = float(part.material.get_property("yield_strength") or 0.0)

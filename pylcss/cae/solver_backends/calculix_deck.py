@@ -247,9 +247,20 @@ def _resolve_constraint_dofs_and_transform(
                 f"{p2[0]:.12g}, {p2[1]:.12g}, {p2[2]:.12g}"
             ),
         ]
-        axial = bool(constraint.get("cylindrical_axial_fixed", False))
         # In CalculiX cylindrical *TRANSFORM: DOF 1 = radial, DOF 2 = tangential, DOF 3 = axial.
-        return ([0, 2] if axial else [0]), lines, True
+        dofs = [
+            dof for dof, (key, default) in enumerate((
+                ("cylindrical_radial_fixed", True),
+                ("cylindrical_tangential_fixed", False),
+                ("cylindrical_axial_fixed", False),
+            ))
+            if bool(constraint.get(key, default))
+        ]
+        if not dofs:
+            raise SolverBackendError(f"{label}: fix at least one cylindrical direction.")
+        return dofs, lines, True
+    if is_elastic_support(constraint):
+        raise SolverBackendError(f"{label}: Elastic Support works in single-part studies.")
     try:
         fixed_dofs = [
             integer(value, label=f"{label} DOF")
@@ -260,6 +271,159 @@ def _resolve_constraint_dofs_and_transform(
     if not set(fixed_dofs).issubset({0, 1, 2}):
         raise SolverBackendError(f"{label} fixed_dofs may only contain 0, 1, or 2.")
     return fixed_dofs, [], False
+
+
+def is_elastic_support(constraint: dict[str, Any]) -> bool:
+    raw = str(constraint.get("support_type") or constraint.get("type") or "").strip().lower()
+    return raw in {"elastic support", "elastic_support"}
+
+
+def _face_frame(geoms: list[Any], label: str) -> tuple[str, np.ndarray, np.ndarray]:
+    """``("plane", normal, 0)`` or ``("cylinder", origin, axis)`` of the selected CAD faces."""
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.GeomAbs import GeomAbs_Cylinder, GeomAbs_Plane
+
+    kinds = set()
+    for geom in geoms:
+        wrapped = getattr(geom, "wrapped", None)
+        if wrapped is None or getattr(geom, "ShapeType", lambda: None)() != "Face":
+            raise SolverBackendError(f"{label}: Elastic Support needs CAD faces.")
+        kinds.add(BRepAdaptor_Surface(wrapped).GetType())
+    if kinds == {GeomAbs_Plane}:
+        return "plane", _planar_face_normal(geoms, label), np.zeros(3)
+    if kinds == {GeomAbs_Cylinder}:
+        origin, axis = _cylindrical_face_axis(geoms, label)
+        return "cylinder", origin, axis
+    raise SolverBackendError(
+        f"{label}: Elastic Support needs flat faces that face the same way, or coaxial "
+        "cylindrical faces. Split other faces into separate supports."
+    )
+
+
+def elastic_support_springs(
+    mesh: Any,
+    node_ids_1based: np.ndarray,
+    geoms: list[Any],
+    constraint: dict[str, Any],
+    label: str,
+) -> dict[str, Any]:
+    """Nodal springs of an elastic (Winkler) support.
+
+    Each node gets the foundation stiffness times its consistent share of the
+    face area, acting normal to a flat face or radially on a cylinder.
+    """
+    stiffness = positive_float(constraint.get("foundation_stiffness"), label=f"{label} foundation stiffness")
+    kind, first, second = _face_frame(geoms, label)
+    weights = (
+        _consistent_surface_force_weights(mesh, node_ids_1based, geoms)
+        or _surface_area_weights_from_mesh_selection(geoms)
+    )
+    valid = set(int(v) for v in (np.asarray(node_ids_1based) - 1).tolist())
+    weights = {int(n): float(a) for n, a in weights.items() if int(n) in valid}
+    total_area = float(sum(weights.values()))
+    positive = {n: max(a, 0.0) for n, a in weights.items()}
+    positive_sum = float(sum(positive.values()))
+    if total_area <= 1e-16 or positive_sum <= 1e-16:
+        raise SolverBackendError(f"{label}: the selected faces have no area on the mesh.")
+    nodes0 = np.array(sorted(n for n, a in positive.items() if a > 0.0), dtype=int)
+    # Quadratic faces give corner nodes no (or a slightly negative) share;
+    # clipping keeps every spring positive and the rescale keeps the area.
+    node_stiffness = np.array([positive[n] for n in nodes0]) * (stiffness * total_area / positive_sum)
+    coords = np.asarray(mesh.p, dtype=float).T[nodes0]
+    if kind == "plane":
+        normals = np.repeat(first[None, :], nodes0.size, axis=0)
+        e1, e2 = _orthonormal_basis_from_normal(first)
+        transform = ("R", np.concatenate([e1, e2]))
+    else:
+        origin, axis = first, second
+        radial = coords - origin
+        radial -= (radial @ axis)[:, None] * axis[None, :]
+        lengths = np.linalg.norm(radial, axis=1)
+        if np.any(lengths <= 1e-9):
+            raise SolverBackendError(f"{label}: a node lies on the cylinder axis.")
+        normals = radial / lengths[:, None]
+        transform = ("C", np.concatenate([origin, origin + 100.0 * axis]))
+    return {"nodes0": nodes0, "stiffness": node_stiffness, "normals": normals,
+            "transform": transform, "area": total_area}
+
+
+def elastic_support_deck_lines(
+    springs: dict[str, Any],
+    set_name: str,
+    idx: int,
+    element_start: int,
+) -> list[str]:
+    """``*ORIENTATION`` and SPRING1 records of one elastic support.
+
+    A SPRING1 element ignores ``*TRANSFORM``; its DOF is read in the system
+    its ``*SPRING`` card names with ORIENTATION. Springs of equal stiffness
+    share an element set, so a regular face mesh needs only a few cards.
+    """
+    kind, data = springs["transform"]
+    orientation = f"OR_SPR_{idx}"
+    system = "RECTANGULAR" if kind == "R" else "CYLINDRICAL"
+    lines = [
+        f"*ORIENTATION, NAME={orientation}, SYSTEM={system}",
+        ", ".join(f"{v:.12g}" for v in data),
+    ]
+    groups: dict[str, list[int]] = {}
+    for node0, k in zip(springs["nodes0"], springs["stiffness"]):
+        groups.setdefault(f"{k:.6g}", []).append(int(node0) + 1)
+    element = int(element_start)
+    for group_index, (k_text, nodes) in enumerate(groups.items(), start=1):
+        elset = f"SPR_{idx}_{group_index}"
+        lines.append(f"*ELEMENT, TYPE=SPRING1, ELSET={elset}")
+        for node in nodes:
+            lines.append(f"{element}, {node}")
+            element += 1
+        # Local DOF 1 is the face normal, or the radius of a cylinder.
+        lines.extend([f"*SPRING, ELSET={elset}, ORIENTATION={orientation}", "1", k_text])
+    return lines
+
+
+def elastic_support_reaction(
+    springs: dict[str, Any],
+    displacement: np.ndarray,
+    coords: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """``(n_points, 3)`` forces the springs put on the part, and their nodes."""
+    nodes0 = springs["nodes0"]
+    normals = springs["normals"]
+    stretch = np.einsum("ij,ij->i", np.asarray(displacement)[nodes0], normals)
+    forces = np.zeros((coords.shape[0], 3), dtype=float)
+    forces[nodes0] = -(springs["stiffness"] * stretch)[:, None] * normals
+    return forces, nodes0
+
+
+def rotational_nodal_loads(
+    mesh: Any,
+    load: dict[str, Any],
+    rho: float,
+    coords: np.ndarray | None = None,
+) -> np.ndarray:
+    """Centrifugal nodal forces ``m_i * omega^2 * r_perp`` of a spinning part."""
+    omega = nonnegative_float(load.get("omega", 0.0), label="Rotational speed")
+    axis = np.asarray(load.get("axis", (0.0, 0.0, 1.0)), dtype=float).reshape(3)
+    axis = axis / max(float(np.linalg.norm(axis)), 1e-30)
+    origin = np.asarray(load.get("origin", (0.0, 0.0, 0.0)), dtype=float).reshape(3)
+    quadratic = tet10_connectivity(mesh) is not None
+    points, cells = mesh_to_tet10(mesh, []) if quadratic else mesh_to_tet4(mesh, [])
+    from .tet10_geometry import tet_nodal_volume_weights
+
+    nodal_mass = tet_nodal_volume_weights(points, cells) * float(rho)
+    xyz = np.asarray(mesh.p, dtype=float).T if coords is None else np.asarray(coords, dtype=float)
+    radial = xyz - origin[None, :]
+    radial -= (radial @ axis)[:, None] * axis[None, :]
+    return nodal_mass[:, None] * omega**2 * radial
+
+
+def centrif_dload_line(elset: str, load: dict[str, Any]) -> str:
+    omega = nonnegative_float(load.get("omega", 0.0), label="Rotational speed")
+    axis = np.asarray(load.get("axis", (0.0, 0.0, 1.0)), dtype=float).reshape(3)
+    axis = axis / max(float(np.linalg.norm(axis)), 1e-30)
+    origin = np.asarray(load.get("origin", (0.0, 0.0, 0.0)), dtype=float).reshape(3)
+    values = [omega**2, *origin, *axis]
+    return f"{elset}, CENTRIF, " + ", ".join(f"{v:.12g}" for v in values)
 
 
 def _moment_load_nodal_vectors(
@@ -330,6 +494,22 @@ def _moment_load_nodal_vectors(
     }
 
 
+def _area_centroid(mesh: Any, node_ids_1based: np.ndarray, geoms: list[Any]) -> np.ndarray:
+    """Area-weighted centroid of the selected surface nodes."""
+    weights = (
+        _consistent_surface_force_weights(mesh, node_ids_1based, geoms)
+        or _surface_area_weights_from_mesh_selection(geoms)
+    )
+    valid = set(int(v) for v in (np.asarray(node_ids_1based) - 1).tolist())
+    pairs = [(int(n), abs(float(a))) for n, a in weights.items() if int(n) in valid and abs(float(a)) > 1e-16]
+    coords = np.asarray(mesh.p, dtype=float).T
+    if not pairs:
+        return coords[np.asarray(node_ids_1based, dtype=int) - 1].mean(axis=0)
+    nodes = np.array([n for n, _ in pairs], dtype=int)
+    w = np.array([a for _, a in pairs], dtype=float)
+    return (w[:, None] * coords[nodes]).sum(axis=0) / float(w.sum())
+
+
 def _aggregate_cload_lines(cload_totals: dict[tuple[int, int], float]) -> list[str]:
     """Emit sorted, deduplicated ``*CLOAD`` records."""
     lines: list[str] = []
@@ -359,11 +539,14 @@ def _force_load_nodal_vectors(
     geoms: list[Any],
     force: np.ndarray,
 ) -> tuple[dict[int, np.ndarray], bool]:
-    """Return 0-based ``{node: [fx, fy, fz]}`` and whether area weighting was used."""
-    area_weights = (
-        _consistent_surface_force_weights(mesh, node_ids_1based, geoms)
-        or _surface_area_weights_from_mesh_selection(geoms)
-    )
+    """Return 0-based ``{node: [fx, fy, fz]}`` and whether tributary areas were used.
+
+    A face selection is integrated with the element shape functions (the
+    consistent load vector). Only when that is not possible does the force
+    fall back to tributary nodal areas, which the flag reports.
+    """
+    consistent = _consistent_surface_force_weights(mesh, node_ids_1based, geoms)
+    area_weights = consistent or _surface_area_weights_from_mesh_selection(geoms)
     valid_nodes = set(int(v) for v in (node_ids_1based - 1).tolist())
     area_weights = {node: area for node, area in area_weights.items() if node in valid_nodes}
     if area_weights:
@@ -374,7 +557,7 @@ def _force_load_nodal_vectors(
                     node_idx0: force * (float(area) / total_area)
                     for node_idx0, area in sorted(area_weights.items())
                 },
-                True,
+                not consistent,
             )
     share = force / max(len(node_ids_1based), 1)
     return {int(nid) - 1: share.copy() for nid in node_ids_1based}, False
@@ -559,6 +742,10 @@ def _equivalent_nodal_loads(
             nodal_vol = tet_nodal_volume_weights(*points_cells)
             accel_vec = accel * np.asarray(_GRAVITY_DIR_MAP[direction], dtype=float)
             total += (nodal_vol * rho)[:, None] * accel_vec[None, :]
+        elif ltype == "rotational_velocity":
+            mat = material or {}
+            rho = positive_float(mat.get("rho", mat.get("density", 7.85e-9)), label="Material density")
+            total += rotational_nodal_loads(mesh, load, rho, coords=deformed_coords)
         elif ltype == "pressure":
             pressure_val = finite_float(
                 load.get("pressure", load.get("magnitude", 0.0)),
@@ -600,9 +787,26 @@ def _build_sets_and_step(
 
     boundary_lines: list[str] = []
     transformed_nodes: set[int] = set()
+    constrained_nodes: set[int] = set()
+    n_points = int(np.asarray(mesh.p).shape[1])
+    next_element = int(np.asarray(mesh.t).shape[1]) + 1
+    next_node = n_points + 1
+    spring_count = 0
     for idx, constraint in enumerate(constraints, start=1):
         geoms = dict_geometries(constraint)
         condition = str(constraint.get("condition", "") or "").strip()
+        if is_elastic_support(constraint):
+            if not geoms:
+                raise SolverBackendError(f"Constraint {idx}: Elastic Support needs CAD faces.")
+            node_ids = nodes_matching_geometries(mesh, geoms) + 1
+            if len(node_ids) == 0:
+                raise SolverBackendError(f"Constraint {idx} did not match any mesh nodes.")
+            set_name = f"BC_{idx}"
+            springs = elastic_support_springs(mesh, node_ids, geoms, constraint, f"Constraint {idx}")
+            model_lines.extend(elastic_support_deck_lines(springs, set_name, idx, next_element))
+            next_element += int(springs["nodes0"].size)
+            spring_count += int(springs["nodes0"].size)
+            continue
         if geoms:
             node_ids = nodes_matching_geometries(mesh, geoms) + 1
         elif condition:
@@ -625,6 +829,7 @@ def _build_sets_and_step(
         set_name = f"BC_{idx}"
         model_lines.append(f"*NSET, NSET={set_name}")
         model_lines.extend(id_lines(node_ids))
+        constrained_nodes.update(int(n) for n in node_ids)
 
         fixed_dofs, transform_lines, uses_transform = _resolve_constraint_dofs_and_transform(
             constraint, geoms, set_name, f"Constraint {idx}"
@@ -661,7 +866,7 @@ def _build_sets_and_step(
     if boundary_lines:
         step_lines.append("*BOUNDARY")
         step_lines.extend(boundary_lines)
-    else:
+    elif not spring_count:
         raise SolverBackendError(
             "No boundary constraints were exported to the CalculiX deck."
         )
@@ -696,8 +901,9 @@ def _build_sets_and_step(
             _add_cload_map(cload_totals, nodal_map)
             if used_area:
                 warnings.append(
-                    f"Force load {idx} distributed by tributary surface area "
-                    f"over {len(nodal_map)} selected mesh nodes."
+                    f"{load.get('name') or f'Force load {idx}'}: the selected faces could not "
+                    "be integrated with the element shape functions; the force is shared by "
+                    f"tributary surface area over {len(nodal_map)} mesh nodes."
                 )
         elif ltype in ("bearing_load", "bearing"):
             geoms = dict_geometries(load)
@@ -747,10 +953,37 @@ def _build_sets_and_step(
                     "named selection and mesh tolerance before solving."
                 )
             moment = load_vector(load)
+            if str(load.get("behavior") or "Deformable") == "Rigid":
+                shared = constrained_nodes.intersection(int(n) for n in node_ids)
+                if shared or transformed_nodes.intersection(int(n) for n in node_ids):
+                    raise SolverBackendError(
+                        f"{load.get('name') or f'Moment load {idx}'}: the faces of a rigid moment "
+                        "share nodes with a support. Pick faces away from the supports or use "
+                        "Deformable behavior."
+                    )
+                ref_node, rot_node = next_node, next_node + 1
+                next_node += 2
+                centroid = _area_centroid(mesh, node_ids, geoms)
+                set_name = f"RIGID_{idx}"
+                model_lines.append(f"*NSET, NSET={set_name}")
+                model_lines.extend(id_lines(node_ids))
+                model_lines.append("*NODE")
+                for node in (ref_node, rot_node):
+                    model_lines.append(f"{node}, {centroid[0]:.12g}, {centroid[1]:.12g}, {centroid[2]:.12g}")
+                model_lines.append(f"*RIGID BODY, NSET={set_name}, REF NODE={ref_node}, ROT NODE={rot_node}")
+                # The rotational node carries the moment as its three translational DOFs.
+                for dof, value in enumerate(moment, start=1):
+                    if abs(float(value)) > 1e-16:
+                        key = (rot_node, dof)
+                        cload_totals[key] = cload_totals.get(key, 0.0) + float(value)
+                constrained_nodes.update(int(n) for n in node_ids)
+                continue
             nodal_map = _moment_load_nodal_vectors(
                 mesh, node_ids, geoms, moment, idx, warnings=warnings
             )
             _add_cload_map(cload_totals, nodal_map)
+        elif ltype == "rotational_velocity":
+            dload_lines.append(centrif_dload_line("EALL", load))
         elif ltype == "gravity":
             direction = str(load.get("direction", "-Y") or "-Y").strip().upper()
             dir_map = {

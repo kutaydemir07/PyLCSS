@@ -280,7 +280,7 @@ class ResultsPanel(QtWidgets.QWidget):
              not data.get("is_envelope") and (data.get("displacement") is not None or bool(data.get("frames")))),
             (self._extrema_box, self._extrema_checked,
              modes != ["Default View"] and current not in {
-                 "CAD", "Recovered Surface", "Lattice", "Manufactured Mesh", "Deformed Animation"}),
+                 "CAD", "Recovered Surface", "Lattice", "Manufactured Mesh", "Deformed Shape", "Deformed Animation"}),
         ):
             blocker = QtCore.QSignalBlocker(box)
             box.setChecked(checked)

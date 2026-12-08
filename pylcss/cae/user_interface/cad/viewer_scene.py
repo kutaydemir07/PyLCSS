@@ -213,7 +213,10 @@ class SceneRenderingMixin:
         self._crash_scalar_range = (0.0, 1.0)
         self._crash_wall_info = None
 
-        for name in ("_field_label", "_field_combo", "_scale_label", "_scale_combo"):
+        if hasattr(self, "set_result_animation"):
+            self.set_result_animation(False)
+        self._result_anim = None
+        for name in ("_field_label", "_field_combo", "_scale_label", "_scale_combo", "_btn_animate"):
             widget = getattr(self, name, None)
             if widget is not None:
                 self._set_toolbar_widget_visible(widget, False)

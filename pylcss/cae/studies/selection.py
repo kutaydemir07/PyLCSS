@@ -82,6 +82,17 @@ def _canonical_face_direction(value: object) -> str:
     return _DIRECTION_ALIASES.get(text, text)
 
 
+_STOCK_DIRECTIONS = ("<X", ">X", "<Y", ">Y", "<Z", ">Z")
+
+
+def _invalid_direction_message(selector: str, *, mesh: bool) -> str:
+    stock = "<X, >X, <Y, >Y, <Z or >Z"
+    if mesh:
+        return f"'{selector}' is not a direction. A mesh part accepts {stock}."
+    return (f"'{selector}' is not a valid direction. Use {stock}, or a CadQuery "
+            "selector such as |Z or >Z[-2].")
+
+
 SELECTOR_TYPES = (
     "Picked",
     "Direction",
@@ -314,6 +325,9 @@ class SelectionSettings(SettingsBlock):
 
             if method == "Direction":
                 selector = _canonical_face_direction(self.get_property("direction"))
+                if selector not in _STOCK_DIRECTIONS:
+                    self.set_error(_invalid_direction_message(selector, mesh=True))
+                    return None
                 ids, surface_faces = _mesh_direction_selection(raw_input, selector)
                 label = selector
 
@@ -498,7 +512,15 @@ class SelectionSettings(SettingsBlock):
                     vector = cq.Vector(*(float(axis == selector[1]) for axis in "XYZ"))
                     selection = collection(cq.selectors.DirectionMinMaxSelector(vector, selector[0] == ">"))
                 else:
-                    selection = collection(selector)
+                    try:
+                        selection = collection(selector)
+                    except Exception as exc:
+                        # CadQuery's string grammar raises a pyparsing error
+                        # whose text means nothing to a user.
+                        if "parse" not in type(exc).__name__.lower():
+                            raise
+                        self.set_error(_invalid_direction_message(selector, mesh=False))
+                        return None
                 entities = selection.vals()
                 logger.debug(
                     "Selection (%s): Direction %s found %d %s(s)",

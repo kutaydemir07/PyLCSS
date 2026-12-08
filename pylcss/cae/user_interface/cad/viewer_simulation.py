@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import logging
+import math
 
 import numpy as np
 import vtk
@@ -347,6 +348,27 @@ def set_uniform_cells(grid, connectivity, cell_type, n_points, cache_owner=None)
         except AttributeError:
             pass
     return True
+
+
+def shell_display_blocks(mesh, tri_conn, alive=None):
+    """Display cells of a shell mesh, drawing each stored quadrilateral as one quad.
+
+    Quad-dominant shells are stored as triangle pairs; drawing the pair as one
+    VTK quad keeps the mesh edges true to the solver's elements.  Returns
+    ``None`` for an all-triangle mesh.
+    """
+    from pylcss.cae.solver_backends.mesh import shell_quad_triangles
+
+    pairs = shell_quad_triangles(mesh)
+    if not pairs.size or tri_conn.shape[0] <= int(pairs.max()):
+        return None
+    quads = np.column_stack([tri_conn[pairs[:, 0]], tri_conn[pairs[:, 1], 2]])
+    lone = np.ones(tri_conn.shape[0], dtype=bool)
+    lone[pairs.ravel()] = False
+    if alive is not None:
+        quads = quads[alive[pairs[:, 0]]]
+        lone &= alive
+    return [(vtk.VTK_QUAD, quads), (vtk.VTK_TRIANGLE, tri_conn[lone])]
 
 
 def set_mixed_cells(grid, blocks, n_points):
@@ -951,6 +973,7 @@ class SimulationRenderingMixin:
         self._clear_topopt_joint_overlays()
         self._clear_undeformed_overlay()
         self._clear_result_extrema()
+        self._result_anim = None
 
         # Selection highlights belong to the body being replaced.  An active
         # picking session rebuilds its own highlights on every click, so leave
@@ -1498,45 +1521,17 @@ class SimulationRenderingMixin:
             if "_scalar_range" in data:
                 locked_scalar_range = data["_scalar_range"]
             _def_scale = result_deformation_scale(data)
-            tensor = np.asarray(data.get("stress_tensor", []), dtype=float)
-            component_fields = {
-                "Stress XX": (0, "StressXX", "Normal Stress XX (MPa)"),
-                "Stress YY": (1, "StressYY", "Normal Stress YY (MPa)"),
-                "Stress ZZ": (2, "StressZZ", "Normal Stress ZZ (MPa)"),
-                "Stress XY": (3, "StressXY", "Shear Stress XY (MPa)"),
-                "Stress YZ": (4, "StressYZ", "Shear Stress YZ (MPa)"),
-                "Stress ZX": (5, "StressZX", "Shear Stress ZX (MPa)"),
-            }
-            if (
-                tensor.ndim == 2
-                and tensor.shape[1] >= 6
-                and tensor.shape[0] == np.asarray(mesh.p).shape[1]
-            ):
-                if visualization_mode in component_fields:
-                    column, scalar_name, scalar_title = component_fields[
-                        visualization_mode
-                    ]
-                    stress = tensor[:, column]
-                elif visualization_mode in {
-                    "Maximum Principal Stress",
-                    "Minimum Principal Stress",
-                }:
-                    matrices = np.zeros((tensor.shape[0], 3, 3), dtype=float)
-                    matrices[:, 0, 0] = tensor[:, 0]
-                    matrices[:, 1, 1] = tensor[:, 1]
-                    matrices[:, 2, 2] = tensor[:, 2]
-                    matrices[:, 0, 1] = matrices[:, 1, 0] = tensor[:, 3]
-                    matrices[:, 1, 2] = matrices[:, 2, 1] = tensor[:, 4]
-                    matrices[:, 2, 0] = matrices[:, 0, 2] = tensor[:, 5]
-                    principal = np.linalg.eigvalsh(matrices)
-                    if visualization_mode == "Maximum Principal Stress":
-                        stress = principal[:, 2]
-                        scalar_name = "MaxPrincipal"
-                        scalar_title = "Maximum Principal Stress (MPa)"
-                    else:
-                        stress = principal[:, 0]
-                        scalar_name = "MinPrincipal"
-                        scalar_title = "Minimum Principal Stress (MPa)"
+            from .result_fields import derived_nodal_field
+
+            derived = derived_nodal_field(data, visualization_mode)
+            if derived is not None:
+                stress, scalar_name, scalar_title = derived
+            if data.get("type") in {"crash", "crash_frame"}:
+                from .result_fields import CRASH_FIELDS
+
+                crash_field = CRASH_FIELDS.get(visualization_mode)
+                if crash_field is not None and crash_field[1] not in {"VonMises", "Displacement"}:
+                    _, scalar_name, scalar_title = crash_field
 
             if visualization_mode == "Safety Factor":
                 sf_arr = data.get("safety_factor")
@@ -1612,6 +1607,27 @@ class SimulationRenderingMixin:
                 if visualization_mode == "Displacement" or data.get("type") == "modal":
                     grid.GetPointData().SetActiveScalars("Displacement")
 
+        if (
+            displacement is not None
+            and _def_scale
+            and density is None
+            and isinstance(data, dict)
+            and data.get("type") in {"fea", "external_solver", "modal"}
+            and not data.get("is_envelope")
+            and len(displacement) == 3 * n_points
+        ):
+            # The skin keeps these through the surface filter, so the animation
+            # can move its points without rebuilding the grid.
+            from vtk.util.numpy_support import numpy_to_vtk
+
+            for array_name, values in (
+                ("_AnimBase", np.asarray(mesh.p, dtype=float).T),
+                ("_AnimDisp", np.asarray(displacement, dtype=float).reshape((3, n_points), order="F").T * _def_scale),
+            ):
+                array = numpy_to_vtk(np.ascontiguousarray(values), deep=True)
+                array.SetName(array_name)
+                grid.GetPointData().AddArray(array)
+
         hide_failed_mask = None
         # A bare mesh (the pre-run part preview) carries no result fields.
         if visualization_mode != "Failed Elements" and isinstance(data, dict):
@@ -1654,7 +1670,12 @@ class SimulationRenderingMixin:
             set_mixed_cells(grid, blocks, n_points)
         elif is_shell_mesh:
             tri_conn = tets[:3].T
-            if hide_failed_mask is not None and hide_failed_mask.size == tri_conn.shape[0]:
+            alive = (hide_failed_mask if hide_failed_mask is not None
+                     and hide_failed_mask.size == tri_conn.shape[0] else None)
+            quad_blocks = shell_display_blocks(mesh, tri_conn, alive)
+            if quad_blocks is not None:
+                set_mixed_cells(grid, quad_blocks, n_points)
+            elif hide_failed_mask is not None and hide_failed_mask.size == tri_conn.shape[0]:
                 set_uniform_cells(
                     grid, tri_conn[hide_failed_mask], vtk.VTK_TRIANGLE, n_points
                 )
@@ -1730,6 +1751,7 @@ class SimulationRenderingMixin:
             surface = vtk.vtkDataSetSurfaceFilter()
             surface.SetInputData(grid)
             surface.Update()
+            self._store_result_animation(surface.GetOutput(), data)
             mapper.SetInputData(surface.GetOutput())
             # Drawing the extracted skin keeps rendering cheap, but the volume
             # has to stay reachable: a section clip of the skin alone is a
@@ -1940,6 +1962,8 @@ class SimulationRenderingMixin:
         self.renderer.AddActor(actor)
         self.current_actor = actor
         self.actors.append(actor)
+        if getattr(self, "_result_anim", None) is not None:
+            self._result_anim["actor"] = actor
         self.register_section_volume(actor, section_volume)
         if self._section_enabled:
             self._update_section_cut()
@@ -2096,18 +2120,9 @@ class SimulationRenderingMixin:
                 indices = [("VALUE", minimum_id)]
 
             scalar_name = str(scalars.GetName() or visualization_mode or "Result")
-            units = {
-                "Displacement": "mm",
-                "Density": "",
-                "MaxPrincipal": "MPa",
-                "MinPrincipal": "MPa",
-                "StressXX": "MPa",
-                "StressYY": "MPa",
-                "StressZZ": "MPa",
-                "StressXY": "MPa",
-                "StressYZ": "MPa",
-                "StressZX": "MPa",
-            }.get(scalar_name, "")
+            from .result_fields import FIELD_UNITS
+
+            units = {"Displacement": "mm", "Density": "", **FIELD_UNITS}.get(scalar_name, "")
             if scalar_name == "VonMises" and visualization_mode == "Von Mises Stress":
                 units = "MPa"
             cached = []
@@ -2123,11 +2138,18 @@ class SimulationRenderingMixin:
                     )
                 value = float(values[index])
                 suffix = f" {units}" if units else ""
+                anim = getattr(self, "_result_anim", None)
                 cached.append(
                     {
                         "label": f"{label}  {value:.5g}{suffix}",
                         "position": tuple(float(v) for v in position),
                         "kind": label,
+                        "disp": (
+                            anim["disp"][index]
+                            if anim is not None and association == "point"
+                            and dataset is anim["poly"] and index < len(anim["disp"])
+                            else None
+                        ),
                     }
                 )
             self._result_extrema_cache = cached
@@ -2182,6 +2204,8 @@ class SimulationRenderingMixin:
                 marker = vtk.vtkActor()
                 marker.SetMapper(marker_mapper)
                 marker.GetProperty().SetColor(*color)
+                marker._extrema_anchor = np.zeros(3)
+                marker._extrema_disp = item.get("disp")
                 self.bc_renderer.AddActor(marker)
                 self._result_extrema_actors.append(marker)
 
@@ -2199,6 +2223,8 @@ class SimulationRenderingMixin:
                     else -2.5 * radius
                 )
                 text.SetPosition(*offset_position)
+                text._extrema_anchor = np.array(offset_position, dtype=float)
+                text._extrema_disp = item.get("disp")
                 text.SetInput(item["label"])
                 # Keep the two captions readable even when the extrema occur
                 # on adjacent nodes.  This screen-space stagger is stable
@@ -2233,6 +2259,90 @@ class SimulationRenderingMixin:
                 "Could not draw result extrema.", exc_info=True
             )
 
+    # ── Deformed-shape animation ──────────────────────────────────────
+    # Frames per cycle; at the 33 ms timer one cycle takes about 1.3 s.
+    ANIMATION_FRAMES = 40
+
+    def _store_result_animation(self, poly, data):
+        """Keep the reference points and displacement of the drawn skin."""
+        self._result_anim = None
+        point_data = poly.GetPointData() if poly is not None else None
+        base = point_data.GetArray("_AnimBase") if point_data is not None else None
+        disp = point_data.GetArray("_AnimDisp") if point_data is not None else None
+        if base is None or disp is None:
+            return
+        from vtk.util.numpy_support import vtk_to_numpy
+
+        modal = isinstance(data, dict) and data.get("type") == "modal"
+        self._result_anim = {
+            "poly": poly,
+            "actor": None,
+            "base": np.array(vtk_to_numpy(base), dtype=float),
+            "disp": np.array(vtk_to_numpy(disp), dtype=float),
+            # A mode shape swings between plus and minus its amplitude; a
+            # static result grows from the unloaded shape to the full load.
+            "modal": modal,
+            # Start at the drawn (full) deformation so playback is continuous.
+            "phase": 0.5 * math.pi if modal else math.pi,
+        }
+        point_data.RemoveArray("_AnimBase")
+        point_data.RemoveArray("_AnimDisp")
+
+    def result_animation_available(self) -> bool:
+        return getattr(self, "_result_anim", None) is not None
+
+    def _result_animation_factor(self) -> float:
+        anim = self._result_anim
+        if anim["modal"]:
+            return math.sin(anim["phase"])
+        return 0.5 * (1.0 - math.cos(anim["phase"]))
+
+    def _apply_result_animation_factor(self, factor: float) -> None:
+        anim = getattr(self, "_result_anim", None)
+        if anim is None:
+            return
+        from vtk.util.numpy_support import vtk_to_numpy
+
+        points = anim["poly"].GetPoints()
+        view = vtk_to_numpy(points.GetData())
+        view[:] = anim["base"] + factor * anim["disp"]
+        points.Modified()
+        anim["poly"].Modified()
+        for actor in getattr(self, "_result_extrema_actors", []):
+            disp = getattr(actor, "_extrema_disp", None)
+            if disp is not None:
+                actor.SetPosition(*(actor._extrema_anchor + (factor - 1.0) * np.asarray(disp)))
+        self._request_render()
+
+    def _step_result_animation(self) -> None:
+        anim = getattr(self, "_result_anim", None)
+        if anim is None or anim.get("actor") is not self.current_actor:
+            self.set_result_animation(False)
+            return
+        anim["phase"] = (anim["phase"] + 2.0 * math.pi / self.ANIMATION_FRAMES) % (2.0 * math.pi)
+        self._apply_result_animation_factor(self._result_animation_factor())
+
+    def set_result_animation(self, playing: bool) -> None:
+        """Play or stop the deformed-shape animation of the shown result."""
+        timer = getattr(self, "_animation_timer", None)
+        playing = bool(playing) and self.result_animation_available()
+        if timer is not None:
+            if playing:
+                timer.start()
+            else:
+                timer.stop()
+        if not playing and self.result_animation_available():
+            anim = self._result_anim
+            anim["phase"] = 0.5 * math.pi if anim["modal"] else math.pi
+            self._apply_result_animation_factor(1.0)
+        button = getattr(self, "_btn_animate", None)
+        if button is not None and button.isChecked() != playing:
+            button.blockSignals(True)
+            try:
+                button.setChecked(playing)
+            finally:
+                button.blockSignals(False)
+
     def _clear_undeformed_overlay(self):
         """Remove the previous reference-configuration wireframe."""
         actor = getattr(self, "_undeformed_actor", None)
@@ -2265,7 +2375,12 @@ class SimulationRenderingMixin:
                 cell_type, width = vtk.VTK_TETRA, 4
             else:
                 return
-            if not set_uniform_cells(
+            quad_blocks = (shell_display_blocks(mesh, connectivity[:3].T)
+                           if width == 3 else None)
+            if quad_blocks is not None:
+                if not set_mixed_cells(grid, quad_blocks, n_points):
+                    return
+            elif not set_uniform_cells(
                 grid, connectivity[:width].T, cell_type, n_points, cache_owner=mesh
             ):
                 return

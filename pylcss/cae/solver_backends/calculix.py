@@ -18,7 +18,7 @@ from pylcss.cae.solver_backends.calculix_results import (
     parse_calculix_cvg,
     parse_calculix_sta,
 )
-from pylcss.cae.solver_backends.calculix_runtime import calculix_thread_environment
+from pylcss.cae.solver_backends.calculix_runtime import calculix_thread_environment, model_node_count
 from pylcss.cae.solver_backends.calculix_assembly import (
     assembly_result_summary,
     prepare_calculix_assembly,
@@ -206,7 +206,7 @@ def run_calculix_static(
             )
         else:
             exe_dir = str(Path(executable).resolve().parent)
-            thread_env = calculix_thread_environment(warnings)
+            thread_env = calculix_thread_environment(warnings, node_count=model_node_count(mesh))
             solver_threads = int(thread_env["OMP_NUM_THREADS"])
             started = time.perf_counter()
             proc = run_process(
@@ -306,6 +306,7 @@ def run_calculix_assembly(
     connection_tolerance_mm: float = 0.25,
     contact_friction: float = 0.0,
     contact_stiffness: float = 0.0,
+    contact_pairs: list[dict[str, Any]] | None = None,
     step_controls: dict[str, Any] | None = None,
 ) -> dict:
     """Write and optionally solve a bonded or contacting multi-component CalculiX model."""
@@ -328,6 +329,7 @@ def run_calculix_assembly(
         connection_tolerance_mm=connection_tolerance_mm,
         contact_friction=contact_friction,
         contact_stiffness=contact_stiffness,
+        contact_pairs=contact_pairs,
         step_controls=step_controls,
     )
 
@@ -355,7 +357,7 @@ def run_calculix_assembly(
                 "add ccx to PATH, define PYLCSS_CALCULIX_CCX, or run scripts/install_solvers.py."
             )
         exe_dir = str(Path(executable).resolve().parent)
-        thread_env = calculix_thread_environment(warnings)
+        thread_env = calculix_thread_environment(warnings, node_count=model_node_count(prepared.mesh))
         solver_threads = int(thread_env["OMP_NUM_THREADS"])
         started = time.perf_counter()
         proc = run_process(

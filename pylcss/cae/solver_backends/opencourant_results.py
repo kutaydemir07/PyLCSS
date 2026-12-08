@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+import re
 from pathlib import Path
 from typing import Any, TypeAlias
 
@@ -13,8 +14,11 @@ from numpy.typing import NDArray
 
 from pylcss.cae.solver_backends.base import SolverBackendError
 from pylcss.cae.solver_backends.mesh import (
+    crash_part_of_nodes,
+    element_density_thickness,
     is_shell_mesh,
     mesh_to_shell,
+    spread_quad_cell_values,
     mesh_to_tet4,
 )
 from pylcss.cae.solver_backends.validation import finite_float
@@ -127,11 +131,184 @@ def _optional_cell_field(
     name: str,
     element_ids: NDArray[np.int_],
     element_count: int,
+    mesh: Any = None,
 ) -> FloatArray | None:
     raw_value = frame.get(name)
     if raw_value is None:
         return None
-    return _scalar_field(raw_value, element_ids, element_count)
+    values = _scalar_field(raw_value, element_ids, element_count)
+    # A four-node shell carries the id of its first display triangle.
+    return spread_quad_cell_values(mesh, values) if mesh is not None else values
+
+
+def _nominal_shell_thickness(mesh: Any) -> float | None:
+    try:
+        value = float(getattr(mesh, "shell_thickness", None))
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) and value > 0.0 else None
+
+
+def _nominal_cell_thickness(mesh: Any) -> np.ndarray | float | None:
+    """Section thickness of each display triangle; a number for one part."""
+    nominal = _nominal_shell_thickness(mesh)
+    if nominal is None or not getattr(mesh, "crash_parts", None):
+        return nominal
+    first = np.asarray(mesh.t, dtype=int)[0]
+    return element_density_thickness(mesh, {}, first)[1]
+
+
+def _shell_thickness_fields(
+    mesh: Any,
+    frame: Frame,
+    element_ids: NDArray[np.int_],
+    element_count: int,
+    point_count: int,
+) -> Frame:
+    """Current thickness and thinning (% of nominal) per shell and per node."""
+    nominal = _nominal_cell_thickness(mesh)
+    if nominal is None:
+        return {}
+    thickness_cell = _optional_cell_field(
+        frame, "shell_thickness_cell", element_ids, element_count, mesh
+    )
+    if thickness_cell is None:
+        return {}
+    # Deleted elements are written with zero thickness; they carry no value.
+    live = thickness_cell > 0.0
+    thinning_cell = np.where(live, 100.0 * (1.0 - thickness_cell / nominal), 0.0)
+    sums = np.zeros(point_count, dtype=float)
+    counts = np.zeros(point_count, dtype=float)
+    for corner in np.asarray(mesh.t, dtype=int):
+        np.add.at(sums, corner[live], thickness_cell[live])
+        np.add.at(counts, corner[live], 1.0)
+    if np.ndim(nominal):
+        # Nominal thickness of a node: the mean section of the shells around it.
+        node_nominal_sum = np.zeros(point_count, dtype=float)
+        node_count = np.zeros(point_count, dtype=float)
+        for corner in np.asarray(mesh.t, dtype=int):
+            np.add.at(node_nominal_sum, corner, nominal)
+            np.add.at(node_count, corner, 1.0)
+        node_nominal = np.where(node_count > 0, node_nominal_sum / np.maximum(node_count, 1.0),
+                                float(np.mean(nominal)))
+    else:
+        node_nominal = np.full(point_count, float(nominal))
+    thickness = node_nominal.copy()
+    touched = counts > 0.0
+    thickness[touched] = sums[touched] / counts[touched]
+    return {
+        "shell_thickness": thickness,
+        "shell_thickness_cell": thickness_cell,
+        "thinning": 100.0 * (1.0 - thickness / node_nominal),
+        "thinning_cell": thinning_cell,
+    }
+
+
+def shell_thickness_summary(mesh: Any, frames: list[Frame]) -> dict[str, float]:
+    """Event-wide minimum thickness and peak thinning of the live shells."""
+    nominal = _nominal_cell_thickness(mesh)
+    minimum = None
+    peak = None
+    for frame in frames:
+        values = frame.get("shell_thickness_cell")
+        if values is None:
+            continue
+        values = np.asarray(values, dtype=float).reshape(-1)
+        reference = (np.asarray(nominal, dtype=float).reshape(-1)[: values.size]
+                     if np.ndim(nominal) else nominal)
+        live = values > 0.0
+        if np.any(live):
+            low = float(np.min(values[live]))
+            minimum = low if minimum is None else min(minimum, low)
+            if reference is not None:
+                ratio = values / reference
+                thinning = float(100.0 * (1.0 - np.min(ratio[live])))
+                peak = thinning if peak is None else max(peak, thinning)
+    if nominal is None or minimum is None:
+        return {}
+    return {
+        "shell_thickness_nominal_mm": (float(np.max(nominal)) if np.ndim(nominal)
+                                       else float(nominal)),
+        "min_shell_thickness_mm": minimum,
+        "peak_thinning_percent": float(peak),
+    }
+
+
+_CYCLE_LINE = re.compile(r"^\s*\d+\s+([-+0-9.Ee]+)\s+[-+0-9.Ee]+\s+[A-Z]")
+_SPRING_RUPTURE = re.compile(r"RUPTURE OF SPRING ELEMENT NUMBER\s+(\d+)")
+
+
+def spring_ruptures(engine_output: Path) -> dict[int, float]:
+    """Spring (spot-weld) elements the Engine broke, with the time of the cycle before."""
+    try:
+        text = Path(engine_output).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    ruptured: dict[int, float] = {}
+    time = 0.0
+    for line in text.splitlines():
+        cycle = _CYCLE_LINE.match(line)
+        if cycle:
+            try:
+                time = float(cycle.group(1))
+            except ValueError:
+                pass
+            continue
+        rupture = _SPRING_RUPTURE.search(line)
+        if rupture:
+            ruptured.setdefault(int(rupture.group(1)), time)
+    return ruptured
+
+
+def assembly_summary(mesh: Any, material: dict[str, Any], frames: list[Frame],
+                     end_time: float, measurement: dict[str, Any],
+                     engine_output: Path) -> dict[str, Any]:
+    """Mass, absorbed energy and damage per part, and the state of every spot weld."""
+    parts = getattr(mesh, "crash_parts", None)
+    if not parts:
+        return {}
+    history = compute_time_history(mesh, material, frames, end_time)
+    part_energy = history.get("part_ie_kj", {})
+    part_mass = history.get("part_mass_kg", {})
+    owner = crash_part_of_nodes(mesh, np.asarray(mesh.t, dtype=int)[0])
+    last = frames[-1] if frames else {}
+    strain = last.get("eps_p_cell")
+    failed = last.get("failed_cell")
+    rows = []
+    for index, part in enumerate(parts):
+        members = owner == index
+        row = {
+            "name": part.name,
+            "mass_kg": float(part_mass.get(part.name, 0.0)),
+            "absorbed_energy_kj": float((part_energy.get(part.name) or [0.0])[-1]),
+        }
+        if strain is not None and np.size(strain) == members.size and np.any(members):
+            row["peak_plastic_strain"] = float(np.max(np.asarray(strain, dtype=float)[members]))
+        if failed is not None and np.size(failed) == members.size:
+            row["failed_elements"] = int(np.count_nonzero(np.asarray(failed, dtype=float)[members] >= 0.5))
+        rows.append(row)
+    result: dict[str, Any] = {"part_results": rows}
+    records = list(measurement.get("spot_welds") or [])
+    if records:
+        broken = spring_ruptures(engine_output)
+        welds = []
+        for record in records:
+            nodes = record.get("nodes") or [None] * len(record["element_ids"])
+            for element_id, position, node in zip(record["element_ids"], record["positions"], nodes):
+                time = broken.get(int(element_id))
+                welds.append({
+                    "parts": list(record["parts"]),
+                    "position": [float(value) for value in position],
+                    "node": node,
+                    "failed": time is not None,
+                    "failure_time_ms": time,
+                })
+        result.update(
+            spot_welds=welds,
+            spot_weld_count=len(welds),
+            failed_spot_welds=sum(1 for weld in welds if weld["failed"]),
+        )
+    return result
 
 
 def align_animation_frames(mesh: Any, frames: list[Frame]) -> list[Frame]:
@@ -200,6 +377,7 @@ def align_animation_frames(mesh: Any, frames: list[Frame]) -> list[Frame]:
             "stress_vm_cell",
             element_ids,
             element_count,
+            mesh,
         )
         if stress_cell is not None:
             stress_cell *= _STRESS_TO_MPA
@@ -224,6 +402,7 @@ def align_animation_frames(mesh: Any, frames: list[Frame]) -> list[Frame]:
                     "ener_cell",
                     element_ids,
                     element_count,
+                    mesh,
                 ),
                 "eps_p": _scalar_field(
                     frame.get("eps_p", []),
@@ -240,12 +419,17 @@ def align_animation_frames(mesh: Any, frames: list[Frame]) -> list[Frame]:
                     "eps_p_cell",
                     element_ids,
                     element_count,
+                    mesh,
                 ),
                 "failed_cell": _optional_cell_field(
                     frame,
                     "failed_cell",
                     element_ids,
                     element_count,
+                    mesh,
+                ),
+                **_shell_thickness_fields(
+                    mesh, frame, element_ids, element_count, point_count
                 ),
                 "rigid_wall_reference": rigid_wall_reference,
                 "time": finite_float(
@@ -307,7 +491,7 @@ def compute_time_history(
         points, connectivity = mesh_to_tet4(mesh, [])
         nodes_per_element = 4
 
-    density = float(material.get("rho", material.get("density", 7.85e-9)))
+    density, thickness = element_density_thickness(mesh, material, connectivity[:, 0])
     point_count = points.shape[0]
     element_count = connectivity.shape[0]
 
@@ -315,7 +499,6 @@ def compute_time_history(
     edge_1 = points[connectivity[:, 1]] - v0
     edge_2 = points[connectivity[:, 2]] - v0
     if shell_mode:
-        thickness = float(getattr(mesh, "shell_thickness", 1.5))
         element_volume = (
             0.5 * np.linalg.norm(np.cross(edge_1, edge_2), axis=1) * thickness
         )
@@ -334,6 +517,9 @@ def compute_time_history(
 
     node_mass = np.zeros(point_count, dtype=float)
     mass_share = density * element_volume / nodes_per_element
+    parts = getattr(mesh, "crash_parts", None)
+    owner = crash_part_of_nodes(mesh, connectivity[:, 0])
+    part_energy: list[np.ndarray] = []
     for local_node in range(nodes_per_element):
         np.add.at(node_mass, connectivity[:, local_node], mass_share)
 
@@ -355,20 +541,29 @@ def compute_time_history(
             dtype=float,
         ).reshape(-1)
         count = min(specific_energy.size, element_count)
-        internal_energy.append(
-            float(np.sum(specific_energy[:count] * density * element_volume[:count]))
-            if count
-            else 0.0
-        )
+        element_energy = specific_energy[:count] * density[:count] * element_volume[:count]
+        internal_energy.append(float(np.sum(element_energy)) if count else 0.0)
+        if parts:
+            part_energy.append(np.bincount(owner[:count], weights=element_energy,
+                                           minlength=len(parts)) if count
+                               else np.zeros(len(parts)))
 
     total_volume = float(np.sum(element_volume))
-    return {
+    history = {
         "t_ms": times,
         "ke_kj": kinetic_energy,
         "ie_kj": internal_energy,
         "total_volume_mm3": total_volume,
-        "total_mass_kg": float(density * total_volume * 1.0e3),
+        "total_mass_kg": float(np.sum(density * element_volume) * 1.0e3),
     }
+    if parts:
+        energies = np.asarray(part_energy).reshape(len(frames), len(parts))
+        history["part_ie_kj"] = {part.name: energies[:, k].tolist() for k, part in enumerate(parts)}
+        history["part_mass_kg"] = {
+            part.name: float(np.sum((density * element_volume)[owner == k]) * 1.0e3)
+            for k, part in enumerate(parts)
+        }
+    return history
 
 
 def compute_structural_mass_kg(mesh: Any, material: dict[str, Any]) -> float:
@@ -381,11 +576,11 @@ def compute_structural_mass_kg(mesh: Any, material: dict[str, Any]) -> float:
     if connectivity.size == 0:
         return 0.0
 
+    density, thickness = element_density_thickness(mesh, material, connectivity[:, 0])
     v0 = points[connectivity[:, 0]]
     edge_1 = points[connectivity[:, 1]] - v0
     edge_2 = points[connectivity[:, 2]] - v0
     if shell_mode:
-        thickness = float(getattr(mesh, "shell_thickness", 1.5))
         element_volume = (
             0.5 * np.linalg.norm(np.cross(edge_1, edge_2), axis=1) * thickness
         )
@@ -401,8 +596,7 @@ def compute_structural_mass_kg(mesh: Any, material: dict[str, Any]) -> float:
             )
             / 6.0
         )
-    density = float(material.get("rho", material.get("density", 7.85e-9)))
-    return float(density * np.sum(element_volume) * 1.0e3)
+    return float(np.sum(density * element_volume) * 1.0e3)
 
 
 def read_engine_energy_history(output_path: Path | str) -> dict[str, Any]:
@@ -732,6 +926,8 @@ def _crash_metric_fields(metrics: dict[str, Any]) -> dict[str, float]:
         "peak_force": float(metrics.get("peak_crushing_force_kN") or 0.0),
         "mean_force": float(metrics.get("mean_crushing_force_kN") or 0.0),
         "crush_force_efficiency": float(metrics.get("crush_force_efficiency") or 0.0),
+        "raw_crush_force_efficiency": float(metrics.get("raw_crush_force_efficiency") or 0.0),
+        "contact_duration_ms": float(metrics.get("contact_duration_ms") or 0.0),
         "specific_energy_absorption": float(
             metrics.get("specific_energy_absorption_kJ_kg") or 0.0
         ),
@@ -945,6 +1141,9 @@ def build_generated_crash_result(
                 >= 0.5
             )
         ),
+        **shell_thickness_summary(mesh, frames),
+        **assembly_summary(mesh, material, frames, end_time, measurement,
+                           work_dir / f"{job_name}_0001.out"),
         "absorbed_energy": absorbed_energy_kj * 1.0e6,
         "absorbed_energy_kj": absorbed_energy_kj,
         **_crash_metric_fields(metrics),

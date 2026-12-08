@@ -266,13 +266,84 @@ def validate_material_dossier(
 
 IMPACT_MATERIAL_PRESETS = tuple(CRASH_MATERIAL_PRESETS.keys())
 
+HARDENING_LAWS = ("Bilinear", "Flow curve")
+FAILURE_MODELS = (
+    "Plastic strain",
+    "Triaxiality curve (GISSMO)",
+    "Principal strain",
+)
+# A generic ductile sheet-metal fracture locus (failure strain against stress
+# triaxiality): high in compression, falling through shear and uniaxial
+# tension to its minimum near plane strain (1/sqrt 3), rising again towards
+# equibiaxial tension (2/3). It is a starting shape, not material data.
+DEFAULT_FRACTURE_CURVE = [
+    [-0.333, 0.90],
+    [0.0, 0.45],
+    [0.333, 0.30],
+    [0.577, 0.20],
+    [0.667, 0.25],
+]
+
+
+def preset_flow_curve(preset):
+    """The preset's tabulated flow curve as [plastic strain, true stress MPa] rows."""
+    values = CRASH_MATERIAL_PRESETS.get(preset) or {}
+    strains = values.get("plastic_strain_curve")
+    stresses = values.get("flow_stress_curve_mpa")
+    if not strains or not stresses:
+        return []
+    return [[float(strain), float(stress)] for strain, stress in zip(strains, stresses)]
+
+
+def _curve_rows(value, *, name):
+    """Validate a list of [x, y] rows; return (xs, ys) or raise ValueError."""
+    rows = [row for row in (value or []) if row is not None]
+    try:
+        pairs = [(float(row[0]), float(row[1])) for row in rows]
+    except (TypeError, ValueError, IndexError) as exc:
+        raise ValueError(f"{name} must contain numeric pairs.") from exc
+    if len(pairs) < 2:
+        raise ValueError(f"{name} needs at least two points.")
+    if not all(math.isfinite(x) and math.isfinite(y) for x, y in pairs):
+        raise ValueError(f"{name} values must be finite.")
+    xs = [x for x, _ in pairs]
+    if any(right <= left for left, right in zip(xs, xs[1:])):
+        raise ValueError(f"{name} abscissae must be strictly increasing.")
+    return xs, [y for _, y in pairs]
+
+
+def flow_curve_values(value):
+    """(plastic strains, true stresses MPa) of a flow curve, validated."""
+    strains, stresses = _curve_rows(value, name="The flow curve")
+    if strains[0] != 0.0:
+        raise ValueError("The flow curve must start at zero plastic strain (the yield point).")
+    if stresses[0] <= 0.0 or any(right < left for left, right in zip(stresses, stresses[1:])):
+        raise ValueError("Flow stresses must be positive and must not decrease.")
+    return strains, stresses
+
+
+def fracture_curve_values(value):
+    """(triaxialities, failure strains) of a fracture locus, validated."""
+    triaxialities, strains = _curve_rows(value, name="The fracture curve")
+    if any(strain <= 0.0 for strain in strains):
+        raise ValueError("Failure strains of the fracture curve must be positive.")
+    return triaxialities, strains
+
 
 def add_impact_material_properties(node) -> None:
     """Declare the plasticity, strain-rate and traceability settings."""
+    node.create_property("hardening_law", HARDENING_LAWS[0], widget_type="combo", items=HARDENING_LAWS)
+    # Rows of [equivalent plastic strain, true stress MPa]; the first row is the yield point.
+    node.create_property("flow_curve", [], widget_type="curve")
     node.create_property("failure_strain", 0.20, widget_type="float")
     # Element deletion is unsafe without a calibrated failure model, so it
     # is deliberately opt-in.
     node.create_property("enable_fracture", False, widget_type="checkbox")
+    node.create_property("failure_model", FAILURE_MODELS[0], widget_type="combo", items=FAILURE_MODELS)
+    # Rows of [stress triaxiality, equivalent plastic strain at fracture].
+    node.create_property("fracture_curve", [list(row) for row in DEFAULT_FRACTURE_CURVE], widget_type="curve")
+    node.create_property("damage_exponent", 2.0, widget_type="float")
+    node.create_property("principal_strain_limit", 0.30, widget_type="float")
     node.create_property("strain_rate_sensitive", True, widget_type="checkbox")
     node.create_property("strain_rate_c", 0.0, widget_type="float")
     node.create_property("strain_rate_p", 0.0, widget_type="float")
@@ -347,6 +418,17 @@ def impact_material_payload(node, *, elastic=None):
             srp = 0.0
         plastic_strain_curve = None
         flow_stress_curve_mpa = None
+        if str(node.get_property("hardening_law") or "") == "Flow curve":
+            try:
+                plastic_strain_curve, flow_stress_curve_mpa = flow_curve_values(
+                    node.get_property("flow_curve")
+                )
+            except ValueError as exc:
+                node.set_error(str(exc))
+                return None
+            # The curve owns the yield point; a bilinear slope is not used.
+            sy = flow_stress_curve_mpa[0]
+            H = 0.0
 
     if elastic is not None:
         E, nu, rho = (float(value) for value in elastic)
@@ -373,14 +455,46 @@ def impact_material_payload(node, *, elastic=None):
         )
         return None
     fracture_enabled = as_bool(node.get_property("enable_fracture"))
+    failure_model = str(node.get_property("failure_model") or FAILURE_MODELS[0])
+    if failure_model not in FAILURE_MODELS:
+        failure_model = FAILURE_MODELS[0]
+    failure = {}
     if fracture_enabled and sy == 0.0:
-        node.set_error("Plastic-strain fracture requires a positive yield strength.")
+        node.set_error("Element deletion requires a positive yield strength.")
         return None
-    if fracture_enabled and ef <= 0.0:
+    if fracture_enabled and failure_model == "Plastic strain" and ef <= 0.0:
         node.set_error(
             "Failure strain must be greater than zero when fracture is enabled."
         )
         return None
+    if fracture_enabled and failure_model == "Triaxiality curve (GISSMO)":
+        try:
+            triaxialities, strains = fracture_curve_values(node.get_property("fracture_curve"))
+        except ValueError as exc:
+            node.set_error(str(exc))
+            return None
+        try:
+            exponent = float(node.get_property("damage_exponent"))
+        except (TypeError, ValueError):
+            node.set_error("The damage exponent must be numeric.")
+            return None
+        if not math.isfinite(exponent) or exponent < 1.0:
+            node.set_error("The damage exponent must be at least 1.")
+            return None
+        failure = {
+            "fracture_curve": [[x, y] for x, y in zip(triaxialities, strains)],
+            "damage_exponent": exponent,
+        }
+    if fracture_enabled and failure_model == "Principal strain":
+        try:
+            limit = float(node.get_property("principal_strain_limit"))
+        except (TypeError, ValueError):
+            node.set_error("The principal strain limit must be numeric.")
+            return None
+        if not math.isfinite(limit) or limit <= 0.0:
+            node.set_error("The principal strain limit must be greater than zero.")
+            return None
+        failure = {"principal_strain_limit": limit}
     if src < 0.0 or srp < 0.0:
         node.set_error("Strain-rate constants cannot be negative.")
         return None
@@ -451,6 +565,8 @@ def impact_material_payload(node, *, elastic=None):
         "tangent_modulus": H,
         "failure_strain": ef,
         "enable_fracture": fracture_enabled,
+        "failure_model": failure_model if fracture_enabled else None,
+        **failure,
         "material_model": "elastic" if sy == 0.0 else "plastic",
         # Cowper-Symonds (consumed by the OpenCourant deck writer; 0 = off).
         "strain_rate_c": src,

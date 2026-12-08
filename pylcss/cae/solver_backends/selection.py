@@ -253,6 +253,8 @@ def nodes_matching_geometries(
         resolved_tolerance = getattr(mesh, 'geometry_selection_tolerance_mm', None)
         if resolved_tolerance is not None:
             tolerance_value = min(tolerance_value, float(resolved_tolerance))
+    # Midsurface shells lie half a wall thickness inside the CAD faces of the wall.
+    tolerance_value += float(getattr(mesh, 'geometry_selection_offset_mm', 0.0) or 0.0)
 
     entities = [geometry for geometry in geometries if geometry is not None]
     if not entities:

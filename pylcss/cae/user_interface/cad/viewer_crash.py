@@ -12,6 +12,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from .boundary_visuals import (
     BC_PALETTE,
+    pole_surface,
 )
 
 __all__ = ["CrashPlaybackMixin"]
@@ -31,7 +32,10 @@ _WALL_LABELS = {
 
 def _wall_label(info: dict) -> str:
     """Return the viewer caption for the rigid wall described by *info*."""
-    label = _WALL_LABELS.get(str(info.get("type") or "").strip().lower())
+    wall_type = str(info.get("type") or "").strip().lower()
+    if str(info.get("shape") or "") == "pole":
+        return "FIXED POLE" if wall_type == "stationary" else "MOVING POLE"
+    label = _WALL_LABELS.get(wall_type)
     if label is not None:
         return label
     # Older results and user-supplied decks may omit the tag; a wall with no
@@ -110,8 +114,12 @@ class CrashPlaybackMixin:
         lay.setSpacing(6)
 
         # Crash icon label
-        icon_lbl = QtWidgets.QLabel("  IMPACT PLAYBACK")
-        icon_lbl.setStyleSheet("color: #e74c3c; font-weight: bold; font-size: 12px;")
+        icon_lbl = QtWidgets.QLabel("Impact playback")
+        icon_lbl.setStyleSheet("font-weight: bold; font-size: 12px;")
+        # A fixed width keeps the toolbar from squeezing the title.
+        icon_lbl.setSizePolicy(QtWidgets.QSizePolicy.Policy.Fixed,
+                               QtWidgets.QSizePolicy.Policy.Preferred)
+        icon_lbl.setMinimumWidth(icon_lbl.sizeHint().width())
         lay.addWidget(icon_lbl)
 
         # Rewind button
@@ -372,9 +380,13 @@ class CrashPlaybackMixin:
             return None
         elif viz_mode == "Plastic Strain":
             return frame.get("eps_p")
+        elif viz_mode == "Shell Thickness":
+            return frame.get("shell_thickness")
+        elif viz_mode == "Shell Thinning":
+            return frame.get("thinning")
         elif viz_mode == "Failed Elements":
             return frame.get("failed")
-        elif viz_mode == "Deformed Animation":
+        elif viz_mode in ("Deformed Shape", "Deformed Animation"):
             return None
         return frame.get("stress_vm")
 
@@ -432,6 +444,7 @@ class CrashPlaybackMixin:
             frame_time_ms=None if time_norm else t_ms,
             disp_scale=disp_scale,
         )
+        self._update_crash_welds(vis_disp, None if time_norm else t_ms)
         if time_norm:
             self._crash_time_lbl.setText(f"t = {t_ms:.3f} norm")
         else:
@@ -466,7 +479,58 @@ class CrashPlaybackMixin:
             index = min(candidates, key=lambda i: abs(float(frames[i]["time"]) - time_ms))
             self._on_crash_slider_changed(index)
 
+    def _update_crash_welds(self, vis_disp, frame_time_ms: float | None) -> None:
+        """Draw the spot welds on the deformed sheets: intact, or broken by this frame."""
+        base = self._crash_base_data if isinstance(self._crash_base_data, dict) else {}
+        welds = [weld for weld in base.get("spot_welds") or []
+                 if isinstance(weld, dict) and weld.get("node") is not None]
+        mesh = base.get("mesh")
+        if not welds or mesh is None or not hasattr(mesh, "p"):
+            return
+        coordinates = np.asarray(mesh.p, dtype=float).T
+        nodes = np.asarray([int(weld["node"]) for weld in welds], dtype=int)
+        if nodes.max() >= len(coordinates):
+            return
+        positions = coordinates[nodes]
+        shift = np.asarray(vis_disp, dtype=float).reshape(-1, 3)
+        if shift.shape[0] == len(coordinates):
+            positions = positions + shift[nodes]
+        points = vtk.vtkPoints()
+        colors = vtk.vtkUnsignedCharArray()
+        colors.SetNumberOfComponents(3)
+        colors.SetName("weld_state")
+        vertices = vtk.vtkCellArray()
+        intact = (60, 200, 120)
+        broken = (230, 60, 50)
+        for index, (weld, position) in enumerate(zip(welds, positions)):
+            points.InsertNextPoint(*position)
+            failure = weld.get("failure_time_ms")
+            gone = bool(weld.get("failed")) and (
+                frame_time_ms is None or failure is None or float(failure) <= frame_time_ms)
+            colors.InsertNextTuple3(*(broken if gone else intact))
+            vertices.InsertNextCell(1)
+            vertices.InsertCellPoint(index)
+        polydata = vtk.vtkPolyData()
+        polydata.SetPoints(points)
+        polydata.SetVerts(vertices)
+        polydata.GetPointData().SetScalars(colors)
+        if self._crash_weld_actor is None:
+            mapper = vtk.vtkPolyDataMapper()
+            mapper.SetColorModeToDirectScalars()
+            actor = vtk.vtkActor()
+            actor.SetMapper(mapper)
+            actor.GetProperty().SetPointSize(9)
+            actor.GetProperty().SetRenderPointsAsSpheres(True)
+            actor.SetPickable(0)
+            self.bc_renderer.AddActor(actor)
+            self._crash_weld_actor = actor
+        self._crash_weld_actor.GetMapper().SetInputData(polydata)
+        self._crash_weld_actor.GetMapper().Modified()
+
     def _clear_crash_wall_visuals(self) -> None:
+        if getattr(self, "_crash_weld_actor", None) is not None:
+            self.bc_renderer.RemoveActor(self._crash_weld_actor)
+            self._crash_weld_actor = None
         if self._crash_wall_actor is not None:
             self.renderer.RemoveActor(self._crash_wall_actor)
             self._crash_wall_actor = None
@@ -578,7 +642,12 @@ class CrashPlaybackMixin:
         if center is None:
             center = pt  # fixed barrier (or fallback): keep original placement
 
-        pd = self._make_wall_polydata(center, n, wall_half_extents)
+        if str(info.get("shape") or "") == "pole":
+            pd = self._make_pole_polydata(center, info)
+            label_position = self._pole_label_position(center, info)
+        else:
+            pd = self._make_wall_polydata(center, n, wall_half_extents)
+            label_position = self._wall_annotation_position(center, n, wall_half_extents)
         if pd is None:
             return
         if self._crash_wall_actor is None:
@@ -621,9 +690,7 @@ class CrashPlaybackMixin:
 
             label_actor = vtk.vtkBillboardTextActor3D()
             label_actor.SetInput(_wall_label(info))
-            label_actor.SetPosition(
-                *self._wall_annotation_position(center, n, wall_half_extents)
-            )
+            label_actor.SetPosition(*label_position)
             label_actor.SetPickable(0)
             label_actor._bc_text_label = True
             label_actor.SetVisibility(1 if self._bc_text_visible() else 0)
@@ -655,13 +722,7 @@ class CrashPlaybackMixin:
                     producer.SetInputData(pd)
                     producer.Modified()
             if self._crash_wall_label_actor is not None:
-                self._crash_wall_label_actor.SetPosition(
-                    *self._wall_annotation_position(
-                        center,
-                        n,
-                        wall_half_extents,
-                    )
-                )
+                self._crash_wall_label_actor.SetPosition(*label_position)
 
     @staticmethod
     def _wall_axes(normal):
@@ -741,6 +802,48 @@ class CrashPlaybackMixin:
             + 0.78 * half_first * first
             + 0.90 * half_second * second
         )
+
+    @staticmethod
+    def _pole_dimensions(info):
+        try:
+            radius = float(info.get("radius", 0.0) or 0.0)
+            half_length = float(info.get("half_length", 0.0) or 0.0)
+            axis = np.asarray(info.get("axis") or (0.0, 0.0, 1.0), dtype=float).reshape(3)
+        except (TypeError, ValueError):
+            return None
+        if radius <= 0.0 or half_length <= 0.0 or float(np.linalg.norm(axis)) <= 1.0e-9:
+            return None
+        return radius, half_length, axis / float(np.linalg.norm(axis))
+
+    @classmethod
+    def _make_pole_polydata(cls, center, info):
+        """Open cylinder for a rigid pole wall."""
+        dimensions = cls._pole_dimensions(info)
+        if dimensions is None:
+            return None
+        radius, half_length, axis = dimensions
+        points, quads = pole_surface(center, axis, radius, half_length)
+        vtk_points = vtk.vtkPoints()
+        for point in points:
+            vtk_points.InsertNextPoint(*(float(value) for value in point))
+        cells = vtk.vtkCellArray()
+        for quad in quads:
+            cell = vtk.vtkQuad()
+            for corner, point_id in enumerate(quad):
+                cell.GetPointIds().SetId(corner, int(point_id))
+            cells.InsertNextCell(cell)
+        pd = vtk.vtkPolyData()
+        pd.SetPoints(vtk_points)
+        pd.SetPolys(cells)
+        return pd
+
+    @classmethod
+    def _pole_label_position(cls, center, info):
+        dimensions = cls._pole_dimensions(info)
+        if dimensions is None:
+            return np.asarray(center, dtype=float)
+        radius, half_length, axis = dimensions
+        return np.asarray(center, dtype=float) + axis * 0.92 * half_length
 
     @classmethod
     def _make_wall_polydata(cls, center, normal, half_extents):

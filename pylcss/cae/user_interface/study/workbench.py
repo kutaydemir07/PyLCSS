@@ -39,6 +39,7 @@ from pylcss.cae.studies.project import (
 )
 from pylcss.cae.studies.runner import GeometryCache, StudyResult, prepare_density_settings
 from pylcss.cae.studies.settings import StudyError
+from pylcss.cae.studies.solvers import FEASolverSettings
 from pylcss.cae.user_interface.cad.cad_viewer import CQ3DViewer
 from pylcss.cae.user_interface.cad.panels import EventLog, ResultsPanel
 from pylcss.user_interface.background_shutdown import prepare_window_close
@@ -252,6 +253,14 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         self.study_label.setWordWrap(True)
         self.study_label.setStyleSheet("font-weight: 600;")
         header_layout.addWidget(self.study_label, 1)
+        # The setup-issue link sits in the header row: it comes and goes as
+        # fields are edited, and a row of its own would shift the tree and the
+        # editor below it under the pointer.
+        self.setup_checks = QtWidgets.QLabel()
+        self.setup_checks.setTextFormat(QtCore.Qt.RichText)
+        self.setup_checks.linkActivated.connect(lambda _link: self._select(("study", None)))
+        self.setup_checks.hide()
+        header_layout.addWidget(self.setup_checks)
         self.add_button = QtWidgets.QToolButton()
         self.add_button.setText("Add")
         self.add_button.setIcon(_icon("fa5s.plus"))
@@ -261,12 +270,6 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         self.add_button.setMenu(self.add_menu)
         header_layout.addWidget(self.add_button)
         layout.addWidget(header)
-        self.setup_checks = QtWidgets.QLabel()
-        self.setup_checks.setContentsMargins(8, 0, 8, 4)
-        self.setup_checks.setTextFormat(QtCore.Qt.RichText)
-        self.setup_checks.linkActivated.connect(lambda _link: self._select(("study", None)))
-        self.setup_checks.hide()
-        layout.addWidget(self.setup_checks)
 
         splitter = QtWidgets.QSplitter(QtCore.Qt.Vertical)
         self.tree = QtWidgets.QTreeWidget()
@@ -793,12 +796,16 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         if study.uses_supports:
             group = add(root, "Supports", ("supports", None), icon="fa5s.anchor")
             for support in study.supports:
-                add(group, self._condition_label(support), ("support", support),
-                    warn=self._needs_pick(support))
-        if study.uses_loads and not modal:
+                item = add(group, self._condition_label(support), ("support", support),
+                           warn=self._needs_pick(support))
+                if not support.is_enabled():
+                    item.setForeground(0, QtGui.QBrush(QtGui.QColor("#6f7884")))
+        if study.uses_loads and (not modal or study.solver.get_property("prestressed_modal")):
             group = add(root, "Loads", ("loads", None), icon="fa5s.arrow-down")
             for load in study.loads:
-                add(group, self._condition_label(load), ("load", load), warn=self._needs_pick(load))
+                item = add(group, self._condition_label(load), ("load", load), warn=self._needs_pick(load))
+                if not load.is_enabled():
+                    item.setForeground(0, QtGui.QBrush(QtGui.QColor("#6f7884")))
         if study.impact is not None:
             add(root, "Impact", ("impact", study.impact), warn=self._needs_pick(study.impact),
                 icon="fa5s.car-crash")
@@ -824,13 +831,14 @@ class StudyWorkbench(QtWidgets.QMainWindow):
 
     @staticmethod
     def _condition_label(condition) -> str:
-        if isinstance(condition, SupportSettings):
-            detail = condition.get_property("support_type")
-        elif isinstance(condition, LoadSettings):
-            detail = condition.load_type
-        else:
-            detail = ""
-        return f"{condition.name()} · {detail}" if detail else condition.name()
+        detail = condition.type_name() if isinstance(condition, (SupportSettings, LoadSettings)) else ""
+        name = condition.name()
+        # A default name already says the type ("Force 2", "Fixed Support").
+        if detail and not condition.has_default_name():
+            name = f"{name} · {detail}"
+        if not condition.is_enabled():
+            name += " (suppressed)"
+        return name
 
     @staticmethod
     def _needs_pick(condition) -> bool:
@@ -851,7 +859,8 @@ class StudyWorkbench(QtWidgets.QMainWindow):
             menu.addAction("Part", self.add_part)
         if study.uses_supports:
             menu.addAction("Support", self.add_support)
-        modal = study.kind == "fea" and getattr(study.solver, "is_modal", False)
+        modal = (study.kind == "fea" and getattr(study.solver, "is_modal", False)
+                 and not study.solver.get_property("prestressed_modal"))
         if study.uses_loads and not modal:
             menu.addAction("Load", self.add_load)
         menu.addSeparator()
@@ -890,7 +899,11 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         elif kind == "loads":
             menu.addAction("Add Load", self.add_load)
         elif kind in {"support", "load"}:
+            menu.addAction("Rename…", lambda: self._rename_condition_dialog(obj))
             menu.addAction("Duplicate", lambda: self.duplicate_condition(obj))
+            menu.addAction("Unsuppress" if not obj.is_enabled() else "Suppress",
+                           lambda: self.set_condition_suppressed(obj, obj.is_enabled()))
+            menu.addSeparator()
             menu.addAction("Delete", lambda: self.remove_item(obj))
         elif kind == "part" and not self.study.single_part and len(self.study.parts) > 1:
             menu.addAction("Delete", lambda: self.remove_item(obj))
@@ -1052,6 +1065,8 @@ class StudyWorkbench(QtWidgets.QMainWindow):
                 if condition.selection.get_property("part") == obj.name:
                     condition.selection.set_property("part", study.parts[0].name)
                     condition.selection.set_picked_entities([])
+            if callable(getattr(study.solver, "remove_contact_part", None)):
+                study.solver.remove_contact_part(obj.name)
             self.mark_dirty("parts")
             self._select(("parts", None))
         elif isinstance(obj, SupportSettings):
@@ -1074,11 +1089,25 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         for condition in study.conditions():
             if condition.selection.get_property("part") == part.name:
                 condition.selection.set_property("part", name)
+        if callable(getattr(study.solver, "rename_contact_part", None)):
+            study.solver.rename_contact_part(part.name, name)
         part.name = name
         part.geometry.set_name(name)
         part.refinement.set_property("part", name)
         self._set_modified()
         self.refresh_outline()
+
+    def _rename_condition_dialog(self, condition) -> None:
+        text, ok = QtWidgets.QInputDialog.getText(self, "Rename", "Name:", text=condition.name())
+        if ok:
+            self.rename_condition(condition, text)
+
+    def set_condition_suppressed(self, condition, suppressed: bool) -> None:
+        """Leave a support or load out of the analysis without deleting it."""
+        if condition.has_property("enabled"):
+            condition.set_property("enabled", not suppressed)
+            self.mark_dirty("condition")
+            self.refresh_outline()
 
     def rename_condition(self, condition, text: str) -> None:
         study = self.study
@@ -1113,10 +1142,11 @@ class StudyWorkbench(QtWidgets.QMainWindow):
                 self.study.solver.inputs = {}
             if what == "geometry" and part is not None:
                 self._schedule_preview(part)
-        if what in {"condition", "selection", "mesh", "parts", "geometry", "load_cases"}:
+        # "analysis": the analysis type changed which conditions take part.
+        if what in {"condition", "selection", "mesh", "parts", "geometry", "load_cases", "analysis"}:
             self._overlay = None
             QtCore.QTimer.singleShot(0, self._push_overlay)
-        if what in {"condition", "selection", "mesh", "parts", "geometry", "solver", "load_cases"}:
+        if what in {"condition", "selection", "mesh", "parts", "geometry", "solver", "load_cases", "analysis"}:
             QtCore.QTimer.singleShot(0, self._refresh_outline_labels)
 
     def _refresh_setup_checks(self) -> None:
@@ -1519,12 +1549,55 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         for name, mesh in meshes:
             elements = int(getattr(getattr(mesh, "t", None), "shape", (0, 0))[1]) if hasattr(mesh, "t") else 0
             nodes = int(getattr(getattr(mesh, "p", None), "shape", (0, 0))[1]) if hasattr(mesh, "p") else 0
-            summary = f"{name}: {nodes:,} nodes, {elements:,} elements"
-            quality = getattr(mesh, "quality_report", {})
-            if "min_jacobian_ratio_bound" in quality:
-                summary += f" · Minimum Jacobian ratio (lower bound) {quality['min_jacobian_ratio_bound']:.3g}"
-            counts.append(summary)
-        return "\n".join(counts)
+            quality = getattr(mesh, "quality_report", None) or {}
+            if quality.get("shell_quad_count"):
+                share = float(quality.get("shell_triangle_share", 0.0))
+                lines = [
+                    f"{name}: {nodes:,} nodes, {int(quality['shell_element_count']):,} shells "
+                    f"({int(quality['shell_quad_count']):,} quads, "
+                    f"{int(quality['shell_triangle_count']):,} triangles = {share:.1%})"
+                ]
+                if share > 0.05:
+                    lines.append("Triangle share is above the usual 5 % crash-mesh limit.")
+            else:
+                lines = [f"{name}: {nodes:,} nodes, {elements:,} elements"]
+            if "min_mean_ratio" in quality:
+                # Mean-ratio shape quality: 1 for a regular element, 0 for a flat one.
+                # Quads are rated on the two triangles they split into.
+                label = "Triangle-split quality" if quality.get("shell_quad_count") else "Element quality"
+                lines.append(
+                    f"{label} (1 = ideal): minimum {quality['min_mean_ratio']:.2f}, "
+                    f"5th percentile {quality['p05_mean_ratio']:.2f}, "
+                    f"average {quality['mean_mean_ratio']:.2f}"
+                )
+                shape = f"Largest edge ratio {quality['max_edge_ratio']:.3g}"
+                if "min_jacobian_ratio_bound" in quality:
+                    shape += f" · Jacobian ratio ≥ {quality['min_jacobian_ratio_bound']:.3g}"
+                lines.append(shape)
+            if "min_quad_jacobian_ratio" in quality:
+                lines.append(
+                    f"Quads: Jacobian ratio ≥ {quality['min_quad_jacobian_ratio']:.2f}, "
+                    f"warpage ≤ {quality['max_quad_warpage_deg']:.1f}°, corner angles "
+                    f"{quality['min_quad_angle_deg']:.0f}–{quality['max_quad_angle_deg']:.0f}°"
+                )
+            if quality.get("assessment"):
+                lines.append(str(quality["assessment"]))
+            if getattr(mesh, "midsurface_thickness_mm", 0.0):
+                sheets = int(getattr(mesh, "midsurface_sheet_count", 1) or 1)
+                lines.append(
+                    f"Midsurface of a {mesh.midsurface_thickness_mm:.3g} mm wall"
+                    + (f" ({sheets} separate sheets)" if sheets > 1 else "")
+                    + f"; area × thickness is {mesh.midsurface_mass_ratio:.1%} of the solid volume"
+                )
+            elif getattr(mesh, "shell_outer_skin", False):
+                lines.append("Outer skin of the solid: a closed hollow shell on every face.")
+            elif getattr(mesh, "shell_source_solid_volume_mm3", 0.0):
+                reason = getattr(mesh, "midsurface_refusal", None)
+                lines.append("Warning: this shell mesh is the outer skin of the solid (a closed "
+                             "hollow shell), not a midsurface."
+                             + (f" No midsurface: {reason}" if reason else ""))
+            counts.append("\n".join(lines))
+        return "\n\n".join(counts)
 
     def cached_mesh_summary(self) -> str:
         """Return stats for already-cached meshes so MeshPage preserves status."""
@@ -1613,6 +1686,31 @@ class StudyWorkbench(QtWidgets.QMainWindow):
             highlight(shape)
         else:
             self._run_task(lambda: self.cache.shape(part, mesh_settings), highlight, f"Building {part.name}")
+
+    def rule_from_picked(self, selection) -> str | None:
+        """Return the Direction selector that selects exactly the picked faces, if any."""
+        picked = set(selection.picked_indices())
+        if not picked or str(selection.get_property("entity_type") or "Face").title() != "Face":
+            return None
+        study = self.study
+        try:
+            part = study.part(str(selection.get_property("part") or "") or None)
+        except StudyError:
+            return None
+        shape = self._cached_shape(part)
+        if shape is None:
+            return None
+        for direction in (">X", "<X", ">Y", "<Y", ">Z", "<Z"):
+            probe = selection.copy()
+            probe.set_property("selector_type", "Direction", push_undo=False)
+            probe.set_property("direction", direction, push_undo=False)
+            try:
+                payload = probe.resolve(shape)
+            except StudyError:
+                continue
+            if set(_entity_indices(self.viewer, payload, "Face")) == picked:
+                return direction
+        return None
 
     def _highlight_selection(self, selection, shape) -> None:
         entity = str(selection.get_property("entity_type") or "Face").title()

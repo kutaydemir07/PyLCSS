@@ -211,6 +211,11 @@ def _make_simp_module() -> type[object]:
 
     ``property = minimum + (full - minimum) * rho^p``. The mutable exponent
     lets the iteration loop gradually penalize intermediate densities.
+
+    With ``linear_below`` = rho_c > 0 the law is linear below rho_c,
+    ``rho * rho_c^(p-1)``, and continuous there (Bruyneel & Duysinx 2005).
+    Under gravity a power law makes the weight-to-stiffness ratio of a
+    low-density element unbounded; the linear part keeps it finite.
     """
     pym = import_pymoto()
 
@@ -220,11 +225,13 @@ def _make_simp_module() -> type[object]:
             minimum: float,
             full: float,
             penal: float = 3.0,
+            linear_below: float = 0.0,
         ) -> None:
             super().__init__()
             self.minimum = float(minimum)
             self.full = float(full)
             self.penal = float(penal)
+            self.linear_below = float(linear_below)
 
         def __call__(self, x: object) -> np.ndarray:
             # Densities are bounded away from zero by the optimizer's lower
@@ -233,15 +240,44 @@ def _make_simp_module() -> type[object]:
             x_arr = np.clip(np.asarray(x, dtype=float), 0.0, None)
             self._x = x_arr
             span = self.full - self.minimum
-            return self.minimum + span * x_arr ** float(self.penal)
+            penal, corner = float(self.penal), self.linear_below
+            values = x_arr ** penal
+            if corner > 0.0:
+                values = np.where(x_arr > corner, values, x_arr * corner ** (penal - 1.0))
+            return self.minimum + span * values
 
         def _sensitivity(self, dy: object) -> list[np.ndarray]:
-            penal = float(self.penal)
+            penal, corner = float(self.penal), self.linear_below
             span = self.full - self.minimum
             derivative = penal * span * self._x ** (penal - 1.0)
+            if corner > 0.0:
+                derivative = np.where(self._x > corner, derivative, span * corner ** (penal - 1.0))
             return [np.asarray(dy, dtype=float) * derivative]
 
     return _SimpInterpolation
+
+
+def _make_body_force_module() -> type[object]:
+    """Load of a case with gravity: ``f = f_fixed + G x``.
+
+    ``G`` maps each element's physical density to the weight it puts on its
+    nodes, so the load follows the design and its sensitivity is ``G^T``.
+    """
+    pym = import_pymoto()
+
+    class _BodyForce(pym.Module):
+        def __init__(self, gravity: object, fixed_force: np.ndarray) -> None:
+            super().__init__()
+            self.gravity = gravity
+            self.fixed_force = np.asarray(fixed_force, dtype=float)
+
+        def __call__(self, x: object) -> np.ndarray:
+            return self.fixed_force + self.gravity @ np.asarray(x, dtype=float)
+
+        def _sensitivity(self, df: object) -> list[np.ndarray]:
+            return [self.gravity.T @ np.asarray(df, dtype=float)]
+
+    return _BodyForce
 
 
 def _make_lattice_interpolation_module() -> type[object]:

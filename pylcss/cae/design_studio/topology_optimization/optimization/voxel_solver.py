@@ -18,6 +18,7 @@ from .problem import (
     TopologyOptVoxelProblem,
 )
 from .pymoto_modules import (
+    _make_body_force_module,
     _make_concat_module,
     _make_element_product_module,
     _make_heaviside_module,
@@ -243,6 +244,56 @@ def _linear_solver_for_case(
         except (TypeError, ValueError):
             return solver
     return solver
+
+
+# Below this density a gravity study's stiffness is linear rather than a
+# power law, which keeps the weight-to-stiffness ratio of low-density
+# elements finite; Bruyneel & Duysinx (2005) report 0.25 as effective.
+SELF_WEIGHT_LINEAR_DENSITY = 0.25
+
+
+def _gravity_operators(domain, load_cases, p, ndof, lattice) -> dict[int, Any]:
+    """Sparse weight operator ``G`` (ndof x nel) of every case with gravity.
+
+    An element of physical density x weighs ``x * rho * V * a``; each of its
+    eight nodes carries an eighth. Fixed DOFs carry no load.
+    """
+    from scipy import sparse
+
+    gravity_cases = [i for i, case in enumerate(load_cases) if case.acceleration is not None]
+    if not gravity_cases:
+        return {}
+    if lattice:
+        raise ValueError("Lattice optimization does not support gravity loads.")
+    if not float(p.mass_density) > 0.0:
+        raise ValueError("Gravity loads need a material density greater than zero.")
+    if not any(np.any(case.force) for case in load_cases):
+        raise ValueError(
+            "Under its own weight alone the empty design is optimal. "
+            "Add a force, pressure or moment."
+        )
+    conn = np.asarray(domain.conn, dtype=np.int64)
+    nel, nodes = conn.shape
+    element_volume = float(np.prod(np.asarray(domain.element_size, dtype=float)[:3]))
+    share = float(p.mass_density) * element_volume / nodes
+    columns = np.repeat(np.arange(nel), nodes)
+    operators = {}
+    for index in gravity_cases:
+        case = load_cases[index]
+        rows, values = [], []
+        for component, accel in enumerate(np.asarray(case.acceleration, dtype=float)):
+            if accel == 0.0:
+                continue
+            rows.append(np.asarray(domain.get_dofnumber(conn, component, ndof=3)).ravel())
+            values.append(np.full(conn.size, share * accel))
+        matrix = sparse.coo_matrix(
+            (np.concatenate(values), (np.concatenate(rows), np.tile(columns, len(rows)))),
+            shape=(ndof, nel),
+        ).tocsr()
+        free = np.ones(ndof)
+        free[np.asarray(case.boundary_dofs, dtype=np.int64)] = 0.0
+        operators[index] = (sparse.diags(free) @ matrix).tocsr()
+    return operators
 
 
 def _lattice_law(
@@ -493,6 +544,7 @@ class TopologyOptVoxelSolver(_SolverAssemblyMixin):
             # their material fraction equal to it.
             cell_state[~active_mask] = 1.0
             sr = pym.Signal("cell_density", state=cell_state)
+        gravity_operators = _gravity_operators(domain, load_cases, p, ndof, lattice)
         optimizer_choice = p.optimizer.upper()
         if optimizer_choice == "AUTO":
             if minimum_mass_objective or p.stress_constraint_enabled:
@@ -513,6 +565,11 @@ class TopologyOptVoxelSolver(_SolverAssemblyMixin):
         shape_controls = {p.symmetry_axes, p.extrusion_axis, p.draw_direction} != {"NONE"}
         if p.draw_direction != "NONE" and optimizer_choice not in MMA_FAMILY:
             optimizer_choice = "MMA"
+        if gravity_operators and optimizer_choice != "GCMMA":
+            # Under its own weight the compliance is not monotonic in the
+            # densities; monotonous approximations (OC, MMA) oscillate.
+            logger.info("Gravity loads use GCMMA (was '%s').", optimizer_choice)
+            optimizer_choice = "GCMMA"
         if lattice and optimizer_choice not in MMA_FAMILY:
             # OC updates a single field under one volume constraint.
             logger.info("Lattice optimization uses MMA (was '%s').", optimizer_choice)
@@ -627,6 +684,7 @@ class TopologyOptVoxelSolver(_SolverAssemblyMixin):
                 srfilt.tag = "cell_density"
             SparseToCSC = _make_sparse_to_csc_module()
             SimpCls = _make_simp_module()
+            BodyForce = _make_body_force_module()
             def _compliance_branch(
                 density_signal: Any,
                 label: str,
@@ -651,6 +709,7 @@ class TopologyOptVoxelSolver(_SolverAssemblyMixin):
                         minimum=float(p.Emin),
                         full=float(p.E0),
                         penal=_continued_penal(penal_target),
+                        linear_below=SELF_WEIGHT_LINEAR_DENSITY if gravity_operators else 0.0,
                     )
                     simp_modules.append((simp, penal_target))
                     material = simp(density_signal)
@@ -662,7 +721,11 @@ class TopologyOptVoxelSolver(_SolverAssemblyMixin):
                 branch_weighted: list[Any] = []
                 branch_raw: list[Any] = []
                 shared_operators = {}
-                for case in load_cases:
+                for case_index, case in enumerate(load_cases):
+                    # A gravity load is the weight of this density field.
+                    force = case.force
+                    if case_index in gravity_operators:
+                        force = BodyForce(gravity_operators[case_index], case.force)(density_signal)
                     # A cubic lattice law needs three constitutive weights per
                     # element, which only the matrix-free operator carries.
                     matrix_free = lattice or p.linear_solver == 'matrix_free' or (
@@ -680,7 +743,7 @@ class TopologyOptVoxelSolver(_SolverAssemblyMixin):
                         matrix_free_modules.append(module)
                         performance['linear_solvers'].append(dict(case=case.name,
                             solver='Compiled matrix-free CG', preconditioner='Geometric multigrid; non-dyadic grids supported'))
-                        su_i = module(material)
+                        su_i = module(material, force) if force is not case.force else module(material)
                     else:
                         sK_raw = pym.AssembleStiffness(
                             domain=domain,
@@ -699,9 +762,9 @@ class TopologyOptVoxelSolver(_SolverAssemblyMixin):
                         sK = SparseToCSC()(sK_raw) if case_solver is None else sK_raw
                         su_i = pym.LinSolve(
                             symmetric=True, positive_definite=True, solver=case_solver,
-                        )(sK, case.force)
+                        )(sK, force)
                     branch_us.append(su_i)
-                    sc_i = pym.EinSum(expression="i,i->")(su_i, case.force)
+                    sc_i = pym.EinSum(expression="i,i->")(su_i, force)
                     sc_i.tag = f"compliance:{case.name}{label}"
                     branch_raw.append(sc_i)
                     if abs(case.weight - 1.0) > 1e-12:
