@@ -20,7 +20,12 @@ import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from pylcss.cae.studies.conditions import ImpactSettings, LoadSettings, SupportSettings
-from pylcss.cae.studies.geometry import freecad_document_path, is_cad_shape
+from pylcss.cae.studies.geometry import (
+    cad_solid_names,
+    cad_solids,
+    freecad_document_path,
+    is_cad_shape,
+)
 from pylcss.cae.studies.model import (
     STUDY_FILE_FILTER,
     STUDY_KINDS,
@@ -134,6 +139,7 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         self._project_modified = False
         # Background results of a study that is no longer shown are dropped.
         self._study_generation = 0
+        self._pending_multibody_split: set[int] = set()
         self.timeline = EventLog()
         self._build_ui()
         self._update_actions()
@@ -372,6 +378,7 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         self._close_crash_curves()
         self._study_generation += 1
         self._task_queue.clear()
+        self._pending_multibody_split.clear()
         self._run_when_idle = False
         self._overlay_pending = False
         self._session = session
@@ -1395,24 +1402,178 @@ class StudyWorkbench(QtWidgets.QMainWindow):
             return None
         return self._cached_shape(study.part())
 
+    def request_multibody_split(self, part: Part) -> None:
+        """Mark *part* to split into one Part per solid once its CAD file loads."""
+        if self.study is None or self.study.single_part:
+            return
+        if part.geometry.source == "CAD File":
+            self._pending_multibody_split.add(id(part))
+
+    def cached_part_solid_count(self, part: Part) -> int:
+        shape = self._cached_shape(part)
+        return len(cad_solids(shape)) if shape is not None else 0
+
+    def _part_has_picked_conditions(self, part: Part) -> bool:
+        if self.study is None:
+            return False
+        for condition in self.study.conditions():
+            sel = condition.selection
+            if sel.get_property("part") == part.name and sel.picked_indices():
+                return True
+        for ctrl in getattr(self.study, "mesh_controls", ()) or ():
+            if (ctrl.part or (self.study.parts[0].name if self.study.parts else "")) == part.name:
+                return True
+        return False
+
+    def split_multibody_part(
+        self,
+        part: Part,
+        shape: Any,
+        *,
+        body_names: list[str] | None = None,
+        only_if_unreferenced: bool = False,
+    ) -> list[Part]:
+        """Split a multi-solid CAD *part* into one Part per solid body."""
+        study = self.study
+        if study is None or study.single_part or part not in study.parts:
+            return []
+        if part.geometry.source != "CAD File":
+            return []
+        raw_idx = part.geometry.get_property("solid_index")
+        if int(-1 if raw_idx is None else raw_idx) >= 0:
+            return []
+        solids = cad_solids(shape)
+        if len(solids) <= 1:
+            return []
+        had_picks = self._part_has_picked_conditions(part)
+        if only_if_unreferenced and had_picks:
+            return []
+
+        resolved = part.geometry.resolved_path()
+        names = list(body_names) if body_names and len(body_names) == len(solids) else (
+            cad_solid_names(resolved, len(solids))
+            if resolved is not None
+            else [f"{part.name} - Body {idx + 1}" for idx in range(len(solids))]
+        )
+        old_name = part.name
+        insert_at = study.parts.index(part)
+        geom_values = part.geometry.values()
+        mat_values = part.material.values()
+        sec_values = part.section.values()
+
+        first_name = study.unique_name(names[0], (p.name for p in study.parts if p is not part))
+        part.name = first_name
+        part.geometry.set_name(first_name)
+        part.geometry.set_property("solid_index", 0, push_undo=False)
+        part.refinement.set_property("part", first_name)
+        part.refinement.set_picked_entities([])
+        for condition in study.conditions():
+            if condition.selection.get_property("part") == old_name:
+                condition.selection.set_property("part", first_name)
+                if had_picks:
+                    condition.selection.set_picked_entities([])
+        if callable(getattr(study.solver, "rename_contact_part", None)):
+            study.solver.rename_contact_part(old_name, first_name)
+
+        created: list[Part] = [part]
+        for index in range(1, len(solids)):
+            new_part = study.add_part(names[index])
+            study.parts.remove(new_part)
+            study.parts.insert(insert_at + index, new_part)
+            new_geom = dict(geom_values)
+            new_geom["solid_index"] = index
+            new_part.geometry.update(new_geom)
+            new_part.material.update(mat_values)
+            new_part.section.update(sec_values)
+            new_part.geometry.set_name(new_part.name)
+            new_part.refinement.set_property("part", new_part.name)
+            created.append(new_part)
+        study.set_project_dir(study.project_dir)
+
+        source_label = resolved.name if resolved is not None else old_name
+        note = f"Split {source_label} into {len(created)} separate parts."
+        if had_picks:
+            note += " Reselect faces on conditions that referenced the combined part."
+        self.timeline.add_event(note)
+        self.statusBar().showMessage(note, 8000)
+        self.mark_dirty("parts")
+        self._select(("parts", None))
+        return created
+
+    def split_part_into_bodies(self, part: Part) -> None:
+        """Split *part* on user request, reading CAD names off the GUI thread."""
+        if self.study is None or self.study.single_part or part not in self.study.parts:
+            return
+        mesh_settings = self._shape_mesh_settings(part)
+        resolved = part.geometry.resolved_path()
+
+        def task():
+            built = self.cache.shape(part, mesh_settings)
+            solids = cad_solids(built)
+            names = cad_solid_names(resolved, len(solids)) if (resolved is not None and len(solids) > 1) else None
+            return built, names
+
+        def done(payload):
+            built, names = payload
+            self.split_multibody_part(part, built, body_names=names, only_if_unreferenced=False)
+
+        self._run_task(task, done, f"Splitting {part.name}")
+
+    def _refresh_part_page_split_button(self, part: Part) -> None:
+        page = self.page_scroll.widget()
+        if isinstance(page, pages.PartPage) and page.part is part:
+            page.refresh_split_bodies_button()
+
     def preview_part(self, part: Part, force: bool = False) -> None:
         if self.study is None or part not in self.study.parts or self._execution_is_active():
             return
+        should_split = id(part) in self._pending_multibody_split
+        if should_split:
+            self._pending_multibody_split.discard(id(part))
         shape = self._cached_shape(part)
         if shape is not None:
+            if should_split and len(cad_solids(shape)) > 1 and not self.study.single_part:
+                resolved = part.geometry.resolved_path()
+                self._run_task(
+                    lambda: cad_solid_names(resolved, len(cad_solids(shape))) if resolved is not None else None,
+                    lambda names: (
+                        self.split_multibody_part(part, shape, body_names=names, only_if_unreferenced=True)
+                        or (self._render_object(shape, part_name=part.name) if (self._current_key == ("part", part) or force) else None)
+                    ),
+                    f"Splitting {part.name}",
+                )
+                return
+            self._refresh_part_page_split_button(part)
             self._render_object(shape, part_name=part.name)
             return
 
-        def done(value):
+        def done(payload):
+            value, body_names = payload
+            if should_split and body_names is not None:
+                if self.split_multibody_part(part, value, body_names=body_names, only_if_unreferenced=True):
+                    return
+            self._refresh_part_page_split_button(part)
             if self._current_key == ("part", part) or force:
                 self._render_object(value, part_name=part.name)
 
         mesh_settings = self._shape_mesh_settings(part)
+        resolved = part.geometry.resolved_path() if should_split else None
+        can_auto_split = bool(should_split and self.study is not None and not self.study.single_part)
 
         def build():
             built = self.cache.shape(part, mesh_settings)
-            self._pre_tessellate_cad(built)
-            return built
+            body_names = None
+            if can_auto_split:
+                solids = cad_solids(built)
+                if len(solids) > 1:
+                    body_names = (
+                        cad_solid_names(resolved, len(solids))
+                        if resolved is not None
+                        else [f"{part.name} - Body {i + 1}" for i in range(len(solids))]
+                    )
+            if body_names is None:
+                self._pre_tessellate_cad(built)
+            return built, body_names
 
         self._run_task(build, done, f"Building {part.name}")
 
@@ -2772,7 +2933,9 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         if part is None:
             part = study.add_part(Path(path).stem)
         source = "CAD File" if Path(path).suffix.lower() in {".step", ".stp", ".iges", ".igs", ".brep", ".brp"} else "Mesh File"
-        part.geometry.update({"source": source, "filepath": path})
+        part.geometry.update({"source": source, "filepath": path, "solid_index": -1})
+        if source == "CAD File":
+            self.request_multibody_split(part)
         self.mark_dirty("geometry", part=part)
         self._select(("part", part))
 

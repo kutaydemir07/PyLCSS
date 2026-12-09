@@ -53,6 +53,17 @@ def geometry_layout(study: Study | None = None) -> list:
         Field("code", "Script", source("source", "CadQuery Script"),
               tooltip="CadQuery script. Assign the solid to `result`; every parameter below is a variable."),
         Field("filepath", "CAD file", source("source", "CAD File"), file_filter=CAD_FILE_FILTER),
+        Field(
+            "solid_index",
+            "Body index",
+            lambda block: (
+                str(block.get_property("source")) == "CAD File"
+                and int(-1 if block.get_property("solid_index") is None else block.get_property("solid_index")) >= 0
+            ),
+            minimum=-1,
+            special_zero="All bodies",
+            tooltip="0-based solid body index inside a multi-body CAD file (-1 imports every solid together).",
+        ),
         Field("filepath", "Mesh file", source("source", "Mesh File"), file_filter=MESH_FILE_FILTER),
         Field("filepath", "Shell mesh", source("source", "Shell Mesh (NPZ)"), file_filter=NPZ_FILE_FILTER),
         Field("filepath", "FreeCAD file", source("source", "FreeCAD Part"), file_filter=FREECAD_FILE_FILTER),

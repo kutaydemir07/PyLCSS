@@ -205,11 +205,20 @@ class PartPage(Page):
         show = QtWidgets.QPushButton("Show Geometry")
         show.clicked.connect(lambda: workbench.preview_part(part, force=True))
         buttons.addWidget(show)
+        self.split_bodies_button = QtWidgets.QPushButton("Split Bodies")
+        self.split_bodies_button.setToolTip(
+            "Split each solid in this multi-body CAD file into its own Part so "
+            "materials and assembly interfaces (Bonded / Contact) apply per body."
+        )
+        self.split_bodies_button.clicked.connect(self._split_bodies)
+        self.split_bodies_button.setVisible(False)
+        buttons.addWidget(self.split_bodies_button)
         if part.geometry.source == "FreeCAD Part":
             open_freecad = QtWidgets.QPushButton("Open in FreeCAD")
             open_freecad.clicked.connect(lambda: workbench.open_in_freecad(part))
             buttons.addWidget(open_freecad)
         geometry_layout.addLayout(buttons)
+        self.refresh_split_bodies_button()
         self.body.addWidget(geometry_group)
         if self.study.uses_material:
             material_group = QtWidgets.QGroupBox("Material")
@@ -234,6 +243,26 @@ class PartPage(Page):
         self.workbench.rename_part(self.part, edit.text())
         edit.setText(self.part.name)
 
+    def _split_bodies(self) -> None:
+        splitter = getattr(self.workbench, "split_part_into_bodies", None)
+        if callable(splitter):
+            splitter(self.part)
+
+    def refresh_split_bodies_button(self) -> None:
+        count_fn = getattr(self.workbench, "cached_part_solid_count", None)
+        raw_idx = self.part.geometry.get_property("solid_index") if self.part.geometry.has_property("solid_index") else -1
+        solid_idx = int(-1 if raw_idx is None else raw_idx)
+        count = int(count_fn(self.part)) if callable(count_fn) else 0
+        can_split = (
+            not self.study.single_part
+            and self.part.geometry.source == "CAD File"
+            and solid_idx < 0
+            and count > 1
+        )
+        if can_split:
+            self.split_bodies_button.setText(f"Split Bodies ({count})")
+        self.split_bodies_button.setVisible(can_split)
+
     def _geometry_changed(self, name: str, value) -> None:
         if name == "source":
             from pylcss.cae.studies.geometry import DEFAULT_CADQUERY_PARAMETERS
@@ -245,9 +274,19 @@ class PartPage(Page):
                 self.part.geometry.set_property("parameters", DEFAULT_CADQUERY_PARAMETERS)
             # The page shows different fields and buttons for each source.
             QtCore.QTimer.singleShot(0, self.workbench.refresh_current_page)
+        elif name == "filepath" and self.part.geometry.source == "CAD File":
+            raw_idx = self.part.geometry.get_property("solid_index")
+            if int(-1 if raw_idx is None else raw_idx) >= 0:
+                self.part.geometry.set_property("solid_index", -1, push_undo=False)
+                self.geometry_form.refresh_values()
+                self.geometry_form.refresh_visibility()
+            requester = getattr(self.workbench, "request_multibody_split", None)
+            if callable(requester) and str(value or "").strip():
+                requester(self.part)
         self.workbench.mark_dirty("geometry", part=self.part)
 
     def shown(self) -> None:
+        self.refresh_split_bodies_button()
         self.workbench.preview_part(self.part)
 
 

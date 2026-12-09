@@ -6,9 +6,11 @@
 from __future__ import annotations
 
 import builtins
+import functools
 import logging
 import math
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -74,6 +76,8 @@ class GeometrySettings(SettingsBlock):
         self.create_property("parameters", DEFAULT_CADQUERY_PARAMETERS, widget_type="text")
         # Files: CAD file, mesh file, NPZ shell mesh, FreeCAD document
         self.create_property("filepath", "", widget_type="file")
+        # 0-based solid index inside a multi-body CAD file (-1 keeps every solid).
+        self.create_property("solid_index", -1, widget_type="int")
         self.create_property("parameter_timeout_s", 60.0, widget_type="float")
         # Placement
         self.create_property("translate_x", 0.0, widget_type="float")
@@ -272,6 +276,157 @@ def _build_cadquery(settings: GeometrySettings) -> Any:
     return result
 
 
+_GENERIC_CAD_BODY_RE = re.compile(
+    r"^(?:|\d+|none|document|compound|solid(?:[_ -]?\d+)?|body(?:[_ -]?\d+)?|"
+    r"part(?:[_ -]?\d+)?|shape(?:[_ -]?\d+)?|brep[_ -]?\d+|"
+    r"open\s+cascade.*|step\s+translator.*)$",
+    re.IGNORECASE,
+)
+
+
+def cad_solids(shape: Any) -> list[Any]:
+    """Return the closed solid bodies contained in a CAD shape or Workplane."""
+    if shape is None or not is_cad_shape(shape):
+        return []
+    if callable(getattr(shape, "solids", None)):
+        try:
+            return list(shape.solids().vals())
+        except Exception:
+            pass
+    if callable(getattr(shape, "Solids", None)):
+        try:
+            return list(shape.Solids())
+        except Exception:
+            pass
+    return []
+
+
+def select_cad_solid(shape: Any, solid_index: int, *, source_name: str = "CAD file") -> Any:
+    """Return a Workplane containing only the 0-based solid *solid_index*."""
+    import cadquery as cq
+
+    solids = cad_solids(shape)
+    if not solids:
+        raise StudyError(
+            f"{source_name} has no closed solid bodies to select (body index {solid_index})."
+        )
+    if solid_index < 0 or solid_index >= len(solids):
+        raise StudyError(
+            f"{source_name} contains {len(solids)} solid "
+            f"{'body' if len(solids) == 1 else 'bodies'}; body index {solid_index} is out of range."
+        )
+    return cq.Workplane("XY").newObject([solids[solid_index]])
+
+
+def _step_xcaf_solid_names(path: Path, expected_count: int) -> list[str] | None:
+    """Read component/body names from an assembly STEP file via OpenCASCADE XCAF."""
+    if path.suffix.lower() not in {".step", ".stp"} or expected_count <= 1:
+        return None
+    try:
+        from OCP.IFSelect import IFSelect_RetDone
+        from OCP.STEPCAFControl import STEPCAFControl_Reader
+        from OCP.TCollection import TCollection_ExtendedString
+        from OCP.TDataStd import TDataStd_Name
+        from OCP.TDF import TDF_Label, TDF_LabelSequence
+        from OCP.TDocStd import TDocStd_Document
+        from OCP.TopAbs import TopAbs_SOLID
+        from OCP.TopExp import TopExp_Explorer
+        from OCP.XCAFDoc import XCAFDoc_DocumentTool
+    except Exception:
+        return None
+
+    try:
+        doc = TDocStd_Document(TCollection_ExtendedString("MDTV-XCAF"))
+        reader = STEPCAFControl_Reader()
+        reader.SetNameMode(True)
+        if reader.ReadFile(str(path)) != IFSelect_RetDone:
+            return None
+        if not reader.Transfer(doc):
+            return None
+        tool = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
+
+        def label_name(lbl: TDF_Label) -> str:
+            attr = TDataStd_Name()
+            if lbl.FindAttribute(TDataStd_Name.GetID_s(), attr):
+                return str(attr.Get().ToExtString()).strip()
+            return ""
+
+        def solid_count(shape) -> int:
+            exp = TopExp_Explorer(shape, TopAbs_SOLID)
+            n = 0
+            while exp.More():
+                n += 1
+                exp.Next()
+            return n
+
+        names: list[str] = []
+
+        def collect(lbl: TDF_Label, inherited: str = "") -> None:
+            ref = TDF_Label()
+            target = ref if tool.GetReferredShape_s(lbl, ref) else lbl
+            own = label_name(lbl) or label_name(target) or inherited
+            if tool.IsAssembly_s(target):
+                children = TDF_LabelSequence()
+                tool.GetComponents_s(target, children)
+                for idx in range(1, children.Length() + 1):
+                    collect(children.Value(idx), own)
+                return
+            shp = tool.GetShape_s(target)
+            if shp.IsNull():
+                return
+            n = solid_count(shp)
+            if n == 1:
+                names.append(own)
+            elif n > 1:
+                subs = TDF_LabelSequence()
+                tool.GetSubShapes_s(target, subs)
+                sub_names: list[str] = []
+                for idx in range(1, subs.Length() + 1):
+                    sub_lbl = subs.Value(idx)
+                    sub_shp = tool.GetShape_s(sub_lbl)
+                    if not sub_shp.IsNull() and solid_count(sub_shp) == 1:
+                        sub_names.append(label_name(sub_lbl) or own)
+                if len(sub_names) == n:
+                    names.extend(sub_names)
+                else:
+                    names.extend([own] * n)
+
+        roots = TDF_LabelSequence()
+        tool.GetFreeShapes(roots)
+        for idx in range(1, roots.Length() + 1):
+            collect(roots.Value(idx))
+    except Exception:
+        logger.debug("XCAF STEP body name lookup failed for %s.", path, exc_info=True)
+        return None
+
+    if len(names) != expected_count:
+        return None
+    cleaned = [name.strip() for name in names]
+    if all(name and not _GENERIC_CAD_BODY_RE.match(name) for name in cleaned):
+        return cleaned
+    return None
+
+
+def cad_solid_names(path: Path, count: int) -> list[str]:
+    """Return human-readable names for the *count* solid bodies of *path*."""
+    if count <= 0:
+        return []
+    if count == 1:
+        return [path.stem]
+    xcaf = _step_xcaf_solid_names(path, count)
+    if xcaf is not None:
+        return xcaf
+    return [f"{path.stem} - Body {index + 1}" for index in range(count)]
+
+
+@functools.lru_cache(maxsize=8)
+def _import_cad_cached(resolved_path: str, mtime_ns: int, file_size: int) -> Any:
+    del mtime_ns, file_size
+    from pylcss.io_manager.cad_io import CADImporter
+
+    return CADImporter.import_file(resolved_path)
+
+
 def _import_file(settings: GeometrySettings) -> Any:
     path = settings.resolved_path()
     if path is None:
@@ -280,10 +435,30 @@ def _import_file(settings: GeometrySettings) -> Any:
         )
     from pylcss.io_manager.cad_io import CADImporter
 
+    if settings.source != "CAD File":
+        try:
+            return CADImporter.import_file(path)
+        except Exception as exc:
+            raise StudyError(f"Could not import {path.name}: {exc}") from exc
+
+    raw_index = settings.get_property("solid_index")
     try:
-        return CADImporter.import_file(path)
+        solid_index = int(-1 if raw_index is None else raw_index)
+    except (TypeError, ValueError) as exc:
+        raise StudyError("Body index must be an integer.") from exc
+
+    try:
+        if solid_index >= 0:
+            stat = path.stat()
+            imported = _import_cad_cached(str(path), int(stat.st_mtime_ns), int(stat.st_size))
+        else:
+            imported = CADImporter.import_file(path)
     except Exception as exc:
         raise StudyError(f"Could not import {path.name}: {exc}") from exc
+
+    if solid_index < 0:
+        return imported
+    return select_cad_solid(imported, solid_index, source_name=path.name)
 
 
 def _load_npz_shell_mesh(settings: GeometrySettings) -> Any:

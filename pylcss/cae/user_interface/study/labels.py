@@ -20,6 +20,7 @@ PROPERTY_LABELS = {'topology_minimum_solid_size_mm': 'Target Minimum Member Size
  'translate_y': 'Move Y (mm)',
  'translate_z': 'Move Z (mm)',
  'filepath': 'Source File',
+ 'solid_index': 'Body Index',
  'cad_export_filename': 'File Name',
  'cad_export_format': 'Export As',
  'element_size': 'Element Size (mm)',
@@ -350,6 +351,7 @@ PROPERTY_TOOLTIPS = {'topology_minimum_solid_size_mm': 'Length scale for the den
  'rotation_angle_deg': 'Right-hand-rule rotation angle [degrees].',
  'fuse': 'Boolean-union pattern instances. Leave off when separate bodies are required.',
  'filepath': 'Source file. Relative paths are resolved from the saved project and repository.',
+ 'solid_index': '0-based solid body index inside a multi-body CAD file (-1 imports every solid together).',
  'smoothing': 'Taubin smoothing iterations for exported STL meshes. Zero preserves the recovered '
               'geometry.',
  'code': 'CadQuery Python body. It must assign the final geometry to result.',

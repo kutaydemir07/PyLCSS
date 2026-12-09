@@ -769,6 +769,60 @@ def _equivalent_nodal_loads(
     return total
 
 
+def _check_mesh_connectivity(
+    mesh: Any,
+    supported_nodes_1based: set[int],
+    warnings: list[str],
+) -> None:
+    """Reject static single-part meshes that leave a disconnected body unsupported."""
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    conn = tet10_connectivity(mesh)
+    if conn is None:
+        raw_t = getattr(mesh, "t", None)
+        if raw_t is None:
+            return
+        conn = np.asarray(raw_t, dtype=int)[:4]
+    else:
+        conn = np.asarray(conn, dtype=int)
+    if conn.ndim != 2 or conn.shape[0] < 4 or conn.shape[1] == 0:
+        return
+    n_points = int(np.asarray(mesh.p).shape[1])
+    if n_points == 0:
+        return
+    k = conn.shape[0]
+    rows = np.tile(conn[0], k - 1)
+    cols = conn[1:].reshape(-1)
+    edge_rows = np.concatenate((rows, cols))
+    edge_cols = np.concatenate((cols, rows))
+    adj = csr_matrix(
+        (np.ones(edge_rows.size, dtype=np.int8), (edge_rows, edge_cols)),
+        shape=(n_points, n_points),
+    )
+    _n_comp, labels = connected_components(adj, directed=False)
+    body_labels = np.unique(labels[conn[0]])
+    if body_labels.size <= 1:
+        return
+    supported_0 = np.fromiter(
+        (node_id - 1 for node_id in supported_nodes_1based if 1 <= node_id <= n_points),
+        dtype=int,
+    )
+    supported_bodies = set(labels[supported_0].tolist()) if supported_0.size else set()
+    unsupported = sum(1 for cid in body_labels.tolist() if cid not in supported_bodies)
+    if unsupported > 0:
+        raise SolverBackendError(
+            f"The part mesh contains {int(body_labels.size)} disconnected solid bodies, "
+            f"and {unsupported} of them have no support or connection to a supported body. "
+            "Join touching bodies in CAD, import them as separate parts so assembly "
+            "interfaces can bond or contact them, or add supports to every body."
+        )
+    warnings.append(
+        f"The part mesh contains {int(body_labels.size)} disconnected solid bodies; "
+        "each body is independently supported."
+    )
+
+
 def _el_file_outputs(analysis_type: str) -> str:
     return "S, E, PEEQ, ENER" if analysis_type == "Nonlinear (Plastic)" else "S, E, ENER"
 
@@ -788,6 +842,7 @@ def _build_sets_and_step(
     boundary_lines: list[str] = []
     transformed_nodes: set[int] = set()
     constrained_nodes: set[int] = set()
+    supported_nodes: set[int] = set()
     n_points = int(np.asarray(mesh.p).shape[1])
     next_element = int(np.asarray(mesh.t).shape[1]) + 1
     next_node = n_points + 1
@@ -806,6 +861,7 @@ def _build_sets_and_step(
             model_lines.extend(elastic_support_deck_lines(springs, set_name, idx, next_element))
             next_element += int(springs["nodes0"].size)
             spring_count += int(springs["nodes0"].size)
+            supported_nodes.update(int(n) + 1 for n in springs["nodes0"])
             continue
         if geoms:
             node_ids = nodes_matching_geometries(mesh, geoms) + 1
@@ -830,6 +886,7 @@ def _build_sets_and_step(
         model_lines.append(f"*NSET, NSET={set_name}")
         model_lines.extend(id_lines(node_ids))
         constrained_nodes.update(int(n) for n in node_ids)
+        supported_nodes.update(int(n) for n in node_ids)
 
         fixed_dofs, transform_lines, uses_transform = _resolve_constraint_dofs_and_transform(
             constraint, geoms, set_name, f"Constraint {idx}"
@@ -870,6 +927,7 @@ def _build_sets_and_step(
         raise SolverBackendError(
             "No boundary constraints were exported to the CalculiX deck."
         )
+    _check_mesh_connectivity(mesh, supported_nodes, warnings)
 
     cload_totals: dict[tuple[int, int], float] = {}
     dload_lines: list[str] = []
