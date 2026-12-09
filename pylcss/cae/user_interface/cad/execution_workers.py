@@ -721,6 +721,41 @@ def run_topopt_job(settings, progress_callback=None, cancel_callback=None, *, so
     return _decode_lattice_references(transfer["output"], base_refs)
 
 
+def _external_run_shape_opt(study_dict, project_dir, *, progress_callback=None):
+    """Run Meta Nevergrad Shape & Size Optimization inside an isolated worker process."""
+    from pylcss.cae.studies.model import Study
+    from pylcss.cae.studies.runner import GeometryCache
+    from pylcss.cae.studies.shape_optimization import run_shape_optimization
+
+    study = Study.from_dict(dict(study_dict), project_dir)
+    result = run_shape_optimization(
+        study,
+        GeometryCache(),
+        progress_callback=progress_callback,
+    )
+    for payload in result.results.values():
+        if isinstance(payload, dict) and isinstance(payload.get("shape_opt"), dict):
+            payload["shape_opt"]["worker_pid"] = os.getpid()
+    return result
+
+
+def run_shape_opt_job(study, progress_callback=None, cancel_callback=None):
+    """Run Shape & Size Optimization in an isolated background subprocess off the GUI GIL."""
+    from pylcss.cae.studies.runner import StudyCancelled
+    from .cad_background import CadJobCancelled, run_cad_job
+
+    try:
+        return run_cad_job(
+            "shape_opt",
+            study.to_dict(),
+            study.project_dir,
+            progress_callback=progress_callback,
+            cancel_callback=cancel_callback,
+        )
+    except CadJobCancelled as exc:
+        raise StudyCancelled(str(exc)) from exc
+
+
 def _external_build_non_design(enabled, raw_regions, design_domain):
     """Build and pre-tessellate non-design face layers in an isolated subprocess."""
     from types import SimpleNamespace
@@ -1335,3 +1370,139 @@ def _external_write_cad_mesh(options, temporary):
         raise ValueError(f"Unsupported topology export: {exporter.export_format}.")
     details["worker_pid"] = os.getpid()
     return details
+
+
+def _pre_tessellate_cad_dict(shape):
+    """Build display triangulation dict inside the isolated CAD worker process."""
+    try:
+        topo_shape = shape.toCompound() if hasattr(shape, "toCompound") else (
+            shape.val() if hasattr(shape, "val") else shape
+        )
+        if not hasattr(topo_shape, "Faces"):
+            return None
+        occ_faces = topo_shape.Faces()
+        if not occ_faces:
+            return None
+        from pylcss.cae.design_studio.topology_optimization.geometry.cad_tessellation import (
+            tessellate_cad_absolute,
+        )
+
+        box = topo_shape.BoundingBox()
+        diagonal = (box.xlen ** 2 + box.ylen ** 2 + box.zlen ** 2) ** 0.5
+        verts, tris, ranges = tessellate_cad_absolute(
+            topo_shape,
+            max(1e-4, min(0.1, diagonal * 1e-3)),
+            0.5,
+            return_face_ranges=True,
+        )
+        if len(ranges) == len(occ_faces):
+            return {
+                "vertices": np.ascontiguousarray(verts, dtype=np.float64),
+                "faces": np.ascontiguousarray(tris, dtype=np.int64),
+                "face_ranges": tuple(ranges),
+            }
+    except Exception:
+        logger.debug("Optional isolated CAD display pre-tessellation skipped.", exc_info=True)
+    return None
+
+
+def _external_import_cad_part(
+    geom_values: dict,
+    project_dir: str | None = None,
+    split_solids: bool = False,
+    remap_specs: list[dict] | None = None,
+) -> dict:
+    """Import a CAD part, split multi-solid files, and tessellate in a worker process."""
+    import cadquery as cq
+
+    from pylcss.cae.studies.geometry import (
+        GeometrySettings,
+        build_part_geometry,
+        cad_solid_names,
+        cad_solids,
+    )
+    from pylcss.cae.studies.model import compute_multibody_remap
+
+    settings = GeometrySettings("Part", dict(geom_values or {}))
+    settings._project_dir = project_dir
+    shape = build_part_geometry(settings)
+    solids = cad_solids(shape)
+    raw_idx = settings.get_property("solid_index")
+    solid_idx = int(-1 if raw_idx is None else raw_idx)
+    should_split = bool(
+        split_solids
+        and settings.source == "CAD File"
+        and solid_idx < 0
+        and len(solids) > 1
+    )
+    if should_split:
+        resolved = settings.resolved_path()
+        names = (
+            cad_solid_names(resolved, len(solids))
+            if resolved is not None
+            else [f"Body {idx + 1}" for idx in range(len(solids))]
+        )
+        remapped = compute_multibody_remap(shape, list(remap_specs or [])) if remap_specs else {}
+        bodies = []
+        for solid in solids:
+            solid_wp = cq.Workplane("XY").newObject([solid])
+            bodies.append({
+                "shape": solid_wp,
+                "display_mesh": _pre_tessellate_cad_dict(solid_wp),
+            })
+        return {
+            "split": True,
+            "solid_count": len(solids),
+            "body_names": names,
+            "bodies": bodies,
+            "remapped": remapped,
+            "worker_pid": os.getpid(),
+        }
+    return {
+        "split": False,
+        "solid_count": len(solids),
+        "shape": shape,
+        "display_mesh": _pre_tessellate_cad_dict(shape),
+        "worker_pid": os.getpid(),
+    }
+
+
+def _attach_display_mesh(shape, display_mesh) -> None:
+    if shape is None or display_mesh is None:
+        return
+    topo_shape = shape.toCompound() if hasattr(shape, "toCompound") else (
+        shape.val() if hasattr(shape, "val") else shape
+    )
+    try:
+        topo_shape._pylcss_display_mesh = display_mesh
+        if shape is not topo_shape:
+            shape._pylcss_display_mesh = display_mesh
+    except Exception:
+        pass
+
+
+def run_cad_import_job(
+    geom_values: dict,
+    project_dir: str | None = None,
+    *,
+    split_solids: bool = False,
+    remap_specs: list[dict] | None = None,
+    cancel_callback=None,
+) -> dict:
+    """Run CAD import, multi-body splitting, and display tessellation in a worker process."""
+    from .cad_background import run_cad_job
+
+    payload = run_cad_job(
+        "cad_import",
+        dict(geom_values or {}),
+        project_dir,
+        bool(split_solids),
+        list(remap_specs or []) if remap_specs else None,
+        cancel_callback=cancel_callback,
+    )
+    if payload.get("split"):
+        for body in payload.get("bodies") or ():
+            _attach_display_mesh(body.get("shape"), body.get("display_mesh"))
+    else:
+        _attach_display_mesh(payload.get("shape"), payload.get("display_mesh"))
+    return payload

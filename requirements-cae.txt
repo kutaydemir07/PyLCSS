@@ -16,3 +16,4 @@ numba==0.63.1
 pymeshlab==2025.7.post1
 threadpoolctl==3.6.0
 geomdl==5.4.0
+nevergrad==1.0.4

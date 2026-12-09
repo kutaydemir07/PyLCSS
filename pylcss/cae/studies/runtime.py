@@ -50,7 +50,7 @@ __all__ = [
 
 # Study types each entry point accepts.
 _KINDS = {
-    "fea": ("fea",),
+    "fea": ("fea", "shape_opt", "size_opt"),
     "impact": ("crash",),
     "crash": ("crash",),
     "topopt": ("topopt", "lattice"),
@@ -172,7 +172,14 @@ def discover_exposed_parameters(study_data: Mapping[str, Any]) -> list[str]:
 def study_analysis(study_data: Mapping[str, Any]) -> str:
     """Return the ``cad`` entry point for a study file: fea, impact or topopt."""
     kind = str(study_data.get("kind") or "")
-    return {"fea": "fea", "crash": "impact", "topopt": "topopt", "lattice": "topopt"}.get(kind, "")
+    return {
+        "fea": "fea",
+        "crash": "impact",
+        "topopt": "topopt",
+        "shape_opt": "fea",
+        "size_opt": "fea",
+        "lattice": "topopt",
+    }.get(kind, "")
 
 
 class CadResult:

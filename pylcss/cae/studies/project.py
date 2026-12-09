@@ -82,8 +82,10 @@ def derive_study(source: Study, kind: str, name: str | None = None) -> tuple[Stu
     data["description"] = f"Created from the {source.title} study {source.name}."
     for key in ("solver", "info"):
         data.pop(key, None)
-    # Mesh settings are tuned to one solver (a crash shell mesh is no FEA mesh).
-    if kind != source.kind:
+    # Mesh settings are tuned to one solver (a crash shell mesh is no FEA mesh),
+    # except FEA, Shape Optimization, and Size Optimization share the same tetrahedral mesh.
+    shared_tet_mesh = {kind, source.kind} <= {"fea", "shape_opt", "size_opt"}
+    if kind != source.kind and not shared_tet_mesh:
         data.pop("mesh", None)
     notes: list[str] = []
     parts = data.get("parts") or []
@@ -109,10 +111,38 @@ def derive_study(source: Study, kind: str, name: str | None = None) -> tuple[Stu
             notes.append("The optimizer applies every load together; the load cases were "
                          "dropped. Keep only the loads of the case to optimize for.")
     study = Study.from_dict(data, source.project_dir)
-    if study.kind == "fea" and study.load_cases:
+    if study.kind in {"fea", "shape_opt", "size_opt"} and study.load_cases:
         names = {load.name() for load in study.loads}
         for case in study.load_cases:
             case.loads = [load for load in case.loads if load in names]
+    if shared_tet_mesh and kind != source.kind:
+        for key in (
+            "large_deflection",
+            "assembly_connection",
+            "connection_tolerance_mm",
+            "contact_friction",
+            "contact_stiffness",
+            "contact_pairs",
+        ):
+            val = source.solver.get_property(key)
+            if val is not None:
+                study.solver.set_property(key, val, push_undo=False)
+    if study.kind in {"shape_opt", "size_opt"}:
+        from .shape_optimization import auto_design_variables
+
+        if not study.solver.design_variables():
+            study.solver.set_property("design_variables", auto_design_variables(study), push_undo=False)
+        if float(study.solver.get_property("stress_limit_mpa") or 0.0) <= 0.0:
+            yields = [
+                float(p.material.get_property("yield_strength") or 0.0)
+                for p in study.parts
+                if float(p.material.get_property("yield_strength") or 0.0) > 0.0
+            ]
+            if yields:
+                # Default allowable stress at safety factor 1.5 (e.g. 250 MPa steel -> 166.7 MPa).
+                study.solver.set_property(
+                    "stress_limit_mpa", round(min(yields) / 1.5, 1), push_undo=False
+                )
     return study, notes
 
 

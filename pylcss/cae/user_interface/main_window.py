@@ -223,7 +223,10 @@ class CAEMainWindow(QtWidgets.QMainWindow):
 
         new_menu = self.file_menu.addMenu("New Study")
         for kind, label in (("fea", "FEA"), ("crash", "Crash"),
-                            ("topopt", "Topology Optimization"), ("lattice", "Lattice Infill")):
+                            ("topopt", "Topology Optimization"),
+                            ("shape_opt", "Shape Optimization"),
+                            ("size_opt", "Size Optimization"),
+                            ("lattice", "Lattice Infill")):
             new_menu.addAction(
                 label, lambda k=kind: self._open_in_setup(lambda: self.cad_widget.new_study(k))
             )

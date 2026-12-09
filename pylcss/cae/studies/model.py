@@ -26,7 +26,7 @@ from .conditions import (
     LoadSettings,
     SupportSettings,
 )
-from .geometry import GeometrySettings
+from .geometry import GeometrySettings, cad_solid_names, cad_solids
 from .materials import MaterialSettings
 from .meshing import MeshSettings, ShellSectionSettings
 from .selection import SelectionSettings
@@ -42,12 +42,23 @@ STUDY_KINDS = {
     "fea": "FEA",
     "crash": "Crash",
     "topopt": "Topology Optimization",
+    "shape_opt": "Shape Optimization",
+    "size_opt": "Size Optimization",
     "lattice": "Lattice Infill",
 }
 # Names for lists where the full type name is too long.
-STUDY_SHORT_NAMES = {"fea": "FEA", "crash": "Crash", "topopt": "TopOpt", "lattice": "Lattice"}
+STUDY_SHORT_NAMES = {
+    "fea": "FEA",
+    "crash": "Crash",
+    "topopt": "TopOpt",
+    "shape_opt": "Shape",
+    "size_opt": "Size",
+    "lattice": "Lattice",
+}
 # Study types that analyse exactly one body.
 SINGLE_PART_KINDS = frozenset({"topopt", "lattice"})
+# Parametric / mesh-morphing structural optimization study types.
+SHAPE_SIZE_KINDS = frozenset({"shape_opt", "size_opt"})
 
 
 def solver_settings_class(kind: str) -> type[SettingsBlock]:
@@ -61,6 +72,10 @@ def solver_settings_class(kind: str) -> type[SettingsBlock]:
         )
 
         return TopologyOptimizationSettings
+    if kind in SHAPE_SIZE_KINDS:
+        from .shape_optimization import ShapeOptSolverSettings
+
+        return ShapeOptSolverSettings
     if kind == "lattice":
         from pylcss.cae.design_studio.topology_optimization.integration.lattice_infill import (
             LatticeInfillSettings,
@@ -178,6 +193,75 @@ def _condition_from_dict(cls, data: dict[str, Any]):
     )
 
 
+def compute_multibody_remap(
+    shape: Any,
+    specs: list[dict[str, Any]],
+) -> dict[tuple[str, int], dict[int, list[int]]]:
+    """Map entity selections on a combined multi-solid CAD *shape* onto each solid.
+
+    Designed to run inside an isolated worker process so the GUI thread never
+    invokes OpenCASCADE topology queries. Returns ``{(kind, index): {solid_i: [new_idx, ...]}}``.
+    """
+    solids = cad_solids(shape)
+    if len(solids) <= 1 or not specs:
+        return {}
+
+    import cadquery as cq
+
+    whole_wp = shape if isinstance(shape, cq.Workplane) else cq.Workplane("XY").newObject([shape])
+    solid_wps = [cq.Workplane("XY").newObject([solid]) for solid in solids]
+    entity_cache: dict[str, tuple[list[Any], list[list[Any]]]] = {}
+
+    def _entity_lists(entity_type: str) -> tuple[list[Any], list[list[Any]]]:
+        key = str(entity_type or "Face").title()
+        if key not in entity_cache:
+            getter = {"Face": "faces", "Edge": "edges", "Vertex": "vertices"}.get(key, "faces")
+            whole_entities = list(getattr(whole_wp, getter)().vals())
+            sub_entities = [list(getattr(wp, getter)().vals()) for wp in solid_wps]
+            entity_cache[key] = (whole_entities, sub_entities)
+        return entity_cache[key]
+
+    def _locate(entities: list[Any], entity_type: str) -> dict[int, list[int]]:
+        _, sub_lists = _entity_lists(entity_type)
+        grouped: dict[int, list[int]] = {}
+        for ent in entities:
+            for solid_i, sub_ents in enumerate(sub_lists):
+                for new_i, candidate in enumerate(sub_ents):
+                    if ent.isSame(candidate):
+                        grouped.setdefault(solid_i, []).append(new_i)
+                        break
+                else:
+                    continue
+                break
+        return grouped
+
+    remapped: dict[tuple[str, int], dict[int, list[int]]] = {}
+    for spec in specs:
+        key = (str(spec["kind"]), int(spec["index"]))
+        sel_values = spec.get("selection") or {}
+        method = str(sel_values.get("selector_type") or "Picked")
+        entity_type = str(sel_values.get("entity_type") or "Face").title()
+        if method == "Picked":
+            raw = str(sel_values.get("picked_entity_indices") or "")
+            indices = [int(tok) for tok in raw.split(",") if tok.strip().isdigit()]
+            if not indices:
+                continue
+            whole_ents, _ = _entity_lists(entity_type)
+            picked = [whole_ents[i] for i in indices if 0 <= i < len(whole_ents)]
+            grouped = _locate(picked, entity_type)
+        else:
+            sel = SelectionSettings("remap", sel_values)
+            try:
+                resolved_sel = sel.resolve(shape)
+                ents = list((resolved_sel or {}).get("entities") or [])
+                grouped = _locate(ents, entity_type)
+            except StudyError:
+                grouped = {}
+        if grouped:
+            remapped[key] = grouped
+    return remapped
+
+
 class Study:
     """Definition of one FEA, crash, topology or lattice-infill study."""
 
@@ -208,7 +292,7 @@ class Study:
 
     @property
     def uses_mesh(self) -> bool:
-        return self.kind in {"fea", "crash"}
+        return self.kind in {"fea", "crash", "shape_opt", "size_opt"}
 
     @property
     def uses_material(self) -> bool:
@@ -216,7 +300,7 @@ class Study:
 
     def fea_is_nonlinear(self) -> bool:
         """A static FEA with large deflection or a plastic part material."""
-        if self.kind != "fea" or self.solver.is_modal:
+        if self.kind not in {"fea", "shape_opt", "size_opt"} or getattr(self.solver, "is_modal", False):
             return False
         return bool(self.solver.get_property("large_deflection")) or any(
             part.material.get_property("plasticity") == "Bilinear Isotropic Hardening"
@@ -225,11 +309,11 @@ class Study:
 
     @property
     def uses_supports(self) -> bool:
-        return self.kind in {"fea", "crash", "topopt"}
+        return self.kind in {"fea", "crash", "topopt", "shape_opt", "size_opt"}
 
     @property
     def uses_loads(self) -> bool:
-        return self.kind in {"fea", "topopt"}
+        return self.kind in {"fea", "topopt", "shape_opt", "size_opt"}
 
     @property
     def single_part(self) -> bool:
@@ -264,14 +348,196 @@ class Study:
             # New crash studies start with an elastoplastic structural steel so
             # a scratch run absorbs energy rather than staying purely elastic.
             part.material.set_property("preset", "Steel (Structural A36)", push_undo=False)
-        elif self.kind == "fea":
+        elif self.kind in {"fea", "shape_opt", "size_opt"}:
             # Populate reference ductile yield strength (250 MPa) so Safety Factor
-            # works out of the box on newly added FEA parts.
+            # works out of the box on newly added FEA and shape/size parts.
             part.material.set_property("preset", "Steel (Structural)", push_undo=False)
         part.geometry.set_name(name)
         self.parts.append(part)
         self.set_project_dir(self.project_dir)
         return part
+
+    def multibody_remap_specs(self, part: Part) -> list[dict[str, Any]]:
+        """Return pure-Python selection descriptors targeting *part* for worker remapping."""
+        if part not in self.parts:
+            return []
+        old_name = part.name
+        insert_at = self.parts.index(part)
+        specs: list[dict[str, Any]] = []
+        if part.refinement.picked_indices() and str(part.refinement.get_property("selector_type") or "Picked") == "Picked":
+            specs.append({"kind": "refinement", "index": 0, "selection": part.refinement.values()})
+        for idx, ctrl in enumerate(self.mesh_controls):
+            if (ctrl.part or old_name) == old_name and str(ctrl.selection.get_property("selector_type") or "Picked") == "Picked":
+                specs.append({"kind": "control", "index": idx, "selection": ctrl.selection.values()})
+        for kind, items in (("support", self.supports), ("load", self.loads)):
+            for idx, item in enumerate(items):
+                sel = item.selection
+                target = str(sel.get_property("part") or "")
+                if target != old_name and not (target == "" and insert_at == 0):
+                    continue
+                if not getattr(item, "needs_selection", lambda: True)() or sel.is_condition():
+                    continue
+                specs.append({"kind": kind, "index": idx, "selection": sel.values()})
+        return specs
+
+    def apply_multibody_split(
+        self,
+        part: Part,
+        solid_count: int,
+        *,
+        body_names: list[str] | None = None,
+        remapped: dict[tuple[str, int], dict[int, list[int]]] | None = None,
+    ) -> list[Part]:
+        """Apply a multi-solid split using precomputed names and remapped indices (no OCCT)."""
+        if self.single_part or part not in self.parts or solid_count <= 1:
+            return []
+        if part.geometry.source != "CAD File":
+            return []
+        raw_idx = part.geometry.get_property("solid_index")
+        if int(-1 if raw_idx is None else raw_idx) >= 0:
+            return []
+
+        resolved = part.geometry.resolved_path()
+        names = (
+            list(body_names)
+            if body_names and len(body_names) == solid_count
+            else (
+                cad_solid_names(resolved, solid_count)
+                if resolved is not None
+                else [f"{part.name} - Body {idx + 1}" for idx in range(solid_count)]
+            )
+        )
+        remap_map = remapped or {}
+        old_name = part.name
+        insert_at = self.parts.index(part)
+        geom_values = part.geometry.values()
+        mat_values = part.material.values()
+        sec_values = part.section.values()
+
+        first_name = self.unique_name(names[0], (p.name for p in self.parts if p is not part))
+        part.name = first_name
+        part.geometry.set_name(first_name)
+        part.geometry.set_property("solid_index", 0, push_undo=False)
+
+        created: list[Part] = [part]
+        for index in range(1, solid_count):
+            new_part = self.add_part(names[index])
+            self.parts.remove(new_part)
+            self.parts.insert(insert_at + index, new_part)
+            new_geom = dict(geom_values)
+            new_geom["solid_index"] = index
+            new_part.geometry.update(new_geom)
+            new_part.material.update(mat_values)
+            new_part.section.update(sec_values)
+            new_part.geometry.set_name(new_part.name)
+            new_part.refinement.set_property("part", new_part.name)
+            created.append(new_part)
+
+        part.refinement.set_property("part", created[0].name)
+        if part.refinement.picked_indices() and str(part.refinement.get_property("selector_type") or "Picked") == "Picked":
+            ref_groups = remap_map.get(("refinement", 0), {})
+            part.refinement.set_picked_entities(ref_groups.get(0, []))
+            for solid_i, new_indices in ref_groups.items():
+                if 0 < solid_i < len(created):
+                    created[solid_i].refinement.set_picked_entities(new_indices)
+
+        new_controls: list[MeshControl] = []
+        for idx, ctrl in enumerate(self.mesh_controls):
+            if (ctrl.part or old_name) != old_name:
+                new_controls.append(ctrl)
+                continue
+            groups = remap_map.get(("control", idx), {})
+            if groups and str(ctrl.selection.get_property("selector_type") or "Picked") == "Picked":
+                for pos, (solid_i, new_indices) in enumerate(sorted(groups.items())):
+                    target_name = created[solid_i].name
+                    clone_sel = ctrl.selection.copy()
+                    clone_sel.set_property("part", target_name)
+                    clone_sel.set_picked_entities(new_indices)
+                    cname = ctrl.name if pos == 0 else self.unique_name(
+                        ctrl.name, (c.name for c in new_controls)
+                    )
+                    new_controls.append(MeshControl(cname, target_name, ctrl.size_mm, clone_sel))
+                continue
+            ctrl.part = created[0].name
+            ctrl.selection.set_property("part", created[0].name)
+            new_controls.append(ctrl)
+        self.mesh_controls = new_controls
+
+        def _remap_list(items: list[Any], kind: str) -> list[Any]:
+            is_load = kind == "load"
+            remapped_items: list[Any] = []
+            existing_names = {item.name() for item in items}
+            for idx, item in enumerate(items):
+                sel = item.selection
+                target_part = str(sel.get_property("part") or "")
+                if target_part != old_name and not (target_part == "" and insert_at == 0):
+                    remapped_items.append(item)
+                    continue
+                if not getattr(item, "needs_selection", lambda: True)() or sel.is_condition():
+                    sel.set_property("part", created[0].name)
+                    remapped_items.append(item)
+                    continue
+                method = str(sel.get_property("selector_type") or "Picked")
+                groups = remap_map.get((kind, idx), {})
+                if not groups:
+                    sel.set_property("part", created[0].name)
+                    if method == "Picked":
+                        sel.set_picked_entities([])
+                    remapped_items.append(item)
+                    continue
+                for pos, (solid_i, new_indices) in enumerate(sorted(groups.items())):
+                    target_name = created[solid_i].name
+                    if pos == 0:
+                        target_item = item
+                    else:
+                        target_item = item.copy()
+                        new_name = self.unique_name(item.name(), existing_names)
+                        existing_names.add(new_name)
+                        target_item.set_name(new_name)
+                        if is_load:
+                            for case in self.load_cases:
+                                if item.name() in case.loads and new_name not in case.loads:
+                                    case.loads.append(new_name)
+                                    if item.name() in case.factors:
+                                        case.factors[new_name] = case.factors[item.name()]
+                    target_item.selection.set_property("part", target_name)
+                    if method == "Picked":
+                        target_item.selection.set_picked_entities(new_indices)
+                    elif method == "Index" and new_indices:
+                        target_item.selection.set_property("face_index", int(new_indices[0]))
+                    remapped_items.append(target_item)
+            return remapped_items
+
+        self.supports = _remap_list(self.supports, "support")
+        self.loads = _remap_list(self.loads, "load")
+        if self.impact is not None:
+            imp_part = str(self.impact.selection.get_property("part") or "")
+            if imp_part == old_name or (imp_part == "" and insert_at == 0):
+                self.impact.selection.set_property("part", created[0].name)
+        if callable(getattr(self.solver, "rename_contact_part", None)):
+            self.solver.rename_contact_part(old_name, created[0].name)
+        self.set_project_dir(self.project_dir)
+        return created
+
+    def split_multibody_part(
+        self,
+        part: Part,
+        shape: Any,
+        *,
+        body_names: list[str] | None = None,
+    ) -> list[Part]:
+        """Split a multi-solid CAD *part* into one Part per solid body."""
+        solids = cad_solids(shape)
+        if len(solids) <= 1:
+            return []
+        specs = self.multibody_remap_specs(part)
+        remapped = compute_multibody_remap(shape, specs) if specs else {}
+        return self.apply_multibody_split(
+            part,
+            len(solids),
+            body_names=body_names,
+            remapped=remapped,
+        )
 
     def enabled_supports(self) -> list[SupportSettings]:
         return [support for support in self.supports if support.is_enabled()]
@@ -302,7 +568,7 @@ class Study:
 
     def load_case_list(self) -> list[LoadCase]:
         """Defined load cases, or one case with every active (unsuppressed) load."""
-        if self.kind not in {"fea", "topopt"} or not self.load_cases:
+        if self.kind not in {"fea", "topopt", "shape_opt", "size_opt"} or not self.load_cases:
             return [LoadCase("Load Case 1", [load.name() for load in self.enabled_loads()])]
         return list(self.load_cases)
 
@@ -448,7 +714,7 @@ class Study:
             else:
                 issues.append(f"A {self.title} study analyses exactly one part.")
         modal = self.kind == "fea" and getattr(self.solver, "is_modal", False)
-        if self.kind in {"fea", "topopt"}:
+        if self.kind in {"fea", "topopt", "shape_opt", "size_opt"}:
             for part in self.parts:
                 if part.geometry.is_mesh_source():
                     issues.append(
@@ -483,7 +749,7 @@ class Study:
                     issues.append("Add a load.")
             else:
                 issues.append("Add a load or a non-zero prescribed displacement.")
-        if self.kind == "fea":
+        if self.kind in {"fea", "shape_opt", "size_opt"}:
             part_names = {p.name for p in self.parts}
             try:
                 base_size = float(self.mesh.get_property("element_size") or 0.0)
@@ -555,10 +821,11 @@ class Study:
                 for load in active_loads:
                     if load.load_type == "Moment" and load.get_property("moment_behavior") == "Rigid":
                         issues.append(f"{load.name()}: a rigid moment works in single-part studies.")
-            from .solvers import FEA_ANALYSIS_TYPES
+            if self.kind == "fea":
+                from .solvers import FEA_ANALYSIS_TYPES
 
-            if str(self.solver.get_property("analysis_type") or "") not in FEA_ANALYSIS_TYPES:
-                issues.append("Solver: choose Static Structural or Modal as the analysis type.")
+                if str(self.solver.get_property("analysis_type") or "") not in FEA_ANALYSIS_TYPES:
+                    issues.append("Solver: choose Static Structural or Modal as the analysis type.")
             conn_mode = str(self.solver.get_property("assembly_connection") or "Automatic Bonded")
             pair_types = set()
             if len(self.parts) > 1 and not modal:
@@ -795,7 +1062,7 @@ class Study:
                 issues.append(f"{condition.name()}: pick the {entity}s in the viewer.")
         known_loads = {load.name() for load in self.loads}
         enabled_load_names = {load.name() for load in active_loads}
-        if self.kind in {"fea", "topopt"} and not modal and self.load_cases:
+        if self.kind in {"fea", "topopt", "shape_opt", "size_opt"} and not modal and self.load_cases:
             case_names = [case.name.strip().casefold() for case in self.load_cases]
             if not all(case_names) or len(case_names) != len(set(case_names)):
                 issues.append(
@@ -840,6 +1107,36 @@ class Study:
                         issues.append(
                             f"Load case {case.name}: select at least one active (unsuppressed, non-zero) load."
                         )
+        if self.kind in SHAPE_SIZE_KINDS and self.solver is not None:
+            enabled_vars = self.solver.enabled_variables()
+            if not enabled_vars:
+                issues.append(
+                    "Optimization: add and enable at least one design variable (or click Suggest)."
+                )
+            else:
+                part_names = {p.name for p in self.parts}
+                for var in enabled_vars:
+                    lo = var.get("min", 0.0)
+                    hi = var.get("max", 0.0)
+                    if not (_math.isfinite(lo) and _math.isfinite(hi)) or lo >= hi:
+                        issues.append(
+                            f"Optimization: variable {var['name']!r} requires Min < Max."
+                        )
+                    vpart = str(var.get("part") or "")
+                    if vpart and vpart not in part_names:
+                        issues.append(
+                            f"Optimization: variable {var['name']!r} references unknown part {vpart!r}."
+                        )
+                    if var.get("kind") == "cad_param" and not str(var.get("parameter") or "").strip():
+                        issues.append(
+                            f"Optimization: CAD variable {var['name']!r} needs a parameter name."
+                        )
+            try:
+                budget_val = int(self.solver.get_property("budget") or 0)
+            except (TypeError, ValueError):
+                budget_val = 0
+            if budget_val < 2:
+                issues.append("Optimization: Nevergrad evaluation budget must be at least 2.")
         return issues
 
     # -- persistence --------------------------------------------------------

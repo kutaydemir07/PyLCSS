@@ -5,6 +5,7 @@
 import numpy as np
 
 PLASTIC_STRAIN_FIELD = "Equivalent Plastic Strain"
+SHAPE_CHANGE_FIELD = "Shape Change (mm)"
 
 DISPLACEMENT_COMPONENT_FIELDS = ("Displacement X", "Displacement Y", "Displacement Z")
 # Tensor columns as CalculiX writes them: xx, yy, zz, xy, yz, zx.
@@ -46,6 +47,7 @@ FIELD_UNITS = {
     "MaxPrincipal": "MPa", "MidPrincipal": "MPa", "MinPrincipal": "MPa", "StressIntensity": "MPa",
     "StressXX": "MPa", "StressYY": "MPa", "StressZZ": "MPa",
     "StressXY": "MPa", "StressYZ": "MPa", "StressZX": "MPa",
+    "ShapeChange": "mm",
 }
 
 
@@ -125,6 +127,11 @@ def derived_nodal_field(data, field):
     if mesh is None or not hasattr(mesh, "p"):
         return None
     n_points = int(np.asarray(mesh.p).shape[1])
+    if field == SHAPE_CHANGE_FIELD:
+        values = np.asarray(data.get("shape_change_mm") if data.get("shape_change_mm") is not None else [], dtype=float).reshape(-1)
+        if values.size != n_points:
+            return None
+        return values, "ShapeChange", "Shape Change (mm)"
     if field in DISPLACEMENT_COMPONENT_FIELDS:
         displacement = np.asarray(data.get("displacement") if data.get("displacement") is not None else [], dtype=float).reshape(-1)
         if displacement.size != 3 * n_points:
@@ -195,6 +202,8 @@ def available_result_fields(data):
             fields.extend(STRAIN_COMPONENT_FIELDS)
         if has_field(data, "plastic_strain"):
             fields.append(PLASTIC_STRAIN_FIELD)
+        if has_field(data, "shape_change_mm"):
+            fields.append(SHAPE_CHANGE_FIELD)
     elif kind == "topopt_voxel":
         source = data.get("topology_source") or data
         generated = bool(data.get("generated_lattice"))

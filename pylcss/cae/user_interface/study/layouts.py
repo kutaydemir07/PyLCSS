@@ -37,7 +37,7 @@ def _on(name: str):
 def geometry_layout(study: Study | None = None) -> list:
     source = _is
     source_options: dict = {}
-    if study is not None and study.kind in {"fea", "topopt"}:
+    if study is not None and study.kind in {"fea", "topopt", "shape_opt", "size_opt"}:
         source_options = {
             "items": [item for item in GEOMETRY_SOURCES if item not in MESH_SOURCES]
         }
@@ -109,7 +109,7 @@ def _bilinear_law(study: Study, block) -> bool:
     """Whether the material solves the bilinear plastic law (yield + hardening)."""
     if study.kind == "crash":
         return True
-    return study.kind == "fea" and block.get_property("plasticity") == "Bilinear Isotropic Hardening"
+    return study.kind in {"fea", "shape_opt", "size_opt"} and block.get_property("plasticity") == "Bilinear Isotropic Hardening"
 
 
 def material_layout(study: Study) -> list:
@@ -127,7 +127,7 @@ def material_layout(study: Study) -> list:
         Field("density", "Density (kg/m³)", minimum=0.0, options={"scale": 1e12},
               tooltip="Mass density (steel: 7850 kg/m³). The solvers use tonne/mm³."),
     ]
-    if study.kind in {"fea", "topopt", "crash"}:
+    if study.kind in {"fea", "topopt", "crash", "shape_opt", "size_opt"}:
         fields.append(Field(
             "yield_strength", "Yield strength (MPa)", lambda block: not flow_curve(block),
             minimum=0.0, special_zero="Not set",
@@ -135,7 +135,7 @@ def material_layout(study: Study) -> list:
                     "of the yield safety factor in FEA. FEA with bilinear isotropic hardening "
                     "and impact studies use it as the yield point.",
         ))
-    if study.kind == "fea":
+    if study.kind in {"fea", "shape_opt", "size_opt"}:
         brittle = lambda block: str(block.get_property("failure_criterion") or "").endswith("(Brittle)")  # noqa: E731
         fields.append(Field(
             "failure_criterion", "Safety factor basis",
@@ -173,7 +173,7 @@ def material_layout(study: Study) -> list:
                 empty_text="Add points from yield (plastic strain 0) upward, or paste two columns.",
             )},
         ))
-    if study.kind in {"fea", "crash"}:
+    if study.kind in {"fea", "crash", "shape_opt", "size_opt"}:
         fields.append(Field(
             "tangent_modulus", "Tangent modulus (MPa)", minimum=0.0,
             visible=lambda block: float(block.get_property("yield_strength") or 0.0) > 0.0
@@ -270,7 +270,7 @@ def mesh_layout(study: Study) -> list:
         Field("element_size", "Element size (mm)", minimum=0.0),
         *([Field("refinement_size", "Local face size (mm)", minimum=0.0,
                  tooltip="Target size on the selected CAD faces. Zero disables local refinement.")]
-          if study.kind == "fea" else []),
+          if study.kind in {"fea", "shape_opt", "size_opt"} else []),
         Section("Sizing and algorithm", [
             Field("curvature_elements", "Elements per circle", minimum=0, maximum=360,
                   special_zero="Off",
@@ -285,7 +285,7 @@ def mesh_layout(study: Study) -> list:
                      tooltip="Size ratio between neighbouring elements in the transition from a "
                              "local face size to the element size, for example 1.2. Default "
                              "spreads the transition over two element sizes.")]
-              if study.kind == "fea" else []),
+              if study.kind in {"fea", "shape_opt", "size_opt"} else []),
             Field("mesh_algorithm", "Volume mesher", _not("mesh_type", "Shell"), options={
                 "labels": {"Delaunay": "Delaunay", "Frontal": "Frontal",
                            "HXT": "HXT (parallel Delaunay)"},
@@ -319,13 +319,13 @@ def support_layout(study: Study) -> list:
     if study.kind == "crash":
         items, labels = list(CRASH_SUPPORT_TYPES), CRASH_SUPPORT_LABELS
     else:
-        items = list(FEA_SUPPORT_TYPES if study.kind == "fea" else TOPOPT_SUPPORT_TYPES)
+        items = list(FEA_SUPPORT_TYPES if study.kind in {"fea", "shape_opt", "size_opt"} else TOPOPT_SUPPORT_TYPES)
         labels = SUPPORT_LABELS
     displacement = _is("support_type", "Displacement")
     cylindrical = _is("support_type", "Cylindrical")
     fields: list = [Field("support_type", "Type",
                           options={"items": items, "labels": labels})]
-    if study.kind == "fea":
+    if study.kind in {"fea", "shape_opt", "size_opt"}:
         for name, label, tip in (
             ("radial", "Radial", "Hold the face at its radius: no growth or shrinkage of the bore or shaft."),
             ("axial", "Axial", "Hold the face against sliding along the cylinder axis."),
@@ -362,7 +362,7 @@ def load_layout(study: Study) -> list:
         and str(block.get_property("force_definition") or "Components") == "Magnitude and Direction"
     )
     rotation = _is("load_type", "Rotational Velocity")
-    fea = study.kind == "fea"
+    fea = study.kind in {"fea", "shape_opt", "size_opt"}
     items = list(LOAD_TYPES if fea else [t for t in LOAD_TYPES if t != "Rotational Velocity"])
     gravity_note = (" In topology optimization it is the weight of the current design and "
                     "needs another load.") if study.kind == "topopt" else ""
@@ -391,7 +391,7 @@ def load_layout(study: Study) -> list:
           for axis in "xyz"),
         *(Field(f"moment_{axis}", f"M{axis} (N·mm)", _is("load_type", "Moment"),
                 tooltip=f"Moment about global {axis.upper()} in N·mm.")
-          for axis in "xyz" if study.kind in {"fea", "topopt"}),
+          for axis in "xyz" if study.kind in {"fea", "topopt", "shape_opt", "size_opt"}),
     ]
     if fea:
         fields.append(Field(
@@ -586,3 +586,80 @@ def crash_solver_layout(study: Study | None = None) -> list:
             Field("external_timeout_s", "Timeout (s)", minimum=1.0),
         ]),
     ]
+
+
+def shape_opt_solver_layout(study: Study) -> list:
+    """Goal, constraints, Nevergrad optimizer, morphing protection, and FEA connection controls."""
+    def contact(block):
+        pairs = {
+            str(pair.get("type"))
+            for pair in block.get_property("contact_pairs") or []
+            if isinstance(pair, dict)
+        }
+        return block.get_property("assembly_connection") in {
+            "Frictionless Contact", "Frictional Contact",
+        } or bool(pairs & {"Frictionless", "Frictional"})
+
+    def connected(block):
+        pairs = {
+            str(pair.get("type"))
+            for pair in block.get_property("contact_pairs") or []
+            if isinstance(pair, dict)
+        }
+        return (
+            block.get_property("assembly_connection") != "None (Disconnected)"
+            or bool(pairs - {"None"})
+        )
+
+    fields: list = [
+        Section("Goal and Constraints", [
+            Field("objective", "Objective",
+                  tooltip="Quantity minimized while satisfying every active constraint."),
+            Field("stress_limit_mpa", "Max Von Mises stress (MPa)", minimum=0.0, special_zero="Off",
+                  tooltip="Upper stress limit (e.g. 170 MPa). Zero disables the stress constraint."),
+            Field("stress_metric", "Stress metric",
+                  visible=lambda b: float(b.get_property("stress_limit_mpa") or 0.0) > 0.0
+                  or str(b.get_property("objective")) == "Minimize Peak Stress",
+                  tooltip="Peak Nodal checks the maximum nodal Von Mises stress. P99.5 / P99 (Robust) "
+                          "dampens single-node corner singularities while still reporting true peak."),
+            Field("displacement_limit_mm", "Max displacement (mm)", minimum=0.0, special_zero="Off",
+                  tooltip="Upper displacement limit in mm. Zero disables the displacement constraint."),
+            Field("mass_limit_kg", "Max mass (kg)", minimum=0.0, special_zero="Off",
+                  tooltip="Upper total mass limit in kg. Zero disables the mass constraint."),
+        ]),
+        Section("Run Settings", [
+            Field("budget", "Evaluations", minimum=2, maximum=500,
+                  tooltip="Number of design evaluations beyond the baseline (16–30 is typical)."),
+        ]),
+        Section("Advanced", [
+            Field("optimizer_name", "Algorithm",
+                  tooltip="NGOpt adapts automatically to variable count and budget (recommended)."),
+            Field("seed", "Random seed", minimum=0, maximum=999999, special_zero="Random",
+                  tooltip="Fixed seed for repeatable runs (0 = random)."),
+            Field("freeze_supports", "Freeze support faces",
+                  tooltip="Keep support faces fixed during surface shape morphing."),
+            Field("freeze_loads", "Freeze load faces",
+                  tooltip="Keep loaded faces fixed during surface shape morphing."),
+            Field("symmetry_plane", "Symmetry plane",
+                  tooltip="Keep nodes on the part midplane fixed normal to this axis."),
+            Field("mesh_quality_min_jacobian", "Minimum element quality", minimum=0.001, maximum=0.5,
+                  tooltip="Reject heavily distorted morphed candidates automatically."),
+            Field("large_deflection", "Large deflection"),
+            Field("external_work_dir", "Working folder"),
+            Field("external_timeout_s", "Timeout (s)", minimum=1.0),
+        ], collapsed=True),
+    ]
+    if len(study.parts) > 1:
+        fields.append(Section("Assembly connections", [
+            Field("assembly_connection", "Connection type"),
+            Field("connection_tolerance_mm", "Search tolerance (mm)", connected, minimum=0.0),
+            Field("contact_friction", "Friction coefficient",
+                  lambda b: b.get_property("assembly_connection") == "Frictional Contact",
+                  minimum=0.0),
+            Field("contact_stiffness", "Contact stiffness (N/mm³)", contact, minimum=0.0,
+                  special_zero="Automatic"),
+            Field("contact_pairs", "Pair overrides",
+                  options={"span": True, "editor": lambda block, commit: ContactPairTable(
+                      block, [part.name for part in study.parts], commit)}),
+        ], collapsed=True))
+    return fields

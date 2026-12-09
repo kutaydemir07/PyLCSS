@@ -318,92 +318,50 @@ def select_cad_solid(shape: Any, solid_index: int, *, source_name: str = "CAD fi
     return cq.Workplane("XY").newObject([solids[solid_index]])
 
 
-def _step_xcaf_solid_names(path: Path, expected_count: int) -> list[str] | None:
-    """Read component/body names from an assembly STEP file via OpenCASCADE XCAF."""
+_STEP_BREP_NAME_RE = re.compile(r"MANIFOLD_SOLID_BREP\s*\(\s*'([^']*)'")
+_STEP_NAUO_NAME_RE = re.compile(r"NEXT_ASSEMBLY_USAGE_OCCURRENCE\s*\(\s*'[^']*'\s*,\s*'([^']*)'")
+_STEP_PRODUCT_NAME_RE = re.compile(r"PRODUCT\s*\(\s*'[^']*'\s*,\s*'([^']*)'")
+
+
+def _step_solid_names(path: Path | str, expected_count: int) -> list[str] | None:
+    """Read solid or assembly-component names from STEP text without OCCT XCAF."""
+    path = Path(path)
     if path.suffix.lower() not in {".step", ".stp"} or expected_count <= 1:
         return None
     try:
-        from OCP.IFSelect import IFSelect_RetDone
-        from OCP.STEPCAFControl import STEPCAFControl_Reader
-        from OCP.TCollection import TCollection_ExtendedString
-        from OCP.TDataStd import TDataStd_Name
-        from OCP.TDF import TDF_Label, TDF_LabelSequence
-        from OCP.TDocStd import TDocStd_Document
-        from OCP.TopAbs import TopAbs_SOLID
-        from OCP.TopExp import TopExp_Explorer
-        from OCP.XCAFDoc import XCAFDoc_DocumentTool
-    except Exception:
-        return None
-
-    try:
-        doc = TDocStd_Document(TCollection_ExtendedString("MDTV-XCAF"))
-        reader = STEPCAFControl_Reader()
-        reader.SetNameMode(True)
-        if reader.ReadFile(str(path)) != IFSelect_RetDone:
+        if path.stat().st_size > 64 * 1024 * 1024:
             return None
-        if not reader.Transfer(doc):
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+    # Unwrap STEP statements that span multiple lines inside DATA;.
+    data_pos = text.find("DATA;")
+    body = text[data_pos:] if data_pos >= 0 else text
+    flat = re.sub(r"\s*\r?\n\s*", " ", body)
+
+    def _accept(candidates: list[str]) -> list[str] | None:
+        if len(candidates) != expected_count:
             return None
-        tool = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
-
-        def label_name(lbl: TDF_Label) -> str:
-            attr = TDataStd_Name()
-            if lbl.FindAttribute(TDataStd_Name.GetID_s(), attr):
-                return str(attr.Get().ToExtString()).strip()
-            return ""
-
-        def solid_count(shape) -> int:
-            exp = TopExp_Explorer(shape, TopAbs_SOLID)
-            n = 0
-            while exp.More():
-                n += 1
-                exp.Next()
-            return n
-
-        names: list[str] = []
-
-        def collect(lbl: TDF_Label, inherited: str = "") -> None:
-            ref = TDF_Label()
-            target = ref if tool.GetReferredShape_s(lbl, ref) else lbl
-            own = label_name(lbl) or label_name(target) or inherited
-            if tool.IsAssembly_s(target):
-                children = TDF_LabelSequence()
-                tool.GetComponents_s(target, children)
-                for idx in range(1, children.Length() + 1):
-                    collect(children.Value(idx), own)
-                return
-            shp = tool.GetShape_s(target)
-            if shp.IsNull():
-                return
-            n = solid_count(shp)
-            if n == 1:
-                names.append(own)
-            elif n > 1:
-                subs = TDF_LabelSequence()
-                tool.GetSubShapes_s(target, subs)
-                sub_names: list[str] = []
-                for idx in range(1, subs.Length() + 1):
-                    sub_lbl = subs.Value(idx)
-                    sub_shp = tool.GetShape_s(sub_lbl)
-                    if not sub_shp.IsNull() and solid_count(sub_shp) == 1:
-                        sub_names.append(label_name(sub_lbl) or own)
-                if len(sub_names) == n:
-                    names.extend(sub_names)
-                else:
-                    names.extend([own] * n)
-
-        roots = TDF_LabelSequence()
-        tool.GetFreeShapes(roots)
-        for idx in range(1, roots.Length() + 1):
-            collect(roots.Value(idx))
-    except Exception:
-        logger.debug("XCAF STEP body name lookup failed for %s.", path, exc_info=True)
+        cleaned = [name.strip() for name in candidates]
+        if all(name and not _GENERIC_CAD_BODY_RE.match(name) for name in cleaned):
+            return cleaned
         return None
 
-    if len(names) != expected_count:
-        return None
-    cleaned = [name.strip() for name in names]
-    if all(name and not _GENERIC_CAD_BODY_RE.match(name) for name in cleaned):
-        return cleaned
+    for pattern in (_STEP_BREP_NAME_RE, _STEP_NAUO_NAME_RE):
+        matched = _accept(pattern.findall(flat))
+        if matched is not None:
+            return matched
+
+    products = _STEP_PRODUCT_NAME_RE.findall(flat)
+    matched = _accept(products)
+    if matched is not None:
+        return matched
+    if len(products) == expected_count + 1:
+        # Assembly STEP files declare one root assembly PRODUCT before the child parts.
+        matched = _accept(products[1:])
+        if matched is not None:
+            return matched
     return None
 
 
@@ -413,9 +371,9 @@ def cad_solid_names(path: Path, count: int) -> list[str]:
         return []
     if count == 1:
         return [path.stem]
-    xcaf = _step_xcaf_solid_names(path, count)
-    if xcaf is not None:
-        return xcaf
+    step_names = _step_solid_names(path, count)
+    if step_names is not None:
+        return step_names
     return [f"{path.stem} - Body {index + 1}" for index in range(count)]
 
 

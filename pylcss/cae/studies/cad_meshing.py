@@ -12,50 +12,6 @@ from .settings import StudyError
 GMSH_ALGORITHM_3D = {"Delaunay": 1, "Frontal": 4, "HXT": 10}
 
 
-def _point_distance_to_face(point: np.ndarray, face) -> float:
-    """Exact 3-D Euclidean distance from *point* to an OpenCASCADE CAD face."""
-    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
-    from OCP.BRepExtrema import BRepExtrema_DistShapeShape
-    from OCP.gp import gp_Pnt
-
-    vertex = BRepBuilderAPI_MakeVertex(gp_Pnt(float(point[0]), float(point[1]), float(point[2]))).Shape()
-    dist = BRepExtrema_DistShapeShape(vertex, face.wrapped)
-    return float(dist.Value()) if dist.IsDone() else float("inf")
-
-
-def _match_split_face(face, area: float, imported) -> list[int]:
-    """Match Gmsh sub-surfaces produced when multi-solid Coherence splits a CAD face."""
-    bb = face.BoundingBox()
-    tol = max(1e-4, float(np.sqrt(max(area, 0.0))) * 1e-4)
-    is_plane = str(getattr(face, "geomType", lambda: "")() or "").upper() == "PLANE"
-    candidates: list[tuple[int, float]] = []
-    for key, mass, com in imported:
-        if mass <= 0.0 or mass > area * (1.0 + 1e-4):
-            continue
-        if not (
-            bb.xmin - tol <= com[0] <= bb.xmax + tol
-            and bb.ymin - tol <= com[1] <= bb.ymax + tol
-            and bb.zmin - tol <= com[2] <= bb.zmax + tol
-        ):
-            continue
-        if is_plane:
-            if _point_distance_to_face(com, face) > tol:
-                continue
-        else:
-            # Curved patches (e.g. fillets) have centroids inside the radius; accept
-            # only patches whose centroid stays well within the face's bounding scale.
-            diag = float(np.linalg.norm([bb.xlen, bb.ylen, bb.zlen]))
-            if _point_distance_to_face(com, face) > max(tol, 0.5 * diag):
-                continue
-        candidates.append((key, mass))
-    if not candidates:
-        return []
-    total_mass = float(sum(mass for _, mass in candidates))
-    if np.isclose(total_mass, area, rtol=1e-3, atol=1e-6):
-        return [key for key, _ in candidates]
-    return []
-
-
 def _match_faces(selected, imported):
     """STEP import may renumber faces. Match area and centroid, rejecting ambiguity."""
     identifiers = []
@@ -66,15 +22,9 @@ def _match_faces(selected, imported):
         matches = [key for key, mass, com in imported
                    if np.isclose(mass, area, rtol=1e-6, atol=1e-12)
                    and np.linalg.norm(centre - com) <= tolerance]
-        if len(matches) == 1:
-            identifiers.append(matches[0])
-            continue
-        if not matches:
-            split_matches = _match_split_face(face, area, imported)
-            if split_matches:
-                identifiers.extend(split_matches)
-                continue
-        raise StudyError("Cannot uniquely identify a refinement face after CAD import.")
+        if len(matches) != 1:
+            raise StudyError("Cannot uniquely identify a refinement face after CAD import.")
+        identifiers.append(matches[0])
     return identifiers
 
 
@@ -105,15 +55,6 @@ def mesh_with_gmsh(
         )
     script = folder / "part.geo"
     header = 'SetFactory("OpenCASCADE");\nGeneral.AbortOnError = 2;\nMerge "part.step";\n'
-    if mesh_type != "Shell":
-        # Merge coincident interfaces between touching solids in a single part so
-        # Gmsh builds one conformal volume mesh instead of disconnected meshes.
-        header += (
-            "_pylcss_vols() = Volume{:};\n"
-            "If (#_pylcss_vols() > 1)\n"
-            "  Coherence;\n"
-            "EndIf\n"
-        )
 
     def run(contents, args):
         script.write_text(header + contents, encoding="utf-8")

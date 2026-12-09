@@ -55,7 +55,7 @@ def _job_process(operation, command, job, result, out, err, cancel_callback):
     recycled after eight jobs or high resident memory; all inputs are reloaded.
     """
     global _ANALYSIS_WORKER, _ANALYSIS_JOBS, _ANALYSIS_LOG
-    reusable = operation in {'fea', 'lattice', 'lattice_infill', 'lattice_display'}
+    reusable = operation in {'fea', 'lattice', 'lattice_infill', 'lattice_display', 'cad_import'}
     if not reusable:
         process = subprocess.Popen(command, stdout=out, stderr=err,
             cwd=Path(__file__).resolve().parents[4], **_cad_job_process_options(operation))
@@ -263,7 +263,7 @@ def _cad_job_process_options(operation):
         # Native numerical pools otherwise compete for every core while Qt
         # renders the existing model. Apply limits only to the child process.
         available = os.cpu_count() or 1
-        max_threads = 8 if operation == "topopt" else 4
+        max_threads = 8 if operation in {"topopt", "shape_opt"} else 4
         limit = max(1, min(max_threads, available - 1))
         pool_budget = max(1, min(4, limit))
         environment = os.environ.copy()
@@ -288,8 +288,8 @@ def run_cad_job(operation: str, *arguments, timeout_seconds: float | None = None
                 progress_callback=None, cancel_callback=None):
     if operation not in {
         "brep", "step", "step_shape", "mesh", "display_mesh", "fea",
-        "lattice", "lattice_infill", "lattice_display", "topopt", "non_design",
-        "worker_environment",
+        "lattice", "lattice_infill", "lattice_display", "topopt", "shape_opt", "non_design",
+        "cad_import", "worker_environment",
     }:
         raise ValueError(f"Unsupported CAD background operation: {operation}")
     failure_checkpoint = None
@@ -302,7 +302,7 @@ def run_cad_job(operation: str, *arguments, timeout_seconds: float | None = None
         failure_checkpoint = Path(options.get("failure_checkpoint_dir") or _new_failure_checkpoint_directory()).resolve()
         options["failure_checkpoint_dir"] = str(failure_checkpoint)
         arguments = (payload, destination, strategy, options)
-    elif operation in {'step', 'step_shape', 'fea', 'lattice', 'lattice_infill', 'lattice_display', 'topopt'}:
+    elif operation in {'step', 'step_shape', 'fea', 'lattice', 'lattice_infill', 'lattice_display', 'topopt', 'shape_opt'}:
         failure_checkpoint = _new_failure_checkpoint_directory().resolve()
     with _cad_job_directory("pylcss_cad_job_") as directory:
         job = Path(directory) / "job.pkl"
@@ -451,9 +451,15 @@ def main(job_path=None, result_path=None):
         if operation == 'topopt':
             from .execution_workers import _external_run_topopt
             functions['topopt'] = _external_run_topopt
+        if operation == 'shape_opt':
+            from .execution_workers import _external_run_shape_opt
+            functions['shape_opt'] = _external_run_shape_opt
         if operation == 'non_design':
             from .execution_workers import _external_build_non_design
             functions['non_design'] = _external_build_non_design
+        if operation == 'cad_import':
+            from .execution_workers import _external_import_cad_part
+            functions['cad_import'] = _external_import_cad_part
         if operation == 'fea':
             from pylcss.cae.design_studio.topology_optimization.verification.fea_analysis import run_topopt_fea
             def isolated_fea(result, material, supports, loads, options, *, progress_callback):
@@ -464,7 +470,7 @@ def main(job_path=None, result_path=None):
             functions['fea'] = isolated_fea
         if operation not in functions:
             raise ValueError(f"Unsupported CAD background operation: {operation}")
-        if operation in {"brep", "fea", "lattice", "lattice_infill", "lattice_display", "topopt"}:
+        if operation in {"brep", "fea", "lattice", "lattice_infill", "lattice_display", "topopt", "shape_opt"}:
             from itertools import count
             previews = count()
 
@@ -499,7 +505,7 @@ def main(job_path=None, result_path=None):
             answer = functions[operation](*arguments)
     temporary = result_path.with_suffix('.tmp')
     with temporary.open("wb") as stream:
-        if operation in {"lattice_infill", "topopt", "non_design"}:
+        if operation in {"lattice_infill", "topopt", "non_design", "cad_import"}:
             # CAD bodies made by the job travel as BREP files beside the result.
             _CadJobPickler(stream, result_path.parent, prefix="result_shape").dump(answer)
         else:

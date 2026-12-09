@@ -24,7 +24,7 @@ from typing import Any, Callable, Sequence
 
 import numpy as np
 
-from .geometry import build_part_geometry
+from .geometry import build_part_geometry, cad_solid_names, cad_solids
 from .meshing import generate_mesh
 from .model import MeshControl, Part, Study
 from .settings import SettingsBlock, StudyError
@@ -139,6 +139,45 @@ class GeometryCache:
         """The cached geometry of *part*, or None; never builds."""
         return self._shapes.get(self._shape_key(part, mesh_settings))
 
+    def put_shape(self, part: Part, shape: Any, mesh_settings: SettingsBlock | None = None) -> None:
+        """Store an externally built shape (e.g. from an isolated CAD worker process)."""
+        self._shapes[self._shape_key(part, mesh_settings)] = shape
+
+    @staticmethod
+    def _resolve_refinements(
+        part: Part,
+        shape: Any,
+        mesh_settings: SettingsBlock,
+        controls: Sequence[MeshControl] | None,
+    ) -> tuple[list[Any] | None, list[tuple[list[Any], float]]]:
+        selection = part.refinement
+        faces = None
+        has_faces = selection.get_property("selector_type") != "Picked" or selection.picked_indices()
+        if mesh_settings.get_property("refinement_size") and has_faces:
+            if selection.is_condition() or selection.get_property("entity_type") != "Face":
+                raise StudyError(f"{part.name}: local mesh refinement requires CAD faces.")
+            payload = selection.resolve(shape)
+            faces = list(payload["entities"])
+            if (selection.get_property("selector_type") == "Picked"
+                    and len(faces) != len(set(selection.picked_indices()))):
+                raise StudyError(f"{part.name}: reselect the missing refinement faces.")
+        extra_refinements: list[tuple[list[Any], float]] = []
+        for ctrl in controls or ():
+            csel = ctrl.selection
+            if csel.is_condition() or str(csel.get_property("entity_type") or "Face").title() != "Face":
+                raise StudyError(f"Mesh control {ctrl.name}: face sizing requires CAD faces.")
+            cpayload = csel.resolve(shape)
+            cfaces = list(cpayload.get("entities") or [])
+            if not cfaces:
+                raise StudyError(f"Mesh control {ctrl.name}: selection matched no faces.")
+            if (
+                str(csel.get_property("selector_type") or "Picked") == "Picked"
+                and len(cfaces) != len(set(csel.picked_indices()))
+            ):
+                raise StudyError(f"Mesh control {ctrl.name}: reselect the missing faces.")
+            extra_refinements.append((cfaces, float(ctrl.size_mm)))
+        return faces, extra_refinements
+
     def mesh(
         self,
         part: Part,
@@ -156,36 +195,36 @@ class GeometryCache:
             return shape
         key = self._mesh_key(part, mesh_settings, controls=controls)
         if key not in self._meshes:
-            selection = part.refinement
-            faces = None
-            has_faces = selection.get_property("selector_type") != "Picked" or selection.picked_indices()
-            if mesh_settings.get_property("refinement_size") and has_faces:
-                if selection.is_condition() or selection.get_property("entity_type") != "Face":
-                    raise StudyError(f"{part.name}: local mesh refinement requires CAD faces.")
-                payload = selection.resolve(shape)
-                faces = payload["entities"]
-                if (selection.get_property("selector_type") == "Picked"
-                        and len(faces) != len(set(selection.picked_indices()))):
-                    raise StudyError(f"{part.name}: reselect the missing refinement faces.")
-            extra_refinements: list[tuple[list[Any], float]] = []
-            for ctrl in controls or ():
-                csel = ctrl.selection
-                if csel.is_condition() or str(csel.get_property("entity_type") or "Face").title() != "Face":
-                    raise StudyError(f"Mesh control {ctrl.name}: face sizing requires CAD faces.")
-                cpayload = csel.resolve(shape)
-                cfaces = list(cpayload.get("entities") or [])
-                if not cfaces:
-                    raise StudyError(f"Mesh control {ctrl.name}: selection matched no faces.")
-                if (
-                    str(csel.get_property("selector_type") or "Picked") == "Picked"
-                    and len(cfaces) != len(set(csel.picked_indices()))
-                ):
-                    raise StudyError(f"Mesh control {ctrl.name}: reselect the missing faces.")
-                extra_refinements.append((cfaces, float(ctrl.size_mm)))
+            faces, extra_refinements = self._resolve_refinements(part, shape, mesh_settings, controls)
             self._meshes[key] = generate_mesh(
                 shape,
                 mesh_settings,
                 refinement_faces=faces,
+                extra_refinements=extra_refinements or None,
+                cancel_callback=cancel_callback,
+            )
+        return self._meshes[key]
+
+    def solid_mesh(
+        self,
+        part: Part,
+        solid_index: int,
+        solid_shape: Any,
+        mesh_settings: SettingsBlock,
+        controls: Sequence[MeshControl] | None = None,
+        *,
+        refinement_faces: list[Any] | None = None,
+        extra_refinements: list[tuple[list[Any], float]] | None = None,
+        cancel_callback: CancelCallback | None = None,
+    ) -> Any:
+        """Mesh one solid extracted from a multi-solid CAD part, cached per solid."""
+        base_key = self._mesh_key(part, mesh_settings, controls=controls)
+        key = f"{base_key}::solid:{int(solid_index)}"
+        if key not in self._meshes:
+            self._meshes[key] = generate_mesh(
+                solid_shape,
+                mesh_settings,
+                refinement_faces=refinement_faces or None,
                 extra_refinements=extra_refinements or None,
                 cancel_callback=cancel_callback,
             )
@@ -323,11 +362,17 @@ def _scale_load_payload(record: dict[str, Any], factor: float) -> dict[str, Any]
 
 
 def _loads_for_case(case, loads_by_name):
-    return [
-        _scale_load_payload(loads_by_name[name], case.factor_for(name))
-        for name in case.loads
-        if name in loads_by_name and abs(case.factor_for(name)) > 1e-15
-    ]
+    result = []
+    for name in case.loads:
+        if name not in loads_by_name or abs(case.factor_for(name)) <= 1e-15:
+            continue
+        entry = loads_by_name[name]
+        factor = case.factor_for(name)
+        if isinstance(entry, list):
+            result.extend(_scale_load_payload(item, factor) for item in entry)
+        else:
+            result.append(_scale_load_payload(entry, factor))
+    return result
 
 
 def _case_summary_row(name: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -481,30 +526,221 @@ def _input_job_name(case_name: str) -> str:
     return f"pylcss_{slug}"[:128]
 
 
+def _entities_on_solid(entities: Sequence[Any], solid_shape: Any, entity_type: str) -> list[Any]:
+    """Return the subset of *entities* belonging to *solid_shape* by OpenCASCADE identity."""
+    kind = str(entity_type or "Face").title()
+    getter = {"Face": "Faces", "Edge": "Edges", "Vertex": "Vertices"}.get(kind, "Faces")
+    base = solid_shape.val() if hasattr(solid_shape, "val") else solid_shape
+    owned = list(getattr(base, getter)()) if hasattr(base, getter) else []
+    return [ent for ent in entities if any(ent.isSame(cand) for cand in owned)]
+
+
+def _entity_measure(entities: Sequence[Any]) -> float:
+    total = 0.0
+    for ent in entities:
+        if callable(getattr(ent, "Area", None)):
+            try:
+                total += abs(float(ent.Area()))
+                continue
+            except Exception:
+                pass
+        if callable(getattr(ent, "Length", None)):
+            try:
+                total += abs(float(ent.Length()))
+                continue
+            except Exception:
+                pass
+        total += 1.0
+    return total
+
+
+def _expanded_condition_payloads(
+    study: Study,
+    cache: GeometryCache,
+    expanded: dict[str, list[tuple[str, Any, Any]]],
+    *,
+    include_loads: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """Map supports and loads onto individually meshed sub-bodies of multi-solid parts."""
+    from pylcss.cae.solver_backends.selection import nodes_matching_condition
+
+    def _split_condition(condition, *, is_load: bool) -> list[dict[str, Any]]:
+        if is_load and not condition.needs_selection():
+            return [condition.payload(None, None)]
+        part = study.part(str(condition.selection.get_property("part") or "") or None)
+        subs = expanded.get(part.name)
+        if subs is None:
+            _p, target, mesh = _selection_target(study, condition, cache, use_mesh=True)
+            sel = _resolve(condition, target) if condition.needs_selection() else None
+            return [condition.payload(sel, mesh)]
+
+        if condition.selection.is_condition():
+            expr = str(condition.selection.get_property("condition") or "").strip()
+            matched: list[tuple[str, Any]] = []
+            for sub_name, _sub_wp, sub_mesh in subs:
+                nodes = nodes_matching_condition(sub_mesh, expr, None, label=condition.name())
+                if nodes.size > 0:
+                    matched.append((sub_name, sub_mesh))
+            if not matched:
+                raise StudyError(f"{condition.name()}: expression {expr!r} matched no mesh nodes on {part.name}.")
+            if len(matched) == 1:
+                return [condition.payload(None, matched[0][1])]
+            share = 1.0 / len(matched)
+            records = []
+            for idx, (sub_name, sub_mesh) in enumerate(matched):
+                rec = condition.payload(None, sub_mesh)
+                if is_load and rec.get("type") in {"force", "bearing_load", "moment"}:
+                    rec = _scale_load_payload(rec, share)
+                if len(matched) > 1:
+                    rec["name"] = f"{condition.name()} ({sub_name})"
+                records.append(rec)
+            return records
+
+        whole_shape = cache.shape(part)
+        sel = _resolve(condition, whole_shape)
+        raw_entities = list((sel or {}).get("entities") or [])
+        entity_type = str(condition.selection.get_property("entity_type") or "Face").title()
+        grouped: list[tuple[str, Any, list[Any]]] = []
+        for sub_name, sub_wp, sub_mesh in subs:
+            owned = _entities_on_solid(raw_entities, sub_wp, entity_type)
+            if owned:
+                grouped.append((sub_name, sub_mesh, owned))
+        if not grouped:
+            raise StudyError(f"{condition.name()}: selected geometry did not match any solid body of {part.name}.")
+        if len(grouped) == 1:
+            return [condition.payload({"entities": grouped[0][2]}, grouped[0][1])]
+
+        measures = [_entity_measure(ents) for _, _, ents in grouped]
+        total_measure = sum(measures) or float(len(grouped))
+        records = []
+        for (sub_name, sub_mesh, owned), measure in zip(grouped, measures):
+            rec = condition.payload({"entities": owned}, sub_mesh)
+            if is_load and rec.get("type") in {"force", "bearing_load", "moment"}:
+                rec = _scale_load_payload(rec, measure / total_measure)
+            rec["name"] = f"{condition.name()} ({sub_name})"
+            records.append(rec)
+        return records
+
+    supports: list[dict[str, Any]] = []
+    for support in study.supports:
+        if not getattr(support, "is_enabled", lambda: True)():
+            continue
+        supports.extend(_split_condition(support, is_load=False))
+
+    loads_by_name: dict[str, list[dict[str, Any]]] = {}
+    if include_loads:
+        for load in study.loads:
+            if not getattr(load, "is_enabled", lambda: True)():
+                continue
+            loads_by_name[load.name()] = _split_condition(load, is_load=True)
+    return supports, loads_by_name
+
+
 def _run_fea(study, cache, progress_callback, cancel_callback) -> StudyResult:
+    import cadquery as cq
+
     from .solvers import run_modal, run_static
 
     settings = study.solver
     if settings.is_modal and len(study.parts) != 1:
         raise StudyError("Modal analysis runs on one part.")
     components = []
+    expanded: dict[str, list[tuple[str, Any, Any]]] = {}
+    used_component_names: set[str] = set()
+    expansion_notes: list[str] = []
+
     for part in study.parts:
-        _stage(progress_callback, f"Meshing {part.name}")
         _check_cancel(cancel_callback)
         controls = part_mesh_controls(study, part)
-        components.append({
-            "type": "fea_component",
-            "name": part.name,
-            "mesh": cache.mesh(part, study.mesh, controls=controls, cancel_callback=cancel_callback),
-            "material": part.material.structural_payload(),
-        })
+        material_payload = part.material.structural_payload()
+        if part.geometry.is_mesh_source():
+            _stage(progress_callback, f"Meshing {part.name}")
+            used_component_names.add(part.name)
+            components.append({
+                "type": "fea_component",
+                "name": part.name,
+                "mesh": cache.mesh(part, study.mesh, controls=controls, cancel_callback=cancel_callback),
+                "material": material_payload,
+            })
+            continue
+
+        shape = cache.shape(part)
+        solids = cad_solids(shape)
+        if len(solids) <= 1:
+            _stage(progress_callback, f"Meshing {part.name}")
+            used_component_names.add(part.name)
+            components.append({
+                "type": "fea_component",
+                "name": part.name,
+                "mesh": cache.mesh(part, study.mesh, controls=controls, cancel_callback=cancel_callback),
+                "material": material_payload,
+            })
+            continue
+
+        if settings.is_modal:
+            raise StudyError(
+                f"{part.name} contains {len(solids)} separate solid bodies. "
+                "Modal analysis runs on one solid body; split the bodies into parts for static FEA "
+                "or fuse them in CAD."
+            )
+
+        resolved = part.geometry.resolved_path() if part.geometry.source == "CAD File" else None
+        raw_names = (
+            cad_solid_names(resolved, len(solids))
+            if resolved is not None
+            else [f"{part.name} - Body {i + 1}" for i in range(len(solids))]
+        )
+        part_ref_faces, part_extra_refs = cache._resolve_refinements(part, shape, study.mesh, controls)
+        subs: list[tuple[str, Any, Any]] = []
+        for idx, solid in enumerate(solids):
+            _check_cancel(cancel_callback)
+            sub_name = study.unique_name(raw_names[idx], used_component_names)
+            used_component_names.add(sub_name)
+            _stage(progress_callback, f"Meshing {sub_name}")
+            solid_wp = cq.Workplane("XY").newObject([solid])
+            sub_ref = _entities_on_solid(part_ref_faces, solid_wp, "Face") if part_ref_faces else None
+            sub_extras = [
+                (owned, sz)
+                for grp_faces, sz in part_extra_refs
+                if (owned := _entities_on_solid(grp_faces, solid_wp, "Face"))
+            ]
+            sub_mesh = cache.solid_mesh(
+                part,
+                idx,
+                solid_wp,
+                study.mesh,
+                controls=controls,
+                refinement_faces=sub_ref,
+                extra_refinements=sub_extras or None,
+                cancel_callback=cancel_callback,
+            )
+            components.append({
+                "type": "fea_component",
+                "name": sub_name,
+                "mesh": sub_mesh,
+                "material": material_payload,
+            })
+            subs.append((sub_name, solid_wp, sub_mesh))
+        expanded[part.name] = subs
+        conn_mode = str(settings.get_property("assembly_connection") or "Automatic Bonded")
+        expansion_notes.append(
+            f"{part.name} contains {len(solids)} separate solid bodies and was solved as an "
+            f"assembly of {len(solids)} components ({conn_mode}). Split Bodies on the part to "
+            "assign per-body materials or contact overrides."
+        )
+
     prestressed = settings.is_modal and bool(settings.get_property("prestressed_modal"))
     with_loads = not settings.is_modal or prestressed
     _stage(progress_callback, "Applying supports and loads" if with_loads else "Applying supports")
-    supports, loads = condition_payloads(study, cache, use_mesh=True, include_loads=with_loads)
+    if expanded:
+        supports, loads_by_name = _expanded_condition_payloads(
+            study, cache, expanded, include_loads=with_loads
+        )
+    else:
+        supports, loads = condition_payloads(study, cache, use_mesh=True, include_loads=with_loads)
+        active_loads = study.enabled_loads()
+        loads_by_name = dict(zip((load.name() for load in active_loads), loads))
     result = StudyResult("fea")
-    active_loads = study.enabled_loads()
-    loads_by_name = dict(zip((load.name() for load in active_loads), loads))
     cases = study.load_case_list()
     if settings.is_modal:
         # A prestressed modal analysis is stressed by the first load case.
@@ -528,6 +764,8 @@ def _run_fea(study, cache, progress_callback, cancel_callback) -> StudyResult:
                 job_name = f"{job_name[:120]}_{index}"
             used_jobs.add(job_name.lower())
         payload = run_static(components, supports, case_loads, settings, cancel_callback, job_name)
+        if expansion_notes:
+            payload.setdefault("warnings", []).extend(expansion_notes)
         payload["load_case"] = case.name
         result.results[case.name] = payload
         solved_items.append((case.name, payload))
@@ -669,10 +907,35 @@ def _run_density(study, cache, progress_callback, cancel_callback, settings_runn
     return result
 
 
+def _run_shape_opt(
+    study: Study,
+    cache: GeometryCache,
+    progress_callback: ProgressCallback | None,
+    cancel_callback: CancelCallback | None,
+    settings_runner: Callable[..., Any] | None = None,
+) -> StudyResult:
+    from .shape_optimization import run_shape_optimization
+
+    if settings_runner is not None:
+        return settings_runner(
+            study,
+            progress_callback=progress_callback,
+            cancel_callback=cancel_callback,
+        )
+    return run_shape_optimization(
+        study,
+        cache,
+        progress_callback=progress_callback,
+        cancel_callback=cancel_callback,
+    )
+
+
 _RUNNERS = {
     "fea": _run_fea,
     "crash": _run_crash,
     "topopt": _run_density,
+    "shape_opt": _run_shape_opt,
+    "size_opt": _run_shape_opt,
     "lattice": _run_density,
 }
 
@@ -688,11 +951,11 @@ def run_study(
 ) -> StudyResult:
     """Run *study* and return its results; raise StudyError with the reason.
 
-    *settings_runner(settings, progress_callback, cancel_callback)* replaces
-    ``settings.run`` of TopOpt and Lattice Infill studies, for example to run
-    them in another process. *input_file_dir* writes the CalculiX or
-    OpenCourant input of an FEA or crash study to that folder without
-    starting the solver; each result then names its ``input_file``.
+    *settings_runner* replaces in-process execution of TopOpt, Lattice Infill,
+    and Shape & Size Optimization studies, for example to run them in an
+    isolated worker process off the GUI GIL. *input_file_dir* writes the
+    CalculiX or OpenCourant input of an FEA or crash study to that folder
+    without starting the solver; each result then names its ``input_file``.
     """
     issues = study.issues()
     if issues:
@@ -702,8 +965,8 @@ def run_study(
     study.set_project_dir(study.project_dir)
     started = time.perf_counter()
     runner = _RUNNERS[study.kind]
-    if settings_runner is not None and runner is _run_density:
-        runner = partial(_run_density, settings_runner=settings_runner)
+    if settings_runner is not None and runner in (_run_density, _run_shape_opt):
+        runner = partial(runner, settings_runner=settings_runner)
     if input_file_dir:
         study.solver.input_file_dir = str(input_file_dir)
     try:

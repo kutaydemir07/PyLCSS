@@ -155,6 +155,11 @@ class StudyPage(Page):
                      "solves the explicit dynamics.",
             "topopt": "Define the design space, supports and loads, then set the target "
                       "volume. The optimizer keeps the stiffest material layout.",
+            "shape_opt": "Define the parts, supports, loads and contours that may reshape. "
+                         "The optimizer adapts the geometry to meet your stress or mass target.",
+            "size_opt": "Define the parts, supports, loads and dimensions to resize. "
+                        "The optimizer tunes thicknesses, cross-sections or CAD parameters "
+                        "for your target.",
             "lattice": "Choose a source body, unit cell, cell size, and target relative density.",
         }[self.study.kind]
 
@@ -175,7 +180,7 @@ class StudyPage(Page):
         if issues:
             self._issues = issues
             items = "".join(
-                f'<li><a href="{i}">{html.escape(issue)}</a></li>' if self.study.kind == "fea"
+                f'<li><a href="{i}">{html.escape(issue)}</a></li>' if self.study.kind in {"fea", "shape_opt", "size_opt"}
                 else f"<li>{html.escape(issue)}</li>" for i, issue in enumerate(issues)
             )
             heading = "Before generating" if self.study.kind == "lattice" else "Before running:"
@@ -272,6 +277,10 @@ class PartPage(Page):
                 self.part.geometry.set_property("parameters", "")
             elif value == "CadQuery Script" and not params.strip():
                 self.part.geometry.set_property("parameters", DEFAULT_CADQUERY_PARAMETERS)
+            elif value == "CAD File" and str(self.part.geometry.get_property("filepath") or "").strip():
+                requester = getattr(self.workbench, "request_multibody_split", None)
+                if callable(requester):
+                    requester(self.part)
             # The page shows different fields and buttons for each source.
             QtCore.QTimer.singleShot(0, self.workbench.refresh_current_page)
         elif name == "filepath" and self.part.geometry.source == "CAD File":
@@ -297,7 +306,7 @@ class MeshPage(Page):
         super().__init__(workbench, "Mesh")
         form = self.form(self.study.mesh, layouts.mesh_layout(self.study))
         self.refinement_editors = []
-        if self.study.kind == "fea":
+        if self.study.kind in {"fea", "shape_opt", "size_opt"}:
             for part in self.study.parts:
                 if part.geometry.is_mesh_source():
                     continue
@@ -849,8 +858,19 @@ class LoadCasesPage(Page):
 
 class SolverPage(Page):
     def __init__(self, workbench) -> None:
-        super().__init__(workbench, "Solver")
+        title = "Optimization" if workbench.study.kind in {"shape_opt", "size_opt"} else "Solver"
+        super().__init__(workbench, title)
         study = self.study
+        if study.kind in {"shape_opt", "size_opt"}:
+            from .shape_opt_widgets import DesignVariablesEditor
+
+            self.variables_editor = DesignVariablesEditor(study, self, workbench=workbench)
+            self.variables_editor.changed.connect(lambda: self.workbench.mark_dirty("solver"))
+            self.body.addWidget(self.variables_editor)
+            form = self.form(study.solver, layouts.shape_opt_solver_layout(study))
+            form.changed.connect(self._changed)
+            self.write_input = None
+            return
         if study.kind == "fea":
             form = self.form(study.solver, layouts.fea_solver_layout(study))
             form.changed.connect(self._changed)
@@ -1044,7 +1064,38 @@ class ResultsPage(Page):
             self.export_geometry = QtWidgets.QPushButton("Export Geometry…")
             self.export_geometry.clicked.connect(lambda: workbench.run_topology_result_action("export"))
             self.body.addWidget(self.export_geometry)
-        if self.study.kind in {"fea", "crash", "topopt"}:
+        if self.study.kind in {"shape_opt", "size_opt"}:
+            opt = payload.get("shape_opt") if isinstance(payload.get("shape_opt"), dict) else {}
+            best_vars = opt.get("best_variables") or []
+            if best_vars:
+                vars_box = QtWidgets.QGroupBox("Optimized Variables")
+                vars_form = QtWidgets.QFormLayout(vars_box)
+                vars_form.setContentsMargins(8, 6, 8, 8)
+                vars_form.setHorizontalSpacing(10)
+                vars_form.setVerticalSpacing(4)
+                for bv in best_vars:
+                    unit = f" {bv['unit']}" if bv.get("unit") else ""
+                    val_txt = f"{float(bv['initial']):.4g} → {float(bv['optimal']):.4g}{unit}"
+                    lbl = QtWidgets.QLabel(val_txt)
+                    lbl.setStyleSheet("font-weight: 600;")
+                    vars_form.addRow(str(bv.get("name") or ""), lbl)
+                self.body.addWidget(vars_box)
+            opt_actions = QtWidgets.QHBoxLayout()
+            export_step = QtWidgets.QPushButton("Export STEP…")
+            export_step.setToolTip("Export the optimized solid geometry as a watertight B-Rep STEP file.")
+            export_step.clicked.connect(workbench.export_shape_opt_step)
+            opt_actions.addWidget(export_step)
+            if opt.get("has_morphed_meshes") or opt.get("morphed_component_meshes"):
+                export_stl = QtWidgets.QPushButton("Export STL…")
+                export_stl.clicked.connect(workbench.export_shape_opt_stl)
+                opt_actions.addWidget(export_stl)
+            if opt.get("has_parametric_variables"):
+                apply_btn = QtWidgets.QPushButton("Apply CAD Parameters")
+                apply_btn.clicked.connect(workbench.apply_shape_opt_parameters)
+                opt_actions.addWidget(apply_btn)
+            if opt_actions.count():
+                self.body.addLayout(opt_actions)
+        if self.study.kind in {"fea", "crash", "topopt", "shape_opt", "size_opt"}:
             export = QtWidgets.QPushButton("Export Results…")
             export.setToolTip("Save the result fields and key values as JSON or HDF5.")
             export.clicked.connect(lambda: workbench.export_results())
@@ -1243,13 +1294,33 @@ class ResultsPage(Page):
         rows: list[tuple[str, str]] = []
         metric_help: dict[str, str] = {}
         rtype = str(payload.get("type") or "").lower()
-        if self.study.kind == "fea":
+        if self.study.kind in {"fea", "shape_opt", "size_opt"}:
             combo = getattr(self, "_case_combo", None)
             if combo is not None:
                 blocker = QtCore.QSignalBlocker(combo)
                 combo.setCurrentText(self.workbench.active_case or combo.currentText())
                 del blocker
             rows.extend(fea_context_rows(payload, include_case=combo is None))
+        if self.study.kind in {"shape_opt", "size_opt"} and isinstance(payload.get("shape_opt"), dict):
+            opt = payload["shape_opt"]
+            rows.append(("Status", str(opt.get("status") or "")))
+            rows.append((
+                "Optimizer",
+                f"{opt.get('optimizer', 'Nevergrad')} · {int(opt.get('evaluations', 0))} evals "
+                f"({int(opt.get('feasible_evaluations', 0))} feasible)",
+            ))
+            base = opt.get("baseline") or {}
+            best = opt.get("optimized") or {}
+            if base.get("mass_kg") is not None and best.get("mass_kg") is not None:
+                pct = float(opt.get("mass_change_pct") or 0.0)
+                rows.append(("Mass", f"{float(base['mass_kg']):.3g} → {float(best['mass_kg']):.3g} kg ({pct:+.1f}%)"))
+            if base.get("metric_stress_mpa") is not None and best.get("metric_stress_mpa") is not None:
+                lim = float(opt.get("stress_limit_mpa") or 0.0)
+                lim_txt = f" (limit {lim:g})" if lim > 0.0 else ""
+                rows.append((
+                    f"Stress ({opt.get('stress_metric', 'Peak Nodal')})",
+                    f"{float(base['metric_stress_mpa']):.1f} → {float(best['metric_stress_mpa']):.1f} MPa{lim_txt}",
+                ))
         if rtype == "modal":
             modes = payload.get("modes") or []
             rows.append(("Modes", str(len(modes))))

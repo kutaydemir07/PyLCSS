@@ -66,6 +66,10 @@ _KIND_DESCRIPTIONS = {
                        "hitting a fixed part."),
     "topopt": ("Topology Optimization", "Find the stiffest material layout inside a design "
                                         "space for a target volume."),
+    "shape_opt": ("Shape Optimization", "Smoothly reshape part contours to reduce peak stress "
+                                        "or save weight."),
+    "size_opt": ("Size Optimization", "Optimize part dimensions, cross-sections and wall "
+                                      "thicknesses for stress or weight targets."),
     "lattice": ("Lattice Infill", "Fill a body with trimmed lattice cells for additive "
                                   "manufacturing."),
 }
@@ -82,7 +86,8 @@ def _icon(name: str, color: str = "#d6dae1") -> QtGui.QIcon:
 
 _KIND_SHORT = STUDY_SHORT_NAMES
 _KIND_ICON = {"fea": "fa5s.clipboard-list", "crash": "fa5s.car-crash",
-              "topopt": "fa5s.shapes", "lattice": "fa5s.border-all"}
+              "topopt": "fa5s.shapes", "shape_opt": "fa5s.draw-polygon",
+              "size_opt": "fa5s.sliders-h", "lattice": "fa5s.border-all"}
 
 
 @dataclass(eq=False)
@@ -816,11 +821,18 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         if study.impact is not None:
             add(root, "Impact", ("impact", study.impact), warn=self._needs_pick(study.impact),
                 icon="fa5s.car-crash")
-        if study.kind in {"fea", "topopt"} and not modal:
+        if study.kind in {"fea", "topopt", "shape_opt", "size_opt"} and not modal:
             count = len(study.load_cases)
             add(root, f"Load Cases ({count})" if count else "Load Cases", ("load_cases", None),
                 icon="fa5s.layer-group")
-        solver_label = {"fea": "Solver", "crash": "Solver", "topopt": "Optimization", "lattice": "Lattice"}[study.kind]
+        solver_label = {
+            "fea": "Solver",
+            "crash": "Solver",
+            "topopt": "Optimization",
+            "shape_opt": "Optimization",
+            "size_opt": "Optimization",
+            "lattice": "Lattice",
+        }[study.kind]
         add(root, solver_label, ("solver", None), icon="fa5s.cogs")
         results_label, geometry_warning = self._results_outline_status()
         add(root, results_label, ("results", None), warn=geometry_warning, icon="fa5s.chart-bar")
@@ -933,7 +945,7 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         if self.study is None or key is None:
             return
         kind, obj = key
-        self.viewer.set_fea_result_display(self.study.kind == "fea" and kind == "results"
+        self.viewer.set_fea_result_display(self.study.kind in {"fea", "shape_opt", "size_opt"} and kind == "results"
                                            and self.result is not None)
         if kind == "solver" and self.study.kind in {"topopt", "lattice"}:
             self.topopt_title.setText("Optimization" if self.study.kind == "topopt" else "Lattice Infill")
@@ -1157,7 +1169,7 @@ class StudyWorkbench(QtWidgets.QMainWindow):
             QtCore.QTimer.singleShot(0, self._refresh_outline_labels)
 
     def _refresh_setup_checks(self) -> None:
-        issues = self.study.issues() if self.study is not None and self.study.kind == "fea" else []
+        issues = self.study.issues() if self.study is not None and self.study.kind in {"fea", "shape_opt", "size_opt"} else []
         self.setup_checks.setVisible(bool(issues))
         if issues:
             count = len(issues)
@@ -1180,7 +1192,7 @@ class StudyWorkbench(QtWidgets.QMainWindow):
             target = "loads"
         elif issue.startswith("Load case"):
             target = "load_cases"
-        elif issue.startswith(("Connections:", "Solver:", "Modal")):
+        elif issue.startswith(("Connections:", "Solver:", "Modal", "Optimization:")):
             target = "solver"
         elif issue.startswith("Mesh"):
             target = "mesh"
@@ -1194,9 +1206,14 @@ class StudyWorkbench(QtWidgets.QMainWindow):
     def _results_outline_status(self) -> tuple[str, bool]:
         if self.result is None:
             return "Results", False
-        gate = (self.result.primary or {}).get("quality_gate") or {}
+        primary = self.result.primary or {}
+        gate = primary.get("quality_gate") or {}
         if self.study.kind == "lattice" and gate.get("failed_checks"):
             return "Results · Review", True
+        if self.study.kind in {"shape_opt", "size_opt"}:
+            opt = primary.get("shape_opt") or {}
+            if opt and not opt.get("feasible", True):
+                return "Results · Review", True
         return "Results ✓", False
 
     def _refresh_outline_labels(self) -> None:
@@ -1238,7 +1255,7 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         if self.result is None:
             return
         self.show_case(self.active_case)
-        if self.study.kind == "fea":
+        if self.study.kind in {"fea", "shape_opt", "size_opt"}:
             try:
                 self.viewer.set_deformation_scale(str(self.study.solver.get_property("deformation_scale")))
             except Exception:
@@ -1361,6 +1378,55 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         except Exception:
             logger.debug("Optional background CAD pre-tessellation skipped.", exc_info=True)
 
+    def _build_part_isolated(
+        self,
+        part: Part,
+        *,
+        split_solids: bool = False,
+        remap_specs: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Build (and optionally split + pre-tessellate) *part* off the GUI GIL.
+
+        CAD File imports run inside an isolated worker subprocess on another CPU
+        core (below-normal priority) so OpenCASCADE parsing and tessellation
+        cannot stall the Qt event loop.
+        """
+        mesh_settings = self._shape_mesh_settings(part)
+        if part.geometry.source == "CAD File":
+            from pylcss.cae.user_interface.cad.execution_workers import run_cad_import_job
+
+            def _cancelled() -> bool:
+                return self._task is not None and self._task.isInterruptionRequested()
+
+            payload = run_cad_import_job(
+                part.geometry.values(),
+                part.geometry._project_dir,
+                split_solids=split_solids,
+                remap_specs=remap_specs,
+                cancel_callback=_cancelled,
+            )
+            if not payload.get("split") and payload.get("shape") is not None:
+                shape = payload["shape"]
+                try:
+                    shape._pylcss_solid_count = int(payload.get("solid_count") or 0)
+                except Exception:
+                    pass
+                self.cache.put_shape(part, shape, mesh_settings)
+            return payload
+
+        built = self.cache.shape(part, mesh_settings)
+        self._pre_tessellate_cad(built)
+        solids = cad_solids(built)
+        try:
+            built._pylcss_solid_count = len(solids)
+        except Exception:
+            pass
+        return {
+            "split": False,
+            "solid_count": len(solids),
+            "shape": built,
+        }
+
     def build_geometry(self, *, then: Callable[[], None] | None = None) -> None:
         """Build every part's geometry in the background, then call *then*."""
         study = self.study
@@ -1375,8 +1441,7 @@ class StudyWorkbench(QtWidgets.QMainWindow):
 
         def task():
             for part in missing:
-                built = self.cache.shape(part, self._shape_mesh_settings(part))
-                self._pre_tessellate_cad(built)
+                self._build_part_isolated(part, split_solids=False)
             return True
 
         def done(_value):
@@ -1411,7 +1476,12 @@ class StudyWorkbench(QtWidgets.QMainWindow):
 
     def cached_part_solid_count(self, part: Part) -> int:
         shape = self._cached_shape(part)
-        return len(cad_solids(shape)) if shape is not None else 0
+        if shape is None:
+            return 0
+        cached = getattr(shape, "_pylcss_solid_count", None)
+        if cached is not None:
+            return int(cached)
+        return len(cad_solids(shape))
 
     def _part_has_picked_conditions(self, part: Part) -> bool:
         if self.study is None:
@@ -1425,6 +1495,50 @@ class StudyWorkbench(QtWidgets.QMainWindow):
                 return True
         return False
 
+    def apply_multibody_split_payload(
+        self,
+        part: Part,
+        payload: dict[str, Any],
+        *,
+        only_if_unreferenced: bool = False,
+    ) -> list[Part]:
+        """Apply a worker-computed multi-solid split on the GUI thread (no OCCT work)."""
+        study = self.study
+        if study is None or study.single_part or part not in study.parts:
+            return []
+        if only_if_unreferenced and self._part_has_picked_conditions(part):
+            return []
+        bodies = list(payload.get("bodies") or [])
+        solid_count = int(payload.get("solid_count") or len(bodies))
+        if solid_count <= 1:
+            return []
+        old_name = part.name
+        resolved = part.geometry.resolved_path()
+        created = study.apply_multibody_split(
+            part,
+            solid_count,
+            body_names=payload.get("body_names"),
+            remapped=payload.get("remapped"),
+        )
+        if not created:
+            return []
+        for new_part, body in zip(created, bodies):
+            body_shape = body.get("shape")
+            if body_shape is not None:
+                try:
+                    body_shape._pylcss_solid_count = 1
+                except Exception:
+                    pass
+                self.cache.put_shape(new_part, body_shape, self._shape_mesh_settings(new_part))
+
+        source_label = resolved.name if resolved is not None else old_name
+        note = f"Split {source_label} into {len(created)} separate parts."
+        self.timeline.add_event(note)
+        self.statusBar().showMessage(note, 8000)
+        self.mark_dirty("parts")
+        self._select(("parts", None))
+        return created
+
     def split_multibody_part(
         self,
         part: Part,
@@ -1437,63 +1551,16 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         study = self.study
         if study is None or study.single_part or part not in study.parts:
             return []
-        if part.geometry.source != "CAD File":
+        if only_if_unreferenced and self._part_has_picked_conditions(part):
             return []
-        raw_idx = part.geometry.get_property("solid_index")
-        if int(-1 if raw_idx is None else raw_idx) >= 0:
-            return []
-        solids = cad_solids(shape)
-        if len(solids) <= 1:
-            return []
-        had_picks = self._part_has_picked_conditions(part)
-        if only_if_unreferenced and had_picks:
-            return []
-
-        resolved = part.geometry.resolved_path()
-        names = list(body_names) if body_names and len(body_names) == len(solids) else (
-            cad_solid_names(resolved, len(solids))
-            if resolved is not None
-            else [f"{part.name} - Body {idx + 1}" for idx in range(len(solids))]
-        )
         old_name = part.name
-        insert_at = study.parts.index(part)
-        geom_values = part.geometry.values()
-        mat_values = part.material.values()
-        sec_values = part.section.values()
-
-        first_name = study.unique_name(names[0], (p.name for p in study.parts if p is not part))
-        part.name = first_name
-        part.geometry.set_name(first_name)
-        part.geometry.set_property("solid_index", 0, push_undo=False)
-        part.refinement.set_property("part", first_name)
-        part.refinement.set_picked_entities([])
-        for condition in study.conditions():
-            if condition.selection.get_property("part") == old_name:
-                condition.selection.set_property("part", first_name)
-                if had_picks:
-                    condition.selection.set_picked_entities([])
-        if callable(getattr(study.solver, "rename_contact_part", None)):
-            study.solver.rename_contact_part(old_name, first_name)
-
-        created: list[Part] = [part]
-        for index in range(1, len(solids)):
-            new_part = study.add_part(names[index])
-            study.parts.remove(new_part)
-            study.parts.insert(insert_at + index, new_part)
-            new_geom = dict(geom_values)
-            new_geom["solid_index"] = index
-            new_part.geometry.update(new_geom)
-            new_part.material.update(mat_values)
-            new_part.section.update(sec_values)
-            new_part.geometry.set_name(new_part.name)
-            new_part.refinement.set_property("part", new_part.name)
-            created.append(new_part)
-        study.set_project_dir(study.project_dir)
+        resolved = part.geometry.resolved_path()
+        created = study.split_multibody_part(part, shape, body_names=body_names)
+        if not created:
+            return []
 
         source_label = resolved.name if resolved is not None else old_name
         note = f"Split {source_label} into {len(created)} separate parts."
-        if had_picks:
-            note += " Reselect faces on conditions that referenced the combined part."
         self.timeline.add_event(note)
         self.statusBar().showMessage(note, 8000)
         self.mark_dirty("parts")
@@ -1501,21 +1568,17 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         return created
 
     def split_part_into_bodies(self, part: Part) -> None:
-        """Split *part* on user request, reading CAD names off the GUI thread."""
+        """Split *part* on user request inside the isolated CAD worker process."""
         if self.study is None or self.study.single_part or part not in self.study.parts:
             return
-        mesh_settings = self._shape_mesh_settings(part)
-        resolved = part.geometry.resolved_path()
+        remap_specs = self.study.multibody_remap_specs(part)
 
         def task():
-            built = self.cache.shape(part, mesh_settings)
-            solids = cad_solids(built)
-            names = cad_solid_names(resolved, len(solids)) if (resolved is not None and len(solids) > 1) else None
-            return built, names
+            return self._build_part_isolated(part, split_solids=True, remap_specs=remap_specs)
 
         def done(payload):
-            built, names = payload
-            self.split_multibody_part(part, built, body_names=names, only_if_unreferenced=False)
+            if payload.get("split"):
+                self.apply_multibody_split_payload(part, payload, only_if_unreferenced=False)
 
         self._run_task(task, done, f"Splitting {part.name}")
 
@@ -1530,50 +1593,32 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         should_split = id(part) in self._pending_multibody_split
         if should_split:
             self._pending_multibody_split.discard(id(part))
+        can_auto_split = bool(
+            should_split
+            and not self.study.single_part
+            and part.geometry.source == "CAD File"
+            and not self._part_has_picked_conditions(part)
+        )
         shape = self._cached_shape(part)
         if shape is not None:
-            if should_split and len(cad_solids(shape)) > 1 and not self.study.single_part:
-                resolved = part.geometry.resolved_path()
-                self._run_task(
-                    lambda: cad_solid_names(resolved, len(cad_solids(shape))) if resolved is not None else None,
-                    lambda names: (
-                        self.split_multibody_part(part, shape, body_names=names, only_if_unreferenced=True)
-                        or (self._render_object(shape, part_name=part.name) if (self._current_key == ("part", part) or force) else None)
-                    ),
-                    f"Splitting {part.name}",
-                )
+            if can_auto_split and self.cached_part_solid_count(part) > 1:
+                self.split_part_into_bodies(part)
                 return
             self._refresh_part_page_split_button(part)
             self._render_object(shape, part_name=part.name)
             return
 
         def done(payload):
-            value, body_names = payload
-            if should_split and body_names is not None:
-                if self.split_multibody_part(part, value, body_names=body_names, only_if_unreferenced=True):
+            if payload.get("split"):
+                if self.apply_multibody_split_payload(part, payload, only_if_unreferenced=True):
                     return
+            value = payload.get("shape")
             self._refresh_part_page_split_button(part)
-            if self._current_key == ("part", part) or force:
+            if value is not None and (self._current_key == ("part", part) or force):
                 self._render_object(value, part_name=part.name)
 
-        mesh_settings = self._shape_mesh_settings(part)
-        resolved = part.geometry.resolved_path() if should_split else None
-        can_auto_split = bool(should_split and self.study is not None and not self.study.single_part)
-
         def build():
-            built = self.cache.shape(part, mesh_settings)
-            body_names = None
-            if can_auto_split:
-                solids = cad_solids(built)
-                if len(solids) > 1:
-                    body_names = (
-                        cad_solid_names(resolved, len(solids))
-                        if resolved is not None
-                        else [f"{part.name} - Body {i + 1}" for i in range(len(solids))]
-                    )
-            if body_names is None:
-                self._pre_tessellate_cad(built)
-            return built, body_names
+            return self._build_part_isolated(part, split_solids=can_auto_split)
 
         self._run_task(build, done, f"Building {part.name}")
 
@@ -1654,7 +1699,7 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         load_faces = [entry for entry in overlay.load_faces if _matches_part(entry)]
         load_vectors = [v for v in overlay.load_vectors if _matches_part(v)]
         result = self._last_rendered_geom
-        if self.study.kind == "fea" and isinstance(result, dict):
+        if self.study.kind in {"fea", "shape_opt", "size_opt"} and isinstance(result, dict):
             if result.get("is_envelope"):
                 load_faces, load_vectors = [], []
             elif result.get("load_case"):
@@ -2189,7 +2234,7 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         if not issues and (issue := self.cached_crash_impact_issue()):
             issues.append(issue)
         if issues:
-            if study.kind == "fea":
+            if study.kind in {"fea", "shape_opt", "size_opt"}:
                 self._select(("study", None))
                 self.statusBar().showMessage("Resolve the setup issues to run the study.")
                 return
@@ -2519,7 +2564,9 @@ class StudyWorkbench(QtWidgets.QMainWindow):
             return
         self.active_case = case or next(iter(result.results))
         study = self.study
-        if study.kind == "crash" or (study.kind == "fea" and not study.solver.is_modal):
+        if study.kind == "crash" or (
+            study.kind in {"fea", "shape_opt", "size_opt"} and not getattr(study.solver, "is_modal", False)
+        ):
             mode = study.solver.get_property("visualization")
             if mode:
                 payload["visualization_mode"] = mode
@@ -2843,6 +2890,87 @@ class StudyWorkbench(QtWidgets.QMainWindow):
             self.topopt_panel._export_topopt_unified(
                 self.study.solver, export_format="STL", prompt=True,
             )
+
+    def export_shape_opt_stl(self) -> None:
+        """Export the morphed watertight surface mesh(es) of a Shape & Size Optimization run."""
+        if self.study is None or self.study.kind not in {"shape_opt", "size_opt"} or self.result is None:
+            return
+        payload = self.result.case(self.active_case) if self.active_case else self.result.primary
+        opt = (payload or {}).get("shape_opt") if isinstance(payload, dict) else None
+        comp_meshes = (opt or {}).get("morphed_component_meshes") or []
+        meshes = [entry["mesh"] for entry in comp_meshes if entry.get("mesh") is not None]
+        if not meshes and isinstance(payload, dict) and payload.get("mesh") is not None:
+            meshes = [payload["mesh"]]
+        if not meshes:
+            QtWidgets.QMessageBox.information(self, "Export Optimized STL", "No morphed mesh is available to export.")
+            return
+        safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in self.study.name).strip("_") or "optimized"
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Export Optimized STL", f"{safe}_optimized.stl", "STL Files (*.stl)"
+        )
+        if not path:
+            return
+        from pylcss.cae.studies.shape_morphing import export_morphed_meshes_stl
+
+        try:
+            saved = export_morphed_meshes_stl(meshes, path)
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, "Export Optimized STL", str(exc))
+            return
+        self.statusBar().showMessage(f"Exported optimized STL to {saved.name}.")
+        self.timeline.add_event(f"Exported optimized STL: {saved}")
+
+    def apply_shape_opt_parameters(self) -> None:
+        """Apply optimal parametric CAD values from a Shape & Size Optimization run back to the study."""
+        if self.study is None or self.study.kind not in {"shape_opt", "size_opt"} or self.result is None:
+            return
+        payload = self.result.case(self.active_case) if self.active_case else self.result.primary
+        opt = (payload or {}).get("shape_opt") if isinstance(payload, dict) else None
+        best_vars = [v for v in (opt or {}).get("best_variables") or [] if v.get("kind") == "cad_param"]
+        if not best_vars:
+            QtWidgets.QMessageBox.information(
+                self, "Apply CAD Parameters", "This optimization did not vary parametric CAD dimensions."
+            )
+            return
+        from pylcss.cae.studies.shape_optimization import _apply_cad_param_values
+
+        try:
+            _apply_cad_param_values(self.study, best_vars, [float(v["optimal"]) for v in best_vars])
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, "Apply CAD Parameters", str(exc))
+            return
+        self._set_modified()
+        self.cache.clear()
+        self.statusBar().showMessage(f"Applied {len(best_vars)} optimized CAD parameter(s) to the study.")
+        self.timeline.add_event(f"Applied optimized CAD parameters ({len(best_vars)}).")
+
+    def export_shape_opt_step(self) -> None:
+        """Export optimized Shape or Size Optimization solid geometry as a watertight STEP file."""
+        if self.study is None or self.study.kind not in {"shape_opt", "size_opt"} or self.result is None:
+            return
+        payload = self.result.case(self.active_case) if self.active_case else self.result.primary
+        opt = (payload or {}).get("shape_opt") if isinstance(payload, dict) else None
+        if not isinstance(opt, dict):
+            QtWidgets.QMessageBox.information(self, "Export STEP", "Run the optimization first.")
+            return
+        safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in self.study.name).strip("_") or "optimized"
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Export Optimized STEP", f"{safe}_optimized.step", "STEP Files (*.step *.stp)"
+        )
+        if not path:
+            return
+        from pylcss.cae.studies.shape_morphing import export_optimized_study_step
+
+        study = self.study
+
+        def _do_export():
+            return export_optimized_study_step(study, opt, path)
+
+        def _done(saved: Path) -> None:
+            self.statusBar().showMessage(f"Exported optimized STEP to {saved.name}.")
+            self.timeline.add_event(f"Exported optimized STEP: {saved}")
+
+        self._run_task(_do_export, _done, "Exporting optimized STEP")
 
     def export_results(self) -> None:
         self._export_simulation_results()

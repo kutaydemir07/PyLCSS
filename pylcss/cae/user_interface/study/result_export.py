@@ -109,6 +109,13 @@ def topopt_export_payload(study_name: str, result: dict, *, include_json: bool =
         "metadata": metadata,
         "summary": summary,
     }
+    shape_opt = result.get("shape_opt")
+    if isinstance(shape_opt, dict):
+        json_payload["shape_opt"] = {
+            k: v
+            for k, v in shape_opt.items()
+            if k != "morphed_component_meshes"
+        }
     if include_json:
         json_payload["bounds"] = result.get("bounds")
         json_payload["voxel_fields"] = fields
@@ -253,6 +260,10 @@ def simulation_export_payload(study_name: str, result: dict, *, include_json: bo
             point_data["plastic_strain"] = plastic_strain
         elif plastic_strain.size == n_cells:
             cell_data["plastic_strain"] = plastic_strain
+
+    shape_change = _as_numeric_array(result.get("shape_change_mm"))
+    if shape_change is not None and shape_change.ndim == 1 and shape_change.size == n_points:
+        point_data["shape_change_mm"] = shape_change
 
     failed_elements = _as_numeric_array(result.get("failed_elements"))
     if (
@@ -403,6 +414,13 @@ def simulation_export_payload(study_name: str, result: dict, *, include_json: bo
         "metadata": metadata,
         "summary": summary,
     }
+    shape_opt = result.get("shape_opt")
+    if isinstance(shape_opt, dict):
+        json_payload["shape_opt"] = {
+            k: v
+            for k, v in shape_opt.items()
+            if k != "morphed_component_meshes"
+        }
     if include_json:
         json_payload["mesh"] = {
             "points": points.tolist(),

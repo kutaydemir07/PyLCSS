@@ -18,6 +18,8 @@ _CAD_CATEGORY_NAMES = {
     "01_fea": "Engineering Challenge - Structural",
     "02_impact": "Engineering Challenge - Impact",
     "topology_optimization": "Engineering Challenge - TopOpt",
+    "shape_optimization": "Engineering Challenge - Shape Opt",
+    "size_optimization": "Engineering Challenge - Size Opt",
 }
 # Keep the bundled challenges in modeling, analysis, then optimization order.
 _CAD_CATEGORY_ORDER = (
@@ -25,6 +27,8 @@ _CAD_CATEGORY_ORDER = (
     "01_fea",
     "02_impact",
     "topology_optimization",
+    "shape_optimization",
+    "size_optimization",
 )
 
 
@@ -115,6 +119,10 @@ def _study_capabilities(data: dict[str, Any]) -> tuple[str, ...]:
         labels.append("Explicit impact")
     elif kind == "topopt":
         labels.append("Topology optimization")
+    elif kind == "shape_opt":
+        labels.append("Shape optimization")
+    elif kind == "size_opt":
+        labels.append("Size optimization")
     elif kind == "lattice":
         labels.append("Lattice infill")
     if len(parts) > 1:

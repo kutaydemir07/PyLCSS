@@ -1,0 +1,148 @@
+{
+  "format": "pylcss-study",
+  "version": 1,
+  "kind": "size_opt",
+  "name": "Double-D Torque Shaft and Arm Rig — Size Optimization",
+  "description": "FreeCAD-free multi-body size optimization of a Double-D torque shaft and tapered clevis arm (imported 2-solid STEP assembly) using Meta Nevergrad and CalculiX to bring both parts below 170 MPa at minimum mass.",
+  "parts": [
+    {
+      "name": "Torque Shaft",
+      "geometry": {
+        "source": "CAD File",
+        "filepath": "assets/clevis_torque_rig.step",
+        "solid_index": 0
+      },
+      "material": {
+        "name": "Material",
+        "settings": {
+          "yield_strength": 250.0
+        }
+      }
+    },
+    {
+      "name": "Torque Arm",
+      "geometry": {
+        "source": "CAD File",
+        "filepath": "assets/clevis_torque_rig.step",
+        "solid_index": 1
+      },
+      "material": {
+        "name": "Material",
+        "settings": {
+          "yield_strength": 250.0
+        }
+      }
+    }
+  ],
+  "solver": {
+    "stress_limit_mpa": 170.0,
+    "budget": 16,
+    "design_variables": [
+      {
+        "name": "Shaft and Bore Section (YZ)",
+        "enabled": true,
+        "kind": "region_scale",
+        "part": "Torque Shaft",
+        "axes": "YZ",
+        "blend_radius_mm": 22.0,
+        "min": 1.0,
+        "max": 1.45,
+        "initial": 1.0,
+        "coupled": true
+      },
+      {
+        "name": "Arm Hub Thickness (±X)",
+        "enabled": true,
+        "kind": "face_offset",
+        "part": "Torque Arm",
+        "direction": "±X (Symmetric)",
+        "region_filter": "y < 42",
+        "blend_radius_mm": 28.0,
+        "min": 0.0,
+        "max": 12.0,
+        "initial": 0.0,
+        "coupled": false
+      },
+      {
+        "name": "Arm Web Thickness (±X)",
+        "enabled": true,
+        "kind": "face_offset",
+        "part": "Torque Arm",
+        "direction": "±X (Symmetric)",
+        "region_filter": "y > 55",
+        "blend_radius_mm": 28.0,
+        "min": -3.5,
+        "max": 4.0,
+        "initial": 0.0,
+        "coupled": false
+      },
+      {
+        "name": "Arm Web Height (Z)",
+        "enabled": true,
+        "kind": "region_scale",
+        "part": "Torque Arm",
+        "axes": "Z",
+        "region_filter": "(y > 45) & (y < 145)",
+        "blend_radius_mm": 28.0,
+        "min": 0.65,
+        "max": 1.2,
+        "initial": 1.0,
+        "coupled": false
+      }
+    ]
+  },
+  "mesh": {
+    "element_size": 5.5
+  },
+  "supports": [
+    {
+      "name": "Shaft Fixed Ends",
+      "settings": {},
+      "selection": {
+        "part": "Torque Shaft",
+        "picked_entity_indices": "1,3"
+      }
+    }
+  ],
+  "loads": [
+    {
+      "name": "Clevis Tip Load 3.0 kN",
+      "settings": {
+        "force_z": -3000.0
+      },
+      "selection": {
+        "part": "Torque Arm",
+        "picked_entity_indices": "5"
+      }
+    }
+  ],
+  "info": {
+    "copyright": "Copyright (c) 2026 Kutay Demir.",
+    "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+    "title": "Double-D Torque Shaft and Arm Rig — Size Optimization",
+    "purpose": "Size a 2-part multi-body STEP rig (Double-D Torque Shaft + Tapered Clevis Torque Arm, no FreeCAD required) using Meta Nevergrad (NGOpt) and CalculiX so both parts drop from 322.5 MPa (yielding) to <= 170 MPa at minimum mass.",
+    "engineering_decision": "Simultaneously size the mated shaft/bore cross-section, thicken the stressed arm hub, and slim the under-stressed outer arm web to meet SF >= 1.47 across the assembly.",
+    "baseline": "Ready to run: 2-solid STEP assembly imported without union (Torque Shaft solid 0 + Torque Arm solid 1, Automatic Bonded), structural steel (Sy = 250 MPa), fixed at both shaft ends with 3.0 kN (-Z) at the clevis bore. Baseline peak stress is 322.5 MPa (SF = 0.78, mass 0.987 kg).",
+    "design_variables": [
+      "Shaft and Bore Section (YZ): coupled cross-section scale resizing shaft and mating arm bore together [1.0 .. 1.45 x]",
+      "Arm Hub Thickness (±X): localized symmetric hub thickening around the shaft interface [0 .. 12 mm]",
+      "Arm Web Thickness (±X): outer arm thickness sizing to trim excess mass [-3.5 .. 4 mm]",
+      "Arm Web Height (Z): outer arm profile height scaling [0.65 .. 1.2 x]"
+    ],
+    "load_cases": [
+      "Both ends of the Double-D Torque Shaft fixed; 3.0 kN downward force (-Z) on the Ø22 mm clevis eye at Y = 175 mm (525 N·m bending/torsion)."
+    ],
+    "fidelity": "Linear-elastic multi-body Tet10 CalculiX assembly (*TIE bonded interface automatically rebuilt on morphed meshes) with C² coupled interface morphing and Tet10 Jacobian verification.",
+    "visual_target": "Inspect per-component Von Mises Stress (Shaft ~151 MPa, Arm ~167 MPa) and Shape Change (mm) showing the enlarged coupled shaft/hub alongside the slimmed arm web.",
+    "workflow": [
+      "Inspect the two separate bodies (Torque Shaft and Torque Arm) and the Optimization design variables.",
+      "Run the study (Meta Nevergrad NGOpt, 16 evaluations in an isolated background worker, ~95 s).",
+      "Inspect Von Mises Stress, Safety Factor, and Shape Change (mm), then export the optimized STL."
+    ],
+    "acceptance_criteria": [
+      "Feasible assembly satisfying Peak Nodal Von Mises <= 170 MPa on every part (reference run: Shaft 150.7 MPa, Arm 167.0 MPa, Min SF = 1.50).",
+      "Hub reinforced (+5.6 mm) and shaft scaled (1.15x) while outer arm web narrows (0.89x) to control mass (0.987 kg -> 1.238 kg).",
+      "Zero gap or penetration across the coupled Shaft-Arm interface."
+    ]
+  }
+}
