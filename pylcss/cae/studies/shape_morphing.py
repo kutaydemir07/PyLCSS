@@ -1264,14 +1264,18 @@ def export_optimized_study_step(
         if entry is None and idx < len(comp_entries):
             entry = comp_entries[idx]
         if entry is None or entry.get("mesh") is None or entry.get("base_points") is None:
-            exported_solids.append((sname, src_wp.val() if hasattr(src_wp, "val") else src_wp))
-            continue
+            raise StudyError(
+                f"No optimized mesh is available for '{sname}'; exporting the original geometry "
+                "would not match the result. Use Export STL for this result."
+            )
         mesh = entry["mesh"]
         morphed_pts = mesh_points_nx3(mesh)
         base_pts = np.asarray(entry["base_points"], dtype=np.float64)
         if base_pts.shape != morphed_pts.shape:
-            exported_solids.append((sname, src_wp.val() if hasattr(src_wp, "val") else src_wp))
-            continue
+            raise StudyError(
+                f"The optimized mesh of '{sname}' does not match its CAD body. "
+                "Use Export STL for this result."
+            )
         surf_info = extract_surface_info(mesh)
         disp_fn = build_rbf_displacement_field(
             base_pts, morphed_pts, surface_nodes=surf_info.surface_nodes

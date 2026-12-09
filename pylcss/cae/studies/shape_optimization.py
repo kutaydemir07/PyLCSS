@@ -21,6 +21,7 @@ import warnings
 from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
+from scipy.spatial import cKDTree
 
 from pylcss.cae.solver_backends.selection import (
     dict_geometries,
@@ -783,6 +784,46 @@ def _morph_part_group(
     return out
 
 
+def _penetration_depth(points: np.ndarray, coords: np.ndarray, surface: SurfaceInfo) -> np.ndarray:
+    """Depth of *points* inside the body bounded by *surface* (<= 0 outside)."""
+    import trimesh
+    from trimesh.proximity import signed_distance
+
+    skin = trimesh.Trimesh(vertices=coords, faces=surface.triangles, process=False)
+    return np.asarray(signed_distance(skin, points), dtype=float)
+
+
+def _find_interfaces(
+    coords: Sequence[np.ndarray],
+    surfaces: Sequence[SurfaceInfo],
+    connection_tol_mm: float,
+) -> list[tuple[int, int, np.ndarray, float]]:
+    """Find touching body pairs as ``(i, j, nodes_on_i, allowed_penetration_mm)``."""
+    found: list[tuple[int, int, np.ndarray, float]] = []
+    for i in range(len(coords)):
+        for j in range(i + 1, len(coords)):
+            tol = max(connection_tol_mm, 0.02 * min(surfaces[i].diag, surfaces[j].diag), 0.5)
+            si = surfaces[i].surface_nodes
+            gap = np.abs(_penetration_depth(coords[i][si], coords[j], surfaces[j]))
+            touching = gap <= tol
+            if np.count_nonzero(touching) >= 3:
+                found.append((i, j, si[touching], max(0.5 * tol, 0.25)))
+    return found
+
+
+def _interface_violation(
+    coords: Sequence[np.ndarray],
+    surfaces: Sequence[SurfaceInfo],
+    interfaces: Sequence[tuple[int, int, np.ndarray, float]],
+) -> str | None:
+    """Describe the first pair of touching bodies that interpenetrate after morphing."""
+    for i, j, nodes, allowed in interfaces:
+        depth = float(np.max(_penetration_depth(coords[i][nodes], coords[j], surfaces[j])))
+        if depth > allowed:
+            return f"bodies {i + 1} and {j + 1} overlap by {depth:.2f} mm"
+    return None
+
+
 def _morph_components(
     base_components: Sequence[dict[str, Any]],
     base_coords: Sequence[np.ndarray],
@@ -952,6 +993,18 @@ def run_shape_optimization(
                 coupled=bool(var.get("coupled", False)),
                 frozen_masks=frozen_masks,
             )
+
+    interfaces: list[tuple[int, int, np.ndarray, float]] = []
+    if (
+        has_morph_vars
+        and len(base_components) > 1
+        and str(settings.get_property("assembly_connection") or "") != "None (Disconnected)"
+    ):
+        interfaces = _find_interfaces(
+            base_coords,
+            base_surfaces,
+            float(settings.get_property("connection_tolerance_mm") or 0.0),
+        )
 
     history: list[dict[str, Any]] = []
     base_violations = _constraint_violations(
@@ -1129,6 +1182,12 @@ def run_shape_optimization(
             )
             if morphed_comps is None:
                 raise ValueError("Morphed mesh failed Jacobian quality check.")
+            if interfaces:
+                problem = _interface_violation(
+                    [mesh_points_nx3(c["mesh"]) for c in morphed_comps], base_surfaces, interfaces
+                )
+                if problem:
+                    raise ValueError(f"Morphed assembly rejected: {problem}.")
             cand_components = morphed_comps
             unmorphed_used = base_coords
             cand_supports = _rebind_records(resolved_supports, cand_components)

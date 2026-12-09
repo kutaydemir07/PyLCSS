@@ -637,9 +637,11 @@ def shape_opt_solver_layout(study: Study) -> list:
             Field("seed", "Random seed", minimum=0, maximum=999999, special_zero="Random",
                   tooltip="Fixed seed for repeatable runs (0 = random)."),
             Field("freeze_supports", "Freeze support faces",
-                  tooltip="Keep support faces fixed during surface shape morphing."),
+                  tooltip="Keep support faces fixed for surface variables (Free-Shape, FFD, face push/pull). "
+                          "Scale and wall-thickness variables move bodies consistently, so supports follow the geometry."),
             Field("freeze_loads", "Freeze load faces",
-                  tooltip="Keep loaded faces fixed during surface shape morphing."),
+                  tooltip="Keep loaded faces fixed for surface variables (Free-Shape, FFD, face push/pull). "
+                          "Scale and wall-thickness variables move bodies consistently, so loads follow the geometry."),
             Field("symmetry_plane", "Symmetry plane",
                   tooltip="Keep nodes on the part midplane fixed normal to this axis."),
             Field("mesh_quality_min_jacobian", "Minimum element quality", minimum=0.001, maximum=0.5,
