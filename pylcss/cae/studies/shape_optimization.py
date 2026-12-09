@@ -704,6 +704,85 @@ def _solve_all_cases(
     return case_results, worst_metrics, worst_case
 
 
+def _merge_surfaces(surfaces: Sequence[SurfaceInfo], sizes: Sequence[int]) -> SurfaceInfo:
+    offsets = np.concatenate([[0], np.cumsum(sizes)[:-1]]).astype(int)
+    bbox_min = np.min([s.bbox_min for s in surfaces], axis=0)
+    bbox_max = np.max([s.bbox_max for s in surfaces], axis=0)
+    return SurfaceInfo(
+        triangles=np.vstack([s.triangles + off for s, off in zip(surfaces, offsets)]),
+        surface_nodes=np.concatenate([s.surface_nodes + off for s, off in zip(surfaces, offsets)]),
+        vertex_normals=np.vstack([s.vertex_normals for s in surfaces]),
+        bbox_min=bbox_min,
+        bbox_max=bbox_max,
+        diag=max(float(np.linalg.norm(bbox_max - bbox_min)), 1e-6),
+    )
+
+
+def _morph_part_group(
+    var: Mapping[str, Any],
+    val: float,
+    base_coords: Sequence[np.ndarray],
+    surfaces: Sequence[SurfaceInfo],
+    frozen_masks: Sequence[np.ndarray],
+    group: Sequence[int],
+    symmetry_plane: str,
+) -> list[np.ndarray]:
+    """Run one morphing variable on the solids in *group* treated as a single body."""
+    kind = str(var["kind"])
+    group = list(group)
+    others = [i for i in range(len(base_coords)) if i not in group]
+    if len(group) > 1:
+        sizes = [base_coords[i].shape[0] for i in group]
+        coords = [np.vstack([base_coords[i] for i in group])] + [base_coords[i] for i in others]
+        surfs = [_merge_surfaces([surfaces[i] for i in group], sizes)] + [surfaces[i] for i in others]
+        frozen = [np.concatenate([frozen_masks[i] for i in group])] + [frozen_masks[i] for i in others]
+    else:
+        coords, surfs, frozen = list(base_coords), list(surfaces), list(frozen_masks)
+    target = 0 if len(group) > 1 else group[0]
+    blend = float(var.get("blend_radius_mm") or 0.0)
+
+    if kind == "region_scale":
+        du = morph_region_scale(
+            coords, surfs, target, val,
+            axes=str(var.get("axes") or "YZ"),
+            region_filter=str(var.get("region_filter") or ""),
+            blend_radius_mm=blend,
+            coupled=bool(var.get("coupled", True)),
+            frozen_masks=frozen,
+            freeze_untargeted_bc=False,
+        )
+    elif kind == "face_offset":
+        du = morph_face_offset(
+            coords, surfs, target, val,
+            direction=str(var.get("direction") or "±X (Symmetric)"),
+            region_filter=str(var.get("region_filter") or ""),
+            blend_radius_mm=blend,
+            coupled=bool(var.get("coupled", False)),
+            frozen_masks=frozen,
+        )
+    else:
+        du = morph_ffd_axis(
+            coords, surfs, target, val,
+            axes=str(var.get("axes") or "X"),
+            ffd_region=str(var.get("ffd_region") or "Top (+Z)"),
+            symmetry_plane=symmetry_plane,
+            coupled=bool(var.get("coupled", False)),
+            blend_radius_mm=blend,
+            frozen_masks=frozen,
+        )
+    if len(group) == 1:
+        return du
+
+    out = [np.zeros_like(pts) for pts in base_coords]
+    pos = 0
+    for i, n in zip(group, sizes):
+        out[i] = du[0][pos : pos + n]
+        pos += n
+    for k, i in enumerate(others, start=1):
+        out[i] = du[k]
+    return out
+
+
 def _morph_components(
     base_components: Sequence[dict[str, Any]],
     base_coords: Sequence[np.ndarray],
@@ -721,49 +800,20 @@ def _morph_components(
     for v_idx, (var, val) in enumerate(zip(morph_vars, morph_values)):
         kind = str(var["kind"])
         target_idx = _resolve_target_component_index(var, base_components, part_to_comp)
-        if kind == "region_scale":
-            du = morph_region_scale(
-                base_coords,
-                surfaces,
-                target_idx,
-                float(val),
-                axes=str(var.get("axes") or "YZ"),
-                region_filter=str(var.get("region_filter") or ""),
-                blend_radius_mm=float(var.get("blend_radius_mm") or 0.0),
-                coupled=bool(var.get("coupled", True)),
-                frozen_masks=frozen_masks,
-                freeze_untargeted_bc=False,
-            )
-        elif kind == "face_offset":
-            du = morph_face_offset(
-                base_coords,
-                surfaces,
-                target_idx,
-                float(val),
-                direction=str(var.get("direction") or "±X (Symmetric)"),
-                region_filter=str(var.get("region_filter") or ""),
-                blend_radius_mm=float(var.get("blend_radius_mm") or 0.0),
-                coupled=bool(var.get("coupled", False)),
-                frozen_masks=frozen_masks,
-            )
-        elif kind == "ffd_axis":
-            du = morph_ffd_axis(
-                base_coords,
-                surfaces,
-                target_idx,
-                float(val),
-                axes=str(var.get("axes") or "X"),
-                ffd_region=str(var.get("ffd_region") or "Top (+Z)"),
-                symmetry_plane=symmetry_plane,
-                coupled=bool(var.get("coupled", False)),
-                blend_radius_mm=float(var.get("blend_radius_mm") or 0.0),
-                frozen_masks=frozen_masks,
-            )
-        elif kind == "free_shape":
+        if kind == "free_shape":
             basis = free_shape_bases.get(v_idx)
             if basis is None:
                 continue
             du = [float(val) * b for b in basis]
+        elif kind in {"region_scale", "face_offset", "ffd_axis"}:
+            # A part with several solids (e.g. pin + lug in one STEP) must morph as one body,
+            # otherwise the first solid grows into its untouched neighbours.
+            group = part_to_comp.get(str(var.get("part") or "").strip()) or [target_idx]
+            if target_idx not in group:
+                group = [target_idx]
+            du = _morph_part_group(
+                var, float(val), base_coords, surfaces, frozen_masks, group, symmetry_plane
+            )
         else:
             continue
         for j in range(len(total_du)):
