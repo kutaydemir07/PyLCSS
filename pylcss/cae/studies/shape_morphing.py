@@ -235,8 +235,13 @@ def compute_region_weights(
     region_filter: str = "",
     blend_radius_mm: float = 0.0,
     coupled: bool = False,
+    rigid_neighbors: bool = False,
 ) -> list[np.ndarray]:
-    """Compute smooth C² ``[0, 1]`` influence weights across all components."""
+    """Compute smooth C² ``[0, 1]`` influence weights across all components.
+
+    With *rigid_neighbors*, bodies touching a fully weighted target get weight 1 everywhere so
+    an affine morph (scaling) moves them as a whole instead of shearing them with a falloff.
+    """
     n_parts = len(base_coords_list)
     weights = [np.zeros(pts.shape[0], dtype=np.float64) for pts in base_coords_list]
     pts_target = base_coords_list[target_idx]
@@ -264,11 +269,15 @@ def compute_region_weights(
         active_surf = surf_target[weights[target_idx][surf_target] > 0.5]
         ref_pts = pts_target[active_surf] if active_surf.size > 0 else seed_pts
         tree = cKDTree(ref_pts)
+        touch_tol = max(0.02 * surfaces[target_idx].diag, 0.5)
         for j in range(n_parts):
             if j == target_idx:
                 continue
             dist, _ = tree.query(base_coords_list[j], workers=1)
-            weights[j] = wendland_c2(dist, radius)
+            if rigid_neighbors and np.all(seed_mask) and float(dist.min()) <= touch_tol:
+                weights[j][:] = 1.0
+            else:
+                weights[j] = wendland_c2(dist, radius)
     return weights
 
 
@@ -321,6 +330,7 @@ def morph_region_scale(
         region_filter=region_filter,
         blend_radius_mm=blend_radius_mm,
         coupled=coupled,
+        rigid_neighbors=True,
     )
     w_target = weights[target_idx]
     w_sum = float(np.sum(w_target))
