@@ -291,3 +291,108 @@ def activate_modal_mode(data, field):
         if int(mode["mode"]) == number:
             data["frequency_hz"] = mode["frequency_hz"]
             break
+
+
+def _component_partition(data):
+    """Return ``[(name, elem_count, node_count), ...]`` if *data* carries a multi-body assembly."""
+    if not isinstance(data, dict):
+        return None
+    mesh = data.get("mesh")
+    if mesh is None or not hasattr(mesh, "t") or not hasattr(mesh, "p"):
+        return None
+    components = data.get("components")
+    if not isinstance(components, (list, tuple)) or len(components) < 2:
+        return None
+    n_cells = int(np.asarray(mesh.t).shape[1])
+    rows = []
+    total_elems = 0
+    for comp in components:
+        if not isinstance(comp, dict):
+            return None
+        name = str(comp.get("name") or "").strip()
+        try:
+            n_el = int(comp.get("elements") or 0)
+            n_nd = int(comp.get("nodes") or 0)
+        except (TypeError, ValueError):
+            return None
+        if not name or n_el <= 0:
+            return None
+        rows.append((name, n_el, n_nd))
+        total_elems += n_el
+    if total_elems != n_cells:
+        return None
+    return rows
+
+
+def result_part_names(data):
+    """Return displayable part names when *data* is a multi-part result (empty otherwise)."""
+    if not isinstance(data, dict):
+        return []
+    partition = _component_partition(data)
+    if partition is not None:
+        return [name for name, _el, _nd in partition]
+    mesh = data.get("mesh")
+    crash_parts = getattr(mesh, "crash_parts", None) if mesh is not None else None
+    if crash_parts is not None and len(crash_parts) >= 2:
+        return [str(part.name) for part in crash_parts]
+    return []
+
+
+def result_visible_masks(data, hidden_parts):
+    """Return ``(visible_cells, visible_nodes)`` boolean masks for *hidden_parts*.
+
+    Returns ``(None, None)`` when no parts are hidden or *data* is not a
+    multi-part mesh result.
+    """
+    hidden = {str(name) for name in (hidden_parts or ())}
+    if not hidden or not isinstance(data, dict):
+        return None, None
+    mesh = data.get("mesh")
+    if mesh is None or not hasattr(mesh, "t") or not hasattr(mesh, "p"):
+        return None, None
+    t_arr = np.asarray(mesh.t, dtype=int)
+    p_arr = np.asarray(mesh.p)
+    if t_arr.ndim != 2 or p_arr.ndim != 2:
+        return None, None
+    n_cells = int(t_arr.shape[1])
+    n_nodes = int(p_arr.shape[1])
+
+    partition = _component_partition(data)
+    if partition is not None:
+        if not any(name in hidden for name, _el, _nd in partition):
+            return None, None
+        cell_mask = np.ones(n_cells, dtype=bool)
+        total_nodes = sum(nd for _name, _el, nd in partition)
+        use_node_slices = total_nodes == n_nodes
+        node_mask = np.ones(n_nodes, dtype=bool) if use_node_slices else np.zeros(n_nodes, dtype=bool)
+        elem_off = 0
+        node_off = 0
+        for name, n_el, n_nd in partition:
+            if name in hidden:
+                cell_mask[elem_off : elem_off + n_el] = False
+                if use_node_slices:
+                    node_mask[node_off : node_off + n_nd] = False
+            elem_off += n_el
+            node_off += n_nd
+        if not use_node_slices and np.any(cell_mask):
+            visible_nodes = np.unique(t_arr[:, cell_mask])
+            valid = visible_nodes[(visible_nodes >= 0) & (visible_nodes < n_nodes)]
+            node_mask[valid] = True
+        return cell_mask, node_mask
+
+    crash_parts = getattr(mesh, "crash_parts", None)
+    if crash_parts is not None and len(crash_parts) >= 2:
+        hidden_indices = [
+            idx for idx, part in enumerate(crash_parts) if str(part.name) in hidden
+        ]
+        if not hidden_indices:
+            return None, None
+        from pylcss.cae.solver_backends.mesh import crash_part_of_nodes
+
+        elem_owner = crash_part_of_nodes(mesh, t_arr[0])
+        node_owner = crash_part_of_nodes(mesh, np.arange(n_nodes, dtype=int))
+        cell_mask = ~np.isin(elem_owner, hidden_indices)
+        node_mask = ~np.isin(node_owner, hidden_indices)
+        return cell_mask, node_mask
+
+    return None, None

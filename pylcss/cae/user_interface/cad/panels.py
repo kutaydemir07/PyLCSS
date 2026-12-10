@@ -116,6 +116,7 @@ class ResultsPanel(QtWidgets.QWidget):
     undeformed_requested = QtCore.Signal(bool)
     extrema_requested = QtCore.Signal(bool)
     deform_scale_requested = QtCore.Signal(str)
+    hidden_parts_requested = QtCore.Signal(object)
 
     # Mirrors the inspector's group styling; this panel sits directly beneath
     # it in the same dock and should not look like a different application.
@@ -184,6 +185,9 @@ class ResultsPanel(QtWidgets.QWidget):
         self._results_dialog = None
         self._undeformed_checked = False
         self._extrema_checked = False
+        self._hidden_parts: set[str] = set()
+        self._part_names: list[str] = []
+        self._part_boxes: dict[str, QtWidgets.QCheckBox] = {}
 
         # Display settings of the shown result, laid out like the setup forms.
         self._header_bar = QtWidgets.QWidget()
@@ -208,9 +212,18 @@ class ResultsPanel(QtWidgets.QWidget):
             lambda: self.open_detailed_results("tables")
         )
 
+        self._parts_label = QtWidgets.QLabel("Parts")
+        self._parts_widget = QtWidgets.QWidget()
+        self._parts_layout = QtWidgets.QVBoxLayout(self._parts_widget)
+        self._parts_layout.setContentsMargins(0, 0, 0, 0)
+        self._parts_layout.setSpacing(3)
+        self._parts_label.setVisible(False)
+        self._parts_widget.setVisible(False)
+
         h_layout.addRow("Result", self._field_combo)
         h_layout.addRow("", self._undeformed_box)
         h_layout.addRow("", self._extrema_box)
+        h_layout.addRow(self._parts_label, self._parts_widget)
         self._header_bar.setVisible(False)
         outer.addWidget(self._header_bar)
 
@@ -286,6 +299,52 @@ class ResultsPanel(QtWidgets.QWidget):
             box.setChecked(checked)
             box.setEnabled(bool(enabled))
             del blocker
+        self._update_part_visibility_controls(data)
+
+    def _clear_part_boxes(self):
+        self._part_boxes = {}
+        while self._parts_layout.count():
+            item = self._parts_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.hide()
+                widget.deleteLater()
+
+    def _update_part_visibility_controls(self, data: Optional[Dict[str, Any]]):
+        from .result_fields import result_part_names
+
+        names = result_part_names(data)
+        if len(names) < 2:
+            if self._part_names or self._hidden_parts:
+                self._part_names = []
+                self._hidden_parts.clear()
+                self._clear_part_boxes()
+            self._parts_label.setVisible(False)
+            self._parts_widget.setVisible(False)
+            return
+
+        if names != self._part_names:
+            self._part_names = list(names)
+            self._hidden_parts = {p for p in self._hidden_parts if p in names}
+            self._clear_part_boxes()
+            for name in names:
+                box = QtWidgets.QCheckBox(name)
+                box.setToolTip(f"Show or hide {name} in the 3D results view.")
+                box.setChecked(name not in self._hidden_parts)
+                box.toggled.connect(
+                    lambda checked, part_name=name: self._on_part_toggled(part_name, checked)
+                )
+                self._parts_layout.addWidget(box)
+                self._part_boxes[name] = box
+        self._parts_label.setVisible(True)
+        self._parts_widget.setVisible(True)
+
+    def _on_part_toggled(self, part_name: str, visible: bool):
+        if visible:
+            self._hidden_parts.discard(part_name)
+        else:
+            self._hidden_parts.add(part_name)
+        self.hidden_parts_requested.emit(frozenset(self._hidden_parts))
 
     def _on_mode_selected(self, mode: str):
         if self._field_combo.currentText() != mode:
@@ -334,6 +393,11 @@ class ResultsPanel(QtWidgets.QWidget):
         """Forget solver and measurement data when the project changes."""
         self._last_data = None
         self._measurements = []
+        self._hidden_parts.clear()
+        self._part_names = []
+        self._clear_part_boxes()
+        self._parts_label.setVisible(False)
+        self._parts_widget.setVisible(False)
         self._clear()
         self.setVisible(False)
         self._empty.setVisible(False)

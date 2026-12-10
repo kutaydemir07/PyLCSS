@@ -254,6 +254,8 @@ class CQ3DViewer(
         self._edge_actor = None  # wireframe line actor (OCC edges)
         self._show_undeformed = False
         self._undeformed_actor = None
+        self._hidden_result_parts = set()
+        self._last_simulation_visible_cells = None
         self._section_enabled = False
         self._section_plane = vtk.vtkPlane()
         # Live section-clip pipeline. The unclipped dataset and its bounds are
@@ -961,7 +963,10 @@ class CQ3DViewer(
             and self._undeformed_actor is None
             and self._last_simulation_mesh is not None
         ):
-            self._render_undeformed_overlay(self._last_simulation_mesh)
+            self._render_undeformed_overlay(
+                self._last_simulation_mesh,
+                visible_cells=getattr(self, "_last_simulation_visible_cells", None),
+            )
         if self._undeformed_actor is not None:
             self._undeformed_actor.SetVisibility(
                 1 if self._show_undeformed else 0
@@ -996,6 +1001,27 @@ class CQ3DViewer(
             btn.setChecked(bool(visible))
         else:
             self._toggle_result_extrema(visible)
+
+    def set_hidden_result_parts(self, hidden_parts, *, rerender: bool = True):
+        """Hide the named parts when rendering multi-part simulation results."""
+        new_hidden = {str(name) for name in (hidden_parts or ())}
+        if new_hidden == getattr(self, "_hidden_result_parts", set()):
+            return
+        self._hidden_result_parts = new_hidden
+        if not rerender:
+            return
+        if getattr(self, "_crash_base_data", None) and getattr(self, "_crash_frames", None):
+            self._render_crash_frame(self._crash_slider.value())
+            return
+        if not self._last_result_data:
+            return
+        payload = dict(self._last_result_data)
+        payload["visualization_mode"] = (
+            self._active_result_mode
+            or payload.get("visualization_mode")
+        )
+        payload["_reset_camera"] = False
+        self.render_simulation(payload)
 
     def _toggle_section_cut(self, visible):
         """Enable a display-only clipping plane on the active engineering actor."""

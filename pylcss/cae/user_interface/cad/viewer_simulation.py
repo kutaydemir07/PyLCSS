@@ -1639,6 +1639,19 @@ class SimulationRenderingMixin:
                     if np.any(alive_arr):
                         hide_failed_mask = alive_arr
 
+        from .result_fields import result_visible_masks
+
+        visible_cell_mask, visible_node_mask = result_visible_masks(
+            data, getattr(self, "_hidden_result_parts", ())
+        )
+        if visible_cell_mask is not None:
+            if hide_failed_mask is not None and hide_failed_mask.size == visible_cell_mask.size:
+                active_cell_mask = hide_failed_mask & visible_cell_mask
+            else:
+                active_cell_mask = visible_cell_mask
+        else:
+            active_cell_mask = hide_failed_mask
+
         if cell_blocks:
             vtk_cell_types = {
                 "vertex": (vtk.VTK_VERTEX, 1),
@@ -1662,22 +1675,22 @@ class SimulationRenderingMixin:
                     continue
                 vtk_type, node_count = cell_spec
                 conn_slice = connectivity[:, :node_count]
-                if hide_failed_mask is not None and offset + n_blk <= hide_failed_mask.size:
-                    conn_slice = conn_slice[hide_failed_mask[offset : offset + n_blk]]
+                if active_cell_mask is not None and offset + n_blk <= active_cell_mask.size:
+                    conn_slice = conn_slice[active_cell_mask[offset : offset + n_blk]]
                 offset += n_blk
                 if conn_slice.shape[0] > 0:
                     blocks.append((vtk_type, conn_slice))
             set_mixed_cells(grid, blocks, n_points)
         elif is_shell_mesh:
             tri_conn = tets[:3].T
-            alive = (hide_failed_mask if hide_failed_mask is not None
-                     and hide_failed_mask.size == tri_conn.shape[0] else None)
+            alive = (active_cell_mask if active_cell_mask is not None
+                     and active_cell_mask.size == tri_conn.shape[0] else None)
             quad_blocks = shell_display_blocks(mesh, tri_conn, alive)
             if quad_blocks is not None:
                 set_mixed_cells(grid, quad_blocks, n_points)
-            elif hide_failed_mask is not None and hide_failed_mask.size == tri_conn.shape[0]:
+            elif active_cell_mask is not None and active_cell_mask.size == tri_conn.shape[0]:
                 set_uniform_cells(
-                    grid, tri_conn[hide_failed_mask], vtk.VTK_TRIANGLE, n_points
+                    grid, tri_conn[active_cell_mask], vtk.VTK_TRIANGLE, n_points
                 )
             else:
                 set_uniform_cells(
@@ -1685,9 +1698,9 @@ class SimulationRenderingMixin:
                 )
         elif is_quadratic_tet:
             tet10_conn = tets[:10].T
-            if hide_failed_mask is not None and hide_failed_mask.size == tet10_conn.shape[0]:
+            if active_cell_mask is not None and active_cell_mask.size == tet10_conn.shape[0]:
                 set_uniform_cells(
-                    grid, tet10_conn[hide_failed_mask], vtk.VTK_QUADRATIC_TETRA, n_points
+                    grid, tet10_conn[active_cell_mask], vtk.VTK_QUADRATIC_TETRA, n_points
                 )
             else:
                 set_uniform_cells(
@@ -1699,9 +1712,9 @@ class SimulationRenderingMixin:
                 )
         else:
             tet4_conn = tets[:4].T
-            if hide_failed_mask is not None and hide_failed_mask.size == tet4_conn.shape[0]:
+            if active_cell_mask is not None and active_cell_mask.size == tet4_conn.shape[0]:
                 set_uniform_cells(
-                    grid, tet4_conn[hide_failed_mask], vtk.VTK_TETRA, n_points
+                    grid, tet4_conn[active_cell_mask], vtk.VTK_TETRA, n_points
                 )
             else:
                 set_uniform_cells(
@@ -1772,11 +1785,16 @@ class SimulationRenderingMixin:
                     and visualization_mode == "Von Mises Stress"
                     and stress is not None
                 ):
+                    stress_for_range = (
+                        np.asarray(stress)[visible_node_mask]
+                        if visible_node_mask is not None and len(stress) == visible_node_mask.size
+                        else stress
+                    )
                     (
                         min_val,
                         max_val,
                         stress_display_clipped,
-                    ) = _stress_display_range(stress, stress_location)
+                    ) = _stress_display_range(stress_for_range, stress_location)
                 else:
                     min_val, max_val = scalars.GetRange()
 
@@ -1844,8 +1862,13 @@ class SimulationRenderingMixin:
                     )
 
             elif stress is not None and len(stress) > 0:
+                stress_for_range = (
+                    np.asarray(stress)[visible_node_mask]
+                    if visible_node_mask is not None and len(stress) == visible_node_mask.size
+                    else np.asarray(stress)
+                )
                 if scalar_name == "SafetyFactor":
-                    min_sf = float(np.min(stress))
+                    min_sf = float(np.min(stress_for_range)) if stress_for_range.size > 0 else 0.0
                     min_s = max(0.0, min_sf * 0.95)
                     max_s = min(max(min_sf * 2.0, 3.0), 5.0)
                     if max_s <= min_s + 0.1:
@@ -1864,7 +1887,7 @@ class SimulationRenderingMixin:
                             min_s,
                             max_s,
                             stress_display_clipped,
-                        ) = _stress_display_range(stress, stress_location)
+                        ) = _stress_display_range(stress_for_range, stress_location)
 
                     if max_s - min_s < 1e-10:
                         max_s = min_s + 1.0
@@ -1972,8 +1995,9 @@ class SimulationRenderingMixin:
             isinstance(data, dict) and data.get("is_envelope")
         )
         self._last_simulation_mesh = mesh if show_displacement else None
+        self._last_simulation_visible_cells = visible_cell_mask if show_displacement else None
         if show_displacement and self._show_undeformed:
-            self._render_undeformed_overlay(mesh)
+            self._render_undeformed_overlay(mesh, visible_cells=visible_cell_mask)
 
         # 4. Debug Visualization (Loads/Constraints after solve)
         # If exact BC overlays are cached from the graph, prefer those over the
@@ -2072,8 +2096,10 @@ class SimulationRenderingMixin:
         # frames keeps the viewpoint fixed so mesh deformation is clearly visible
         # rather than being hidden by continuous re-centring.
         should_reset = True
-        if isinstance(data, dict) and data.get("type") == "crash_frame":
-            should_reset = bool(data.get("_reset_camera", False))
+        if isinstance(data, dict) and "_reset_camera" in data:
+            should_reset = bool(data["_reset_camera"])
+        elif isinstance(data, dict) and data.get("type") == "crash_frame":
+            should_reset = False
         if should_reset:
             self._fit_visible_geometry()
         self._request_render()
@@ -2353,11 +2379,15 @@ class SimulationRenderingMixin:
             self.actors.remove(actor)
         self._undeformed_actor = None
 
-    def _render_undeformed_overlay(self, mesh):
+    def _render_undeformed_overlay(self, mesh, *, visible_cells=None):
         """Build a neutral wireframe of the original analysis coordinates."""
         if mesh is None or not hasattr(mesh, "p") or not hasattr(mesh, "t"):
             return
-        cached_surface = getattr(mesh, "_pylcss_undeformed_surface_pd", None)
+        filter_cells = (
+            visible_cells is not None
+            and not bool(np.all(visible_cells))
+        )
+        cached_surface = None if filter_cells else getattr(mesh, "_pylcss_undeformed_surface_pd", None)
         if cached_surface is None:
             points_array = np.asarray(mesh.p, dtype=float)
             connectivity = np.asarray(mesh.t, dtype=int)
@@ -2375,10 +2405,20 @@ class SimulationRenderingMixin:
                 cell_type, width = vtk.VTK_TETRA, 4
             else:
                 return
-            quad_blocks = (shell_display_blocks(mesh, connectivity[:3].T)
+            alive = (
+                visible_cells
+                if filter_cells and visible_cells.size == connectivity.shape[1]
+                else None
+            )
+            quad_blocks = (shell_display_blocks(mesh, connectivity[:3].T, alive)
                            if width == 3 else None)
             if quad_blocks is not None:
                 if not set_mixed_cells(grid, quad_blocks, n_points):
+                    return
+            elif alive is not None:
+                if not set_uniform_cells(
+                    grid, connectivity[:width].T[alive], cell_type, n_points
+                ):
                     return
             elif not set_uniform_cells(
                 grid, connectivity[:width].T, cell_type, n_points, cache_owner=mesh
@@ -2390,10 +2430,11 @@ class SimulationRenderingMixin:
             surface.Update()
             cached_surface = vtk.vtkPolyData()
             cached_surface.DeepCopy(surface.GetOutput())
-            try:
-                mesh._pylcss_undeformed_surface_pd = cached_surface
-            except Exception:
-                pass
+            if not filter_cells:
+                try:
+                    mesh._pylcss_undeformed_surface_pd = cached_surface
+                except Exception:
+                    pass
 
         mapper = vtk.vtkPolyDataMapper()
         mapper.SetInputData(cached_surface)

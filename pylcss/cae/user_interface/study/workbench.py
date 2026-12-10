@@ -161,6 +161,7 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         self.results.undeformed_requested.connect(self._on_results_undeformed_requested)
         self.results.extrema_requested.connect(self._on_results_extrema_requested)
         self.results.deform_scale_requested.connect(self._on_results_deform_scale_requested)
+        self.results.hidden_parts_requested.connect(self._on_results_hidden_parts_requested)
         self.left_stack = QtWidgets.QStackedWidget()
         self.left_stack.setMinimumWidth(320)
         self.left_stack.addWidget(self._build_welcome())
@@ -400,6 +401,7 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         self._tree_sized_by_user = False
         self.results.clear_results()
         self.results.setVisible(False)
+        self.viewer.set_hidden_result_parts((), rerender=False)
         self.viewer.clear()
         self.viewer.render_non_design_layers([])
         if study is None:
@@ -1154,6 +1156,7 @@ class StudyWorkbench(QtWidgets.QMainWindow):
             self.active_case = None
             self.results.clear_results()
             self.results.setVisible(False)
+            self.viewer.set_hidden_result_parts((), rerender=False)
             if self.study is not None and self.study.kind in {"topopt", "lattice"}:
                 self.study.solver._last_result = None
         if what in {"geometry", "parts"} and self.study is not None:
@@ -2252,6 +2255,7 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         if study.kind == "crash" and self.result is not None:
             self.viewer.stop_crash_playback()
             self.results.clear_results()
+            self.viewer.set_hidden_result_parts((), rerender=False)
         self.result = None
         self.active_case = None
         self._last_render_data = None
@@ -2796,6 +2800,9 @@ class StudyWorkbench(QtWidgets.QMainWindow):
 
     def _on_results_deform_scale_requested(self, scale: str) -> None:
         self.viewer.set_deformation_scale(scale)
+
+    def _on_results_hidden_parts_requested(self, hidden_parts) -> None:
+        self.viewer.set_hidden_result_parts(hidden_parts)
 
     def show_crash_playback(self) -> None:
         payload = self._last_render_data
