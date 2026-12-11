@@ -259,7 +259,6 @@ class ViewerInteractionMixin:
             # Keep that path independent of the quality render passes too.
             self.interactor.SetPicker(vtk.vtkCellPicker())
             self.interactor.SetInteractorStyle(style)
-            self._default_interactor_style = style
         except Exception:
             _LOG.debug("Could not install the CAD interactor style.", exc_info=True)
 

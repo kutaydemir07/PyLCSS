@@ -37,6 +37,14 @@
   "solver": {
     "stress_limit_mpa": 170.0,
     "budget": 16,
+    "freeze_supports": false,
+    "contact_pairs": [
+      {
+        "parts": ["Torque Shaft", "Torque Arm"],
+        "type": "Bonded",
+        "selection_sets": ["Shaft mating surface", "Arm double-D bore"]
+      }
+    ],
     "design_variables": [
       {
         "name": "Shaft and Bore Section (YZ)",
@@ -94,6 +102,18 @@
   "mesh": {
     "element_size": 5.5
   },
+  "selection_sets": {
+    "Shaft mating surface": {
+      "part": "Torque Shaft",
+      "selector_type": "Coordinate Range",
+      "range_expr": "(x > -1) & (x < 1)"
+    },
+    "Arm double-D bore": {
+      "part": "Torque Arm",
+      "selector_type": "Coordinate Range",
+      "range_expr": "(x > -1) & (x < 1) & (y > -10.1) & (y < 10.1)"
+    }
+  },
   "supports": [
     {
       "name": "Shaft Fixed Ends",
@@ -108,6 +128,8 @@
     {
       "name": "Clevis Tip Load 3.0 kN",
       "settings": {
+        "load_type": "Bearing Load",
+        "force_y": 0.0,
         "force_z": -3000.0
       },
       "selection": {
@@ -120,9 +142,9 @@
     "copyright": "Copyright (c) 2026 Kutay Demir.",
     "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
     "title": "Double-D Torque Shaft and Arm Rig — Size Optimization",
-    "purpose": "Size a 2-part multi-body STEP rig (Double-D Torque Shaft + Tapered Clevis Torque Arm, no FreeCAD required) using Meta Nevergrad (NGOpt) and CalculiX so both parts drop from 322.5 MPa (yielding) to <= 170 MPa at minimum mass.",
+    "purpose": "Size the shaft and clevis arm to keep the peak nodal von Mises stress below 170 MPa while minimizing mass.",
     "engineering_decision": "Simultaneously size the mated shaft/bore cross-section, thicken the stressed arm hub, and slim the under-stressed outer arm web to meet SF >= 1.47 across the assembly.",
-    "baseline": "Ready to run: 2-solid STEP assembly imported without union (Torque Shaft solid 0 + Torque Arm solid 1, Automatic Bonded), structural steel (Sy = 250 MPa), fixed at both shaft ends with 3.0 kN (-Z) at the clevis bore. Baseline peak stress is 322.5 MPa (SF = 0.78, mass 0.987 kg).",
+    "baseline": "The two structural-steel bodies are bonded at their named mating faces. Both shaft ends are fixed in the analysis and may resize with the shaft during the design search. A 3.0 kN bearing load acts along -Z at the clevis bore. The reference baseline is 325.4 MPa and 0.987 kg.",
     "design_variables": [
       "Shaft and Bore Section (YZ): coupled cross-section scale resizing shaft and mating arm bore together [1.0 .. 1.45 x]",
       "Arm Hub Thickness (±X): localized symmetric hub thickening around the shaft interface [0 .. 12 mm]",
@@ -130,19 +152,19 @@
       "Arm Web Height (Z): outer arm profile height scaling [0.65 .. 1.2 x]"
     ],
     "load_cases": [
-      "Both ends of the Double-D Torque Shaft fixed; 3.0 kN downward force (-Z) on the Ø22 mm clevis eye at Y = 175 mm (525 N·m bending/torsion)."
+      "Both shaft ends are fixed. A 3.0 kN bearing load acts along -Z on the Ø22 mm eye at Y = 175 mm."
     ],
-    "fidelity": "Linear-elastic multi-body Tet10 CalculiX assembly (*TIE bonded interface automatically rebuilt on morphed meshes) with C² coupled interface morphing and Tet10 Jacobian verification.",
-    "visual_target": "Inspect per-component Von Mises Stress (Shaft ~151 MPa, Arm ~167 MPa) and Shape Change (mm) showing the enlarged coupled shaft/hub alongside the slimmed arm web.",
+    "fidelity": "Linear-elastic Tet10 analysis in CalculiX with an explicitly scoped bonded interface and Jacobian checks on morphed elements.",
+    "visual_target": "Review the peak stress, the resized shaft and hub, and the thinner outer arm web.",
     "workflow": [
       "Inspect the two separate bodies (Torque Shaft and Torque Arm) and the Optimization design variables.",
-      "Run the study (Meta Nevergrad NGOpt, 16 evaluations in an isolated background worker, ~95 s).",
-      "Inspect Von Mises Stress, Safety Factor, and Shape Change (mm), then export the optimized STL."
+      "Run the baseline and 16 design trials.",
+      "Review the selected trial and verify its exported STEP geometry in a separate FEA study."
     ],
     "acceptance_criteria": [
-      "Feasible assembly satisfying Peak Nodal Von Mises <= 170 MPa on every part (reference run: Shaft 150.7 MPa, Arm 167.0 MPa, Min SF = 1.50).",
-      "Hub reinforced (+5.6 mm) and shaft scaled (1.15x) while outer arm web narrows (0.89x) to control mass (0.987 kg -> 1.238 kg).",
-      "Zero gap or penetration across the coupled Shaft-Arm interface."
+      "On the optimization mesh, the reference trial reaches 169.5 MPa at 1.224 kg with zero untied nodes.",
+      "Reselect the supports and bearing load on the exported STEP and review the named mating scopes before reanalysis.",
+      "Independent STEP reanalysis reached 219.9 MPa at 5.5 mm and 260.1 MPa at 3.85 mm target element size. Both runs reported zero untied nodes and exceeded the 170 MPa limit. Peak nodal stress changed by 15.5%, above the 5% convergence tolerance."
     ]
   }
 }

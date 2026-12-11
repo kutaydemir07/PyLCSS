@@ -323,6 +323,12 @@ def morph_region_scale(
     if abs(float(scale_factor) - 1.0) <= 1e-12:
         return deltas
 
+    protected = None
+    if freeze_untargeted_bc and frozen_masks is not None:
+        fixed_points = [pts[mask] for pts, mask in zip(base_coords_list, frozen_masks) if np.any(mask)]
+        if fixed_points:
+            protected = cKDTree(np.concatenate(fixed_points))
+    radius = _default_blend_radius(surfaces[target_idx], blend_radius_mm)
     weights = compute_region_weights(
         base_coords_list,
         surfaces,
@@ -330,7 +336,7 @@ def morph_region_scale(
         region_filter=region_filter,
         blend_radius_mm=blend_radius_mm,
         coupled=coupled,
-        rigid_neighbors=True,
+        rigid_neighbors=not freeze_untargeted_bc,
     )
     w_target = weights[target_idx]
     w_sum = float(np.sum(w_target))
@@ -343,17 +349,16 @@ def morph_region_scale(
     factor_minus_one = float(scale_factor) - 1.0
 
     for j, (pts, w) in enumerate(zip(base_coords_list, weights)):
+        if protected is not None:
+            distance, _ = protected.query(pts, workers=1)
+            # Use the same attenuation field on both sides of a mating interface.
+            w = w * (1.0 - wendland_c2(distance, radius))
         active = w > 1e-12
         if not np.any(active):
             continue
         d = np.zeros_like(pts)
         for ax in ax_ids:
             d[active, ax] = factor_minus_one * w[active] * (pts[active, ax] - centroid[ax])
-        if freeze_untargeted_bc and frozen_masks is not None and j != target_idx:
-            # Keep boundary conditions on *other* parts undisturbed unless directly touching interface.
-            fmask = frozen_masks[j]
-            if np.any(fmask):
-                d[fmask] = 0.0
         deltas[j] = d
     return deltas
 
@@ -704,7 +709,8 @@ def validate_and_repair_morphed_mesh(
 ) -> tuple[Any | None, float, int]:
     """Validate (and straighten folded Tet10 edges of) a morphed tetrahedral mesh.
 
-    Returns ``(morphed_mesh_or_None, min_scaled_jacobian, n_invalid)``.
+    Returns ``(morphed_mesh_or_None, min_mean_ratio, n_invalid)`` for the
+    shape-quality check. Failed determinant checks return the determinant ratio.
     """
     pts = np.ascontiguousarray(morphed_points_nx3, dtype=np.float64).copy()
     if not np.all(np.isfinite(pts)):
@@ -739,13 +745,9 @@ def validate_and_repair_morphed_mesh(
         abs_vol = abs_six_vol / 6.0
         return 12.0 * np.cbrt((3.0 * abs_vol) ** 2) / np.maximum(edge_sq, 1e-18)
 
-    base_q = _shape_quality(base_pts, np.abs(base_vol))
     shape_q = _shape_quality(pts, np.abs(new_vol))
-    # Never reject elements whose baseline Gmsh quality was already below min_jacobian;
-    # still enforce a strict lower floor against collapse/sliver formation.
-    effective_floor = min(float(min_jacobian), 0.5 * float(np.min(base_q)))
     min_q = float(np.min(shape_q))
-    bad_q = shape_q < effective_floor
+    bad_q = shape_q < float(min_jacobian)
     if np.any(bad_q):
         return None, min_q, int(np.count_nonzero(bad_q))
 
@@ -1201,19 +1203,88 @@ def morph_brep_solid(
     return best_shape, False
 
 
+def _faceted_step_solid(mesh: Any) -> Any:
+    """Build a solid from the analyzed mesh boundary, including Tet10 midside nodes."""
+    import cadquery as cq
+    import trimesh
+    from OCP.BRep import BRep_Builder
+    from OCP.BRepBuilderAPI import (
+        BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeSolid,
+        BRepBuilderAPI_MakeVertex,
+    )
+    from OCP.BRepLib import BRepLib
+    from OCP.TopoDS import TopoDS_Shell, TopoDS_Wire
+    from OCP.gp import gp_Pnt
+
+    points = mesh_points_nx3(mesh)
+    triangles = extract_surface_info(mesh).triangles
+    tet10 = tet10_connectivity(mesh)
+    if tet10 is not None:
+        cells = tet10.T
+        midsides = {}
+        for i, j, mid in ((0, 1, 4), (1, 2, 5), (2, 0, 6), (0, 3, 7), (1, 3, 8), (2, 3, 9)):
+            midsides.update(zip(map(tuple, np.sort(cells[:, [i, j]], axis=1)), cells[:, mid]))
+        a, b, c = triangles.T
+        ab, bc, ca = [
+            np.asarray([midsides[min(i, j), max(i, j)] for i, j in zip(first, second)])
+            for first, second in ((a, b), (b, c), (c, a))
+        ]
+        triangles = np.concatenate([
+            np.column_stack((a, ab, ca)), np.column_stack((ab, b, bc)),
+            np.column_stack((ca, bc, c)), np.column_stack((ab, bc, ca)),
+        ])
+    skin = trimesh.Trimesh(vertices=points, faces=triangles, process=False)
+    if not skin.is_volume:
+        raise StudyError("The analyzed mesh boundary does not enclose a consistently oriented volume.")
+
+    # The mesh already has exact shared topology. Preserve that topology without
+    # building coincident duplicate edges and asking a tolerance-based sewer to merge them.
+    vertices = {int(i): BRepBuilderAPI_MakeVertex(gp_Pnt(*points[i])).Vertex() for i in np.unique(triangles)}
+    edges = {}
+    topology = BRep_Builder()
+    solid_builder = BRepBuilderAPI_MakeSolid()
+    for group in trimesh.graph.connected_components(skin.face_adjacency, nodes=np.arange(len(triangles))):
+        shell = TopoDS_Shell()
+        topology.MakeShell(shell)
+        for i, j, k in triangles[group].tolist():
+            wire = TopoDS_Wire()
+            topology.MakeWire(wire)
+            for first, last in ((i, j), (j, k), (k, i)):
+                a, b = min(first, last), max(first, last)
+                edge = edges.get((a, b))
+                if edge is None:
+                    edge = edges[a, b] = BRepBuilderAPI_MakeEdge(vertices[a], vertices[b]).Edge()
+                topology.Add(wire, edge if first == a else edge.Reversed())
+            wire.Closed(True)
+            topology.Add(shell, BRepBuilderAPI_MakeFace(wire, True).Face())
+        shell.Closed(True)
+        solid_builder.Add(shell)
+    if not solid_builder.IsDone():
+        raise StudyError("Could not build a solid from the analyzed mesh boundary.")
+    solid = solid_builder.Solid()
+    BRepLib.OrientClosedSolid_s(solid)
+    body = cq.Shape.cast(solid)
+    if not body.isValid() or not np.isclose(body.Volume(), skin.volume, rtol=1e-5, atol=1e-6):
+        raise StudyError("The faceted STEP solid failed geometry or volume validation.")
+    return body
+
+
 def export_optimized_study_step(
     study: Any,
     shape_opt_report: dict[str, Any],
     filepath: str | Path,
+    *,
+    details: dict[str, Any] | None = None,
 ) -> Path:
     """Export the optimized Shape or Size Optimization geometry as a watertight B-Rep STEP file.
 
     * Pure parametric runs rebuild exact analytical CAD solids with optimal parameter values.
     * Mesh-morphed runs (imported STEP/IGES/BREP or hybrid) deform the source OpenCASCADE
       B-Rep solid(s) directly via NURBS pole morphing while keeping multi-body assemblies
-      separate (zero unioning).
+      separate. Use the analyzed boundary as a faceted solid for mesh sources or failed surface fitting.
     """
     import cadquery as cq
+    from tempfile import TemporaryDirectory
 
     from .geometry import build_part_geometry, cad_solid_names, cad_solids
     from .model import Study
@@ -1234,6 +1305,9 @@ def export_optimized_study_step(
     # Collect (name, cq_solid_workplane) for every solid body in the study (preserving multi-body split).
     source_solids: list[tuple[str, Any]] = []
     for part in cloned.parts:
+        if part.geometry.is_mesh_source():
+            source_solids.append((part.name, None))
+            continue
         shape = build_part_geometry(part.geometry)
         sols = cad_solids(shape)
         if len(sols) <= 1:
@@ -1256,43 +1330,59 @@ def export_optimized_study_step(
     entry_by_name = {str(e.get("name") or ""): e for e in comp_entries if isinstance(e, dict)}
 
     exported_solids: list[tuple[str, Any]] = []
+    faceted_parts = []
     for idx, (sname, src_wp) in enumerate(source_solids):
-        if not has_morph:
+        if not has_morph and src_wp is not None:
             exported_solids.append((sname, src_wp.val() if hasattr(src_wp, "val") else src_wp))
             continue
         entry = entry_by_name.get(sname)
         if entry is None and idx < len(comp_entries):
             entry = comp_entries[idx]
-        if entry is None or entry.get("mesh") is None or entry.get("base_points") is None:
+        if entry is None or entry.get("mesh") is None:
             raise StudyError(
                 f"No optimized mesh is available for '{sname}'; exporting the original geometry "
                 "would not match the result. Use Export STL for this result."
             )
         mesh = entry["mesh"]
-        morphed_pts = mesh_points_nx3(mesh)
-        base_pts = np.asarray(entry["base_points"], dtype=np.float64)
-        if base_pts.shape != morphed_pts.shape:
-            raise StudyError(
-                f"The optimized mesh of '{sname}' does not match its CAD body. "
-                "Use Export STL for this result."
+        body = None
+        if src_wp is not None:
+            morphed_pts = mesh_points_nx3(mesh)
+            base_pts = np.asarray(entry.get("base_points"), dtype=np.float64)
+            if base_pts.shape != morphed_pts.shape:
+                raise StudyError(
+                    f"The optimized mesh of '{sname}' does not match its CAD body. "
+                    "Use Export STL for this result."
+                )
+            surf_info = extract_surface_info(mesh)
+            disp_fn = build_rbf_displacement_field(
+                base_pts, morphed_pts, surface_nodes=surf_info.surface_nodes
             )
-        surf_info = extract_surface_info(mesh)
-        disp_fn = build_rbf_displacement_field(
-            base_pts, morphed_pts, surface_nodes=surf_info.surface_nodes
-        )
-        occt_solid, valid = morph_brep_solid(src_wp, disp_fn)
-        if not valid:
-            raise StudyError(
-                f"The optimized shape of '{sname}' could not be closed into a valid solid "
-                "for STEP export. Use Export STL for this result."
-            )
-        exported_solids.append((sname, cq.Shape.cast(occt_solid)))
+            occt_solid, valid = morph_brep_solid(src_wp, disp_fn)
+            if valid:
+                body = cq.Shape.cast(occt_solid)
+        if body is None:
+            try:
+                body = _faceted_step_solid(mesh)
+            except Exception as exc:
+                raise StudyError(f"{sname}: STEP export failed. {exc}") from exc
+            faceted_parts.append(sname)
+        exported_solids.append((sname, body))
 
-    if len(exported_solids) == 1:
-        cq.exporters.export(exported_solids[0][1], str(target), exportType="STEP")
-    else:
-        assy = cq.Assembly()
-        for sname, solid in exported_solids:
-            assy.add(solid, name=sname)
-        assy.export(str(target), exportType="STEP")
+    with TemporaryDirectory(prefix="pylcss-step-", dir=target.parent) as folder:
+        staged = Path(folder) / target.name
+        if len(exported_solids) == 1:
+            cq.exporters.export(exported_solids[0][1], str(staged), exportType="STEP")
+        else:
+            assy = cq.Assembly()
+            for sname, solid in exported_solids:
+                assy.add(solid, name=sname)
+            assy.export(str(staged), exportType="STEP")
+        transferred = cad_solids(cq.importers.importStep(str(staged)))
+        if len(transferred) != len(exported_solids) or any(
+            not solid.isValid() or solid.Volume() <= 0.0 for solid in transferred
+        ):
+            raise StudyError("The written STEP failed solid validation on reimport.")
+        staged.replace(target)
+    if details is not None:
+        details["faceted_parts"] = faceted_parts
     return target

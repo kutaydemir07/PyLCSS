@@ -6,6 +6,10 @@ import numpy as np
 
 PLASTIC_STRAIN_FIELD = "Equivalent Plastic Strain"
 SHAPE_CHANGE_FIELD = "Shape Change (mm)"
+CONTACT_FIELDS = (
+    ("Contact Pressure", "contact_pressure_mpa", "MPa"),
+    ("Contact Opening", "contact_opening_mm", "mm"),
+)
 
 DISPLACEMENT_COMPONENT_FIELDS = ("Displacement X", "Displacement Y", "Displacement Z")
 # Tensor columns as CalculiX writes them: xx, yy, zz, xy, yz, zx.
@@ -127,6 +131,11 @@ def derived_nodal_field(data, field):
     if mesh is None or not hasattr(mesh, "p"):
         return None
     n_points = int(np.asarray(mesh.p).shape[1])
+    for label, key, unit in CONTACT_FIELDS:
+        if field == label and has_field(data, key):
+            values = np.asarray(data[key], dtype=float).reshape(-1)
+            if values.size == n_points:
+                return values, key, f"{label} ({unit})"
     if field == SHAPE_CHANGE_FIELD:
         values = np.asarray(data.get("shape_change_mm") if data.get("shape_change_mm") is not None else [], dtype=float).reshape(-1)
         if values.size != n_points:
@@ -204,6 +213,7 @@ def available_result_fields(data):
             fields.append(PLASTIC_STRAIN_FIELD)
         if has_field(data, "shape_change_mm"):
             fields.append(SHAPE_CHANGE_FIELD)
+        fields.extend(label for label, key, _unit in CONTACT_FIELDS if has_field(data, key))
     elif kind == "topopt_voxel":
         source = data.get("topology_source") or data
         generated = bool(data.get("generated_lattice"))

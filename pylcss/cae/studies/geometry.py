@@ -24,6 +24,8 @@ logger = logging.getLogger(__name__)
 GEOMETRY_SOURCES = (
     "Box",
     "Cylinder",
+    "Plate Surface",
+    "Beam Centerline",
     "CadQuery Script",
     "CAD File",
     "Mesh File",
@@ -178,6 +180,8 @@ def build_part_geometry(settings: GeometrySettings) -> Any:
     builders = {
         "Box": _build_box,
         "Cylinder": _build_cylinder,
+        "Plate Surface": _build_plate_surface,
+        "Beam Centerline": _build_beam_centerline,
         "CadQuery Script": _build_cadquery,
         "CAD File": _import_file,
         "Mesh File": _import_file,
@@ -221,6 +225,24 @@ def _build_box(settings: GeometrySettings) -> Any:
     height = require_number(settings.get_property("height_z"), "Height Z", positive=True)
     centered = bool(settings.get_property("centered"))
     return cq.Workplane("XY").box(length, width, height, centered=(centered,) * 3)
+
+
+def _build_plate_surface(settings: GeometrySettings) -> Any:
+    import cadquery as cq
+
+    length = require_number(settings.get_property("length_x"), "Length X", positive=True)
+    width = require_number(settings.get_property("width_y"), "Width Y", positive=True)
+    wire = cq.Workplane("XY").rect(length, width, centered=bool(settings.get_property("centered"))).val()
+    return cq.Workplane("XY").newObject([cq.Face.makeFromWires(wire)])
+
+
+def _build_beam_centerline(settings: GeometrySettings) -> Any:
+    import cadquery as cq
+
+    length = require_number(settings.get_property("length"), "Beam length", positive=True)
+    axis = _axis_vector(str(settings.get_property("axis")))
+    start = axis.multiply(-0.5 * length if settings.get_property("centered") else 0.0)
+    return cq.Workplane("XY").newObject([cq.Edge.makeLine(start, start + axis.multiply(length))])
 
 
 def _build_cylinder(settings: GeometrySettings) -> Any:

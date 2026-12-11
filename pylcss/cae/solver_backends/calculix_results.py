@@ -176,6 +176,8 @@ def parse_calculix_cvg(cvg_path: Path) -> list[dict[str, Any]]:
 
 
 def _is_transformed_constraint(constraint: dict[str, Any]) -> bool:
+    if constraint.get("cartesian_axes") is not None:
+        return True
     raw = str(constraint.get("support_type") or constraint.get("type") or "").strip().lower()
     return raw in {
         "roller / frictionless",
@@ -276,12 +278,13 @@ def compute_moment_equilibrium(
     coords: np.ndarray,
     external_nodal_force: np.ndarray | None,
     reaction_moment: np.ndarray,
+    reaction_scale_nmm: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray, float | None]:
     """Return moment balance about the global origin.
 
     The sum of applied nodal moment magnitudes provides a load scale even
     when opposing moments cancel. With no applied moment scale, report only
-    the absolute residual.
+    the absolute residual unless imposed motion provides a reaction scale.
     """
     reference = 0.0
     if external_nodal_force is None or external_nodal_force.shape != coords.shape:
@@ -290,6 +293,8 @@ def compute_moment_equilibrium(
         nodal_moments = np.cross(coords, external_nodal_force)
         applied_moment = nodal_moments.sum(axis=0)
         reference = float(np.linalg.norm(nodal_moments, axis=1).sum())
+    if reference <= 1e-6:
+        reference = reaction_scale_nmm
     residual_moment = applied_moment + reaction_moment
     err_pct = float(np.linalg.norm(residual_moment) / reference * 100.0) if reference > 1e-6 else None
     return applied_moment, residual_moment, err_pct
@@ -326,6 +331,7 @@ def _ingest_frd_into_result(
         constraints=constraints, loads=loads, material=material,
     )
     result.update(frd_file=str(frd_path), frd_steps=parsed.get("steps", []))
+    result.update(parsed.get("contact_fields") or {})
     return result
 
 
@@ -564,13 +570,18 @@ def static_result_from_fields(
         if external_nodal_force is not None and np.size(external_nodal_force)
         else 0.0
     )
+    if nodal_load_scale <= 1e-9:
+        nodal_load_scale = sum(row["resultant_n"] for row in support_reactions)
     ref_mag = max(applied_magnitude, reaction_magnitude, nodal_load_scale, 1e-12)
     equilibrium_error_pct = (
         float((residual_magnitude / ref_mag) * 100.0) if ref_mag > 1e-9 else 0.0
     )
     equilibrium_balanced = bool(equilibrium_error_pct < 1.0)
     applied_moment, residual_moment, moment_equilibrium_error_pct = (
-        compute_moment_equilibrium(eq_coords, external_nodal_force, reaction_moment)
+        compute_moment_equilibrium(
+            eq_coords, external_nodal_force, reaction_moment,
+            sum(row["resultant_moment_nmm"] for row in support_reactions),
+        )
     )
 
     # Factor of Safety calculation

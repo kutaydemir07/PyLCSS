@@ -166,6 +166,34 @@ def _check_solid_meshes(meshes: list[Any]) -> None:
             )
 
 
+def _scoped_contact_pairs(components, pairs, selection_sets) -> list[dict[str, Any]]:
+    from pylcss.cae.solver_backends.selection import tet_face_sets_for_geometries
+
+    by_name = {component["name"]: component for component in components}
+    result = []
+    for pair in pairs:
+        scope_names = pair.get("selection_sets") or ()
+        scoped_faces = {}
+        for part_name, scope_name in zip(pair.get("parts", ()), scope_names):
+            if not scope_name or pair.get("type") == "None":
+                continue
+            component = by_name.get(part_name)
+            scope = selection_sets.get(scope_name)
+            if component is None or scope is None or scope.get_property("part") != part_name:
+                raise StudyError(f"Connection {part_name}: review the selection set {scope_name!r}.")
+            shape = component.get("shape")
+            if shape is None or scope.is_condition() or scope.get_property("entity_type") != "Face":
+                raise StudyError(f"Connection {part_name}: {scope_name!r} must select CAD faces.")
+            entities = scope.resolve(shape)["entities"]
+            mesh = component.get("scope_mesh", component["mesh"])
+            faces = tet_face_sets_for_geometries(mesh, entities) if entities else []
+            if not faces:
+                raise StudyError(f"Connection {part_name}: {scope_name!r} matched no mesh faces.")
+            scoped_faces[part_name] = [(element - 1, face) for element, face in faces]
+        result.append({**pair, "scoped_faces": scoped_faces})
+    return result
+
+
 def run_static(
     components: list[dict[str, Any]],
     constraints: list[dict[str, Any]],
@@ -173,6 +201,8 @@ def run_static(
     settings: FEASolverSettings,
     cancel_callback: CancelCallback | None = None,
     job_name: str = "pylcss_calculix",
+    *,
+    selection_sets: dict | None = None,
 ) -> dict[str, Any]:
     """Solve one static load case on one part or a bonded assembly."""
     from pylcss.cae.solver_backends import (
@@ -181,7 +211,11 @@ def run_static(
         run_calculix_static,
     )
 
-    _check_solid_meshes([component["mesh"] for component in components])
+    sectioned = len(components) == 1 and (
+        components[0].get("beam_section") is not None or hasattr(components[0]["mesh"], "shell_thickness")
+    )
+    if not sectioned:
+        _check_solid_meshes([component["mesh"] for component in components])
     if not constraints:
         raise StudyError("Add at least one support.")
     if not loads and not _has_prescribed_displacement(constraints):
@@ -201,6 +235,8 @@ def run_static(
     }
     try:
         if len(components) == 1:
+            if components[0].get("beam_section") is not None:
+                common["beam_section"] = components[0]["beam_section"]
             return run_calculix_static(
                 mesh=components[0]["mesh"], material=components[0]["material"], **common
             )
@@ -211,7 +247,9 @@ def run_static(
             connection_tolerance_mm=0.25 if raw_tol is None else float(raw_tol),
             contact_friction=float(settings.get_property("contact_friction") or 0.0),
             contact_stiffness=float(settings.get_property("contact_stiffness") or 0.0),
-            contact_pairs=list(settings.get_property("contact_pairs") or []),
+            contact_pairs=_scoped_contact_pairs(
+                components, settings.get_property("contact_pairs") or [], selection_sets or {},
+            ),
             **common,
         )
     except SolverBackendError as exc:

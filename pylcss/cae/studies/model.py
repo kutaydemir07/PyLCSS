@@ -28,7 +28,7 @@ from .conditions import (
 )
 from .geometry import GeometrySettings, cad_solid_names, cad_solids
 from .materials import MaterialSettings
-from .meshing import MeshSettings, ShellSectionSettings
+from .meshing import BeamSectionSettings, MeshSettings, SECTION_MESH_TYPES, ShellSectionSettings
 from .selection import SelectionSettings
 from .settings import SettingsBlock, StudyError
 from .solvers import CrashSolverSettings, FEASolverSettings
@@ -94,6 +94,7 @@ class Part:
     material: MaterialSettings = field(default_factory=MaterialSettings)
     refinement: SelectionSettings = field(default_factory=SelectionSettings)
     section: ShellSectionSettings = field(default_factory=ShellSectionSettings)
+    beam_section: BeamSectionSettings = field(default_factory=BeamSectionSettings)
 
     def to_dict(self) -> dict[str, Any]:
         data = {
@@ -104,6 +105,9 @@ class Part:
         section = self.section.to_dict()["settings"]
         if section:
             data["shell_section"] = section
+        beam_section = self.beam_section.to_dict()["settings"]
+        if beam_section:
+            data["beam_section"] = beam_section
         selection = self.refinement.to_dict()["settings"]
         selection.pop("part", None)  # Owned by this part, including after a rename.
         if selection:
@@ -122,6 +126,7 @@ class Part:
             ),
             refinement=SelectionSettings("Refinement faces", data.get("refinement_faces") or {}),
             section=ShellSectionSettings("Shell Section", data.get("shell_section") or {}),
+            beam_section=BeamSectionSettings("Beam Section", data.get("beam_section") or {}),
         )
 
 
@@ -278,6 +283,7 @@ class Study:
         if kind == "crash":
             self.mesh.set_property("mesh_type", "Shell")
         self.mesh_controls: list[MeshControl] = []
+        self.selection_sets: dict[str, SelectionSettings] = {}
         self.supports: list[SupportSettings] = []
         self.loads: list[LoadSettings] = []
         self.impact: ImpactSettings | None = ImpactSettings() if kind == "crash" else None
@@ -369,6 +375,9 @@ class Study:
         for idx, ctrl in enumerate(self.mesh_controls):
             if (ctrl.part or old_name) == old_name and str(ctrl.selection.get_property("selector_type") or "Picked") == "Picked":
                 specs.append({"kind": "control", "index": idx, "selection": ctrl.selection.values()})
+        for idx, scope in enumerate(self.selection_sets.values()):
+            if scope.get_property("part") == old_name and not scope.is_condition():
+                specs.append({"kind": "selection_set", "index": idx, "selection": scope.values()})
         for kind, items in (("support", self.supports), ("load", self.loads)):
             for idx, item in enumerate(items):
                 sel = item.selection
@@ -462,6 +471,20 @@ class Study:
             ctrl.selection.set_property("part", created[0].name)
             new_controls.append(ctrl)
         self.mesh_controls = new_controls
+        for idx, scope in enumerate(self.selection_sets.values()):
+            if scope.get_property("part") != old_name:
+                continue
+            groups = remap_map.get(("selection_set", idx), {})
+            if len(groups) == 1:
+                solid_idx, indices = next(iter(groups.items()))
+                scope.set_property("part", created[solid_idx].name)
+                if scope.get_property("selector_type") in {"Picked", "Index"}:
+                    scope.set_property("selector_type", "Picked")
+                    scope.set_picked_entities(indices)
+            else:
+                scope.set_property("part", created[0].name)
+                scope.set_property("selector_type", "Picked")
+                scope.set_picked_entities([])
 
         def _remap_list(items: list[Any], kind: str) -> list[Any]:
             is_load = kind == "load"
@@ -551,6 +574,14 @@ class Study:
             items.append(self.impact)
         return items
 
+    def selections(self) -> list[SelectionSettings]:
+        return [
+            *(condition.selection for condition in self.conditions()),
+            *(control.selection for control in self.mesh_controls),
+            *(part.refinement for part in self.parts),
+            *self.selection_sets.values(),
+        ]
+
     def blocks(self) -> list[SettingsBlock]:
         items: list[SettingsBlock] = [self.mesh, self.solver]
         for part in self.parts:
@@ -559,6 +590,7 @@ class Study:
             items.append(control.selection)
         for condition in self.conditions():
             items.extend((condition, condition.selection))
+        items.extend(self.selection_sets.values())
         return items
 
     def set_project_dir(self, project_dir: str | None) -> None:
@@ -643,6 +675,14 @@ class Study:
                 issues.append(f"{label}: choose Bonded, Frictionless, Frictional or None.")
                 continue
             types.add(pair_type)
+            for part_name, scope_name in zip(names, pair.get("selection_sets") or []):
+                if not scope_name or pair_type == "None":
+                    continue
+                scope = self.selection_sets.get(scope_name)
+                if (scope is None or scope.get_property("part") != part_name
+                        or scope.get_property("entity_type") != "Face" or scope.is_condition()
+                        or (scope.get_property("selector_type") == "Picked" and not scope.picked_indices())):
+                    issues.append(f"{label}: review face selection set {scope_name!r} for {part_name}.")
             if pair_type == "Frictional":
                 try:
                     mu = float(pair.get("friction", 0.0))
@@ -714,9 +754,44 @@ class Study:
             else:
                 issues.append(f"A {self.title} study analyses exactly one part.")
         modal = self.kind == "fea" and getattr(self.solver, "is_modal", False)
+        mesh_type = self.mesh.get_property("mesh_type")
+        sectional = self.kind == "fea" and mesh_type in SECTION_MESH_TYPES
+        if mesh_type in SECTION_MESH_TYPES and self.kind in SHAPE_SIZE_KINDS:
+            issues.append("Mesh: Shape and Size Optimization require tetrahedral elements.")
+        if sectional:
+            from .settings import require_number
+
+            if len(self.parts) > 1:
+                issues.append("Mesh: shell and beam FEA use one part per study.")
+            if modal or self.fea_is_nonlinear():
+                issues.append("Solver: shell and beam elements require linear Static Structural analysis.")
+            for part in self.parts:
+                try:
+                    if mesh_type == "Beam":
+                        part.beam_section.rectangular_section()
+                    else:
+                        require_number(part.section.get_property("shell_thickness"), "Shell thickness", minimum=0.0)
+                except StudyError as exc:
+                    issues.append(f"{part.name}: {exc}")
+            if mesh_type == "Beam" and self.mesh_controls:
+                issues.append("Mesh: remove local face sizing controls for a beam mesh.")
+            for support in active_supports:
+                if (support.type_name() not in {"Fixed", "Pinned", "Displacement"}
+                        or support.get_property("vector_frame") == "Rotated Cartesian"):
+                    issues.append(f"{support.name()}: use Fixed, Pinned or global Displacement for shells and beams.")
+            allowed = {"Force", "Gravity", "Moment"}
+            if mesh_type == "Shell":
+                allowed.add("Pressure")
+            for load in active_loads:
+                if load.load_type not in allowed:
+                    issues.append(f"{load.name()}: this load is unavailable for {mesh_type.lower()} elements.")
+                if load.load_type == "Moment" and load.get_property("moment_behavior") == "Rigid":
+                    issues.append(f"{load.name()}: use a deformable moment for shells and beams.")
         if self.kind in {"fea", "topopt", "shape_opt", "size_opt"}:
             for part in self.parts:
-                if part.geometry.is_mesh_source():
+                if part.geometry.is_mesh_source() and not (
+                    sectional and mesh_type == "Shell" and part.geometry.source == "Shell Mesh (NPZ)"
+                ):
                     issues.append(
                         f"{part.name}: {self.title} requires solid CAD geometry (use Box, Cylinder, "
                         "CadQuery Script, CAD File or FreeCAD Part)."
@@ -798,7 +873,7 @@ class Study:
                             )
             if not modal or prestressed:
                 for load in active_loads:
-                    if load.load_type in FACE_ONLY_LOAD_TYPES:
+                    if load.load_type in FACE_ONLY_LOAD_TYPES and not (sectional and load.load_type == "Moment"):
                         if load.selection.is_condition():
                             issues.append(
                                 f"{load.name()}: {load.load_type} must be applied to CAD faces, "
@@ -834,6 +909,9 @@ class Study:
                 conn_mode in {"Frictionless Contact", "Frictional Contact"}
                 or bool(pair_types & {"Frictionless", "Frictional"})
             )
+            if (self.kind in SHAPE_SIZE_KINDS and self.solver.get_property("objective") == "Minimize Compliance"
+                    and (self.fea_is_nonlinear() or uses_contact)):
+                issues.append("Optimization: Minimize Compliance requires a linear analysis.")
             manual_steps = str(self.solver.get_property("step_controls") or "") == "Manual"
             if manual_steps and (self.fea_is_nonlinear() or uses_contact):
                 try:
@@ -1054,7 +1132,13 @@ class Study:
         for condition in active_conditions:
             needs = getattr(condition, "needs_selection", lambda: True)()
             selection = condition.selection
-            if not needs or selection.is_condition():
+            if not needs:
+                continue
+            owner = selection.get_property("part")
+            if (owner or len(self.parts) > 1) and not any(part.name == owner for part in self.parts):
+                issues.append(f"{condition.name()}: choose a part for this selection.")
+                continue
+            if selection.is_condition():
                 continue
             method = str(selection.get_property("selector_type") or "Picked")
             if method == "Picked" and not selection.picked_indices():
@@ -1108,6 +1192,12 @@ class Study:
                             f"Load case {case.name}: select at least one active (unsuppressed, non-zero) load."
                         )
         if self.kind in SHAPE_SIZE_KINDS and self.solver is not None:
+            from .shape_responses import validate_response_limits
+
+            try:
+                validate_response_limits(self, self.solver.get_property("response_limits") or [])
+            except StudyError as exc:
+                issues.append(f"Optimization: {exc}")
             enabled_vars = self.solver.enabled_variables()
             if not enabled_vars:
                 issues.append(
@@ -1162,6 +1252,10 @@ class Study:
             data["impact"] = self.impact.to_dict()
         if self.info:
             data["info"] = dict(self.info)
+        if self.selection_sets:
+            data["selection_sets"] = {
+                name: selection.to_dict()["settings"] for name, selection in self.selection_sets.items()
+            }
         if self.load_cases:
             encoded_cases = []
             for case in self.load_cases:
@@ -1196,6 +1290,10 @@ class Study:
         study.mesh_controls = [
             MeshControl.from_dict(item) for item in data.get("mesh_controls") or []
         ]
+        for name, settings in (data.get("selection_sets") or {}).items():
+            selection = SelectionSettings(str(name))
+            selection.update(settings)
+            study.selection_sets[str(name)] = selection
         study.supports = [_condition_from_dict(SupportSettings, item) for item in data.get("supports") or []]
         study.loads = [_condition_from_dict(LoadSettings, item) for item in data.get("loads") or []]
         if study.kind == "crash":

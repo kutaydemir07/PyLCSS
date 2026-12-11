@@ -216,7 +216,10 @@ class SceneRenderingMixin:
         if hasattr(self, "set_result_animation"):
             self.set_result_animation(False)
         self._result_anim = None
-        for name in ("_field_label", "_field_combo", "_scale_label", "_scale_combo", "_btn_animate"):
+        for name in (
+            "_field_label", "_field_combo", "_scale_label", "_scale_combo",
+            "_stress_scale_label", "_stress_scale_combo", "_btn_animate",
+        ):
             widget = getattr(self, name, None)
             if widget is not None:
                 self._set_toolbar_widget_visible(widget, False)

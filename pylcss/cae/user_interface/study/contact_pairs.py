@@ -38,11 +38,14 @@ class ContactPairTable(QtWidgets.QWidget):
         part_names: Sequence[str],
         commit: Callable[[list[dict[str, Any]]], None],
         parent: QtWidgets.QWidget | None = None,
+        *,
+        selection_sets: dict | None = None,
     ) -> None:
         super().__init__(parent)
         self.block = block
         self._part_names = [str(name) for name in part_names]
         self._commit = commit
+        self._selection_sets = selection_sets if selection_sets is not None else {}
         self._pairs: list[dict[str, Any]] = []
         self._built = False
         layout = QtWidgets.QVBoxLayout(self)
@@ -97,6 +100,7 @@ class ContactPairTable(QtWidgets.QWidget):
         for row, pair in enumerate(self._pairs, start=1):
             names = [str(name) for name in pair.get("parts") or []]
             name = QtWidgets.QLabel(" – ".join(names))
+            name.setWordWrap(True)
             name.setToolTip(" and ".join(names))
             self._grid.addWidget(name, row, 0)
             pair_type = str(pair.get("type") or "")
@@ -125,6 +129,38 @@ class ContactPairTable(QtWidgets.QWidget):
             remove.setToolTip("Remove this pair; it then uses the connection type above.")
             remove.clicked.connect(lambda _checked=False, r=row - 1: self._remove(r))
             self._grid.addWidget(remove, row, 3)
+            if len(names) == 2 and self._selection_sets and pair_type != "None":
+                scopes = QtWidgets.QToolButton()
+                scopes.setText("Faces…")
+                scopes.setToolTip("Restrict each side of the connection to a saved CAD face selection.")
+                scopes.clicked.connect(lambda _checked=False, r=row - 1: self._edit_scopes(r))
+                self._grid.addWidget(scopes, row, 4)
+
+    def _edit_scopes(self, row: int) -> None:
+        pair = self._pairs[row]
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle("Assembly Interface Faces")
+        form = QtWidgets.QFormLayout(dialog)
+        combos = []
+        current = list(pair.get("selection_sets") or ()) + [None, None]
+        for index, name in enumerate(pair["parts"]):
+            combo = QtWidgets.QComboBox()
+            combo.addItem("Automatic")
+            for label, scope in self._selection_sets.items():
+                if (scope.get_property("part") == name and scope.get_property("entity_type") == "Face"
+                        and not scope.is_condition()):
+                    combo.addItem(label, label)
+            combo.setCurrentIndex(max(0, combo.findData(current[index])))
+            form.addRow(name, combo)
+            combos.append(combo)
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel,
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted:
+            self._set_field(row, "selection_sets", [combo.currentData() for combo in combos])
 
     # -- edits -------------------------------------------------------------
     def free_pairs(self) -> list[tuple[str, str]]:

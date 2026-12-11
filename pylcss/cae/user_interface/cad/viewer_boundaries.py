@@ -1552,10 +1552,13 @@ class BoundaryOverlayMixin:
             legend_entries.append(("SELECTION", BC_PALETTE["selection"]))
         if any(
             not isinstance(entry, dict)
-            or entry.get("quantity_type", "force") == "force"
+            or (entry.get("quantity_type", "force") == "force" and entry.get("load_kind") != "bearing_load")
             for entry in (load_vectors or [])
         ):
             legend_entries.append(("FORCE", BC_PALETTE["force"]))
+        if any(isinstance(entry, dict) and entry.get("load_kind") == "bearing_load"
+               for entry in (load_vectors or [])):
+            legend_entries.append(("BEARING LOAD", BC_PALETTE["force"]))
         if any(
             isinstance(entry, dict) and entry.get("quantity_type") == "velocity"
             for entry in (load_vectors or [])

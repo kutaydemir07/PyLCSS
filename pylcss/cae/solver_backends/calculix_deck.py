@@ -270,6 +270,12 @@ def _resolve_constraint_dofs_and_transform(
         raise SolverBackendError(f"{label} fixed_dofs must be a sequence.") from exc
     if not set(fixed_dofs).issubset({0, 1, 2}):
         raise SolverBackendError(f"{label} fixed_dofs may only contain 0, 1, or 2.")
+    if constraint.get("cartesian_axes") is not None:
+        axes = np.asarray(constraint["cartesian_axes"], dtype=float)
+        if axes.shape != (2, 3) or not np.allclose(axes @ axes.T, np.eye(2), rtol=0.0, atol=1e-8):
+            raise SolverBackendError(f"{label} needs two orthonormal Cartesian directions.")
+        values = ", ".join(f"{value:.12g}" for value in axes.reshape(-1))
+        return fixed_dofs, [f"*TRANSFORM, NSET={set_name}, TYPE=R", values], True
     return fixed_dofs, [], False
 
 
@@ -1128,6 +1134,7 @@ def _material_block(
     include_plasticity: bool = False,
     material_name: str = "MAT1",
     element_set: str = "EALL",
+    include_solid_section: bool = True,
 ) -> list[str]:
     """Write the material model selected explicitly by the solver study.
 
@@ -1190,7 +1197,8 @@ def _material_block(
             eps_anchor = 10.0
             sigma_anchor = sigma_y + hardening_modulus * eps_anchor
             lines.append(f"{sigma_anchor:.12g}, {eps_anchor:.6g}")
-    lines.append(f"*SOLID SECTION, ELSET={element_set}, MATERIAL={material_name}")
+    if include_solid_section:
+        lines.append(f"*SOLID SECTION, ELSET={element_set}, MATERIAL={material_name}")
     lines.append("")
     return lines
 

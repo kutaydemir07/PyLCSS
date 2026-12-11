@@ -12,6 +12,7 @@ import os
 import sys
 import logging
 import faulthandler
+from pathlib import Path
 import numpy as np
 
 # Install a fault handler as early as possible.  A native (C/C++) crash -- e.g.
@@ -139,18 +140,23 @@ def main() -> NoReturn:
 
     parser = argparse.ArgumentParser(description="PyLCSS engineering workspaces")
     parser.add_argument("--workspace", choices=("mdao", "cae"))
+    parser.add_argument("file", nargs="?", type=Path, help="CAE study or project to open")
+    # Keep Python's Unicode arguments because Qt can narrow Windows paths.
     arguments, _ = parser.parse_known_args()
+    workspace = "cae" if arguments.file is not None else arguments.workspace
     available = installed_workspaces()
-    if arguments.workspace:
-        if arguments.workspace not in available:
+    if workspace:
+        if workspace not in available:
             QtWidgets.QMessageBox.information(
                 None, "Workspace not installed",
-                f"PyLCSS {arguments.workspace.upper()} is not installed. "
+                f"PyLCSS {workspace.upper()} is not installed. "
                 "Run setup again and select this workspace.",
             )
             sys.exit(2)
-        window = create_window(arguments.workspace)
+        window = create_window(workspace)
         window.showMaximized()
+        if arguments.file is not None:
+            QtCore.QTimer.singleShot(0, lambda: window.load_project(str(arguments.file)))
     else:
         window = StartPage(available)
         window.show()

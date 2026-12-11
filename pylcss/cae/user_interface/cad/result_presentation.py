@@ -67,8 +67,19 @@ def fea_context_rows(data: dict[str, Any], *, include_case: bool = True) -> list
             rows.append(("Case with peak displacement", data["peak_displacement_case"]))
     if data.get("stress_location") == "nodal_extrapolated":
         rows.append(("Stress recovery", "Extrapolated to nodes"))
+    if data.get("stress_location") == "expanded_section":
+        rows.append(("Elements", str(data.get("structural_elements") or "")))
+        rows.append(("Stress recovery", "Extrapolated on the expanded section"))
     if data.get("type") == "modal" and data.get("modes"):
         rows.append(("Mode shape amplitude", "Relative"))
+    missed_ties = int(_mapping(data.get("tie_diagnostics")).get("missed_node_count") or 0)
+    if missed_ties:
+        rows.append(("Assembly interfaces", f"{missed_ties:,} untied secondary nodes · Review"))
+    comparison = _mapping(data.get("mesh_comparison"))
+    if comparison:
+        rows.append(("Nearest-node stress", f"{comparison['baseline']['stress_mpa']:.3g} → "
+                                            f"{comparison['stress_mpa']:.3g} MPa"))
+        rows.append(("Offset from reference point", f"{comparison['distance_mm']:.3g} mm"))
     return rows
 
 
@@ -78,6 +89,11 @@ def result_state_rows(data: dict[str, Any]) -> list[tuple[str, str]]:
     rows = [("Status", run_status(data))]
     if data.get("type") in {"fea", "external_solver", "modal"}:
         rows.extend(fea_context_rows(data))
+        optimization = _mapping(data.get("shape_opt"))
+        if optimization:
+            rows.append(("Optimization", str(optimization.get("status") or "Completed")))
+            rows.append(("Valid trials", f"{optimization.get('valid_evaluations', '—')} / "
+                                        f"{optimization.get('evaluations', '—')}"))
     if data.get("type") == "topopt_voxel":
         status = str(data.get("fea_analysis_status") or "").lower()
         analysis = fea_result(data)

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import os
+from tempfile import TemporaryDirectory
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -42,7 +43,10 @@ from pylcss.cae.studies.project import (
     read_project,
     save_project,
 )
-from pylcss.cae.studies.runner import GeometryCache, StudyResult, prepare_density_settings
+from pylcss.cae.studies.runner import (
+    GeometryCache, StudyResult, part_mesh_controls, prepare_density_settings, run_study,
+)
+from pylcss.cae.studies.selection import SelectionSettings, _canonical_selector_type
 from pylcss.cae.studies.settings import StudyError
 from pylcss.cae.studies.solvers import FEASolverSettings
 from pylcss.cae.user_interface.cad.cad_viewer import CQ3DViewer
@@ -69,7 +73,7 @@ _KIND_DESCRIPTIONS = {
     "shape_opt": ("Shape Optimization", "Smoothly reshape part contours to reduce peak stress "
                                         "or save weight."),
     "size_opt": ("Size Optimization", "Optimize part dimensions, cross-sections and wall "
-                                      "thicknesses for stress or weight targets."),
+                                      "thicknesses for stress or mass targets."),
     "lattice": ("Lattice Infill", "Fill a body with trimmed lattice cells for additive "
                                   "manufacturing."),
 }
@@ -101,6 +105,9 @@ class _Session:
     modified: bool = False
     cache: GeometryCache = field(default_factory=GeometryCache)
     key: tuple | None = None
+    mesh_reference: dict[str, Any] | None = None
+    verification_report: dict[str, Any] | None = None
+    hidden_geometry_parts: set[str] = field(default_factory=set)
 
 
 class StudyWorkbench(QtWidgets.QMainWindow):
@@ -127,6 +134,7 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         self._crash_curves_dialog = None
         self._crash_curves_viewer = None
         self._pick_session = None
+        self._condition_placement: tuple[str, dict[int, tuple[str, int]]] | None = None
         self._freecad: dict[str, tuple[Any, Any]] = {}
         # Read by the TopOpt result tools (CAD build, export, lattice).
         self._last_render_data = None
@@ -137,6 +145,7 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         # until a condition, selection or the geometry changes.
         self._overlay = None
         self._overlay_pending = False
+        self._overlay_revision = 0
         # The project: every open study keeps its result while another is shown.
         self.sessions: list[_Session] = []
         self._session: _Session | None = None
@@ -168,6 +177,18 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         self.left_stack.addWidget(self._build_study_column())
 
         self.viewer = CQ3DViewer()
+        self.viewer.placement_face_clicked.connect(self._place_condition_on_face)
+        self.viewer.picking_cancelled.connect(self._end_condition_placement)
+        self._selection_part_picker = None
+        self._parts_menu = QtWidgets.QMenu(self.viewer)
+        self._parts_menu.aboutToShow.connect(self._populate_parts_menu)
+        self._parts_button = QtWidgets.QToolButton(self.viewer)
+        self._parts_button.setText("Parts")
+        self._parts_button.setToolTip("Show, hide or isolate geometry in the setup view.")
+        self._parts_button.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        self._parts_button.setMenu(self._parts_menu)
+        self.viewer._add_toolbar_widget(self._parts_button)
+        self.viewer._set_toolbar_widget_visible(self._parts_button, False)
         self.viewer.setMinimumWidth(420)
         self.viewer.result_field_changed.connect(self._on_viewer_result_field_changed)
 
@@ -405,6 +426,7 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         self.viewer.clear()
         self.viewer.render_non_design_layers([])
         if study is None:
+            self.viewer._set_toolbar_widget_visible(self._parts_button, False)
             self.left_stack.setCurrentIndex(0)
         else:
             self.left_stack.setCurrentIndex(1)
@@ -520,10 +542,11 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         if self._confirm_discard():
             self._set_study(None, None)
 
-    def _open_project(self) -> None:
+    def _open_project(self, *, path: str | None = None) -> None:
         if not self._confirm_discard():
             return
-        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Open Study or Project", "", OPEN_FILE_FILTER)
+        if path is None:
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Open Study or Project", "", OPEN_FILE_FILTER)
         if not path:
             return
         if path.lower().endswith(PROJECT_SUFFIX):
@@ -802,11 +825,17 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         else:
             parts = add(root, "Parts", ("parts", None), icon="fa5s.cubes")
             for part in study.parts:
-                add(parts, part.name, ("part", part), icon="fa5s.cube")
+                hidden = part.name in self._session.hidden_geometry_parts
+                label = f"{part.name} (hidden)" if hidden else part.name
+                add(parts, label, ("part", part), icon="fa5s.eye-slash" if hidden else "fa5s.cube")
         if study.uses_mesh:
             mesh = study.mesh
             text = f"Mesh · {mesh.get_property('mesh_type')} {mesh.get_property('element_size'):g} mm"
             add(root, text, ("mesh", None), icon="fa5s.th")
+        if study.kind in {"fea", "shape_opt", "size_opt"} or study.selection_sets:
+            group = add(root, "Selection Sets", ("selection_sets", None), icon="fa5s.object-group")
+            for name in study.selection_sets:
+                add(group, name, ("selection_set", name))
         if study.uses_supports:
             group = add(root, "Supports", ("supports", None), icon="fa5s.anchor")
             for support in study.supports:
@@ -880,10 +909,12 @@ class StudyWorkbench(QtWidgets.QMainWindow):
             menu.addAction("Part", self.add_part)
         if study.uses_supports:
             menu.addAction("Support", self.add_support)
+            menu.addAction("Support without Face…", lambda: self._add_condition_without_face("support"))
         modal = (study.kind == "fea" and getattr(study.solver, "is_modal", False)
                  and not study.solver.get_property("prestressed_modal"))
         if study.uses_loads and not modal:
             menu.addAction("Load", self.add_load)
+            menu.addAction("Load without Face…", lambda: self._add_condition_without_face("load"))
         menu.addSeparator()
         self._add_study_actions(menu, self._session)
         self.add_button.setEnabled(True)
@@ -926,8 +957,14 @@ class StudyWorkbench(QtWidgets.QMainWindow):
                            lambda: self.set_condition_suppressed(obj, obj.is_enabled()))
             menu.addSeparator()
             menu.addAction("Delete", lambda: self.remove_item(obj))
-        elif kind == "part" and not self.study.single_part and len(self.study.parts) > 1:
-            menu.addAction("Delete", lambda: self.remove_item(obj))
+        elif kind == "part":
+            hidden = obj.name in self._session.hidden_geometry_parts
+            menu.addAction("Show Part" if hidden else "Hide Part", lambda: self._set_part_visible(obj, hidden))
+            menu.addAction("Isolate Part", lambda: self._isolate_geometry_part(obj))
+            menu.addAction("Show All Parts", self._show_all_geometry_parts)
+            if not self.study.single_part and len(self.study.parts) > 1:
+                menu.addSeparator()
+                menu.addAction("Delete", lambda: self.remove_item(obj))
         if not menu.isEmpty():
             menu.exec(self.tree.viewport().mapToGlobal(point))
 
@@ -947,6 +984,7 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         if self.study is None or key is None:
             return
         kind, obj = key
+        self.viewer._set_toolbar_widget_visible(self._parts_button, kind != "results" and bool(self.study.parts))
         self.viewer.set_fea_result_display(self.study.kind in {"fea", "shape_opt", "size_opt"} and kind == "results"
                                            and self.result is not None)
         if kind == "solver" and self.study.kind in {"topopt", "lattice"}:
@@ -967,8 +1005,10 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         page.align_label_columns()
         self.editor_stack.setCurrentWidget(self.page_scroll)
         page.shown()
-        if kind in {"study", "parts", "mesh", "supports", "loads", "load_cases", "solver"}:
-            self.show_all_parts()
+        if kind in {"study", "parts", "mesh", "supports", "loads", "load_cases", "selection_sets", "solver"}:
+            picking_page = kind in {"mesh", "supports", "loads", "selection_sets"}
+            if not (picking_page and self._shows_selectable_geometry()):
+                self.show_all_parts()
 
     def _show_results_column(self) -> None:
         layout = self.results_column.layout()
@@ -1001,12 +1041,21 @@ class StudyWorkbench(QtWidgets.QMainWindow):
             return pages.ConditionPage(self, obj)
         if kind == "load_cases":
             return pages.LoadCasesPage(self)
+        if kind == "selection_set":
+            return pages.SelectionSetPage(self, obj)
         if kind == "solver":
             return pages.SolverPage(self)
-        if kind in {"supports", "loads", "parts"}:
-            page = pages.Page(self, {"supports": "Supports", "loads": "Loads", "parts": "Parts"}[kind])
-            add = QtWidgets.QPushButton({"supports": "Add Support", "loads": "Add Load", "parts": "Add Part"}[kind])
-            add.clicked.connect({"supports": self.add_support, "loads": self.add_load, "parts": self.add_part}[kind])
+        collections = {
+            "supports": ("Supports", "Add Support", self.add_support),
+            "loads": ("Loads", "Add Load", self.add_load),
+            "parts": ("Parts", "Add Part", self.add_part),
+            "selection_sets": ("Selection Sets", "Add Selection Set…", self.add_selection_set),
+        }
+        if kind in collections:
+            title, label, action = collections[kind]
+            page = pages.Page(self, title)
+            add = QtWidgets.QPushButton(label)
+            add.clicked.connect(action)
             page.body.addWidget(add)
             return page
         return pages.StudyPage(self)
@@ -1014,7 +1063,9 @@ class StudyWorkbench(QtWidgets.QMainWindow):
     def refresh_current_page(self) -> None:
         self._show_page(self._current_key)
 
-    def _select(self, key: tuple) -> None:
+    def _select(self, key: tuple, *, keep_placement: bool = False) -> None:
+        if not keep_placement:
+            self._end_condition_placement()
         self._current_key = key
         self.refresh_outline()
 
@@ -1030,34 +1081,162 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         self._select(("part", part))
 
     def add_support(self) -> None:
-        study = self.study
-        support = SupportSettings(study.unique_name("Fixed Support", (s.name() for s in study.supports)))
-        support.selection.set_property("part", study.parts[0].name if study.parts else "")
-        support._project_dir = support.selection._project_dir = study.project_dir
-        study.supports.append(support)
-        self.mark_dirty("condition")
-        self._select(("support", support))
-        QtCore.QTimer.singleShot(0, self._pick_on_current_page)
+        self._start_condition_placement("support")
 
     def add_load(self) -> None:
-        study = self.study
-        load = LoadSettings(study.unique_name("Force", (l.name() for l in study.loads)))
-        load.selection.set_property("part", study.parts[0].name if study.parts else "")
-        load._project_dir = load.selection._project_dir = study.project_dir
-        study.loads.append(load)
-        for case in study.load_cases:
-            case.loads.append(load.name())
-        self.mark_dirty("condition")
-        self._select(("load", load))
-        QtCore.QTimer.singleShot(0, self._pick_on_current_page)
+        self._start_condition_placement("load")
 
-    def _pick_on_current_page(self) -> None:
-        """A new support or load opens in picking mode: the first click selects."""
-        page = self.page_scroll.widget()
-        editor = getattr(page, "selection_editor", None)
-        if editor is None or not editor.isVisibleTo(page) or not editor.is_pick_mode():
+    def add_selection_set(self) -> None:
+        name, ok = QtWidgets.QInputDialog.getText(self, "Add Selection Set", "Name")
+        if not ok or not name.strip():
             return
-        self.start_pick(editor)
+        name = self.study.unique_name(name.strip(), self.study.selection_sets)
+        scope = SelectionSettings(name)
+        scope._project_dir = self.study.project_dir
+        owner = self._condition_target_part()
+        if owner is not None:
+            scope.set_property("part", owner.name)
+        self.study.selection_sets[name] = scope
+        self.mark_dirty("selection_sets")
+        self._select(("selection_set", name))
+
+    def rename_selection_set(self, old: str) -> None:
+        text, ok = QtWidgets.QInputDialog.getText(self, "Rename Selection Set", "Name", text=old)
+        if not ok or not text.strip() or text.strip() == old:
+            return
+        study = self.study
+        name = study.unique_name(text.strip(), study.selection_sets)
+        scope = study.selection_sets.pop(old)
+        scope.set_name(name)
+        study.selection_sets[name] = scope
+        solver = study.solver
+        for key, field in (("contact_pairs", "selection_sets"), ("response_limits", "scope")):
+            rows = solver.get_property(key) or []
+            updated = []
+            for row in rows:
+                value = row.get(field) if isinstance(row, dict) else None
+                if isinstance(value, (list, tuple)) and old in value:
+                    row = dict(row, **{field: [name if label == old else label for label in value]})
+                elif value == old:
+                    row = dict(row, **{field: name})
+                updated.append(row)
+            if updated != rows:
+                solver.set_property(key, updated)
+        protected = solver.get_property("protected_selection_sets") or []
+        if old in protected:
+            solver.set_property("protected_selection_sets", [name if label == old else label for label in protected])
+        verification = study.info.get("optimization_verification") or {}
+        responses = verification.get("response_limits") or []
+        if any(row.get("scope") == old for row in responses):
+            study.info["optimization_verification"] = dict(verification, response_limits=[
+                dict(row, scope=name) if row.get("scope") == old else row for row in responses
+            ])
+        self.mark_dirty("selection_sets")
+        self._select(("selection_set", name))
+
+    def remove_selection_set(self, name: str) -> None:
+        study = self.study
+        solver = study.solver
+        verification = study.info.get("optimization_verification") or {}
+        if (any(name in (pair.get("selection_sets") or []) for pair in solver.get_property("contact_pairs") or [])
+                or name in (solver.get_property("protected_selection_sets") or [])
+                or any(row.get("scope") == name for row in solver.get_property("response_limits") or [])
+                or any(row.get("scope") == name for row in verification.get("response_limits") or [])):
+            QtWidgets.QMessageBox.information(self, "Selection Set in Use",
+                "Remove this selection set from connections, protected faces, or response limits before deleting it.")
+            return
+        del study.selection_sets[name]
+        self.mark_dirty("selection_sets")
+        self._select(("selection_sets", None))
+
+    def _condition_target_part(self) -> Part | None:
+        if self.study is None:
+            return None
+        parts = self._visible_geometry_parts()
+        if self._displayed_part_name:
+            return next((part for part in parts if part.name == self._displayed_part_name), None)
+        return parts[0] if len(parts) == 1 else None
+
+    def _start_condition_placement(self, kind: str) -> None:
+        if self.study is None or self._execution_is_active():
+            return
+        self._end_pick_session()
+        if self.study.kind == "fea" and (
+            self.study.mesh.get_property("mesh_type") == "Beam"
+            or (self.study.mesh.get_property("mesh_type") == "Shell" and kind == "support")
+        ):
+            self._create_condition(kind, self._condition_target_part())
+            return
+        ownership: dict[int, tuple[str, int]] = {}
+        placement = (kind, ownership)
+        self._condition_placement = placement
+
+        def ready() -> None:
+            if self._condition_placement is not placement:
+                return
+            if not self.viewer._all_occ_faces:
+                self.viewer.ensure_mesh_face_picking()
+            ownership.update(self._viewport_entity_owners("Face"))
+            if not ownership:
+                self._end_condition_placement()
+                self.statusBar().showMessage("Show a part with pickable faces first.", 8000)
+                return
+            self.statusBar().clearMessage()
+            self.viewer.enable_face_placement(f"Add {kind.title()}")
+
+        self._prepare_selection_view(ready)
+
+    def _place_condition_on_face(self, face_index: int) -> None:
+        if self._selection_part_picker is not None and self.viewer.face_placement_active:
+            editor, ownership = self._selection_part_picker
+            part = ownership.get(face_index)
+            if part is not None:
+                self._end_condition_placement()
+                editor.select_part(part)
+            return
+        placement = self._condition_placement
+        if placement is not None and self.viewer.face_placement_active:
+            kind, ownership = placement
+            match = ownership.get(face_index)
+            if match is not None:
+                part_name, local_index = match
+                self._create_condition(kind, self.study.part(part_name), local_index)
+
+    def _end_condition_placement(self) -> None:
+        if self._condition_placement is not None or self._selection_part_picker is not None:
+            self._condition_placement = None
+            self._selection_part_picker = None
+            self.viewer.disable_face_placement()
+            self.statusBar().clearMessage()
+
+    def _add_condition_without_face(self, kind: str) -> None:
+        if self.study is None or self._execution_is_active():
+            return
+        self._end_pick_session()
+        self._create_condition(kind, self._condition_target_part())
+
+    def _create_condition(self, kind: str, part: Part | None, face_index: int | None = None) -> None:
+        study = self.study
+        if kind == "support":
+            conditions, settings, default_name = study.supports, SupportSettings, "Fixed Support"
+        else:
+            conditions, settings, default_name = study.loads, LoadSettings, "Force"
+        condition = settings(study.unique_name(default_name, (item.name() for item in conditions)))
+        condition.selection.set_property("part", part.name if part is not None else "")
+        if study.kind == "fea" and face_index is None:
+            family = study.mesh.get_property("mesh_type")
+            if family == "Beam" or (family == "Shell" and kind == "support"):
+                condition.selection.set_property("entity_type", "Vertex" if family == "Beam" else "Edge")
+        condition._project_dir = condition.selection._project_dir = study.project_dir
+        if face_index is not None:
+            condition.selection.set_picked_entities([face_index])
+        conditions.append(condition)
+        if kind == "load":
+            condition.set_property("force_y", 0.0, push_undo=False)
+            for case in study.load_cases:
+                case.loads.append(condition.name())
+        self.mark_dirty("condition")
+        self._select((kind, condition), keep_placement=face_index is not None)
 
     def duplicate_condition(self, condition) -> None:
         study = self.study
@@ -1082,9 +1261,10 @@ class StudyWorkbench(QtWidgets.QMainWindow):
             if len(study.parts) <= 1:
                 return
             study.parts.remove(obj)
+            self._session.hidden_geometry_parts.discard(obj.name)
             for condition in study.conditions():
                 if condition.selection.get_property("part") == obj.name:
-                    condition.selection.set_property("part", study.parts[0].name)
+                    condition.selection.set_property("part", "")
                     condition.selection.set_picked_entities([])
             if callable(getattr(study.solver, "remove_contact_part", None)):
                 study.solver.remove_contact_part(obj.name)
@@ -1107,9 +1287,15 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         if not name or name == part.name:
             return
         name = study.unique_name(name, (p.name for p in study.parts if p is not part))
-        for condition in study.conditions():
-            if condition.selection.get_property("part") == part.name:
-                condition.selection.set_property("part", name)
+        for selection in study.selections():
+            if selection.get_property("part") == part.name:
+                selection.set_property("part", name)
+        for control in study.mesh_controls:
+            if control.part == part.name:
+                control.part = name
+        if part.name in self._session.hidden_geometry_parts:
+            self._session.hidden_geometry_parts.remove(part.name)
+            self._session.hidden_geometry_parts.add(name)
         if callable(getattr(study.solver, "rename_contact_part", None)):
             study.solver.rename_contact_part(part.name, name)
         part.name = name
@@ -1167,6 +1353,7 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         # "analysis": the analysis type changed which conditions take part.
         if what in {"condition", "selection", "mesh", "parts", "geometry", "load_cases", "analysis"}:
             self._overlay = None
+            self._overlay_revision += 1
             QtCore.QTimer.singleShot(0, self._push_overlay)
         if what in {"condition", "selection", "mesh", "parts", "geometry", "solver", "load_cases", "analysis"}:
             QtCore.QTimer.singleShot(0, self._refresh_outline_labels)
@@ -1213,10 +1400,23 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         gate = primary.get("quality_gate") or {}
         if self.study.kind == "lattice" and gate.get("failed_checks"):
             return "Results · Review", True
+        if any((case.get("tie_diagnostics") or {}).get("missed_node_count")
+               for case in self.result.results.values()):
+            return "Results · Review interfaces", True
+        verification = primary.get("cad_verification") or {}
+        if verification and verification.get("status") != "Passed":
+            return "Results · Review verification", True
         if self.study.kind in {"shape_opt", "size_opt"}:
             opt = primary.get("shape_opt") or {}
-            if opt and not opt.get("feasible", True):
+            if opt and (not opt.get("feasible", True) or opt.get("valid_evaluations") == 0):
                 return "Results · Review", True
+            status = (opt.get("verification") or {}).get("status")
+            if status == "Passed":
+                return "Results · STEP verified", False
+            if status in {"Failed", "Setup changed", "Review scopes"}:
+                return "Results · Review verification", True
+            if opt:
+                return "Results · Candidate", False
         return "Results ✓", False
 
     def _refresh_outline_labels(self) -> None:
@@ -1338,11 +1538,8 @@ class StudyWorkbench(QtWidgets.QMainWindow):
             timer = QtCore.QTimer(self)
             timer.setSingleShot(True)
             self._preview_timer = timer
-        try:
-            timer.timeout.disconnect()
-        except (RuntimeError, TypeError):
-            pass
-        timer.timeout.connect(lambda p=part: self.preview_part(p))
+            timer.timeout.connect(lambda: self.preview_part(self._pending_preview_part))
+        self._pending_preview_part = part
         timer.start(400)
 
     @staticmethod
@@ -1430,12 +1627,12 @@ class StudyWorkbench(QtWidgets.QMainWindow):
             "shape": built,
         }
 
-    def build_geometry(self, *, then: Callable[[], None] | None = None) -> None:
+    def build_geometry(self, *, then: Callable[[], None] | None = None, parts=None) -> None:
         """Build every part's geometry in the background, then call *then*."""
         study = self.study
         if study is None or not study.parts:
             return
-        missing = [p for p in study.parts if self._cached_shape(p) is None]
+        missing = [p for p in (study.parts if parts is None else parts) if self._cached_shape(p) is None]
         if not missing:
             self._geometry_ready()
             if then:
@@ -1590,8 +1787,54 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         if isinstance(page, pages.PartPage) and page.part is part:
             page.refresh_split_bodies_button()
 
+    def preview_optimization_bound(self, variable: dict, bound: str, feedback) -> None:
+        """Preview a single bound using a scratch copy of the active study."""
+        study = self.study
+        if study is None or self._execution_is_active():
+            return
+        from pylcss.cae.studies.shape_optimization import preview_design_variable
+
+        model = Study.from_dict(study.to_dict(), study.project_dir)
+        cache = self.cache.fork()
+        value = float(variable[bound])
+        allowed = variable.get("allowed_values")
+        if allowed:
+            try:
+                sizes = [float(item.strip()) for item in allowed.split(",")]
+                value = (min if bound == "min" else max)(sizes)
+            except ValueError:
+                feedback("Enter comma-separated numeric values before previewing.")
+                return
+        label = f"{variable['name']} · {value:g}"
+
+        def task():
+            try:
+                return preview_design_variable(
+                    model, cache, variable, value,
+                    cancel_callback=lambda: QtCore.QThread.currentThread().isInterruptionRequested(),
+                )
+            except (StudyError, ValueError, RuntimeError) as exc:
+                return {"message": str(exc)}
+
+        def done(payload):
+            if payload.get("meshes"):
+                self._render_object(self._combine_meshes_for_preview(payload["meshes"]))
+            elif payload.get("shapes"):
+                self._render_object(_compound(payload["shapes"]))
+            message = f"{label} · {payload['message']}"
+            feedback(message)
+            self.statusBar().showMessage(message, 15000)
+
+        self._end_pick_session()
+        self._run_task(task, done, f"Previewing {label}")
+
     def preview_part(self, part: Part, force: bool = False) -> None:
         if self.study is None or part not in self.study.parts or self._execution_is_active():
+            return
+        if part.name in self._session.hidden_geometry_parts:
+            self.statusBar().showMessage(f"{part.name} is hidden. Show it from the Parts menu.", 6000)
+            return
+        if part.geometry.source == "CAD File" and not str(part.geometry.get_property("filepath") or "").strip():
             return
         should_split = id(part) in self._pending_multibody_split
         if should_split:
@@ -1617,7 +1860,8 @@ class StudyWorkbench(QtWidgets.QMainWindow):
                     return
             value = payload.get("shape")
             self._refresh_part_page_split_button(part)
-            if value is not None and (self._current_key == ("part", part) or force):
+            if (value is not None and part.name not in self._session.hidden_geometry_parts
+                    and (self._current_key == ("part", part) or force)):
                 self._render_object(value, part_name=part.name)
 
         def build():
@@ -1625,32 +1869,147 @@ class StudyWorkbench(QtWidgets.QMainWindow):
 
         self._run_task(build, done, f"Building {part.name}")
 
-    def show_all_parts(self) -> None:
+    def _visible_geometry_parts(self):
+        return [part for part in self.study.parts if part.name not in self._session.hidden_geometry_parts]
+
+    def _populate_parts_menu(self) -> None:
+        self._parts_menu.clear()
+        if self.study is None:
+            return
+        self._parts_menu.addAction("Show All Parts", self._show_all_geometry_parts)
+        self._parts_menu.addSeparator()
+        hidden = self._session.hidden_geometry_parts
+        for part in self.study.parts:
+            action = self._parts_menu.addAction(part.name)
+            action.setCheckable(True)
+            action.setChecked(part.name not in hidden)
+            action.triggered.connect(lambda checked, target=part: self._set_part_visible(target, checked))
+
+    def _set_part_visible(self, part: Part, visible: bool) -> None:
+        hidden = self._session.hidden_geometry_parts
+        if visible:
+            hidden.discard(part.name)
+        else:
+            hidden.add(part.name)
+        self._refresh_geometry_visibility()
+
+    def _isolate_geometry_part(self, part: Part) -> None:
+        self._session.hidden_geometry_parts = {item.name for item in self.study.parts if item is not part}
+        self._refresh_geometry_visibility()
+
+    def _show_all_geometry_parts(self) -> None:
+        self._session.hidden_geometry_parts.clear()
+        self._refresh_geometry_visibility()
+
+    def _refresh_geometry_visibility(self) -> None:
+        self._end_pick_session()
+        self._current_key = ("parts", None) if not self.study.single_part else ("study", None)
+        self.refresh_outline()
+
+    def _shows_selectable_geometry(self) -> bool:
+        if is_cad_shape(self._last_rendered_geom):
+            return True
+        part = self._condition_target_part()
+        return bool(part and part.geometry.is_mesh_source() and self._last_rendered_geom is self._cached_shape(part)
+                    and self._last_rendered_geom is not None)
+
+    def _render_geometry_parts(self, parts: list[Part]) -> None:
+        shapes = [self._cached_shape(part) for part in parts]
+        if any(shape is None for shape in shapes):
+            return
+        if len(parts) == 1:
+            self._render_object(shapes[0], part_name=parts[0].name)
+        else:
+            cad = [shape for shape in shapes if is_cad_shape(shape)]
+            if cad:
+                self._render_object(_compound(cad))
+
+    def _prepare_selection_view(self, ready: Callable[[], None]) -> None:
+        """Use the current CAD view, or restore visible geometry from a mesh/result view."""
+        if self.study is None:
+            return
+        if self._shows_selectable_geometry():
+            ready()
+            return
+        parts = self._visible_geometry_parts()
+        if not parts:
+            ready()
+            return
+        study, key = self.study, self._current_key
+
+        def display():
+            if self.study is study and self._current_key == key and parts == self._visible_geometry_parts():
+                if not self._shows_selectable_geometry():
+                    self._render_geometry_parts(parts)
+                ready()
+
+        self.build_geometry(then=display, parts=parts)
+
+    def _viewport_entity_owners(self, entity: str) -> dict[int, tuple[str, int]]:
+        """Map visible entity indices to each owning part's stored selection indices."""
+        candidates = _viewer_entities(self.viewer, entity)
+        if not candidates or not self._shows_selectable_geometry():
+            return {}
+        displayed = self._condition_target_part()
+        if displayed and displayed.geometry.is_mesh_source():
+            return {
+                index: (displayed.name, int(item.get("stored_index", index)))
+                for index, item in enumerate(candidates) if isinstance(item, dict)
+            }
+        parts = [displayed] if displayed else self._visible_geometry_parts()
+        by_shape: dict[int, list[tuple[Any, str, int]]] = {}
+        for part in parts:
+            shape = self._cached_shape(part)
+            if is_cad_shape(shape):
+                for i, subshape in enumerate(_part_entities(shape, entity)):
+                    by_shape.setdefault(subshape.hashCode(), []).append((subshape, part.name, i))
+        owners = {}
+        for i, candidate in enumerate(candidates):
+            if isinstance(candidate, dict):
+                continue
+            matches = [(name, index) for local, name, index in by_shape.get(candidate.hashCode(), ())
+                       if local.isSame(candidate)]
+            if len(matches) == 1:
+                owners[i] = matches[0]
+        return owners
+
+    def show_all_parts(self, *, include_conditions: bool = False) -> None:
         study = self.study
         if study is None or not study.parts or self._execution_is_active():
             return
         if self.result is not None and self._current_key and self._current_key[0] == "results":
             return
+        if include_conditions:
+            self._end_condition_placement()
+
+        parts = self._visible_geometry_parts()
+        if not parts:
+            self._displayed_part_name = None
+            self._last_rendered_geom = None
+            self.viewer.clear()
+            return
 
         def render():
-            if self._current_key is None or self._current_key[0] in {"part", "support", "load", "impact"}:
+            if study is not self.study or parts != self._visible_geometry_parts():
                 return
-            shapes = [self._cached_shape(part) for part in study.parts]
-            if any(shape is None for shape in shapes):
+            if self._condition_placement is not None or self._pick_session is not None or self._selection_part_picker is not None:
                 return
-            if len(shapes) == 1:
-                self._render_object(shapes[0], part_name=None)
+            if self._current_key is None or self._current_key[0] == "part":
                 return
-            cad = [shape for shape in shapes if is_cad_shape(shape)]
-            if cad:
-                self._render_object(_compound(cad), part_name=None)
+            if not include_conditions and self._current_key[0] in {"support", "load", "impact", "selection_set"}:
+                return
+            self._render_geometry_parts(parts)
 
-        self.build_geometry(then=render)
+        self.build_geometry(then=render, parts=parts)
 
     def _render_object(self, obj, *, part_name: str | None = None) -> None:
         """Draw geometry, a mesh or a solver result in the viewer."""
         if obj is None:
             return
+        if self.viewer.face_placement_active:
+            if obj is self._last_rendered_geom and part_name == self._displayed_part_name:
+                return
+            self._end_condition_placement()
         self._displayed_part_name = part_name
         self.viewer._section_show_interior = False
         if isinstance(obj, dict) and obj.get("type") == "topopt_voxel":
@@ -1693,9 +2052,13 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         )
 
         def _matches_part(entry) -> bool:
-            if shown_part is None or not isinstance(entry, dict):
+            if not isinstance(entry, dict):
                 return True
             owner = entry.get("part")
+            if owner in self._session.hidden_geometry_parts and self._current_key != ("results", None):
+                return False
+            if shown_part is None:
+                return True
             return owner is None or owner == shown_part
 
         constraints = [c for c in overlay.constraints if _matches_part(c)]
@@ -1731,13 +2094,15 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         from .overlay import collect_overlay
 
         study = self.study
+        revision = self._overlay_revision
         self._overlay_pending = True
 
         def done(overlay):
             self._overlay_pending = False
             if study is not self.study:
                 return
-            self._overlay = overlay
+            if revision == self._overlay_revision:
+                self._overlay = overlay
             self._push_overlay()
 
         def task():
@@ -1815,7 +2180,7 @@ class StudyWorkbench(QtWidgets.QMainWindow):
             return ""
         cached = []
         for part in study.parts:
-            mesh = self.cache.peek_mesh(part, study.mesh)
+            mesh = self.cache.peek_mesh(part, study.mesh, controls=part_mesh_controls(study, part))
             if mesh is not None:
                 cached.append((part.name, mesh))
         return self._format_mesh_summary(cached)
@@ -1848,7 +2213,7 @@ class StudyWorkbench(QtWidgets.QMainWindow):
             offset += pts.shape[1]
         return CombinedMesh(np.hstack(point_blocks), np.hstack(cell_blocks))
 
-    def generate_mesh(self) -> None:
+    def generate_mesh(self, *, highlight_worst: bool = False) -> None:
         study = self.study
         if study is None or not study.parts:
             return
@@ -1858,43 +2223,104 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         def task():
             active = lambda: (self._task is not None and self._task.isInterruptionRequested())
             return [
-                (part.name, self.cache.mesh(part, mesh_settings, cancel_callback=active))
+                (part.name, self.cache.mesh(
+                    part, mesh_settings, controls=part_mesh_controls(study, part), cancel_callback=active,
+                ))
                 for part in study.parts
             ]
 
         def done(meshes):
             self.mesh_status_changed.emit(self._format_mesh_summary(meshes))
-            if meshes:
-                display_mesh = self._combine_meshes_for_preview(meshes)
+            visible_meshes = [(name, mesh) for name, mesh in meshes if name not in self._session.hidden_geometry_parts]
+            if visible_meshes:
+                display_mesh = self._combine_meshes_for_preview(visible_meshes)
                 self._render_object({"type": "mesh", "mesh": display_mesh}, part_name=None)
+                if highlight_worst:
+                    layers = []
+                    faces = np.array(((0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3)))
+                    for _name, mesh in visible_meshes:
+                        worst = (getattr(mesh, "quality_report", None) or {}).get("worst_element_indices", [])
+                        corners = np.asarray(mesh.t)[:4, worst].T
+                        if corners.shape[1] == 4 and len(corners):
+                            layers.append({"vertices": mesh.p.T, "triangles": corners[:, faces].reshape(-1, 3)})
+                        elif corners.shape[1] == 3 and len(corners):
+                            layers.append({"vertices": mesh.p.T, "triangles": corners})
+                    self.viewer.render_non_design_layers(layers)
             self.statusBar().showMessage("Mesh generated.", 6000)
 
         self._run_task(task, done, "Meshing")
 
-    def show_selection(self, selection) -> None:
-        """Show the selection's part and highlight what the selection picks."""
+    def show_selection(self, selection, *, include_solver: bool = False, focus_part: bool = False) -> None:
+        """Highlight a saved selection in the current view."""
         study = self.study
         if study is None or not study.parts:
             return
+        part_name = str(selection.get_property("part") or "")
+        if not part_name and len(study.parts) > 1:
+            self._prepare_selection_view(lambda: self._highlight_selection(selection, None))
+            return
         try:
-            part = study.part(str(selection.get_property("part") or "") or None)
-        except StudyError:
-            part = study.parts[0]
+            part = study.part(part_name or None)
+        except StudyError as exc:
+            self.selection_resolved.emit(selection, -1, "", str(exc))
+            return
+        if part.name in self._session.hidden_geometry_parts:
+            self.selection_resolved.emit(selection, -1, "", f"Show {part.name} from the Parts menu to inspect it.")
+            return
         mesh_settings = self._shape_mesh_settings(part)
+        pages_with_selection = {"support", "load", "impact", "mesh", "selection_set"}
+        if include_solver:
+            pages_with_selection.add("solver")
 
         def highlight(shape):
-            if self._current_key is None or self._current_key[0] not in {"support", "load", "impact", "mesh"}:
+            if (self.study is not study or self._current_key is None
+                    or self._current_key[0] not in pages_with_selection
+                    or str(selection.get_property("part") or "") != part_name
+                    or part.name in self._session.hidden_geometry_parts):
                 return
-            # Redrawing the part would reframe the camera on every click in the tree.
-            if self._last_rendered_geom is not shape:
+            kind, condition = self._current_key
+            if kind in {"support", "load", "impact"} and condition.selection is not selection:
+                return
+            if kind == "selection_set" and study.selection_sets.get(condition) is not selection:
+                return
+            displayed = self._condition_target_part()
+            if not self._shows_selectable_geometry() or (focus_part and displayed and displayed is not part):
                 self._render_object(shape, part_name=part.name)
-            self._highlight_selection(selection, shape)
+            self._highlight_selection(selection, part)
 
         shape = self._cached_shape(part)
         if shape is not None:
             highlight(shape)
         else:
             self._run_task(lambda: self.cache.shape(part, mesh_settings), highlight, f"Building {part.name}")
+
+    def pick_selection_part(self, editor) -> None:
+        """Pick the owner of the selection by clicking a visible assembly face."""
+        self._end_pick_session()
+        parts = self._visible_geometry_parts()
+        ownership: dict[int, str] = {}
+        request = (editor, ownership)
+        self._selection_part_picker = request
+
+        def ready():
+            if self._selection_part_picker is not request:
+                return
+            shapes = {part.name: self._cached_shape(part) for part in parts}
+            shapes = {name: shape for name, shape in shapes.items() if is_cad_shape(shape)}
+            if not shapes:
+                self._end_condition_placement()
+                self.statusBar().showMessage("No visible CAD parts with pickable faces.", 6000)
+                return
+            if not self._shows_selectable_geometry() or self._displayed_part_name:
+                self._render_geometry_parts(parts)
+            ownership.update((index, name) for index, (name, _) in self._viewport_entity_owners("Face").items())
+            if ownership:
+                self.viewer.enable_face_placement("Choose Part · Click a face")
+            else:
+                self._end_condition_placement()
+                self.statusBar().showMessage("Choose the part from the Part field for line geometry.", 6000)
+
+        self.build_geometry(then=ready, parts=parts)
 
     def rule_from_picked(self, selection) -> str | None:
         """Return the Direction selector that selects exactly the picked faces, if any."""
@@ -1907,8 +2333,9 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         except StudyError:
             return None
         shape = self._cached_shape(part)
-        if shape is None:
+        if not is_cad_shape(shape):
             return None
+        faces = _part_entities(shape, "Face")
         for direction in (">X", "<X", ">Y", "<Y", ">Z", "<Z"):
             probe = selection.copy()
             probe.set_property("selector_type", "Direction", push_undo=False)
@@ -1917,24 +2344,33 @@ class StudyWorkbench(QtWidgets.QMainWindow):
                 payload = probe.resolve(shape)
             except StudyError:
                 continue
-            if set(_entity_indices(self.viewer, payload, "Face")) == picked:
+            resolved = {idx for idx, face in enumerate(faces)
+                        if any(face.isSame(item) for item in payload["entities"])}
+            if resolved == picked:
                 return direction
         return None
 
-    def _highlight_selection(self, selection, shape) -> None:
+    def _highlight_selection(self, selection, part: Part | None) -> None:
         entity = str(selection.get_property("entity_type") or "Face").title()
         method = str(selection.get_property("selector_type") or "Picked")
         show = {"Edge": self.viewer.highlight_edges,
                 "Vertex": self.viewer.highlight_vertices}.get(entity, self.viewer.highlight_faces)
+        if part is None:
+            show([])
+            self.selection_resolved.emit(selection, -1, "", "Choose a part or select geometry in the viewer.")
+            return
         if method == "Mesh Condition":
             show([])
             self.selection_resolved.emit(selection, -1, "", "")
             return
         if method == "Picked":
-            indices = selection.picked_indices()
+            stored = set(selection.picked_indices())
+            indices = [index for index, (name, local) in self._viewport_entity_owners(entity).items()
+                       if name == part.name and local in stored]
+            count = len(stored)
         else:
             try:
-                payload = selection.resolve(shape)
+                payload = selection.resolve(self._cached_shape(part))
             except StudyError as exc:
                 show([])
                 self.selection_resolved.emit(selection, -1, "", str(exc))
@@ -1949,43 +2385,34 @@ class StudyWorkbench(QtWidgets.QMainWindow):
                 self.selection_resolved.emit(selection, nodes, "mesh node", "")
                 return
             indices = _entity_indices(self.viewer, payload, entity)
+            count = len(payload.get("entities") or [])
         show(indices)
-        self.selection_resolved.emit(selection, len(set(indices)), entity.lower(), "")
+        self.selection_resolved.emit(selection, count, entity.lower(), "")
 
-    def start_pick(self, editor, *, _retried: bool = False) -> None:
-        """Pick entities of the selection's part in the viewer."""
+    def start_pick(self, editor) -> None:
+        """Pick from the displayed geometry and store indices local to the clicked part."""
+        self._end_pick_session()
+        self._prepare_selection_view(lambda: self._start_viewport_pick(editor))
+
+    def _start_viewport_pick(self, editor) -> None:
         try:
-            if editor.isHidden():
+            if not editor.isVisible() or self._pick_session is not None:
                 return
             selection = editor.selection
         except RuntimeError:
             return
-        study = self.study
-        if study is None:
-            return
-        try:
-            part = study.part(str(selection.get_property("part") or "") or None)
-        except StudyError as exc:
-            QtWidgets.QMessageBox.information(self, "Pick", str(exc))
-            return
-        shape = self._cached_shape(part)
-        if shape is None:
-            if _retried:
-                self.statusBar().showMessage(
-                    f"Could not build geometry for {part.name}; fix the part before picking.", 8000
-                )
-                return
-            self.preview_part(part, force=True)
-            self._run_task(
-                lambda: True,
-                lambda _v: self.start_pick(editor, _retried=True),
-                "Preparing picker",
-            )
-            return
-        self._end_pick_session()
-        self._render_object(shape, part_name=part.name)
+        part_name = str(selection.get_property("part") or "")
         viewer = self.viewer
         entity = str(selection.get_property("entity_type") or "Face").title()
+        if entity == "Face" and not viewer._all_occ_faces:
+            viewer.ensure_mesh_face_picking()
+        ownership = self._viewport_entity_owners(entity)
+        if not editor.allow_change_part:
+            ownership = {index: pair for index, pair in ownership.items() if pair[0] == part_name}
+        if not ownership:
+            self.statusBar().showMessage(f"Show the geometry you want to select {entity.lower()}s on.", 8000)
+            return
+
         if entity == "Edge":
             signal = viewer.edge_picked
             ok = viewer.enable_edge_picking_mode(multi_select=True)
@@ -1994,58 +2421,50 @@ class StudyWorkbench(QtWidgets.QMainWindow):
             ok = viewer.enable_vertex_picking_mode(multi_select=True)
         else:
             signal = viewer.face_picked
-            has_faces = bool(getattr(viewer, "_all_occ_faces", None))
-            if not has_faces and hasattr(viewer, "ensure_mesh_face_picking"):
-                has_faces = bool(viewer.ensure_mesh_face_picking())
-            ok = has_faces
-            if ok:
-                viewer.enable_picking_mode(multi_select=True)
+            viewer.enable_picking_mode(multi_select=True)
+            ok = True
         if not ok:
             QtWidgets.QMessageBox.information(
                 self, "Pick", f"The displayed geometry has no pickable {entity.lower()}s."
             )
             return
-        # Start from what is already picked: a click replaces it, Ctrl adds, Shift removes.
-        if editor.is_pick_mode():
-            viewer.preset_picked(selection.picked_indices())
-        all_entities = getattr(viewer, {"Face": "_all_occ_faces", "Edge": "_all_occ_edges",
-                                        "Vertex": "_all_occ_vertices"}[entity], [])
+        by_identity = {id(item): ownership[index] for index, item in enumerate(_viewer_entities(viewer, entity))
+                       if index in ownership}
 
         def done(picked):
             self._end_pick_session()
-            indices = []
-            for item in picked:
-                if isinstance(item, dict):
-                    stored = item.get("stored_index", item.get("face_index", item.get("entity_index")))
-                    if stored is not None:
-                        indices.append(int(stored))
-                    continue
-                for index, candidate in enumerate(all_entities):
-                    try:
-                        if item.isSame(candidate) if hasattr(item, "isSame") else item is candidate:
-                            indices.append(index)
-                            break
-                    except Exception:
-                        if item is candidate:
-                            indices.append(index)
-                            break
-            editor.set_picked(indices)
-            self._highlight_selection(selection, shape)
+            matched = [by_identity[id(item)] for item in picked if id(item) in by_identity]
+            name = matched[-1][0] if matched else part_name
+            indices = [local for owner, local in matched if owner == name]
+            editor.set_picked(indices, part_name=name)
+            self.show_selection(selection)
             self.statusBar().showMessage(f"{len(set(indices))} {entity.lower()}(s) selected.", 6000)
 
         def cancel():
             self._end_pick_session()
-            self._highlight_selection(selection, shape)
+            self.show_selection(selection)
 
-        live = editor.show_live_count
+        def live(indices):
+            valid = [index for index in indices if index in ownership]
+            if valid:
+                active_owner = ownership[valid[-1]][0]
+                valid = [index for index in valid if ownership[index][0] == active_owner]
+            if valid != indices:
+                viewer.preset_picked(valid)
+            else:
+                editor.show_live_count(valid)
+
         signal.connect(done)
         viewer.picking_cancelled.connect(cancel)
         viewer.pick_selection_changed.connect(live)
         self._pick_session = (signal, done, cancel, live, editor)
         editor.set_picking(True)
+        if editor.is_pick_mode():
+            saved = set(selection.picked_indices())
+            viewer.preset_picked([index for index, (name, local) in ownership.items()
+                                  if name == part_name and local in saved])
         self.statusBar().showMessage(
-            f"Select {entity.lower()}s on {part.name}: click selects, Ctrl+click adds or removes, "
-            "Shift+click removes. Press Done when finished."
+            f"Select {entity.lower()}s in the viewer. Ctrl+click adds or removes on the same part. Press Done to apply."
         )
 
     def finish_pick(self) -> None:
@@ -2057,6 +2476,8 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         self._end_pick_session()
 
     def _end_pick_session(self) -> None:
+        if self._condition_placement is not None or self._selection_part_picker is not None:
+            self._end_condition_placement()
         panel = getattr(self, "topopt_panel", None)
         nd_active = getattr(panel, "_active_pick_connections", None) if panel is not None else None
         if nd_active is not None:
@@ -2232,6 +2653,7 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         study = self.study
         if study is None or self._execution_is_active():
             return
+        self._end_condition_placement()
         flush_pending_edits(self)
         issues = study.issues()
         if not issues and (issue := self.cached_crash_impact_issue()):
@@ -2263,11 +2685,7 @@ class StudyWorkbench(QtWidgets.QMainWindow):
             study.solver._last_result = None
         worker = StudyRunWorker(study, self.cache, self)
         self.worker = worker
-        worker.progress.connect(self._on_progress, QtCore.Qt.QueuedConnection)
-        worker.succeeded.connect(self._on_succeeded, QtCore.Qt.QueuedConnection)
-        worker.failed.connect(self._on_failed, QtCore.Qt.QueuedConnection)
-        worker.cancelled.connect(self._on_cancelled, QtCore.Qt.QueuedConnection)
-        worker.finished.connect(self._on_worker_finished, QtCore.Qt.QueuedConnection)
+        self._connect_study_worker(worker, self._on_succeeded)
         progress = "Generating lattice" if study.kind == "lattice" else f"Running {study.title}"
         self._set_progress(progress)
         self.statusBar().showMessage(f"{progress}…")
@@ -2297,15 +2715,146 @@ class StudyWorkbench(QtWidgets.QMainWindow):
             return
         worker = StudyRunWorker(study, self.cache, self, input_file_dir=folder)
         self.worker = worker
-        worker.progress.connect(self._on_progress, QtCore.Qt.QueuedConnection)
-        worker.succeeded.connect(self._on_input_written, QtCore.Qt.QueuedConnection)
-        worker.failed.connect(self._on_failed, QtCore.Qt.QueuedConnection)
-        worker.cancelled.connect(self._on_cancelled, QtCore.Qt.QueuedConnection)
-        worker.finished.connect(self._on_worker_finished, QtCore.Qt.QueuedConnection)
+        self._connect_study_worker(worker, self._on_input_written)
         self._set_progress("Writing input file")
         self.statusBar().showMessage("Writing input file…")
         worker.start()
         self._update_actions()
+
+    def _connect_study_worker(self, worker, succeeded) -> None:
+        generation = self._study_generation
+        queued = QtCore.Qt.ConnectionType.QueuedConnection
+
+        def guarded(callback):
+            def deliver(*args):
+                if self.worker is worker and generation == self._study_generation:
+                    callback(*args)
+            return deliver
+
+        worker.progress.connect(guarded(self._on_progress), queued)
+        worker.succeeded.connect(guarded(succeeded), queued)
+        worker.failed.connect(guarded(self._on_failed), queued)
+        worker.cancelled.connect(guarded(self._on_cancelled), queued)
+        worker.finished.connect(lambda: self._on_worker_finished(worker), queued)
+
+    def check_calculix_model(self) -> None:
+        """Check each load case using CalculiX's no-analysis procedure."""
+        study = self.study
+        if study is None or self._execution_is_active():
+            return
+        flush_pending_edits(self)
+        from pylcss.cae.solver_backends.calculix import check_calculix_deck
+
+        model = Study.from_dict(study.to_dict(), study.project_dir)
+        if model.kind != "fea":
+            model, _ = derive_study(model, "fea")
+        cache = self.cache.fork()
+
+        def prepare():
+            cancelled = QtCore.QThread.currentThread().isInterruptionRequested
+            with TemporaryDirectory(prefix="pylcss-data-check-") as folder:
+                prepared = run_study(model, cache=cache, input_file_dir=folder, cancel_callback=cancelled)
+                return {
+                    name: check_calculix_deck(
+                        Path(payload.get("input_file") or payload["input_deck"]),
+                        executable=payload.get("solver_executable"),
+                        timeout_s=min(120.0, float(model.solver.get_property("external_timeout_s"))),
+                        cancel_callback=cancelled,
+                    )
+                    for name, payload in prepared.results.items()
+                }
+
+        def show(reports):
+            dialog = QtWidgets.QMessageBox(self)
+            dialog.setWindowTitle("CalculiX Model Check")
+            summary = [f"{name} · {'Passed' if item['passed'] else 'Review required'}" for name, item in reports.items()]
+            dialog.setText("\n".join(summary))
+            dialog.setDetailedText("\n\n".join(f"{name}\n{item['log']}" for name, item in reports.items()))
+            self.timeline.add_event("Model check · " + " · ".join(summary))
+            dialog.exec()
+
+        self._run_task(prepare, show, "Checking the CalculiX model")
+
+    def show_job_monitor(self) -> None:
+        """Show live study progress and the solver diagnostics for each completed load case."""
+        monitor = QtWidgets.QDialog(self)
+        monitor.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
+        monitor.setWindowTitle("CAE Job Monitor")
+        monitor.resize(680, 460)
+        layout = QtWidgets.QVBoxLayout(monitor)
+        status = QtWidgets.QLabel()
+        layout.addWidget(status)
+        output = QtWidgets.QPlainTextEdit(readOnly=True)
+        layout.addWidget(output)
+        close = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Close)
+        close.rejected.connect(monitor.close)
+        layout.addWidget(close)
+
+        def refresh():
+            if self._execution_is_active() or self._task is not None:
+                state = self._progress_label.text()
+            else:
+                state = "Complete" if self.result else "Idle"
+            status.setText(f"{self.study.name} · {state}" if self.study else state)
+            lines = self.timeline.events()
+            if self.result:
+                for case, payload in self.result.results.items():
+                    if payload.get("is_envelope"):
+                        continue
+                    diagnostics = [*payload.get("warnings", ())]
+                    if payload.get("solver_log"):
+                        diagnostics.append(str(payload["solver_log"]))
+                    if diagnostics:
+                        lines.extend(("", case, *diagnostics))
+            text = "\n".join(lines)
+            if output.toPlainText() != text:
+                output.setPlainText(text)
+                output.verticalScrollBar().setValue(output.verticalScrollBar().maximum())
+
+        timer = QtCore.QTimer(monitor)
+        timer.timeout.connect(refresh)
+        timer.start(500)
+        refresh()
+        monitor.show()
+
+    def preview_connections(self) -> None:
+        if self.study is None or self._execution_is_active():
+            return
+        flush_pending_edits(self)
+        source = self.study
+        model = Study.from_dict(source.to_dict(), source.project_dir)
+        if model.kind != "fea":
+            model, _ = derive_study(model, "fea")
+        cache = self.cache
+
+        def prepare():
+            with TemporaryDirectory(prefix="pylcss_connections_") as folder:
+                result = run_study(model, cache=cache, input_file_dir=folder)
+                return (result.primary or {}).get("connections") or []
+
+        def show(connections):
+            dialog = QtWidgets.QMessageBox(self)
+            dialog.setWindowTitle("Assembly Connections")
+            dialog.setText("Interfaces detected in the prepared CalculiX model.")
+            if connections:
+                descriptions = []
+                for pair in connections:
+                    summary = (f"{pair['component_a']} ↔ {pair['component_b']} · {pair['label']}\n"
+                               f"{pair['faces_a']} / {pair['faces_b']} faces")
+                    count = pair.get("nearby_sample_count", 0)
+                    if count:
+                        summary += (f"\n{count:,} nearby mesh samples · Max gap "
+                                    f"{pair['sampled_max_gap_mm']:.3g} mm · Max penetration "
+                                    f"{pair['sampled_max_penetration_mm']:.3g} mm")
+                    else:
+                        summary += "\nNo nearby corner-node samples within twice the search tolerance."
+                    descriptions.append(summary)
+                dialog.setInformativeText("\n\n".join(descriptions))
+            else:
+                dialog.setInformativeText("No interfaces in this model.")
+            dialog.exec()
+
+        self._run_task(prepare, show, "Preparing assembly connections")
 
     def _on_input_written(self, result) -> None:
         files = []
@@ -2352,20 +2901,24 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         """
         self._run_when_idle = False
         worker = self.worker
-        if worker is None or not worker.isRunning():
+        if worker is None:
+            return
+        self.worker = None
+        if not worker.isRunning():
+            worker.deleteLater()
             return
         from pylcss.user_interface.background_shutdown import stop_detached_workers
 
         stop_detached_workers([worker])
-        self.worker = None
         self._clear_progress()
         self._update_actions()
         message = f"{self.study.title} stopped." if self.study is not None else "Study stopped."
         self.statusBar().showMessage(message, 8000)
         self.timeline.add_event(message)
 
-    def _on_worker_finished(self) -> None:
-        worker = self.worker
+    def _on_worker_finished(self, worker) -> None:
+        if self.worker is not worker:
+            return
         self.worker = None
         if worker is not None:
             worker.deleteLater()
@@ -2408,8 +2961,21 @@ class StudyWorkbench(QtWidgets.QMainWindow):
 
     def _on_succeeded(self, result: StudyResult, message: str | None = None) -> None:
         study = self.study
+        reference = self._session.mesh_reference if self._session else None
+        if reference:
+            case = result.case(reference["case"])
+            if case and case.get("stress") is not None:
+                case["mesh_comparison"] = reference | self._mesh_probe(
+                    case, reference["point_mm"], reference["component"],
+                )
+        verification = (result.primary or {}).get("cad_verification")
+        previous_verification = self._session.verification_report if self._session else None
+        if verification is not None and previous_verification is not None:
+            previous_verification.clear()
+            previous_verification.update(verification, study=study.name, elapsed_s=result.elapsed_s)
         self.result = result
-        self.active_case = next(iter(result.results), None)
+        reference_case = reference.get("case") if reference else None
+        self.active_case = reference_case if reference_case in result.results else next(iter(result.results), None)
         message = message or (
             f"Lattice generated in {result.elapsed_s:.1f} s."
             if study.kind == "lattice" else f"{study.title} finished in {result.elapsed_s:.1f} s."
@@ -2417,18 +2983,136 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         display_error = (result.primary or {}).get("_lattice_display_error")
         if display_error:
             message += f" Lattice preview unavailable; the mesh remains available for STL export ({display_error})."
+        if verification is not None:
+            message += f" STEP verification · {verification['status']}."
         self.statusBar().showMessage(message, 15000)
         self.timeline.add_event(message)
         self.results.setVisible(True)
         self._current_key = ("results", None)
         self.refresh_outline()
 
+    @staticmethod
+    def _mesh_probe(payload, point=None, component=None) -> dict[str, Any]:
+        stress = np.asarray(payload["stress"], dtype=float)
+        mesh = payload["mesh"]
+        coords = np.asarray(mesh.p, dtype=float).T
+        parts = payload.get("components") or []
+        if point is None:
+            index = int(np.nanargmax(stress))
+            point = coords[index]
+            component = next(
+                (part["name"] for part, end in zip(parts, np.cumsum([p["nodes"] for p in parts]))
+                 if index < end), None,
+            )
+        start = 0
+        stop = len(coords)
+        for part in parts:
+            stop = start + int(part["nodes"])
+            if part["name"] == component:
+                break
+            start = stop
+        if start >= stop:
+            start, stop = 0, len(coords)
+        distances = np.linalg.norm(coords[start:stop] - point, axis=1)
+        index = start + int(np.argmin(distances))
+        return {
+            "point_mm": [float(x) for x in point], "component": component,
+            "sampled_point_mm": coords[index].tolist(), "distance_mm": float(distances[index - start]),
+            "stress_mpa": float(stress[index]), "elements": int(mesh.t.shape[1]),
+            "peak_displacement_mm": payload.get("peak_displacement"),
+        }
+
+    def refine_fea_result(self) -> None:
+        if self.study is None or self.study.kind != "fea" or self.result is None or self._execution_is_active():
+            return
+        payload = self.result.case(self.active_case)
+        if not payload or payload.get("stress") is None or payload.get("is_envelope"):
+            return
+        size = float(self.study.mesh.get_property("element_size"))
+        refined, ok = QtWidgets.QInputDialog.getDouble(
+            self, "Refine FEA Mesh", "Global element size (mm)", size * 0.7,
+            max(1e-6, size / 1000), size * 0.999999, 6,
+        )
+        if not ok or not 0 < refined < size:
+            return
+        model = Study.from_dict(self.study.to_dict(), self.study.project_dir)
+        model.name = f"{model.name} ({refined:g} mm)"
+        model.mesh.set_property("element_size", refined)
+        for key in ("min_element_size", "refinement_size"):
+            value = float(model.mesh.get_property(key) or 0)
+            if value:
+                model.mesh.set_property(key, value * refined / size)
+        for control in model.mesh_controls:
+            control.size_mm *= refined / size
+        previous = payload.get("mesh_comparison") or {}
+        probe = self._mesh_probe(payload, previous.get("point_mm"), previous.get("component"))
+        reference = {"case": self.active_case, "point_mm": probe["point_mm"],
+                     "component": probe["component"], "baseline": probe}
+        self._add_session(_Session(model, None, modified=True, mesh_reference=reference))
+        self.run_study()
+
+    def run_mesh_convergence(self) -> None:
+        study = self.study
+        case_name = self.active_case
+        baseline = self.result.case(case_name) if self.result else None
+        if study is None or study.kind != "fea" or not baseline or baseline.get("is_envelope"):
+            return
+        from pylcss.cae.studies.runner import FEA_CONVERGENCE_RESPONSES, refine_fea_response
+        from .forms import NumberEdit
+
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle("Mesh Convergence")
+        form = QtWidgets.QFormLayout(dialog)
+        responses = QtWidgets.QComboBox()
+        responses.addItems([
+            name for name, (key, _) in FEA_CONVERGENCE_RESPONSES.items() if baseline.get(key) is not None
+        ])
+        tolerance = NumberEdit(5.0, minimum=0.01, maximum=100.0)
+        levels = QtWidgets.QSpinBox()
+        levels.setRange(1, 4)
+        levels.setValue(2)
+        form.addRow("Load case", QtWidgets.QLabel(str(case_name)))
+        form.addRow("Response", responses)
+        form.addRow("Allowable change (%)", tolerance)
+        form.addRow("Maximum refinements", levels)
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.StandardButton.Ok | QtWidgets.QDialogButtonBox.StandardButton.Cancel,
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return
+        flush_pending_edits(dialog)
+        model = Study.from_dict(study.to_dict(), study.project_dir)
+        values = (responses.currentText(), tolerance.value(), levels.value())
+        cache = self.cache.fork()
+
+        def task():
+            return refine_fea_response(
+                model, baseline, case_name, *values, cache=cache,
+                cancel_callback=QtCore.QThread.currentThread().isInterruptionRequested,
+            )
+
+        def done(refinement):
+            final_model, result = refinement
+            status = result.results[case_name]["mesh_convergence"]["status"]
+            self.timeline.add_event(f"Mesh convergence · {case_name} · {status}")
+            self._add_session(_Session(final_model, result=result, active_case=case_name, modified=True,
+                                       key=("results", None)))
+
+        self._run_task(task, done, "Checking mesh convergence")
+
     def _on_failed(self, message: str) -> None:
+        if self._session and self._session.verification_report is not None:
+            self._session.verification_report.update(status="Reanalysis failed", error=message)
         self.statusBar().showMessage("Study failed.", 10000)
         self.timeline.add_event(f"Study failed: {message}")
         QtWidgets.QMessageBox.warning(self, f"{self.study.title} Failed", message)
 
     def _on_cancelled(self) -> None:
+        if self._session and self._session.verification_report is not None:
+            self._session.verification_report["status"] = "Reanalysis cancelled"
         self.statusBar().showMessage("Study stopped.", 8000)
         self.timeline.add_event("Study stopped.")
 
@@ -2558,6 +3242,94 @@ class StudyWorkbench(QtWidgets.QMainWindow):
             # Sync the header combo without emitting result_received so hidden
             # DetailedResultsWidget tables/charts are not rebuilt on every drag tick.
             self.results.show_result(payload, notify=False)
+
+    def show_optimization_stress(self, baseline: bool) -> None:
+        """Switch between the baseline and selected design on one stress scale."""
+        payload = self.result.case(self.active_case) if self.result else None
+        reference = (payload or {}).get("_baseline_contour")
+        if not reference or reference.get("stress") is None:
+            return
+        maximum = max(float(np.nanmax(reference["stress"])), float(np.nanmax(payload["stress"])), 1e-12)
+        comparison = dict(reference if baseline else payload)
+        comparison.update(
+            type="fea", visualization_mode="Von Mises Stress", deformation_scale=0.0,
+            _scale_choice="Undeformed", _scalar_range=(0.0, maximum),
+        )
+        self._render_object(comparison)
+        label = "Baseline stress" if baseline else "Selected design stress"
+        self.statusBar().showMessage(f"{label} · Undeformed geometry · 0 to {maximum:.4g} MPa")
+
+    def probe_structural_result(self) -> None:
+        """Evaluate stress and displacement at a point or along a straight path."""
+        payload = self.result.case(self.active_case) if self.result else None
+        if not payload or payload.get("stress") is None or payload.get("is_envelope"):
+            return
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle("Probe Structural Result")
+        form = QtWidgets.QFormLayout(dialog)
+        start = QtWidgets.QLineEdit()
+        start.setPlaceholderText("X, Y, Z")
+        end = QtWidgets.QLineEdit()
+        end.setPlaceholderText("Leave blank for a single point")
+        count = QtWidgets.QSpinBox()
+        count.setRange(2, 1000)
+        count.setValue(31)
+        form.addRow("Start in undeformed model (mm)", start)
+        form.addRow("End in undeformed model (mm)", end)
+        form.addRow("Path samples", count)
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.StandardButton.Ok | QtWidgets.QDialogButtonBox.StandardButton.Cancel,
+        )
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        coordinates = None
+
+        def accept():
+            nonlocal coordinates
+            try:
+                first = np.asarray([float(value.strip()) for value in start.text().split(",")])
+                stop = np.asarray([float(value.strip()) for value in end.text().split(",")]) if end.text().strip() else first
+                if first.shape != (3,) or stop.shape != (3,) or not np.isfinite([first, stop]).all():
+                    raise ValueError
+            except ValueError:
+                QtWidgets.QMessageBox.warning(dialog, dialog.windowTitle(), "Enter three finite coordinates per point.")
+                return
+            coordinates = np.linspace(first, stop, count.value() if end.text().strip() else 1)
+            dialog.accept()
+
+        buttons.accepted.connect(accept)
+        if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return
+        from pylcss.cae.user_interface.cad.fea_probe import sample_fea_path
+
+        def show(result):
+            output = QtWidgets.QDialog(self)
+            output.setWindowTitle(f"Structural Probe · {payload.get('load_case', 'Active case')}")
+            output.resize(710, 380)
+            layout = QtWidgets.QVBoxLayout(output)
+            table = QtWidgets.QTableWidget(len(coordinates), 6, output)
+            table.setHorizontalHeaderLabels([
+                "Distance (mm)", "X (mm)", "Y (mm)", "Z (mm)", "von Mises (MPa)", "Displacement (mm)",
+            ])
+            table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+            table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Stretch)
+            stress, displacement = result
+            for row, (position, stress_value, displacement_value) in enumerate(zip(coordinates, stress, displacement)):
+                entry = [float(np.linalg.norm(position - coordinates[0])), *position, stress_value, displacement_value]
+                for col, value in enumerate(entry):
+                    table.setItem(row, col, QtWidgets.QTableWidgetItem(
+                        f"{value:.6g}" if np.isfinite(value) else "Outside mesh",
+                    ))
+            note = QtWidgets.QLabel(
+                "Values are interpolated from nodal fields on the undeformed mesh. "
+                "A point outside the model has no result.", output,
+            )
+            note.setWordWrap(True)
+            layout.addWidget(note)
+            layout.addWidget(table)
+            output.exec()
+
+        self._run_task(lambda: sample_fea_path(payload, coordinates), show, "Sampling structural results")
 
     def show_case(self, case: str | None = None, *, render_viewer: bool = True) -> None:
         result = self.result
@@ -2970,14 +3742,131 @@ class StudyWorkbench(QtWidgets.QMainWindow):
 
         study = self.study
 
+        details = {}
+
         def _do_export():
-            return export_optimized_study_step(study, opt, path)
+            return export_optimized_study_step(study, opt, path, details=details)
 
         def _done(saved: Path) -> None:
-            self.statusBar().showMessage(f"Exported optimized STEP to {saved.name}.")
-            self.timeline.add_event(f"Exported optimized STEP: {saved}")
+            faceted = details.get("faceted_parts") or []
+            note = f" Faceted surfaces for {', '.join(faceted)}." if faceted else ""
+            self.statusBar().showMessage(f"Exported optimized STEP to {saved.name}.{note}")
+            self.timeline.add_event(f"Exported optimized STEP: {saved}.{note}")
+            opt["step_export"] = dict(details)
+            self.refresh_current_page()
 
         self._run_task(_do_export, _done, "Exporting optimized STEP")
+
+    def verify_shape_opt_step(self) -> None:
+        """Create a fresh static analysis from the selected design's exported solid."""
+        study = self.study
+        if study is None or study.kind not in {"shape_opt", "size_opt"} or self.result is None:
+            return
+        payload = self.result.case(self.active_case)
+        opt = (payload or {}).get("shape_opt")
+        if not isinstance(opt, dict):
+            return
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Export Geometry for FEA Verification",
+            "verification.step", "STEP Files (*.step *.stp)",
+        )
+        if not path:
+            return
+        from pylcss.cae.studies.shape_morphing import export_optimized_study_step
+        from pylcss.cae.studies.shape_optimization import export_verification_signature
+
+        case_names = list(self.result.results)
+        model, notes = derive_study(study, "fea", name=f"{study.name} (FEA Verification)")
+        model.description = (
+            f"Independent analysis of the exported selection from {study.name}. "
+            f"Optimization status: {opt.get('status') or 'Completed'}."
+        )
+
+        def prepare():
+            import cadquery as cq
+
+            exported = export_optimized_study_step(study, opt, path, details=details)
+            solids = cad_solids(cq.importers.importStep(str(exported)))
+            if len(model.parts) > 1 and len(solids) != len(model.parts):
+                raise StudyError("Split each source body into its own part before verifying this assembly.")
+            for index, part in enumerate(model.parts):
+                part.geometry.update({
+                    "source": "CAD File", "filepath": str(exported.resolve()),
+                    "solid_index": index if len(model.parts) > 1 else -1,
+                    "translate_x": 0.0, "translate_y": 0.0, "translate_z": 0.0,
+                    "rotation_angle_deg": 0.0,
+                })
+            reselect_geometry = False
+            for selection in model.selections():
+                method = _canonical_selector_type(selection.get_property("selector_type"))
+                if method == "Index" or (method == "Picked" and selection.picked_indices()):
+                    selection.set_property("selector_type", "Picked", push_undo=False)
+                    selection.set_property("face_index", 0, push_undo=False)
+                    selection.set_picked_entities([])
+                    reselect_geometry = True
+            if reselect_geometry:
+                notes.append("Reselect picked or indexed entities on the exported CAD before solving.")
+            if details.get("faceted_parts"):
+                notes.append("STEP contains faceted faces on " + ", ".join(details["faceted_parts"]) + ".")
+            model.info["optimization_verification"] = {
+                **{key: opt.get(key) for key in ("stress_metric", "stress_limit_mpa",
+                                               "displacement_limit_mm", "mass_limit_kg",
+                                               "response_limits", "bonded_pairs")},
+                "cases": case_names,
+                "faceted_parts": details.get("faceted_parts", []),
+                "signature_includes_scopes": True,
+                "manual_scope_review": reselect_geometry,
+                "model_signature": export_verification_signature(model),
+                "setup_signature": export_verification_signature(model, include_scopes=True),
+            }
+            return model
+
+        details = {}
+
+        def complete(verified_model):
+            specification = verified_model.info["optimization_verification"]
+            requires_review = specification["manual_scope_review"] or bool(verified_model.issues())
+            report = {
+                "status": "Review verification setup" if requires_review else "Reanalysis pending",
+                "study": verified_model.name,
+                "faceted_parts": details.get("faceted_parts", []),
+            }
+            opt["verification"] = report
+            self._add_session(_Session(verified_model, None, modified=True, verification_report=report),
+                              list(dict.fromkeys(notes)))
+            if not requires_review:
+                self.run_study()
+
+        self._run_task(prepare, complete, "Preparing independent FEA verification")
+
+    def confirm_verification_scopes(self) -> None:
+        study = self.study
+        if study is None or self._execution_is_active():
+            return
+        verification = study.info.get("optimization_verification")
+        if not verification:
+            return
+        flush_pending_edits(self)
+        if issues := study.issues():
+            QtWidgets.QMessageBox.warning(self, "Verification Scopes", "\n".join(issues))
+            return
+        from pylcss.cae.studies.shape_optimization import export_verification_signature
+
+        model_signature = export_verification_signature(study)
+        if model_signature != verification.get("model_signature"):
+            QtWidgets.QMessageBox.warning(
+                self, "Verification Scopes",
+                "Geometry, materials, loads, and analysis settings must match the export verification study.",
+            )
+            return
+        verification["setup_signature"] = export_verification_signature(study, include_scopes=True)
+        verification["manual_scope_review"] = False
+        if self._session and self._session.verification_report is not None:
+            report = self._session.verification_report
+            report.clear()
+            report.update(status="Reanalysis pending", study=study.name)
+        self.mark_dirty("solver")
+        self.refresh_current_page()
 
     def export_results(self) -> None:
         self._export_simulation_results()
@@ -3094,6 +3983,7 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         if not self._confirm_discard():
             event.ignore()
             return
+        self._end_condition_placement()
         self._close_crash_curves()
         prepare_window_close(self)
         super().closeEvent(event)
@@ -3135,8 +4025,7 @@ def _entity_indices(viewer, payload, entity: str) -> list[int]:
     if not isinstance(payload, dict):
         return []
     entities = payload.get("entities") or []
-    candidates = getattr(viewer, {"Face": "_all_occ_faces", "Edge": "_all_occ_edges",
-                                  "Vertex": "_all_occ_vertices"}.get(entity, "_all_occ_faces"), [])
+    candidates = _viewer_entities(viewer, entity)
     indices = []
     for item in entities:
         for index, candidate in enumerate(candidates):
@@ -3147,3 +4036,17 @@ def _entity_indices(viewer, payload, entity: str) -> list[int]:
             except Exception:
                 continue
     return indices
+
+
+def _viewer_entities(viewer, entity: str) -> list:
+    return getattr(viewer, {"Face": "_all_occ_faces", "Edge": "_all_occ_edges",
+                            "Vertex": "_all_occ_vertices"}[entity])
+
+
+def _part_entities(shape, entity: str) -> list:
+    import cadquery as cq
+
+    if hasattr(shape, "toCompound"):
+        shape = shape.toCompound()
+    obj = shape if isinstance(shape, cq.Workplane) else cq.Workplane("XY").newObject([shape])
+    return getattr(obj, {"Face": "faces", "Edge": "edges", "Vertex": "vertices"}[entity])().vals()

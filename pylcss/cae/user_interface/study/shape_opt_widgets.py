@@ -117,8 +117,8 @@ class DesignVariablesEditor(QtWidgets.QGroupBox):
         root.addWidget(self.feedback_label)
 
         self.list_widget = QtWidgets.QListWidget()
-        self.list_widget.setMinimumHeight(82)
-        self.list_widget.setMaximumHeight(160)
+        self.list_widget.setMinimumHeight(62)
+        self.list_widget.setMaximumHeight(96)
         self.list_widget.currentRowChanged.connect(self._load_selected_row)
         self.list_widget.itemChanged.connect(self._item_checked)
         root.addWidget(self.list_widget)
@@ -175,7 +175,7 @@ class DesignVariablesEditor(QtWidgets.QGroupBox):
 
         self.mode_spin = QtWidgets.QSpinBox()
         self.mode_spin.setRange(0, 12)
-        self.mode_spin.setSpecialValueText("0 (Auto Stress Reshape)")
+        self.mode_spin.setSpecialValueText("0 (Stress-guided)")
         self.mode_spin.setKeyboardTracking(False)
         self.mode_spin.valueChanged.connect(self._commit_detail)
         form.addRow("Mode", self.mode_spin)
@@ -204,6 +204,7 @@ class DesignVariablesEditor(QtWidgets.QGroupBox):
         form.addRow("Region", self.region_widget)
 
         self.blend_spin = QtWidgets.QDoubleSpinBox()
+        self.blend_spin.setLocale(QtCore.QLocale.c())
         self.blend_spin.setRange(0.0, 10000.0)
         self.blend_spin.setDecimals(1)
         self.blend_spin.setSpecialValueText("Auto")
@@ -221,6 +222,7 @@ class DesignVariablesEditor(QtWidgets.QGroupBox):
 
         # Clean stacked bounds (clear labels + units instead of cramped inline boxes)
         self.min_spin = QtWidgets.QDoubleSpinBox()
+        self.min_spin.setLocale(QtCore.QLocale.c())
         self.min_spin.setRange(-1e6, 1e6)
         self.min_spin.setDecimals(3)
         self.min_spin.setKeyboardTracking(False)
@@ -228,6 +230,7 @@ class DesignVariablesEditor(QtWidgets.QGroupBox):
         form.addRow("Lower bound", self.min_spin)
 
         self.max_spin = QtWidgets.QDoubleSpinBox()
+        self.max_spin.setLocale(QtCore.QLocale.c())
         self.max_spin.setRange(-1e6, 1e6)
         self.max_spin.setDecimals(3)
         self.max_spin.setKeyboardTracking(False)
@@ -235,11 +238,25 @@ class DesignVariablesEditor(QtWidgets.QGroupBox):
         form.addRow("Upper bound", self.max_spin)
 
         self.init_spin = QtWidgets.QDoubleSpinBox()
+        self.init_spin.setLocale(QtCore.QLocale.c())
         self.init_spin.setRange(-1e6, 1e6)
         self.init_spin.setDecimals(3)
         self.init_spin.setKeyboardTracking(False)
         self.init_spin.valueChanged.connect(self._commit_detail)
         form.addRow("Starting value", self.init_spin)
+        self.sizes_edit = QtWidgets.QLineEdit()
+        self.sizes_edit.setPlaceholderText("Continuous")
+        self.sizes_edit.setToolTip("Optional allowed values in this variable's units, e.g. 8, 10, 12.")
+        self.sizes_edit.editingFinished.connect(self._commit_detail)
+        form.addRow("Allowed values", self.sizes_edit)
+        if self.workbench is not None:
+            preview = QtWidgets.QHBoxLayout()
+            for bound, label in (("min", "Preview Lower"), ("max", "Preview Upper")):
+                button = QtWidgets.QPushButton(label)
+                button.setToolTip("Show this variable at its bound with the other variables at baseline.")
+                button.clicked.connect(lambda _checked=False, key=bound: self._preview_bound(key))
+                preview.addWidget(button)
+            form.addRow(preview)
 
         self._form = form
         root.addWidget(self.detail_box)
@@ -250,7 +267,7 @@ class DesignVariablesEditor(QtWidgets.QGroupBox):
         is_shape = getattr(self.study, "kind", "") == "shape_opt"
         if is_shape:
             entries = [
-                ("Auto Stress Reshape (grow hotspots, slim low-stress)", "free_shape_stress"),
+                ("Stress-guided Mesh Morph", "free_shape_stress"),
                 ("Local Boss / Face Offset (±mm)", "face_offset"),
                 ("Contour Bulge / Taper (FFD)", "ffd_axis"),
                 ("Smooth Surface Mode", "free_shape_smooth"),
@@ -268,6 +285,13 @@ class DesignVariablesEditor(QtWidgets.QGroupBox):
     def _show_feedback(self, message: str) -> None:
         self.feedback_label.setText(message)
         self.feedback_label.setVisible(bool(message))
+
+    def _preview_bound(self, bound: str) -> None:
+        self._commit_detail()
+        row = self.list_widget.currentRow()
+        if not 0 <= row < len(self._variables):
+            return
+        self.workbench.preview_optimization_bound(dict(self._variables[row]), bound, self._show_feedback)
 
     def _refresh_part_choices(self) -> None:
         blocker = QtCore.QSignalBlocker(self.part_combo)
@@ -339,6 +363,8 @@ class DesignVariablesEditor(QtWidgets.QGroupBox):
             min_lbl.setText(f"Lower bound{unit}")
         if max_lbl is not None:
             max_lbl.setText(f"Upper bound{unit}")
+        if kind == "face_offset":
+            self.dir_combo.setToolTip("Symmetric direction moves both faces by the specified offset per side.")
 
     def _update_field_visibility(self, kind: str) -> None:
         self.kind_help.setText(_KIND_HELP.get(kind, ""))
@@ -379,6 +405,7 @@ class DesignVariablesEditor(QtWidgets.QGroupBox):
             self.min_spin.setValue(float(var.get("min", 0.0)))
             self.init_spin.setValue(float(var.get("initial", 0.0)))
             self.max_spin.setValue(float(var.get("max", 1.0)))
+            self.sizes_edit.setText(str(var.get("allowed_values") or ""))
             self._update_field_visibility(kind)
         finally:
             self._syncing = False
@@ -447,6 +474,7 @@ class DesignVariablesEditor(QtWidgets.QGroupBox):
             "min": self.min_spin.value(),
             "initial": initial_val,
             "max": self.max_spin.value(),
+            "allowed_values": self.sizes_edit.text(),
         })
         self._variables[row] = updated
         self._syncing = True
@@ -601,7 +629,7 @@ class DesignVariablesEditor(QtWidgets.QGroupBox):
             }
         elif preset == "free_shape_stress":
             spec = {
-                "name": f"{part_name} Auto Stress Reshape" if part_name else "Auto Stress Reshape",
+                "name": f"{part_name} Stress-guided Mesh Morph" if part_name else "Stress-guided Mesh Morph",
                 "enabled": True,
                 "kind": "free_shape",
                 "part": part_name,

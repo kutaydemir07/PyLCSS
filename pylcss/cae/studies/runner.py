@@ -69,6 +69,13 @@ class GeometryCache:
         self._shapes.clear()
         self._meshes.clear()
 
+    def fork(self) -> "GeometryCache":
+        """Reuse matching entries without retaining trial geometries in the parent."""
+        branch = GeometryCache()
+        branch._shapes.update(self._shapes)
+        branch._meshes.update(self._meshes)
+        return branch
+
     @staticmethod
     def _file_stamp(part: Part) -> tuple[str, int, int] | None:
         if part.geometry.source not in {"CAD File", "Mesh File", "Shell Mesh (NPZ)", "FreeCAD Part"}:
@@ -311,6 +318,9 @@ def condition_payloads(
         _part, target, mesh = _selection_target(study, support, cache, use_mesh=use_mesh)
         supports.append(support.payload(_resolve(support, target), mesh))
     if include_loads:
+        from .meshing import SECTION_MESH_TYPES
+
+        section_moment = study.kind == "fea" and study.mesh.get_property("mesh_type") in SECTION_MESH_TYPES
         for load in study.loads:
             if not getattr(load, "is_enabled", lambda: True)():
                 continue
@@ -318,7 +328,10 @@ def condition_payloads(
                 continue
             _part, target, mesh = _selection_target(study, load, cache, use_mesh=use_mesh)
             selection = _resolve(load, target) if load.needs_selection() else None
-            loads.append(load.payload(selection, mesh))
+            if section_moment:
+                loads.append(load.payload(selection, mesh, section_moment=True))
+            else:
+                loads.append(load.payload(selection, mesh))
     return supports, loads
 
 
@@ -637,8 +650,11 @@ def _expanded_condition_payloads(
 
 
 def _run_fea(study, cache, progress_callback, cancel_callback) -> StudyResult:
+    from copy import copy
+
     import cadquery as cq
 
+    from .meshing import SECTION_MESH_TYPES, apply_shell_section, shell_thickness_warning, solid_skin_warning
     from .solvers import run_modal, run_static
 
     settings = study.solver
@@ -648,11 +664,28 @@ def _run_fea(study, cache, progress_callback, cancel_callback) -> StudyResult:
     expanded: dict[str, list[tuple[str, Any, Any]]] = {}
     used_component_names: set[str] = set()
     expansion_notes: list[str] = []
+    mesh_type = study.mesh.get_property("mesh_type")
 
     for part in study.parts:
         _check_cancel(cancel_callback)
         controls = part_mesh_controls(study, part)
         material_payload = part.material.structural_payload()
+        if mesh_type in SECTION_MESH_TYPES:
+            _stage(progress_callback, f"Meshing {part.name}")
+            mesh = copy(cache.mesh(part, study.mesh, controls=controls, cancel_callback=cancel_callback))
+            beam_section = None
+            if mesh_type == "Shell":
+                apply_shell_section(mesh, part.section, for_crash=False)
+                for warning in (solid_skin_warning(mesh), shell_thickness_warning(mesh)):
+                    if warning:
+                        expansion_notes.append(warning)
+            else:
+                beam_section = part.beam_section.rectangular_section()
+            components.append({
+                "type": "fea_component", "name": part.name, "mesh": mesh,
+                "shape": cache.shape(part, study.mesh), "material": material_payload, "beam_section": beam_section,
+            })
+            continue
         if part.geometry.is_mesh_source():
             _stage(progress_callback, f"Meshing {part.name}")
             used_component_names.add(part.name)
@@ -672,6 +705,7 @@ def _run_fea(study, cache, progress_callback, cancel_callback) -> StudyResult:
             components.append({
                 "type": "fea_component",
                 "name": part.name,
+                "shape": shape,
                 "mesh": cache.mesh(part, study.mesh, controls=controls, cancel_callback=cancel_callback),
                 "material": material_payload,
             })
@@ -717,6 +751,7 @@ def _run_fea(study, cache, progress_callback, cancel_callback) -> StudyResult:
             components.append({
                 "type": "fea_component",
                 "name": sub_name,
+                "shape": solid_wp,
                 "mesh": sub_mesh,
                 "material": material_payload,
             })
@@ -749,6 +784,13 @@ def _run_fea(study, cache, progress_callback, cancel_callback) -> StudyResult:
         result.results["Modal"] = run_modal(components[0], supports, settings, cancel_callback, prestress)
         return result
     solved_items: list[tuple[str, dict[str, Any]]] = []
+    verification = study.info.get("optimization_verification") or {}
+    response_limits = verification.get("response_limits") or []
+    if response_limits and not settings.input_file_dir:
+        from .shape_responses import measure_response_limits, resolve_response_nodes, validate_response_limits
+
+        validate_response_limits(study, response_limits)
+        response_nodes = resolve_response_nodes(components, study.selection_sets, response_limits)
     # A shared folder (written input files or a chosen work folder) keeps one set of
     # files per load case instead of each case overwriting the previous one.
     shared_folder = bool(settings.input_file_dir or str(settings.get_property("external_work_dir") or "").strip())
@@ -763,10 +805,15 @@ def _run_fea(study, cache, progress_callback, cancel_callback) -> StudyResult:
             if job_name.lower() in used_jobs:
                 job_name = f"{job_name[:120]}_{index}"
             used_jobs.add(job_name.lower())
-        payload = run_static(components, supports, case_loads, settings, cancel_callback, job_name)
+        options = {"selection_sets": study.selection_sets} if study.selection_sets else {}
+        payload = run_static(components, supports, case_loads, settings, cancel_callback, job_name, **options)
         if expansion_notes:
             payload.setdefault("warnings", []).extend(expansion_notes)
         payload["load_case"] = case.name
+        if response_limits and not settings.input_file_dir:
+            payload["scoped_responses"] = measure_response_limits(
+                case.name, payload, response_limits, response_nodes, verification["stress_metric"],
+            )
         result.results[case.name] = payload
         solved_items.append((case.name, payload))
     if len(solved_items) > 1 and not settings.input_file_dir:
@@ -975,7 +1022,75 @@ def run_study(
         if input_file_dir:
             study.solver.input_file_dir = None
     result.elapsed_s = time.perf_counter() - started
+    verification = study.info.get("optimization_verification")
+    if study.kind == "fea" and not input_file_dir and isinstance(verification, dict) and verification.get("cases"):
+        from .shape_optimization import evaluate_export_verification, export_verification_signature
+
+        report = evaluate_export_verification(verification, result.results)
+        include_scopes = bool(verification.get("signature_includes_scopes"))
+        if verification.get("setup_signature") != export_verification_signature(study, include_scopes=include_scopes):
+            report["status"] = "Setup changed"
+            report["failures"].insert(0, "Geometry, materials, selections, loads, or solver settings changed.")
+        if verification.get("manual_scope_review"):
+            report["scope_note"] = "Review selections picked again on the imported STEP before accepting this result."
+            if report["status"] == "Passed":
+                report["status"] = "Review scopes"
+        for payload in result.results.values():
+            payload["cad_verification"] = report
     for payload in result.results.values():
         payload["study_name"] = study.name
         result.warnings.extend(str(w) for w in payload.get("warnings") or [])
     return result
+
+
+FEA_CONVERGENCE_RESPONSES = {
+    "Peak displacement": ("peak_displacement", "mm"),
+    "Peak nodal von Mises stress": ("peak_stress_nodal", "MPa"),
+}
+
+
+def refine_fea_response(study, baseline, case_name, response, tolerance, refinements, *, cache, cancel_callback):
+    """Run a bounded mesh refinement sequence for one structural response."""
+    def has_valid_response(payload):
+        return (
+            payload.get("converged") is not False
+            and payload.get("equilibrium_balanced") is not False
+            and not (payload.get("tie_diagnostics") or {}).get("missed_node_count")
+        )
+
+    data_key, unit = FEA_CONVERGENCE_RESPONSES[response]
+    original_size = float(study.mesh.get_property("element_size"))
+    previous = float(baseline[data_key])
+    previous_valid = has_valid_response(baseline)
+    levels = [{"size_mm": original_size, "value": previous, "change_pct": None}]
+    passed = False
+    result = None
+    model = None
+    for level in range(1, refinements + 1):
+        _check_cancel(cancel_callback)
+        ratio = 0.7 ** level
+        size = original_size * ratio
+        model = Study.from_dict(study.to_dict(), study.project_dir)
+        model.name = f"{study.name} ({size:g} mm)"
+        for key in ("element_size", "min_element_size", "refinement_size"):
+            model.mesh.set_property(key, float(study.mesh.get_property(key) or 0.0) * ratio)
+        for control in model.mesh_controls:
+            control.size_mm *= ratio
+        result = run_study(model, cache=cache.fork(), cancel_callback=cancel_callback)
+        payload = result.results[case_name]
+        value = float(payload[data_key])
+        change = 100.0 * abs(value - previous) / max(abs(value), abs(previous), 1e-12)
+        levels.append({"size_mm": size, "value": value, "change_pct": change})
+        valid = has_valid_response(payload)
+        if previous_valid and valid and np.isfinite(change) and change <= tolerance:
+            passed = True
+            break
+        previous = value
+        previous_valid = valid
+    if model is None or result is None:
+        raise StudyError("Run at least one mesh refinement.")
+    result.results[case_name]["mesh_convergence"] = {
+        "status": "Within tolerance" if passed else "Tolerance not met",
+        "response": response, "unit": unit, "target_pct": tolerance, "levels": levels,
+    }
+    return model, result

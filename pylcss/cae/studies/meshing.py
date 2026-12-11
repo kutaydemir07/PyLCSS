@@ -26,7 +26,8 @@ from .settings import SettingsBlock, StudyError, require_number
 
 logger = logging.getLogger(__name__)
 
-MESH_TYPES = ("Tet", "Tet10", "Shell")
+MESH_TYPES = ("Tet", "Tet10", "Shell", "Beam")
+SECTION_MESH_TYPES = frozenset({"Shell", "Beam"})
 # Shell element shapes. Quad-dominant meshes give the explicit solver four-node
 # shells, which fold with far less artificial stiffness than three-node ones.
 SHELL_ELEMENT_SHAPES = ("Quad-dominant", "Triangles")
@@ -102,6 +103,32 @@ class ShellSectionSettings(SettingsBlock):
         self.create_property("shell_nip", 5, widget_type="int")
 
 
+class BeamSectionSettings(SettingsBlock):
+    KIND = "beam_section"
+    TITLE = "Beam Section"
+
+    def declare(self) -> None:
+        self.create_property("width", 10.0, widget_type="float")
+        self.create_property("height", 10.0, widget_type="float")
+        self.create_property("orientation", "Y", widget_type="combo", items=["X", "Y", "Z"])
+
+    def rectangular_section(self) -> tuple[float, float, str]:
+        width = require_number(self.get_property("width"), "Beam width", positive=True)
+        height = require_number(self.get_property("height"), "Beam height", positive=True)
+        axis = str(self.get_property("orientation"))
+        if axis not in ("X", "Y", "Z"):
+            raise StudyError("Choose X, Y, or Z for the beam section direction.")
+        return width, height, axis
+
+
+class BeamLineMesh:
+    def __init__(self, points, lines) -> None:
+        used, indices = np.unique(np.asarray(lines, dtype=int), return_inverse=True)
+        self.p = np.ascontiguousarray(np.asarray(points, dtype=float)[used].T)
+        self.t = indices.reshape(-1, 2).T
+        self.cell_blocks = [("line", self.t.T)]
+
+
 class ShellSurfaceMesh:
     """A shell mesh in 3-D with ``p``/``t`` arrays like scikit-fem.
 
@@ -168,7 +195,7 @@ def _shell_parameters(section: ShellSectionSettings | None) -> tuple[float, int]
     return thickness, nip
 
 
-def apply_shell_section(mesh: Any, section: ShellSectionSettings) -> None:
+def apply_shell_section(mesh: Any, section: ShellSectionSettings, *, for_crash: bool = True) -> None:
     """Give a shell mesh the thickness and integration points of its part.
 
     A section thickness of zero takes the measured wall thickness of a
@@ -188,12 +215,15 @@ def apply_shell_section(mesh: Any, section: ShellSectionSettings) -> None:
                 "Shell thickness \"From geometry\" needs a midsurface mesh of a thin solid. "
                 "Enter the thickness, or mesh a thin solid with the midsurface."
             )
-        nip = int(section.get_property("shell_nip") or 0)
+        nip = int(section.get_property("shell_nip") or 0) if for_crash else mesh.shell_nip
         if nip < 1:
             raise StudyError("Shell integration points must be at least 1.")
         mesh.shell_thickness, mesh.shell_nip = measured, nip
         return
-    mesh.shell_thickness, mesh.shell_nip = _shell_parameters(section)
+    if for_crash:
+        mesh.shell_thickness, mesh.shell_nip = _shell_parameters(section)
+    else:
+        mesh.shell_thickness = require_number(raw, "Shell thickness", positive=True)
 
 
 def shell_thickness_warning(mesh: Any) -> str | None:
@@ -314,6 +344,11 @@ def generate_mesh(
     if hasattr(shape, "toCompound"):
         shape = shape.toCompound()
     base = shape.val() if hasattr(shape, "val") else shape
+    if mesh_type == "Beam":
+        if not base.Edges() or base.Faces():
+            raise StudyError("Beam elements need centerline geometry. Use Beam Centerline or import CAD edges.")
+        if refinement_faces is not None or extra_refinements:
+            raise StudyError("Use the global element size for a beam mesh.")
     selected = normalize_geometries(refinement_faces)
     part_faces = base.Faces() if (refinement_faces is not None or extra_refinements) else ()
     if refinement_faces is not None:
@@ -360,6 +395,11 @@ def generate_mesh(
             )
             if mesh_type == "Shell":
                 mesh = _shell_mesh(data, base, shell_surface)
+            elif mesh_type == "Beam":
+                lines = data.cells_dict.get("line")
+                if lines is None or not len(lines):
+                    raise StudyError("The mesher produced no beam elements.")
+                mesh = BeamLineMesh(data.points, lines)
             else:
                 mesh = _load_generated_mesh(data, mesh_type, settings)
         report = attach_mesh_quality(mesh)

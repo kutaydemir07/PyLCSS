@@ -37,18 +37,20 @@ from pylcss.cae.solver_backends.mesh import (
     tet10_connectivity,
 )
 from pylcss.cae.solver_backends.selection import (
+    TET_FACE_CORNERS,
     dict_geometries,
+    external_tet_face_data,
     nodes_matching_condition,
     nodes_matching_geometries,
     tet_face_sets_for_geometries,
 )
 from pylcss.cae.solver_backends.validation import (
     finite_float,
-    integer,
     nonnegative_float,
     validate_isotropic_material,
 )
 
+_OPPOSITE_CORNER = np.asarray((3, 2, 0, 1), dtype=int)
 
 class CombinedMesh:
     """Minimal mesh container consumed by result import and the VTK viewer."""
@@ -138,18 +140,9 @@ def _part_for_record(record: dict[str, Any], parts: list[PartLayout], label: str
 
 def _external_tet_faces(mesh: Any) -> list[tuple[int, int]]:
     """Return zero-based element and one-based CalculiX face ids."""
-    points, cells = mesh_to_tet4(mesh, [])
-    del points
-    local_faces = np.asarray(
-        ((0, 1, 2), (0, 1, 3), (1, 2, 3), (0, 2, 3)),
-        dtype=int,
-    )
-    owners: dict[tuple[int, int, int], list[tuple[int, int]]] = {}
-    for element_index, cell in enumerate(cells):
-        for face_index, local_nodes in enumerate(local_faces, start=1):
-            key = tuple(sorted(int(value) for value in cell[local_nodes]))
-            owners.setdefault(key, []).append((element_index, face_index))
-    return [owner[0] for owner in owners.values() if len(owner) == 1]
+    _, cells = mesh_to_tet4(mesh, [])
+    _, owners = external_tet_face_data(cells)
+    return [(int(element), int(face)) for element, face in owners]
 
 
 def _bbox_gap(first: PartLayout, second: PartLayout) -> float:
@@ -172,17 +165,70 @@ def _faces_near_bbox(
     if not faces:
         return []
     points, cells = mesh_to_tet4(mesh, [])
-    local_faces = ((0, 1, 2), (0, 1, 3), (1, 2, 3), (0, 2, 3))
-    lo = other_min - margin
-    hi = other_max + margin
-    kept: list[tuple[int, int]] = []
-    for elem_idx, face_id in faces:
-        tri = points[cells[elem_idx, list(local_faces[face_id - 1])]]
-        tmin = tri.min(axis=0)
-        tmax = tri.max(axis=0)
-        if np.all(tmax >= lo) and np.all(tmin <= hi):
-            kept.append((elem_idx, face_id))
-    return kept
+    face_indices = np.asarray(faces, dtype=int)
+    elements, local = face_indices.T
+    triangles = points[cells[elements[:, None], TET_FACE_CORNERS[local - 1]]]
+    keep = np.all((triangles.max(axis=1) >= other_min - margin)
+                  & (triangles.min(axis=1) <= other_max + margin), axis=1)
+    return [face for face, included in zip(faces, keep) if included]
+
+
+def _tie_surface_triangles(mesh, faces):
+    """Return tetrahedron surface triangles using the CalculiX face order."""
+    quadratic = tet10_connectivity(mesh) is not None
+    points, cells = mesh_to_tet10(mesh, [], check_jacobians=False) if quadratic else mesh_to_tet4(mesh, [])
+    elements, local = np.asarray(faces, dtype=int).T
+    corners = cells[elements[:, None], TET_FACE_CORNERS[local - 1]]
+    if not quadratic:
+        return points, corners
+    sides = np.asarray(((4, 5, 6), (4, 8, 7), (5, 9, 8), (6, 9, 7)))
+    a, b, c = corners.T
+    ab, bc, ca = cells[elements[:, None], sides[local - 1]].T
+    triangles = np.concatenate([
+        np.column_stack((a, ab, ca)), np.column_stack((ab, b, bc)),
+        np.column_stack((ca, bc, c)), np.column_stack((ab, bc, ca)),
+    ])
+    return points, triangles
+
+
+def _automatic_tie_nodes(master, master_faces, secondary, secondary_faces, tolerance):
+    """Scope an automatic tie to nearby secondary nodes, rather than whole bounding-box faces."""
+    import trimesh
+
+    points, triangles = _tie_surface_triangles(master, master_faces)
+    surface = trimesh.Trimesh(vertices=points, faces=triangles, process=False)
+    secondary_points, secondary_triangles = _tie_surface_triangles(secondary, secondary_faces)
+    ids = np.unique(secondary_triangles)
+    _, distances, _ = trimesh.proximity.closest_point(surface, secondary_points[ids])
+    return ids[distances <= tolerance + 1e-8]
+
+
+def _sample_initial_clearance(master, master_faces, slave, slave_faces, tolerance):
+    """Signed nearest-triangle clearance at nearby slave corner nodes."""
+    import trimesh
+
+    points, cells = mesh_to_tet4(master, [])
+    elements, local = np.asarray(master_faces).T
+    local = local - 1
+    triangles = points[cells[elements[:, None], TET_FACE_CORNERS[local]]]
+    normal = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+    opposite = points[cells[elements, _OPPOSITE_CORNER[local]]]
+    flip = np.einsum("ij,ij->i", normal, opposite - triangles[:, 0]) > 0
+    normal[flip] *= -1
+    normal /= np.linalg.norm(normal, axis=1, keepdims=True)
+    surface = trimesh.Trimesh(triangles.reshape(-1, 3),
+                              np.arange(3 * len(triangles)).reshape(-1, 3), process=False)
+    slave_points, slave_cells = mesh_to_tet4(slave, [])
+    elements, local = np.asarray(slave_faces).T
+    samples = slave_points[np.unique(slave_cells[elements[:, None], TET_FACE_CORNERS[local - 1]])]
+    closest, distance, face = trimesh.proximity.closest_point(surface, samples)
+    keep = distance <= 2.0 * tolerance
+    signed = np.einsum("ij,ij->i", samples[keep] - closest[keep], normal[face[keep]])
+    return {
+        "nearby_sample_count": int(signed.size),
+        "sampled_max_gap_mm": float(max(0.0, signed.max())) if signed.size else None,
+        "sampled_max_penetration_mm": float(max(0.0, -signed.min())) if signed.size else None,
+    }
 
 
 # Interface types of one component pair, as Ansys names its contact types,
@@ -242,6 +288,7 @@ def _contact_pair_overrides(
             "parts": (known[first.casefold()], known[second.casefold()]),
             "type": pair_type,
             "friction": friction,
+            "scoped_faces": dict(entry.get("scoped_faces") or {}),
         }
     return overrides
 
@@ -255,6 +302,7 @@ def _build_connections(
     contact_friction: float = 0.0,
     contact_stiffness: float = 0.0,
     contact_pairs: list[dict[str, Any]] | None = None,
+    sample_clearance: bool = False,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     """Tie or contact every touching component pair.
 
@@ -332,16 +380,28 @@ def _build_connections(
             gap = _bbox_gap(first, second)
             if gap > tolerance:
                 continue
+            key = _pair_key(first.name, second.name)
+            override = overrides.get(key)
+            scoped = override["scoped_faces"] if override else {}
             b_min, b_max = bboxes[second.token]
             margin = max(tolerance * 1.5, 1e-3)
             faces_a = _faces_near_bbox(first.mesh, ext_faces[first.token], b_min, b_max, margin)
             faces_b = _faces_near_bbox(second.mesh, ext_faces[second.token], a_min, a_max, margin)
+            if first.name in scoped:
+                allowed_faces = set(map(tuple, scoped[first.name]))
+                faces_a = [face for face in faces_a if face in allowed_faces]
+            if second.name in scoped:
+                allowed_faces = set(map(tuple, scoped[second.name]))
+                faces_b = [face for face in faces_b if face in allowed_faces]
             if not faces_a or not faces_b:
                 continue
-            key = _pair_key(first.name, second.name)
-            touching.add(key)
-            override = overrides.get(key)
             pair_type = override["type"] if override else default_type
+            secondary_nodes = None
+            if pair_type == "Bonded" and second.name not in scoped:
+                secondary_nodes = _automatic_tie_nodes(first.mesh, faces_a, second.mesh, faces_b, tolerance)
+                if not secondary_nodes.size:
+                    continue
+            touching.add(key)
             if pair_type == "None":
                 if override:
                     excluded.append(f"{first.name} - {second.name}")
@@ -353,10 +413,15 @@ def _build_connections(
             surface_lines.extend(
                 f"{first.element_start + local_el + 1}, S{fid}" for local_el, fid in faces_a
             )
-            surface_lines.append(f"*SURFACE, NAME={surf_b}, TYPE=ELEMENT")
-            surface_lines.extend(
-                f"{second.element_start + local_el + 1}, S{fid}" for local_el, fid in faces_b
-            )
+            if secondary_nodes is None:
+                surface_lines.append(f"*SURFACE, NAME={surf_b}, TYPE=ELEMENT")
+                surface_lines.extend(
+                    f"{second.element_start + local_el + 1}, S{fid}" for local_el, fid in faces_b
+                )
+            else:
+                set_name = f"NS_{surf_b}"
+                surface_lines.extend([f"*NSET, NSET={set_name}", *id_lines(secondary_nodes + second.node_start + 1)])
+                surface_lines.extend([f"*SURFACE, NAME={surf_b}, TYPE=NODE", set_name])
             report = {
                 "component_a": first.name,
                 "component_b": second.name,
@@ -364,9 +429,14 @@ def _build_connections(
                 "bounding_box_gap_mm": gap,
                 "faces_a": len(faces_a),
                 "faces_b": len(faces_b),
+                "scoped_parts": list(scoped),
                 "review_status": "user_defined" if override else "automatic_requires_review",
             }
+            if sample_clearance:
+                report.update(_sample_initial_clearance(first.mesh, faces_a, second.mesh, faces_b, tolerance))
             if pair_type == "Bonded":
+                if secondary_nodes is not None:
+                    report["secondary_nodes"] = int(secondary_nodes.size)
                 tie_name = f"BOND_{first.token}_{second.token}"[:72]
                 conn_lines.append(
                     f"*TIE, NAME={tie_name}, POSITION TOLERANCE={tolerance:.12g}, ADJUST=NO"
@@ -741,6 +811,8 @@ def _build_assembly_sets_and_step(
             "*END STEP",
         ]
     )
+    if force_incremented:
+        step_lines[-1:-1] = ["*CONTACT FILE", "CDIS, CSTR"]
     constrained_node_ids = np.flatnonzero(constrained_dofs.any(axis=1)).astype(int)
     return (
         model_lines,
@@ -765,6 +837,7 @@ def prepare_calculix_assembly(
     contact_stiffness: float = 0.0,
     contact_pairs: list[dict[str, Any]] | None = None,
     step_controls: dict[str, Any] | None = None,
+    sample_clearance: bool = False,
 ) -> PreparedAssembly:
     """Validate components and build a bonded or contacting CalculiX assembly deck."""
     if len(components) < 2:
@@ -863,6 +936,7 @@ def prepare_calculix_assembly(
         contact_friction=contact_friction,
         contact_stiffness=contact_stiffness,
         contact_pairs=contact_pairs,
+        sample_clearance=sample_clearance,
     )
     connection_types = {report["type"] for report in connection_reports}
     is_contact = bool(connection_types - {"bonded_tie"})
@@ -1003,6 +1077,8 @@ def assembly_result_summary(
         if ext_force.ndim == 2 and ext_force.size
         else 0.0
     )
+    if nodal_load_scale <= 1e-9:
+        nodal_load_scale = sum(row["resultant_n"] for row in support_reactions)
     ref_mag = max(applied_magnitude, reaction_magnitude, nodal_load_scale, 1e-12)
     equilibrium_error_pct = (
         float((residual_magnitude / ref_mag) * 100.0) if ref_mag > 1e-9 else 0.0
@@ -1013,6 +1089,7 @@ def assembly_result_summary(
             eq_coords,
             ext_force if ext_force.shape == (n_total_nodes, 3) else None,
             reaction_moment,
+            sum(row["resultant_moment_nmm"] for row in support_reactions),
         )
     )
 

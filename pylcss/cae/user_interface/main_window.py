@@ -490,8 +490,8 @@ class CAEMainWindow(QtWidgets.QMainWindow):
     def save_project(self) -> None:
         self.cad_widget._save_project()
 
-    def load_project(self) -> None:
-        self.cad_widget._open_project()
+    def load_project(self, path: str | None = None) -> None:
+        self._open_in_setup(lambda: self.cad_widget._open_project(path=path))
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         if not self.cad_widget._confirm_discard():

@@ -42,6 +42,8 @@ class FrdResult(TypedDict):
     ener: np.ndarray
     peeq: np.ndarray
     steps: list[FrdStep]
+    contact_fields: dict[str, np.ndarray]
+    cell_blocks: list[tuple[str, np.ndarray]]
 
 
 def _to_float(token: str) -> float:
@@ -247,7 +249,33 @@ def gather_records(block: RecordBlock | None, node_ids: np.ndarray, width: int) 
     return out, found
 
 
-def read_frd(path: str | Path, *, required_fields: tuple[str, ...] = ()) -> FrdResult:
+def _read_section_elements(lines, index):
+    """Read expanded linear shells/beams, as written to the ASCII FRD 3C block."""
+    cell_types = {1: ("hexahedron", 8), 2: ("wedge", 6)}
+    blocks = {}
+    while index < len(lines) and lines[index].strip() != "-3":
+        header = lines[index].split()
+        if len(header) < 3 or header[0] != "-1":
+            raise ValueError("Invalid CalculiX FRD element header.")
+        spec = cell_types.get(int(header[2]))
+        if spec is None:
+            raise ValueError(f"Unexpected expanded shell or beam FRD element type {header[2]}.")
+        name, width = spec
+        index += 1
+        connectivity = []
+        while index < len(lines) and lines[index].lstrip().startswith("-2"):
+            record = lines[index].rstrip()
+            connectivity.extend(int(record[col:col + 10]) for col in range(3, len(record), 10))
+            index += 1
+        if len(connectivity) != width:
+            raise ValueError(f"Incomplete FRD connectivity for {name}.")
+        blocks.setdefault(name, []).append(connectivity)
+    return blocks, index + 1
+
+
+def read_frd(
+    path: str | Path, *, required_fields: tuple[str, ...] = (), read_section_elements: bool = False,
+) -> FrdResult:
     """Parse a CalculiX FRD file and return the displacement and stress fields.
 
     Returns
@@ -275,6 +303,7 @@ def read_frd(path: str | Path, *, required_fields: tuple[str, ...] = ()) -> FrdR
     last_force: RecordBlock | None = None
     last_ener: RecordBlock | None = None
     last_peeq: RecordBlock | None = None
+    last_contact: tuple[float, list[str], RecordBlock] | None = None
     required = {
         "DISP": (3, "displacement"),
         "STRESS": (6, "stress"),
@@ -285,6 +314,7 @@ def read_frd(path: str | Path, *, required_fields: tuple[str, ...] = ()) -> FrdR
     }
     checked_blocks: dict[str, tuple[float, RecordBlock]] = {}
     steps: list[FrdStep] = []
+    element_blocks = {}
 
     idx = 0
     current_block: str | None = None
@@ -292,6 +322,7 @@ def read_frd(path: str | Path, *, required_fields: tuple[str, ...] = ()) -> FrdR
     current_time: float = 0.0
     current_step: int = 0
     current_count: int = 0
+    labels: list[str] = []
 
     while idx < len(lines):
         line = lines[idx]
@@ -302,6 +333,9 @@ def read_frd(path: str | Path, *, required_fields: tuple[str, ...] = ()) -> FrdR
 
         if stripped.startswith("2C"):
             coords, idx = read_record_block(lines, idx + 1, expected=header_count(stripped, 1))
+            continue
+        if read_section_elements and stripped.startswith("3C"):
+            element_blocks, idx = _read_section_elements(lines, idx + 1)
             continue
 
         if stripped.startswith("100C"):
@@ -319,6 +353,7 @@ def read_frd(path: str | Path, *, required_fields: tuple[str, ...] = ()) -> FrdR
         if stripped.startswith("-4"):
             tokens = stripped.split()
             current_block = tokens[1].upper() if len(tokens) >= 2 else ""
+            labels = []
             try:
                 current_components = int(tokens[2]) if len(tokens) >= 3 else 0
             except ValueError:
@@ -327,7 +362,8 @@ def read_frd(path: str | Path, *, required_fields: tuple[str, ...] = ()) -> FrdR
             continue
 
         if stripped.startswith("-5"):
-            # Component header line; nothing to read besides counting.
+            if current_block == "CONTACT":
+                labels.append(stripped.split()[1].upper())
             idx += 1
             continue
 
@@ -362,6 +398,8 @@ def read_frd(path: str | Path, *, required_fields: tuple[str, ...] = ()) -> FrdR
                 last_ener = block_data
             elif current_block == "PEEQ" or (current_block == "PE" and num_components == 1):
                 last_peeq = block_data
+            elif current_block == "CONTACT":
+                last_contact = (current_time, labels, block_data)
             current_block = None
             current_components = 0
             continue
@@ -425,7 +463,22 @@ def read_frd(path: str | Path, *, required_fields: tuple[str, ...] = ()) -> FrdR
     peeq = np.zeros(0, dtype=float)
     if last_peeq is not None and last_peeq.ids.size:
         peeq = gather_records(last_peeq, node_ids, 1)[0][:, 0]
+    contact_fields = {}
+    if last_contact is not None and last_contact[0] == final_time and last_contact[1]:
+        _, labels, records = last_contact
+        values, present = gather_records(records, node_ids, len(labels))
+        if np.any(present):
+            for label, key in (("CPRESS", "contact_pressure_mpa"), ("COPEN", "contact_opening_mm")):
+                if label in labels:
+                    contact_fields[key] = np.where(present, values[:, labels.index(label)], np.nan)
 
+    cell_blocks = []
+    for cell_type, connectivity in element_blocks.items():
+        ids = np.asarray(connectivity, dtype=int)
+        positions = np.searchsorted(node_ids, ids)
+        if np.any(positions >= node_ids.size) or not np.array_equal(node_ids[positions], ids):
+            raise ValueError("An FRD element references a missing node.")
+        cell_blocks.append((cell_type, positions))
     return {
         "nodes": nodes,
         "node_ids": node_ids,
@@ -439,6 +492,8 @@ def read_frd(path: str | Path, *, required_fields: tuple[str, ...] = ()) -> FrdR
         "ener": ener,
         "peeq": peeq,
         "steps": steps,
+        "contact_fields": contact_fields,
+        "cell_blocks": cell_blocks,
     }
 
 

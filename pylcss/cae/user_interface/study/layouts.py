@@ -38,18 +38,25 @@ def geometry_layout(study: Study | None = None) -> list:
     source = _is
     source_options: dict = {}
     if study is not None and study.kind in {"fea", "topopt", "shape_opt", "size_opt"}:
+        family = study.mesh.get_property("mesh_type")
+        allowed = {"Plate Surface", "Shell Mesh (NPZ)"} if study.kind == "fea" and family == "Shell" else set()
+        if study.kind == "fea" and family == "Beam":
+            allowed = {"Beam Centerline", "CAD File", "CadQuery Script", "FreeCAD Part"}
+        else:
+            allowed.update(item for item in GEOMETRY_SOURCES
+                           if item not in MESH_SOURCES and item not in {"Plate Surface", "Beam Centerline"})
         source_options = {
-            "items": [item for item in GEOMETRY_SOURCES if item not in MESH_SOURCES]
+            "items": [item for item in GEOMETRY_SOURCES if item in allowed]
         }
     return [
         Field("source", "Source", options=source_options),
-        Field("length_x", "Length X (mm)", source("source", "Box"), minimum=0.0),
-        Field("width_y", "Width Y (mm)", source("source", "Box"), minimum=0.0),
+        Field("length_x", "Length X (mm)", source("source", "Box", "Plate Surface"), minimum=0.0),
+        Field("width_y", "Width Y (mm)", source("source", "Box", "Plate Surface"), minimum=0.0),
         Field("height_z", "Height Z (mm)", source("source", "Box"), minimum=0.0),
         Field("diameter", "Diameter (mm)", source("source", "Cylinder"), minimum=0.0),
-        Field("length", "Length (mm)", source("source", "Cylinder"), minimum=0.0),
-        Field("axis", "Axis", source("source", "Cylinder")),
-        Field("centered", "Center on origin", source("source", "Box", "Cylinder")),
+        Field("length", "Length (mm)", source("source", "Cylinder", "Beam Centerline"), minimum=0.0),
+        Field("axis", "Axis", source("source", "Cylinder", "Beam Centerline")),
+        Field("centered", "Center on origin", source("source", "Box", "Cylinder", "Plate Surface", "Beam Centerline")),
         Field("code", "Script", source("source", "CadQuery Script"),
               tooltip="CadQuery script. Assign the solid to `result`; every parameter below is a variable."),
         Field("filepath", "CAD file", source("source", "CAD File"), file_filter=CAD_FILE_FILTER),
@@ -243,19 +250,26 @@ def material_layout(study: Study) -> list:
 
 def mesh_layout(study: Study) -> list:
     items = ["Shell", "Tet"] if study.kind == "crash" else ["Tet10", "Tet"]
+    if study.kind == "fea":
+        items.extend(["Shell", "Beam"])
+    volume = _is("mesh_type", "Tet10", "Tet")
+    face_mesh = _not("mesh_type", "Beam")
     return [
         Field("mesh_type", "Element type", options={"items": items, "labels": {
             "Tet": "Linear tetrahedron (Tet4)", "Tet10": "Quadratic tetrahedron (Tet10)",
+            "Shell": "Shell", "Beam": "Beam (B31)",
         }}, tooltip=("Shell meshes a surface model as it is, a thin solid at its midsurface, or "
                      "uses an imported NPZ midsurface. Tet4 uses one-point tetrahedra with "
                      "averaged nodal pressure." if study.kind == "crash"
-                     else "Tet4 and Tet10 use four and ten nodes per element, respectively.")),
+                     else "Shell uses a reference surface and thickness. Beam uses centerline geometry "
+                          "and a cross-section. Define the section under Part.")),
         *([Field("shell_elements", "Shell elements", _is("mesh_type", "Shell"), options={
             "labels": {"Quad-dominant": "Quad-dominant (recommended)",
                        "Triangles": "Triangles only"},
-        }, tooltip="Quad-dominant meshes give four-node shells (QEPH, with hourglass control) and "
+        }, tooltip=("Quad-dominant meshes give four-node shells (QEPH, with hourglass control) and "
                    "triangles only where the surface needs them. Four-node shells fold more "
-                   "softly and accurately than three-node shells; keep triangles below about 5 %."),
+                   "softly and accurately than three-node shells; keep triangles below about 5 %."
+                   if study.kind == "crash" else "Quadrilateral regions use S4. Triangles use S3.")),
             Field("shell_surface", "Solid parts", _is("mesh_type", "Shell"), options={
                 "labels": {"Automatic": "Automatic (midsurface if thin)",
                            "Midsurface": "Midsurface",
@@ -266,13 +280,13 @@ def mesh_layout(study: Study) -> list:
                        "every face, a closed hollow shell. Automatic takes the midsurface when "
                        "the solid is a thin wall and the outer skin otherwise. Surface models "
                        "are meshed as they are.")]
-          if study.kind == "crash" else []),
+          if study.kind in {"crash", "fea"} else []),
         Field("element_size", "Element size (mm)", minimum=0.0),
-        *([Field("refinement_size", "Local face size (mm)", minimum=0.0,
+        *([Field("refinement_size", "Local face size (mm)", face_mesh, minimum=0.0,
                  tooltip="Target size on the selected CAD faces. Zero disables local refinement.")]
           if study.kind in {"fea", "shape_opt", "size_opt"} else []),
         Section("Sizing and algorithm", [
-            Field("curvature_elements", "Elements per circle", minimum=0, maximum=360,
+            Field("curvature_elements", "Elements per circle", face_mesh, minimum=0, maximum=360,
                   special_zero="Off",
                   tooltip="Refines curved faces so that a full circle of the curvature carries at "
                           "least this many elements. 12 to 36 resolves fillets and holes; "
@@ -280,13 +294,13 @@ def mesh_layout(study: Study) -> list:
             Field("min_element_size", "Minimum size (mm)", minimum=0.0, special_zero="None",
                   tooltip="Smallest element the curvature sizing may create. It must not exceed "
                           "the element size or any local face size."),
-            *([Field("growth_rate", "Growth rate", minimum=0.0, maximum=5.0,
+            *([Field("growth_rate", "Growth rate", face_mesh, minimum=0.0, maximum=5.0,
                      special_zero="Default",
                      tooltip="Size ratio between neighbouring elements in the transition from a "
                              "local face size to the element size, for example 1.2. Default "
                              "spreads the transition over two element sizes.")]
               if study.kind in {"fea", "shape_opt", "size_opt"} else []),
-            Field("mesh_algorithm", "Volume mesher", _not("mesh_type", "Shell"), options={
+            Field("mesh_algorithm", "Volume mesher", volume, options={
                 "labels": {"Delaunay": "Delaunay", "Frontal": "Frontal",
                            "HXT": "HXT (parallel Delaunay)"},
             }, tooltip="Gmsh 3-D algorithm. Delaunay is robust; Frontal often gives better shaped "
@@ -295,15 +309,22 @@ def mesh_layout(study: Study) -> list:
     ]
 
 
-def shell_section_layout() -> list:
+def shell_section_layout(*, for_crash=True) -> list:
     return [
         Field("shell_thickness", "Thickness (mm)", minimum=0.0, special_zero="From geometry",
               tooltip="Shell thickness. Zero takes the wall thickness measured when a thin "
                       "solid is meshed at its midsurface."),
-        Field("shell_nip", "Through-thickness points", minimum=1, maximum=10,
-              tooltip="Integration points through the thickness (NIP)."),
+        *([Field("shell_nip", "Through-thickness points", minimum=1, maximum=10,
+                 tooltip="Integration points through the thickness (NIP).")] if for_crash else []),
     ]
 
+
+def beam_section_layout() -> list:
+    return [
+        Field("width", "Width (mm)", minimum=0.0),
+        Field("height", "Height (mm)", minimum=0.0),
+        Field("orientation", "Width direction", tooltip="Global reference axis projected onto the cross-section."),
+    ]
 
 # -- conditions -----------------------------------------------------------------
 
@@ -316,7 +337,10 @@ def support_layout(study: Study) -> list:
         TOPOPT_SUPPORT_TYPES,
     )
 
-    if study.kind == "crash":
+    sectioned = study.kind == "fea" and study.mesh.get_property("mesh_type") in {"Shell", "Beam"}
+    if sectioned:
+        items, labels = ["Fixed", "Pinned", "Displacement"], CRASH_SUPPORT_LABELS
+    elif study.kind == "crash":
         items, labels = list(CRASH_SUPPORT_TYPES), CRASH_SUPPORT_LABELS
     else:
         items = list(FEA_SUPPORT_TYPES if study.kind in {"fea", "shape_opt", "size_opt"} else TOPOPT_SUPPORT_TYPES)
@@ -325,7 +349,7 @@ def support_layout(study: Study) -> list:
     cylindrical = _is("support_type", "Cylindrical")
     fields: list = [Field("support_type", "Type",
                           options={"items": items, "labels": labels})]
-    if study.kind in {"fea", "shape_opt", "size_opt"}:
+    if study.kind in {"fea", "shape_opt", "size_opt"} and not sectioned:
         for name, label, tip in (
             ("radial", "Radial", "Hold the face at its radius: no growth or shrinkage of the bore or shaft."),
             ("axial", "Axial", "Hold the face against sliding along the cylinder axis."),
@@ -346,6 +370,15 @@ def support_layout(study: Study) -> list:
             lambda block, a=axis: str(block.get_property("support_type")) == "Displacement"
             and bool(block.get_property(f"displacement_{a}_enabled")),
         ))
+    if study.kind in {"fea", "shape_opt", "size_opt"}:
+        frame_options = {"items": ["Global"]} if sectioned else {}
+        fields.extend([
+            Field("vector_frame", "Displacement frame", displacement, options=frame_options),
+            *(Field(f"vector_angle_{axis}", f"Rotation {axis.upper()} (°)",
+                     lambda block: displacement(block) and block.get_property("vector_frame") == "Rotated Cartesian",
+                     tooltip="Apply rotations about fixed global axes in X, Y, Z order.")
+              for axis in "xyz"),
+        ])
     return fields
 
 
@@ -364,6 +397,11 @@ def load_layout(study: Study) -> list:
     rotation = _is("load_type", "Rotational Velocity")
     fea = study.kind in {"fea", "shape_opt", "size_opt"}
     items = list(LOAD_TYPES if fea else [t for t in LOAD_TYPES if t != "Rotational Velocity"])
+    sectioned = study.kind == "fea" and study.mesh.get_property("mesh_type") in {"Shell", "Beam"}
+    if sectioned:
+        items = ["Force", "Moment", "Gravity"]
+        if study.mesh.get_property("mesh_type") == "Shell":
+            items.insert(1, "Pressure")
     gravity_note = (" In topology optimization it is the weight of the current design and "
                     "needs another load.") if study.kind == "topopt" else ""
     fields = [
@@ -386,19 +424,29 @@ def load_layout(study: Study) -> list:
     fields += [
         *(Field(f"force_{axis}", f"F{axis} (N)", by_components if fea else _is("load_type", "Force", "Bearing Load"),
                 options={"quantity": "force"},
-                tooltip=f"Force component along global {axis.upper()} [N]: the total on the "
+                tooltip=f"Force component along {axis.upper()} [N] in the selected frame: the total on the "
                         "selection, shared among its entities.")
           for axis in "xyz"),
         *(Field(f"moment_{axis}", f"M{axis} (N·mm)", _is("load_type", "Moment"),
-                tooltip=f"Moment about global {axis.upper()} in N·mm.")
+                tooltip=f"Moment about {axis.upper()} in the selected frame, in N·mm.")
           for axis in "xyz" if study.kind in {"fea", "topopt", "shape_opt", "size_opt"}),
     ]
     if fea:
+        def vector_load(block):
+            return by_components(block) or block.get_property("load_type") == "Moment"
+
+        fields.extend([
+            Field("vector_frame", "Load frame", vector_load),
+            *(Field(f"vector_angle_{axis}", f"Rotation {axis.upper()} (°)",
+                     lambda block: vector_load(block) and block.get_property("vector_frame") == "Rotated Cartesian",
+                     tooltip="Apply rotations about fixed global axes in X, Y, Z order.")
+              for axis in "xyz"),
+        ])
         fields.append(Field(
             "moment_behavior", "Behavior", _is("load_type", "Moment"),
-            tooltip="Deformable spreads the moment over the faces, which stay free to deform. "
-                    "Rigid ties the faces to a rigid body that carries the moment, so they "
-                    "rotate without changing shape and the faces are stiffened.",
+            options={"items": ["Deformable"]} if sectioned else {},
+            tooltip=("Distribute the moment over the selected shell or beam nodes." if sectioned else
+                     "Deformable spreads the moment over the faces. Rigid ties the faces to a rigid body."),
         ))
     fields += [
         Field("pressure", "Pressure (MPa)", _is("load_type", "Pressure"), minimum=0.0,
@@ -529,7 +577,8 @@ def fea_solver_layout(study: Study) -> list:
                   lambda block: not modal(block) and contact(block), minimum=0.0, special_zero="Automatic"),
             Field("contact_pairs", "Pair overrides", _not("analysis_type", "Modal"),
                   options={"span": True, "editor": lambda block, commit: ContactPairTable(
-                      block, [part.name for part in study.parts], commit)}),
+                      block, [part.name for part in study.parts], commit,
+                      selection_sets=study.selection_sets)}),
         ]))
     fields.append(Section("Load increments", [
         Field("step_controls", "Increments",
@@ -615,13 +664,16 @@ def shape_opt_solver_layout(study: Study) -> list:
         Section("Goal and Constraints", [
             Field("objective", "Objective",
                   tooltip="Quantity minimized while satisfying every active constraint."),
-            Field("stress_limit_mpa", "Max Von Mises stress (MPa)", minimum=0.0, special_zero="Off",
+            Field("stress_limit_mpa", "von Mises limit (MPa)", minimum=0.0, special_zero="Off",
                   tooltip="Upper stress limit (e.g. 170 MPa). Zero disables the stress constraint."),
             Field("stress_metric", "Stress metric",
                   visible=lambda b: float(b.get_property("stress_limit_mpa") or 0.0) > 0.0
                   or str(b.get_property("objective")) == "Minimize Peak Stress",
-                  tooltip="Peak Nodal checks the maximum nodal Von Mises stress. P99.5 / P99 (Robust) "
-                          "dampens single-node corner singularities while still reporting true peak."),
+                  options={"labels": {"Peak Nodal": "Maximum nodal von Mises",
+                                      "P99.5 (Robust)": "99.5th percentile nodal von Mises",
+                                      "P99 (Robust)": "99th percentile nodal von Mises"}},
+                  tooltip="Percentile metrics allow some nodes to exceed the limit. "
+                          "The maximum is reported separately."),
             Field("displacement_limit_mm", "Max displacement (mm)", minimum=0.0, special_zero="Off",
                   tooltip="Upper displacement limit in mm. Zero disables the displacement constraint."),
             Field("mass_limit_kg", "Max mass (kg)", minimum=0.0, special_zero="Off",
@@ -636,16 +688,17 @@ def shape_opt_solver_layout(study: Study) -> list:
                   tooltip="NGOpt adapts automatically to variable count and budget (recommended)."),
             Field("seed", "Random seed", minimum=0, maximum=999999, special_zero="Random",
                   tooltip="Fixed seed for repeatable runs (0 = random)."),
-            Field("freeze_supports", "Freeze support faces",
-                  tooltip="Keep support faces fixed for surface variables (Free-Shape, FFD, face push/pull). "
-                          "Scale and wall-thickness variables move bodies consistently, so supports follow the geometry."),
-            Field("freeze_loads", "Freeze load faces",
-                  tooltip="Keep loaded faces fixed for surface variables (Free-Shape, FFD, face push/pull). "
-                          "Scale and wall-thickness variables move bodies consistently, so loads follow the geometry."),
+            Field("freeze_supports", "Keep support faces fixed during morphing",
+                  tooltip="Hold the selected support mesh nodes in place during mesh morphing. "
+                          "For CAD dimensions, review the support scope on the rebuilt geometry."),
+            Field("freeze_loads", "Keep load faces fixed during morphing",
+                  tooltip="Hold the selected load mesh nodes in place during mesh morphing. "
+                          "For CAD dimensions, review the load scope on the rebuilt geometry."),
             Field("symmetry_plane", "Symmetry plane",
                   tooltip="Keep nodes on the part midplane fixed normal to this axis."),
-            Field("mesh_quality_min_jacobian", "Minimum element quality", minimum=0.001, maximum=0.5,
-                  tooltip="Reject heavily distorted morphed candidates automatically."),
+            Field("mesh_quality_min_jacobian", "Minimum element mean ratio", minimum=0.001, maximum=0.5,
+                  tooltip="Reject morphed elements below this shape-quality limit. "
+                          "Positive element Jacobians are checked separately."),
             Field("large_deflection", "Large deflection"),
             Field("external_work_dir", "Working folder"),
             Field("external_timeout_s", "Timeout (s)", minimum=1.0),
@@ -662,6 +715,7 @@ def shape_opt_solver_layout(study: Study) -> list:
                   special_zero="Automatic"),
             Field("contact_pairs", "Pair overrides",
                   options={"span": True, "editor": lambda block, commit: ContactPairTable(
-                      block, [part.name for part in study.parts], commit)}),
+                      block, [part.name for part in study.parts], commit,
+                      selection_sets=study.selection_sets)}),
         ], collapsed=True))
     return fields

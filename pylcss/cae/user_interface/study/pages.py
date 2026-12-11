@@ -12,12 +12,13 @@ from typing import TYPE_CHECKING
 from PySide6 import QtCore, QtWidgets
 
 from pylcss.cae.studies.conditions import ImpactSettings, LoadSettings, SupportSettings
-from pylcss.cae.studies.model import LoadCase, Part, Study
+from pylcss.cae.studies.model import LoadCase, MeshControl, Part, Study
 from pylcss.cae.studies.selection import SELECTOR_TYPES, SelectionSettings
+from pylcss.cae.studies.settings import StudyError
 from pylcss.user_interface.common.ui_kit import SegmentedControl
 
 from . import layouts
-from .forms import Field, Section, SettingsForm
+from .forms import Field, NumberEdit, Section, SettingsForm
 
 if TYPE_CHECKING:  # pragma: no cover
     from .workbench import StudyWorkbench
@@ -141,6 +142,15 @@ class StudyPage(Page):
         self.checks.linkActivated.connect(lambda index: workbench.open_setup_issue(self._issues[int(index)]))
         self._issues = []
         self.body.addWidget(self.checks)
+        self.run_scope = _hint("")
+        self.run_scope.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self.body.addWidget(self.run_scope)
+        verification = study.info.get("optimization_verification") or {}
+        if verification.get("manual_scope_review") and verification.get("model_signature"):
+            confirm = QtWidgets.QPushButton("Confirm Verification Scopes")
+            confirm.setToolTip("Confirm the reselected boundaries match the optimization setup before reanalysis.")
+            confirm.clicked.connect(workbench.confirm_verification_scopes)
+            self.body.addWidget(confirm)
         run = QtWidgets.QPushButton("Generate Lattice" if study.kind == "lattice" else "Run Study")
         run.setObjectName("StudyRunButton")
         run.clicked.connect(workbench.run_study)
@@ -173,7 +183,37 @@ class StudyPage(Page):
         self.workbench.refresh_outline()
 
     def shown(self) -> None:
-        issues = self.study.issues()
+        study = self.study
+        issues = study.issues()
+        if study.kind in {"fea", "shape_opt", "size_opt"}:
+            scope = [
+                f"Mesh · {study.mesh.get_property('mesh_type')} · "
+                f"{study.mesh.get_property('element_size'):g} mm",
+            ]
+            supports = [item.name() for item in study.enabled_supports()]
+            if supports:
+                scope.append("Supports · " + ", ".join(supports))
+            if not getattr(study.solver, "is_modal", False) or study.solver.get_property("prestressed_modal"):
+                names = {item.name(): item for item in study.enabled_loads()}
+                for case in study.load_case_list():
+                    applied = [
+                        f"{name} ×{case.factor_for(name):g}" if case.factor_for(name) != 1.0 else name
+                        for name in case.loads if name in names and case.factor_for(name) != 0.0
+                    ]
+                    scope.append(f"{case.name} · " + (", ".join(applied) or "No active loads"))
+            if study.kind in {"shape_opt", "size_opt"}:
+                from pylcss.cae.studies.shape_optimization import variable_unit
+
+                scope.append("Design variables")
+                for variable in study.solver.enabled_variables():
+                    unit = variable_unit(variable)
+                    scope.append(f"  {variable['name']} · {variable['min']:g} to {variable['max']:g} {unit}".rstrip())
+                protected = study.solver.get_property("protected_selection_sets") or []
+                if protected:
+                    scope.append("Protected selections · " + ", ".join(protected))
+            self.run_scope.setText("\n".join(scope))
+        else:
+            self.run_scope.hide()
         if not issues and self.study.kind == "crash":
             if issue := self.workbench.cached_crash_impact_issue():
                 issues.append(issue)
@@ -232,10 +272,14 @@ class PartPage(Page):
             self.material_form.changed.connect(lambda *_: workbench.mark_dirty("material"))
             material_layout.addWidget(self.material_form)
             self.body.addWidget(material_group)
-        if self.study.kind == "crash" and str(self.study.mesh.get_property("mesh_type")) == "Shell":
-            section_group = QtWidgets.QGroupBox("Shell Section")
+        family = self.study.mesh.get_property("mesh_type")
+        if family in {"Shell", "Beam"} and self.study.kind in {"fea", "crash"}:
+            section = part.section if family == "Shell" else part.beam_section
+            section_fields = (layouts.shell_section_layout(for_crash=self.study.kind == "crash")
+                              if family == "Shell" else layouts.beam_section_layout())
+            section_group = QtWidgets.QGroupBox(section.TITLE)
             section_layout = QtWidgets.QVBoxLayout(section_group)
-            self.section_form = SettingsForm(part.section, layouts.shell_section_layout())
+            self.section_form = SettingsForm(section, section_fields)
             self.section_form.changed.connect(lambda *_: workbench.mark_dirty("material"))
             section_layout.addWidget(self.section_form)
             self.body.addWidget(section_group)
@@ -269,6 +313,16 @@ class PartPage(Page):
         self.split_bodies_button.setVisible(can_split)
 
     def _geometry_changed(self, name: str, value) -> None:
+        if name in {"source", "filepath"}:
+            cleared = False
+            for selection in self.study.selections():
+                if selection.get_property("part") == self.part.name and selection.picked_indices():
+                    selection.set_picked_entities([])
+                    cleared = True
+            if cleared:
+                self.workbench.timeline.add_event(
+                    f"{self.part.name}: review picked faces, edges and vertices after changing the geometry source."
+                )
         if name == "source":
             from pylcss.cae.studies.geometry import DEFAULT_CADQUERY_PARAMETERS
 
@@ -306,7 +360,7 @@ class MeshPage(Page):
         super().__init__(workbench, "Mesh")
         form = self.form(self.study.mesh, layouts.mesh_layout(self.study))
         self.refinement_editors = []
-        if self.study.kind in {"fea", "shape_opt", "size_opt"}:
+        if self.study.kind in {"fea", "shape_opt", "size_opt"} and self.study.mesh.get_property("mesh_type") != "Beam":
             for part in self.study.parts:
                 if part.geometry.is_mesh_source():
                     continue
@@ -315,6 +369,23 @@ class MeshPage(Page):
                                          refinement=True)
                 self.body.addWidget(editor)
                 self.refinement_editors.append(editor)
+            if any(not part.geometry.is_mesh_source() for part in self.study.parts):
+                add_sizing = QtWidgets.QPushButton("Add Local Face Sizing")
+                add_sizing.clicked.connect(self._add_sizing)
+                self.body.addWidget(add_sizing)
+            for control in self.study.mesh_controls:
+                scope = SelectionEditor(workbench, control.selection, title=control.name, refinement=True,
+                                        choose_part=True)
+                scope.form.changed.connect(lambda key, value, c=control: self._sizing_scope_changed(c, key, value))
+                size = NumberEdit(control.size_mm, minimum=0.0)
+                size.committed.connect(lambda value, c=control: self._set_sizing_size(c, value))
+                remove = QtWidgets.QPushButton("Remove Sizing")
+                remove.clicked.connect(lambda _checked=False, c=control: self._remove_sizing(c))
+                row = QtWidgets.QFormLayout()
+                row.addRow("Element size (mm)", size)
+                scope.layout().insertLayout(0, row)
+                scope.layout().addWidget(remove)
+                self.body.addWidget(scope)
 
         def update_refinement():
             active = bool(self.study.mesh.get_property("refinement_size"))
@@ -327,14 +398,42 @@ class MeshPage(Page):
                 workbench.cancel_pick()
                 update_refinement()
             workbench.mark_dirty("mesh")
+            if name == "mesh_type":
+                QtCore.QTimer.singleShot(0, self, workbench.refresh_current_page)
 
         form.changed.connect(mesh_changed)
         generate = QtWidgets.QPushButton("Generate Mesh")
         generate.clicked.connect(workbench.generate_mesh)
         self.body.addWidget(generate)
+        if self.study.kind in {"fea", "shape_opt", "size_opt"} and self.study.mesh.get_property("mesh_type") != "Beam":
+            worst = QtWidgets.QPushButton("Show Lowest-Quality Elements")
+            worst.clicked.connect(lambda: workbench.generate_mesh(highlight_worst=True))
+            self.body.addWidget(worst)
         self.status = _hint(workbench.cached_mesh_summary())
         self.body.addWidget(self.status)
         workbench.mesh_status_changed.connect(self._set_mesh_status)
+
+    def _add_sizing(self) -> None:
+        part = next(p for p in self.study.parts if not p.geometry.is_mesh_source())
+        name = self.study.unique_name("Face Sizing", (control.name for control in self.study.mesh_controls))
+        control = MeshControl(name, part.name, 0.5 * float(self.study.mesh.get_property("element_size")))
+        control.selection.set_property("part", part.name)
+        self.study.mesh_controls.append(control)
+        self.workbench.mark_dirty("mesh")
+        self.workbench.refresh_current_page()
+
+    def _set_sizing_size(self, control, value) -> None:
+        control.size_mm = value
+        self.workbench.mark_dirty("mesh")
+
+    def _sizing_scope_changed(self, control, key, value) -> None:
+        if key == "part":
+            control.part = value
+
+    def _remove_sizing(self, control) -> None:
+        self.study.mesh_controls.remove(control)
+        self.workbench.mark_dirty("mesh")
+        self.workbench.refresh_current_page()
 
     def _set_mesh_status(self, text: str) -> None:
         try:
@@ -356,12 +455,12 @@ def _count_text(count: int, entity: str) -> str:
     return f"{count} {entity if count == 1 else _PLURAL.get(entity, entity + 's')}"
 
 
-def _selection_fields(study: Study, refinement: bool = False) -> list:
+def _selection_fields(study: Study, refinement: bool = False, *, choose_part: bool = False) -> list:
     method = lambda *values: (lambda block: str(block.get_property("selector_type")) in values)  # noqa: E731
     names = [part.name for part in study.parts]
     fields = []
-    if not refinement and len(names) > 1:
-        fields.append(Field("part", "Part", options={"items": names}))
+    if (not refinement or choose_part) and len(names) > 1:
+        fields.append(Field("part", "Part", options={"items": ["", *names], "labels": {"": "Choose part"}}))
     if not refinement:
         fields.append(Field("entity_type", "Entity"))
     hide_mesh_condition = refinement or study.kind == "topopt"
@@ -400,15 +499,18 @@ class SelectionEditor(QtWidgets.QGroupBox):
     """Where a condition applies: entities picked in the viewer or a selection rule."""
 
     def __init__(self, workbench, selection: SelectionSettings, *, title: str = "Applies To",
-                 optional_text: str | None = None, refinement: bool = False) -> None:
+                 optional_text: str | None = None, refinement: bool = False,
+                 choose_part: bool = False) -> None:
         super().__init__(title)
         self.workbench = workbench
         self.selection = selection
+        self.refinement_only = refinement
+        self.allow_change_part = not refinement or choose_part
         self._picking = False
         current = str(selection.get_property("selector_type") or "Picked")
         self._last_rule = current if current in _RULES else "Direction"
         study = workbench.study
-        if not selection.get_property("part") and study.parts:
+        if not selection.get_property("part") and len(study.parts) == 1:
             selection.set_property("part", study.parts[0].name)
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(8, 6, 8, 8)
@@ -422,7 +524,7 @@ class SelectionEditor(QtWidgets.QGroupBox):
                               "Rule: select by direction, position, tag or a mesh expression.")
         self.scope.index_changed.connect(self._scope_changed)
         layout.addWidget(self.scope)
-        self.form = SettingsForm(selection, _selection_fields(study, refinement))
+        self.form = SettingsForm(selection, _selection_fields(study, refinement, choose_part=choose_part))
         rule_box = self.form.widgets.get("selector_type")
         if isinstance(rule_box, QtWidgets.QComboBox) and rule_box.findData("Picked") >= 0:
             blocker = QtCore.QSignalBlocker(rule_box)
@@ -445,9 +547,52 @@ class SelectionEditor(QtWidgets.QGroupBox):
         # The selection count below the buttons: its text changes as the
         # selection resolves and must not move the buttons.
         layout.addWidget(self.status)
+        sets = QtWidgets.QToolButton()
+        sets.setText("Selection Sets")
+        sets.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        menu = QtWidgets.QMenu(sets)
+        sets.setMenu(menu)
+        menu.aboutToShow.connect(lambda: self._selection_set_menu(menu))
+        layout.addWidget(sets, alignment=QtCore.Qt.AlignLeft)
         workbench.selection_resolved.connect(self._resolved)
         self.set_picking(False)
         self.refresh()
+
+    def _selection_set_menu(self, menu) -> None:
+        menu.clear()
+        save = menu.addAction("Save Current Selection…")
+        save.triggered.connect(self._save_selection_set)
+        for name, selection in self.workbench.study.selection_sets.items():
+            if self.refinement_only and (selection.is_condition() or selection.get_property("entity_type") != "Face"):
+                continue
+            if not self.allow_change_part and selection.get_property("part") != self.selection.get_property("part"):
+                continue
+            action = menu.addAction(f"Use {name}")
+            action.triggered.connect(lambda _checked=False, scope=selection: self._apply_selection_set(scope))
+
+    def _save_selection_set(self) -> None:
+        name, ok = QtWidgets.QInputDialog.getText(self, "Save Selection Set", "Name")
+        name = name.strip()
+        if not ok or not name:
+            return
+        study = self.workbench.study
+        name = study.unique_name(name, study.selection_sets)
+        study.selection_sets[name] = self.selection.copy()
+        self.workbench.mark_dirty("selection_sets")
+
+    def _apply_selection_set(self, scope) -> None:
+        self.workbench.cancel_pick()
+        for item, value in scope.execution_properties().items():
+            if self.selection.has_property(item):
+                self.selection.set_property(item, value)
+        for control in self.workbench.study.mesh_controls:
+            if control.selection is self.selection:
+                control.part = str(self.selection.get_property("part") or "")
+        self.form.refresh_values()
+        self.form.refresh_visibility()
+        self.refresh()
+        self.workbench.mark_dirty("selection")
+        self.workbench.show_selection(self.selection)
 
     # -- state ---------------------------------------------------------------------
     def is_pick_mode(self) -> bool:
@@ -498,6 +643,14 @@ class SelectionEditor(QtWidgets.QGroupBox):
         self.refresh()
         self.workbench.mark_dirty("selection")
         if not self._picking:
+            self.workbench.show_selection(self.selection, focus_part=name == "part")
+
+    def select_part(self, name: str) -> None:
+        if self.selection.get_property("part") != name:
+            self.selection.set_property("part", name)
+            self.form.refresh_values()
+            self._changed("part", name)
+        else:
             self.workbench.show_selection(self.selection)
 
     def clear(self) -> None:
@@ -508,7 +661,10 @@ class SelectionEditor(QtWidgets.QGroupBox):
         self.workbench.show_selection(self.selection)
 
     # -- called by the workbench -------------------------------------------------
-    def set_picked(self, indices) -> None:
+    def set_picked(self, indices, *, part_name: str | None = None) -> None:
+        if part_name is not None and part_name != self.selection.get_property("part"):
+            self.selection.set_property("part", part_name)
+            self.form.refresh_values()
         self.selection.set_picked_entities(sorted(set(int(i) for i in indices)))
         self.refresh()
         self.workbench.mark_dirty("selection")
@@ -571,6 +727,31 @@ class SelectionEditor(QtWidgets.QGroupBox):
             self._set_status("")
 
 
+class SelectionSetPage(Page):
+    def __init__(self, workbench, name: str) -> None:
+        super().__init__(workbench, name)
+        self.selection_editor = SelectionEditor(
+            workbench, workbench.study.selection_sets[name], title="Geometry",
+        )
+        if len(self.study.parts) > 1:
+            choose_part = QtWidgets.QPushButton("Choose Part in Viewer")
+            choose_part.clicked.connect(lambda: workbench.pick_selection_part(self.selection_editor))
+            self.body.addWidget(choose_part)
+        self.body.addWidget(self.selection_editor)
+        actions = QtWidgets.QHBoxLayout()
+        for label, callback in (
+            ("Rename…", workbench.rename_selection_set),
+            ("Delete", workbench.remove_selection_set),
+        ):
+            button = QtWidgets.QPushButton(label)
+            button.clicked.connect(lambda _checked=False, action=callback: action(name))
+            actions.addWidget(button)
+        self.body.addLayout(actions)
+
+    def shown(self) -> None:
+        self.workbench.show_selection(self.selection_editor.selection)
+
+
 class ConditionPage(Page):
     """A support, load or the impact event, with its selection."""
 
@@ -601,6 +782,10 @@ class ConditionPage(Page):
         self.selection_editor.form.changed.connect(lambda *_: self._update_impact_summary())
         workbench.selection_resolved.connect(self._selection_resolved)
         self.body.addWidget(self.selection_editor)
+        if len(study.parts) > 1 and study.kind in {"fea", "shape_opt", "size_opt"}:
+            overview = QtWidgets.QPushButton("Show Assembly and Conditions")
+            overview.clicked.connect(lambda: workbench.show_all_parts(include_conditions=True))
+            self.body.addWidget(overview)
         self._face_only_hint = _hint("This load type applies to CAD faces only.")
         self._face_only_hint.setVisible(False)
         self.body.addWidget(self._face_only_hint)
@@ -757,6 +942,16 @@ class LoadCasesPage(Page):
         self.loads = QtWidgets.QListWidget()
         self.loads.itemChanged.connect(self._load_toggled)
         group_layout.addWidget(self.loads)
+        self.factor = None
+        if self.study.kind in {"fea", "shape_opt", "size_opt"}:
+            row = QtWidgets.QFormLayout()
+            self.factor = NumberEdit(1.0)
+            self.factor.setEnabled(False)
+            self.factor.setToolTip("Multiplier on the selected load in this case. Zero omits the load.")
+            self.factor.committed.connect(self._factor_changed)
+            self.loads.currentItemChanged.connect(self._show_factor)
+            row.addRow("Selected load factor", self.factor)
+            group_layout.addLayout(row)
         self.body.addWidget(self.loads_group)
         self._fill()
 
@@ -805,7 +1000,28 @@ class LoadCasesPage(Page):
             item.setCheckState(QtCore.Qt.Checked if load.name() in case.loads else QtCore.Qt.Unchecked)
             self.loads.addItem(item)
         del blocker
+        if self.loads.count():
+            self.loads.setCurrentRow(0)
+        else:
+            self._show_factor(None)
         self._fit(self.loads, self.loads.count())
+
+    def _show_factor(self, item, _previous=None) -> None:
+        row = self.cases.currentRow()
+        if self.factor is None:
+            return
+        available = item is not None and 0 <= row < len(self.study.load_cases)
+        self.factor.setEnabled(available)
+        name = str(item.data(QtCore.Qt.UserRole)) if available else ""
+        self.factor.set_value(self.study.load_cases[row].factor_for(name) if available else 1.0)
+
+    def _factor_changed(self, factor: float) -> None:
+        item = self.loads.currentItem()
+        row = self.cases.currentRow()
+        if item is None or not 0 <= row < len(self.study.load_cases):
+            return
+        self.study.load_cases[row].factors[str(item.data(QtCore.Qt.UserRole))] = factor
+        self.workbench.mark_dirty("load_cases")
 
     def _weight_changed(self, value: float) -> None:
         row = self.cases.currentRow()
@@ -866,14 +1082,31 @@ class SolverPage(Page):
 
             self.variables_editor = DesignVariablesEditor(study, self, workbench=workbench)
             self.variables_editor.changed.connect(lambda: self.workbench.mark_dirty("solver"))
-            self.body.addWidget(self.variables_editor)
-            form = self.form(study.solver, layouts.shape_opt_solver_layout(study))
+            tabs = QtWidgets.QTabWidget()
+            tabs.addTab(self.variables_editor, "Variables")
+            form = SettingsForm(study.solver, layouts.shape_opt_solver_layout(study),
+                                base_dir=workbench.project_dir)
+            tabs.addTab(form, "Objective and Solver")
             form.changed.connect(self._changed)
+            self._add_protected_faces_tab(tabs)
+            self.body.addWidget(tabs)
+            limits = QtWidgets.QPushButton("Regional and Load Case Limits…")
+            limits.clicked.connect(self._edit_response_limits)
+            self.body.addWidget(limits)
+            self._add_solver_tools(workbench)
+            if len(study.parts) > 1:
+                preview = QtWidgets.QPushButton("Preview Connections")
+                preview.clicked.connect(workbench.preview_connections)
+                self.body.addWidget(preview)
             self.write_input = None
             return
         if study.kind == "fea":
             form = self.form(study.solver, layouts.fea_solver_layout(study))
             form.changed.connect(self._changed)
+            if len(study.parts) > 1 and not study.solver.is_modal:
+                preview = QtWidgets.QPushButton("Preview Connections")
+                preview.clicked.connect(workbench.preview_connections)
+                self.body.addWidget(preview, alignment=QtCore.Qt.AlignLeft)
         else:
             sections = layouts.crash_solver_layout(study)
             # Spot welds join the parts; they stay in view, not under Advanced.
@@ -902,6 +1135,126 @@ class SolverPage(Page):
         write_input.clicked.connect(self.workbench.write_input_file)
         self.body.addWidget(write_input, alignment=QtCore.Qt.AlignLeft)
         self.write_input = write_input
+        if study.kind == "fea":
+            self._add_solver_tools(workbench)
+
+    def _add_solver_tools(self, workbench) -> None:
+        actions = QtWidgets.QHBoxLayout()
+        for label, callback in (
+            ("Check Model", workbench.check_calculix_model), ("Job Monitor", workbench.show_job_monitor),
+        ):
+            button = QtWidgets.QPushButton(label)
+            button.clicked.connect(callback)
+            actions.addWidget(button)
+        self.body.addLayout(actions)
+
+    def _edit_response_limits(self) -> None:
+        from pylcss.cae.studies.shape_responses import RESPONSE_UNITS, validate_response_limits
+        from .forms import flush_pending_edits
+
+        study = self.study
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle("Regional and Load Case Limits")
+        dialog.resize(690, 360)
+        layout = QtWidgets.QVBoxLayout(dialog)
+        table = QtWidgets.QTableWidget(0, 4)
+        table.setHorizontalHeaderLabels(["Response", "Load case", "Selection", "Upper limit"])
+        table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(table)
+        cases = {case.name: case.name for case in study.load_case_list()}
+        scopes = {name: name for name, scope in study.selection_sets.items() if not scope.is_condition()}
+
+        def combo(values, current):
+            widget = QtWidgets.QComboBox(table)
+            for value, label in values.items():
+                widget.addItem(label, value)
+            if current not in values:
+                widget.addItem(str(current), current)
+            widget.setCurrentIndex(widget.findData(current))
+            return widget
+
+        def add(record):
+            row = table.rowCount()
+            table.insertRow(row)
+            widgets = [
+                combo({name: f"{name} ({unit})" for name, unit in RESPONSE_UNITS.items()}, record["response"]),
+                combo({"": "All cases", **cases}, record.get("case", "")),
+                combo({"": "Whole model", **scopes}, record.get("scope", "")),
+                NumberEdit(record.get("limit", 0.0), minimum=0.0, parent=table),
+            ]
+            for col, widget in enumerate(widgets):
+                table.setCellWidget(row, col, widget)
+            table.selectRow(row)
+
+        for record in study.solver.get_property("response_limits") or []:
+            add(record)
+        actions = QtWidgets.QHBoxLayout()
+        append = QtWidgets.QPushButton("Add Limit")
+        append.clicked.connect(lambda: add({"response": "Stress"}))
+        remove = QtWidgets.QPushButton("Remove Selected Limit")
+        remove.clicked.connect(lambda: table.removeRow(table.currentRow()) if table.currentRow() >= 0 else None)
+        actions.addWidget(append)
+        actions.addWidget(remove)
+        actions.addStretch()
+        layout.addLayout(actions)
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.StandardButton.Ok | QtWidgets.QDialogButtonBox.StandardButton.Cancel,
+        )
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+
+        def commit():
+            flush_pending_edits(dialog)
+            records = [
+                {
+                    "response": table.cellWidget(row, 0).currentData(),
+                    "case": table.cellWidget(row, 1).currentData(),
+                    "scope": table.cellWidget(row, 2).currentData(),
+                    "limit": table.cellWidget(row, 3).value(),
+                }
+                for row in range(table.rowCount())
+            ]
+            try:
+                validate_response_limits(study, records)
+            except StudyError as exc:
+                QtWidgets.QMessageBox.warning(dialog, dialog.windowTitle(), str(exc))
+                return
+            study.solver.set_property("response_limits", records)
+            self.workbench.mark_dirty("solver")
+            dialog.accept()
+
+        buttons.accepted.connect(commit)
+        dialog.exec()
+
+    def _add_protected_faces_tab(self, tabs) -> None:
+        page = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(page)
+        regions = QtWidgets.QListWidget()
+        labels = self.study.selection_sets
+        enabled = set(self.study.solver.get_property("protected_selection_sets") or [])
+        for name, scope in labels.items():
+            if scope.get_property("entity_type") != "Face" or scope.is_condition():
+                continue
+            item = QtWidgets.QListWidgetItem(name, regions)
+            item.setCheckState(QtCore.Qt.Checked if name in enabled else QtCore.Qt.Unchecked)
+        if regions.count():
+            layout.addWidget(_hint("Checked faces stay fixed during mesh morphing. Double-click to preview."))
+            layout.addWidget(regions)
+
+            def changed(_item):
+                names = [regions.item(row).text() for row in range(regions.count())
+                         if regions.item(row).checkState() == QtCore.Qt.Checked]
+                self.study.solver.set_property("protected_selection_sets", names)
+                self.workbench.mark_dirty("solver")
+
+            regions.itemChanged.connect(changed)
+            regions.itemDoubleClicked.connect(lambda item: self.workbench.show_selection(
+                labels[item.text()], include_solver=True,
+            ))
+        else:
+            layout.addWidget(_hint("Save a CAD face selection from an Applies To panel to protect it here."))
+            layout.addStretch(1)
+        tabs.addTab(page, "Protected Faces")
 
     def _changed(self, name, _value) -> None:
         if name in {"visualization", "deformation_scale", "disp_scale"}:
@@ -978,6 +1331,14 @@ class ResultsPage(Page):
             self.display_index = self.body.count()
         payload = result.case(workbench.active_case) if workbench.active_case else result.primary
         payload = payload or {}
+        if self.study.kind == "fea" and payload.get("stress") is not None and not payload.get("is_envelope"):
+            refine = QtWidgets.QPushButton("Compare with Refined Mesh…")
+            refine.setToolTip("Solve a finer mesh and compare stress at the node nearest the same reference point.")
+            refine.clicked.connect(workbench.refine_fea_result)
+            self.body.addWidget(refine)
+            converge = QtWidgets.QPushButton("Mesh Convergence…")
+            converge.clicked.connect(workbench.run_mesh_convergence)
+            self.body.addWidget(converge)
         if self.study.kind == "crash":
             self.status_box = QtWidgets.QGroupBox("Run status")
             self._status_form = QtWidgets.QFormLayout(self.status_box)
@@ -1060,6 +1421,22 @@ class ResultsPage(Page):
             tables = QtWidgets.QPushButton("Detailed Results")
             tables.clicked.connect(lambda: workbench.results.open_detailed_results("overview"))
             self.body.addWidget(tables)
+        if self.study.kind in {"fea", "shape_opt", "size_opt"} and payload.get("stress") is not None:
+            if not payload.get("is_envelope"):
+                probe = QtWidgets.QPushButton("Probe Point or Path…")
+                probe.clicked.connect(workbench.probe_structural_result)
+                self.body.addWidget(probe)
+            if payload.get("_baseline_contour"):
+                compare = QtWidgets.QPushButton("Show Baseline Stress")
+                compare.setCheckable(True)
+                compare.setToolTip("Compare stress on the same scale using undeformed geometry.")
+
+                def compare_toggled(baseline):
+                    compare.setText("Show Selected Design Stress" if baseline else "Show Baseline Stress")
+                    workbench.show_optimization_stress(baseline)
+
+                compare.toggled.connect(compare_toggled)
+                self.body.addWidget(compare)
         if self.study.kind == "topopt":
             self.export_geometry = QtWidgets.QPushButton("Export Geometry…")
             self.export_geometry.clicked.connect(lambda: workbench.run_topology_result_action("export"))
@@ -1082,7 +1459,7 @@ class ResultsPage(Page):
                 self.body.addWidget(vars_box)
             opt_actions = QtWidgets.QHBoxLayout()
             export_step = QtWidgets.QPushButton("Export STEP…")
-            export_step.setToolTip("Export the optimized solid geometry as a watertight B-Rep STEP file.")
+            export_step.setToolTip("Export the selected design as a watertight B-Rep STEP file.")
             export_step.clicked.connect(workbench.export_shape_opt_step)
             opt_actions.addWidget(export_step)
             if opt.get("has_morphed_meshes") or opt.get("morphed_component_meshes"):
@@ -1095,6 +1472,11 @@ class ResultsPage(Page):
                 opt_actions.addWidget(apply_btn)
             if opt_actions.count():
                 self.body.addLayout(opt_actions)
+            if opt:
+                verify = QtWidgets.QPushButton("Verify Design with FEA…")
+                verify.setToolTip("Export the selected design to STEP and independently remesh it in a new FEA study.")
+                verify.clicked.connect(workbench.verify_shape_opt_step)
+                self.body.addWidget(verify)
         if self.study.kind in {"fea", "crash", "topopt", "shape_opt", "size_opt"}:
             export = QtWidgets.QPushButton("Export Results…")
             export.setToolTip("Save the result fields and key values as JSON or HDF5.")
@@ -1301,13 +1683,27 @@ class ResultsPage(Page):
                 combo.setCurrentText(self.workbench.active_case or combo.currentText())
                 del blocker
             rows.extend(fea_context_rows(payload, include_case=combo is None))
+        verification = payload.get("cad_verification") or (payload.get("shape_opt") or {}).get("verification") or {}
+        if verification:
+            rows.append(("STEP verification", str(verification.get("status") or "Pending")))
+            if verification.get("failures"):
+                rows.append(("Verification findings", "\n".join(verification["failures"])))
+        convergence = payload.get("mesh_convergence") or {}
+        if convergence:
+            rows.append(("Mesh convergence", f"{convergence['status']} · {convergence['response']}"))
+            if verification.get("scope_note"):
+                rows.append(("Verification selections", str(verification["scope_note"])))
         if self.study.kind in {"shape_opt", "size_opt"} and isinstance(payload.get("shape_opt"), dict):
             opt = payload["shape_opt"]
-            rows.append(("Status", str(opt.get("status") or "")))
+            rows.append(("Optimization mesh", str(opt.get("status") or "")))
+            faceted = (opt.get("step_export") or verification).get("faceted_parts") or []
+            if faceted:
+                rows.append(("STEP surface", "Faceted · " + ", ".join(faceted)))
             rows.append((
                 "Optimizer",
-                f"{opt.get('optimizer', 'Nevergrad')} · {int(opt.get('evaluations', 0))} evals "
-                f"({int(opt.get('feasible_evaluations', 0))} feasible)",
+                f"{opt.get('optimizer', 'Nevergrad')}\n"
+                f"{int(opt.get('valid_evaluations', 0))}/{int(opt.get('evaluations', 0))} valid · "
+                f"{int(opt.get('feasible_evaluations', 0))} feasible",
             ))
             base = opt.get("baseline") or {}
             best = opt.get("optimized") or {}

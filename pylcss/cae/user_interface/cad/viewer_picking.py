@@ -4,11 +4,9 @@
 
 from __future__ import annotations
 
-import logging
-
 import numpy as np
 import vtk
-from PySide6 import QtCore, QtGui, QtWidgets
+from PySide6 import QtCore, QtGui
 
 from .viewer_constants import (
     MESH_COMPONENT_INDEX_BASE as _MESH_COMPONENT_INDEX_BASE,
@@ -16,30 +14,16 @@ from .viewer_constants import (
 
 __all__ = ["PickingMixin"]
 
+_PICK_HINT = "Drag to orbit · Ctrl+click add/remove · Shift+click remove"
+
 
 class PickingMixin:
-    def _apply_rotation_lock(self, locked):
-        """Swap the VTK interactor style so the camera can't rotate when locked.
-
-        Qt event filters on QVTKRenderWindowInteractor aren't reliable on Windows
-        (events reach VTK through native paths that bypass the filter), so we
-        disable rotation at the VTK level instead by replacing the trackball
-        style with a no-op style.
-        """
-        if locked:
-            self.interactor.SetInteractorStyle(self._noop_interactor_style)
-        else:
-            self.interactor.SetInteractorStyle(self._default_interactor_style)
-
-    def _on_vtk_pick(self, obj, event):
-        """VTK LeftButtonPressEvent observer — dispatches to face/edge picker."""
-        if not self._rotation_locked:
-            return  # in Rotate mode, clicks orbit the camera instead of picking
-        x, y = self.interactor.GetEventPosition()
-        mods = QtWidgets.QApplication.keyboardModifiers()
-        ctrl = bool(mods & QtCore.Qt.ControlModifier)
-        shift = bool(mods & QtCore.Qt.ShiftModifier)
-        if self._vertex_picking_mode:
+    def _on_viewport_click(self, x, y, ctrl, shift):
+        """Dispatch a completed click after the widget has ruled out a drag."""
+        if self.face_placement_active:
+            if not (ctrl or shift):
+                self._on_placement_click(x, y)
+        elif self._vertex_picking_mode:
             self._do_vertex_pick(x, y, ctrl, shift)
         elif self._edge_picking_mode:
             self._do_edge_pick(x, y, ctrl, shift)
@@ -103,6 +87,8 @@ class PickingMixin:
         the face picker. The symptom was a viewer that "still looks for faces"
         after you asked for edges.
         """
+        if self.face_placement_active:
+            self._on_pick_cancel()
         if keep != "face" and self._picking_mode:
             self.disable_picking_mode()
         if keep != "edge" and self._edge_picking_mode:
@@ -110,12 +96,13 @@ class PickingMixin:
         if keep != "vertex" and self._vertex_picking_mode:
             self.disable_vertex_picking_mode()
 
-    def _on_lock_toggled(self, locked):
-        """Toggle between locked-pick and free-rotate modes."""
-        self._rotation_locked = locked
-        self._apply_rotation_lock(locked)
-        if self._btn_lock is not None:
-            self._btn_lock.setText("Lock Pick" if locked else "Orbit View")
+    def _show_picking_controls(self, title):
+        self._pick_icon_lbl.setText(title)
+        self._pick_hint_lbl.setText(_PICK_HINT)
+        self._pick_count_lbl.setText("0 selected")
+        self._stop_placement.setEnabled(True)
+        self._picking_toolbar.show()
+        self.vtkWidget.setCursor(QtGui.QCursor(QtCore.Qt.CrossCursor))
 
     def enable_picking_mode(self, multi_select=True):
         """Switch the viewer into face-selection picking mode."""
@@ -126,57 +113,64 @@ class PickingMixin:
         self._picked_occ_faces = []
         self._clear_highlight_actors()
 
-        # Show toolbar, reset lock to locked state
-        self._picking_toolbar.show()
-        self._pick_count_lbl.setText("0 selected")
+        self._show_picking_controls("Select faces")
         if self._btn_pick_faces is not None:
             self._btn_pick_faces.setEnabled(False)
-        if self._btn_lock is not None:
-            self._btn_lock.setChecked(True)
-
-        # Lock rotation at the VTK level (swap to no-op interactor style) and
-        # listen for left-button presses to drive the picker.
-        self._rotation_locked = True
-        self._apply_rotation_lock(True)
-        if self._pick_callback_id is None:
-            self._pick_callback_id = self.interactor.AddObserver(
-                "LeftButtonPressEvent", self._on_vtk_pick
-            )
-
-        # Preselection: highlight what a click would take, the way CAD
-        # packages do. Only runs while a picking mode is active.
         self._enable_hover_preselect("face")
-        self.vtkWidget.setCursor(QtGui.QCursor(QtCore.Qt.CrossCursor))
 
     def disable_picking_mode(self):
-        """Exit picking mode, restore free orbit."""
+        """End face picking."""
         self._picking_mode = False
         self._picking_toolbar.hide()
+        self._stop_placement.setEnabled(False)
         self._clear_highlight_actors()
         self._disable_hover_preselect()
-
-        self._rotation_locked = False
-        self._apply_rotation_lock(False)
-        if self._pick_callback_id is not None:
-            try:
-                self.interactor.RemoveObserver(self._pick_callback_id)
-            except Exception:
-                logging.getLogger(__name__).debug(
-                    "Optional UI operation failed.", exc_info=True
-                )
-            self._pick_callback_id = None
-
         self.vtkWidget.setCursor(QtGui.QCursor(QtCore.Qt.ArrowCursor))
         if self._btn_pick_faces is not None:
             self._btn_pick_faces.setEnabled(True)
 
-    def _do_face_pick(self, vtk_x, vtk_y, ctrl_held, shift_held=False):
-        """Run the face cell-picker at the given VTK viewport coordinates."""
-        if not self._picking_mode:
+    def enable_face_placement(self, title):
+        """Place conditions with clicks while keeping normal camera controls."""
+        self._exit_other_picking_modes(None)
+        self.face_placement_active = True
+        self._pick_icon_lbl.setText(title)
+        self._pick_hint_lbl.setText("Click a face · Drag to orbit")
+        self._pick_count_lbl.hide()
+        self._btn_pick_done.hide()
+        self._btn_pick_cancel.setText("Stop Adding (Esc)")
+        self._stop_placement.setEnabled(True)
+        self._picking_toolbar.show()
+        self._enable_hover_preselect("face")
+        self.vtkWidget.setCursor(QtGui.QCursor(QtCore.Qt.CrossCursor))
+
+    def disable_face_placement(self):
+        if not self.face_placement_active:
             return
+        self.face_placement_active = False
+        self._picking_toolbar.hide()
+        self._stop_placement.setEnabled(False)
+        self._btn_pick_cancel.setText("Cancel")
+        self._btn_pick_done.show()
+        self._pick_count_lbl.show()
+        self._pick_hint_lbl.setText(_PICK_HINT)
+        self._disable_hover_preselect()
+        self.vtkWidget.setCursor(QtGui.QCursor(QtCore.Qt.ArrowCursor))
 
-        x, y = vtk_x, vtk_y
+    def _on_placement_click(self, x, y):
+        if not self.face_placement_active:
+            return
+        index = self._face_index_at(x, y)
+        if index is None or not 0 <= index < len(self._all_occ_faces):
+            return
+        face = self._all_occ_faces[index]
+        if isinstance(face, dict):
+            index = face.get("stored_index", face.get("face_index", face.get("entity_index")))
+            if index is None:
+                return
+        self.placement_face_clicked.emit(int(index))
 
+    def _face_index_at(self, x, y):
+        """Return the face under a point in VTK viewport coordinates."""
         # Use cached cell picker (with spatial locator) for face selection.
         if self.current_actor is not None and hasattr(self, "_cached_cell_picker"):
             picker = self._cached_cell_picker(self.current_actor, 0.001)
@@ -190,9 +184,13 @@ class PickingMixin:
 
         cell_id = picker.GetCellId()
         if cell_id < 0:
-            return  # Missed — no geometry at this pixel
+            return None
+        return self._face_map.get(cell_id)
 
-        face_idx = self._face_map.get(cell_id, None)
+    def _do_face_pick(self, vtk_x, vtk_y, ctrl_held, shift_held=False):
+        if not self._picking_mode:
+            return
+        face_idx = self._face_index_at(vtk_x, vtk_y)
         if face_idx is None:
             return
 
@@ -246,14 +244,7 @@ class PickingMixin:
         self._highlight_actors = []
 
     def enable_edge_picking_mode(self, multi_select=True):
-        """Switch the viewer into edge-selection picking mode.
-
-        Returns False when the displayed geometry carries no CAD edges. Without
-        that check the mode still switched on: the toolbar announced "Edge
-        Picking Mode", rotation locked, and every click hit nothing, because a
-        mesh result has no B-rep edge actor to pick. Vertex picking already
-        refused this way; edge picking silently pretended to work.
-        """
+        """Begin picking CAD edges if the current geometry has any."""
         if self._edge_actor is None or not self._all_occ_edges:
             return False
         self._exit_other_picking_modes("edge")
@@ -263,47 +254,23 @@ class PickingMixin:
         self._picked_occ_edges = []
         self._clear_edge_highlight_actors()
 
-        # Show picking toolbar with edge label
-        self._pick_icon_lbl.setText("Select edges")
-        self._picking_toolbar.show()
-        self._pick_count_lbl.setText("0 selected")
+        self._show_picking_controls("Select edges")
 
         # Make edge actor pickable and visible so the picker can hit it
         if self._edge_actor is not None:
             self._edge_actor.SetPickable(1)
             self._edge_actor.SetVisibility(1)
 
-        # Lock rotation via interactor-style swap; same observer used for faces
-        # dispatches edge picks because _edge_picking_mode is True.
-        if self._btn_lock is not None:
-            self._btn_lock.setChecked(True)
-        self._rotation_locked = True
-        self._apply_rotation_lock(True)
-        if self._edge_pick_callback_id is None:
-            self._edge_pick_callback_id = self.interactor.AddObserver(
-                "LeftButtonPressEvent", self._on_vtk_pick
-            )
         self._enable_hover_preselect("edge")
-        self.vtkWidget.setCursor(QtGui.QCursor(QtCore.Qt.CrossCursor))
         return True
 
     def disable_edge_picking_mode(self):
-        """Exit edge picking mode and restore free orbit."""
+        """End edge picking."""
         self._edge_picking_mode = False
         self._picking_toolbar.hide()
+        self._stop_placement.setEnabled(False)
         self._clear_edge_highlight_actors()
         self._disable_hover_preselect()
-
-        self._rotation_locked = False
-        self._apply_rotation_lock(False)
-        if self._edge_pick_callback_id is not None:
-            try:
-                self.interactor.RemoveObserver(self._edge_pick_callback_id)
-            except Exception:
-                logging.getLogger(__name__).debug(
-                    "Optional UI operation failed.", exc_info=True
-                )
-            self._edge_pick_callback_id = None
 
         if self._edge_actor is not None:
             self._edge_actor.SetPickable(0)
@@ -385,41 +352,19 @@ class PickingMixin:
         self._picked_vertex_indices = []
         self._picked_occ_vertices = []
         self._clear_vertex_highlight_actors()
-        self._pick_icon_lbl.setText(
-            "Select vertices"
-        )
-        self._picking_toolbar.show()
-        self._pick_count_lbl.setText("0 selected")
+        self._show_picking_controls("Select vertices")
         self._vertex_actor.SetVisibility(1)
         self._vertex_actor.SetPickable(1)
-        if self._btn_lock is not None:
-            self._btn_lock.setChecked(True)
-        self._rotation_locked = True
-        self._apply_rotation_lock(True)
-        if self._vertex_pick_callback_id is None:
-            self._vertex_pick_callback_id = self.interactor.AddObserver(
-                "LeftButtonPressEvent", self._on_vtk_pick
-            )
-        self.vtkWidget.setCursor(QtGui.QCursor(QtCore.Qt.CrossCursor))
         self._request_render()
         return True
 
     def disable_vertex_picking_mode(self):
-        """Exit vertex picking mode and restore free orbit."""
+        """End vertex picking."""
         self._vertex_picking_mode = False
         self._picking_toolbar.hide()
+        self._stop_placement.setEnabled(False)
         self._clear_vertex_highlight_actors()
         self._pick_icon_lbl.setText("Select faces")
-        self._rotation_locked = False
-        self._apply_rotation_lock(False)
-        if self._vertex_pick_callback_id is not None:
-            try:
-                self.interactor.RemoveObserver(self._vertex_pick_callback_id)
-            except Exception:
-                logging.getLogger(__name__).debug(
-                    "Optional UI operation failed.", exc_info=True
-                )
-            self._vertex_pick_callback_id = None
         if self._vertex_actor is not None:
             self._vertex_actor.SetPickable(0)
             self._vertex_actor.SetVisibility(0)
@@ -534,7 +479,9 @@ class PickingMixin:
 
     def _on_pick_cancel(self):
         """User cancelled picking."""
-        if self._vertex_picking_mode:
+        if self.face_placement_active:
+            self.disable_face_placement()
+        elif self._vertex_picking_mode:
             self.disable_vertex_picking_mode()
         elif self._edge_picking_mode:
             self.disable_edge_picking_mode()

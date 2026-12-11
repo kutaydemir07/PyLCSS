@@ -50,6 +50,20 @@ def _warn_on_static_pivots(stdout: str, warnings: list[str]) -> None:
         )
 
 
+def _read_missed_tie_nodes(path: Path, previous_mtime_ns: int) -> list[int]:
+    """Read the fresh CalculiX node set for slave nodes omitted from tie constraints."""
+    try:
+        if path.stat().st_mtime_ns == previous_mtime_ns:
+            return []
+        with path.open(encoding="ascii", errors="replace") as stream:
+            return sorted({
+                int(token) for line in stream if not line.lstrip().startswith("*")
+                for token in line.replace(",", " ").split() if token.isdecimal()
+            })
+    except FileNotFoundError:
+        return []
+
+
 def _collect_calculix_failure_context(
     work_dir: Path, job_name: str, returncode: int, executable: str
 ) -> str:
@@ -115,6 +129,46 @@ def resolve_calculix_executable(override: str | None = None) -> str | None:
     )
 
 
+def check_calculix_deck(path: Path, *, executable=None, timeout_s=120.0, cancel_callback=None):
+    """Run CalculiX's geometry and equation setup check on a copy of the input deck."""
+    executable = resolve_calculix_executable(executable)
+    if executable is None:
+        raise SolverBackendError("CalculiX executable not found. Set it in Tools > Solver Programs.")
+    source = path.read_text(encoding="utf-8").splitlines()
+    deck = []
+    keyword = ""
+    in_step = False
+    skipped = {"EL FILE", "NODE FILE", "CONTACT FILE", "EL PRINT", "NODE PRINT", "CONTACT PRINT"}
+    for line in source:
+        if line.startswith("*") and not line.startswith("**"):
+            keyword = line[1:].split(",", 1)[0].strip().upper()
+            if keyword == "STEP":
+                in_step = True
+                deck.extend(("*STEP", "*NO ANALYSIS"))
+                continue
+        if keyword == "END STEP":
+            deck.append("*END STEP")
+            break
+        if in_step and keyword in skipped | {"STEP", "STATIC", "FREQUENCY"}:
+            continue
+        deck.append(line)
+    if not in_step:
+        raise SolverBackendError(f"{path.name}: the input has no analysis step.")
+
+    check_name = path.stem + "_check"
+    (path.parent / f"{check_name}.inp").write_text("\n".join(deck) + "\n", encoding="utf-8")
+    proc = run_process(
+        [executable, check_name], cwd=path.parent, timeout_s=timeout_s,
+        extra_path_dirs=(str(Path(executable).resolve().parent),), cancel_callback=cancel_callback,
+    )
+    log = proc.stdout or ""
+    warnings = _read_missed_tie_nodes(path.parent / f"{check_name}_WarnNodeMissTiedContact.nam", -1)
+    passed = proc.returncode == 0 and not re.search(r"^\s*\*ERROR\b", log, re.MULTILINE | re.IGNORECASE)
+    if warnings:
+        log += f"\n{len(warnings):,} secondary nodes were left untied."
+    return {"passed": passed and not warnings, "log": tail(log, 8000)}
+
+
 def _step_convergence_metadata(
     work_dir: Path, job_name: str, warnings: list[str]
 ) -> dict[str, Any]:
@@ -148,6 +202,7 @@ def run_calculix_static(
     analysis_type: str = "Linear",
     deformation_scale: Any = "Auto",
     step_controls: dict[str, Any] | None = None,
+    beam_section: tuple[float, float, str] | None = None,
 ) -> dict:
     """Write and optionally run a CalculiX static analysis deck.
 
@@ -168,6 +223,13 @@ def run_calculix_static(
     constraints = record_list(constraints, label="Constraints")
     loads = record_list(loads, label="Loads")
     effective_analysis_type = analysis_type
+    section = None
+    if beam_section is not None or hasattr(mesh, "shell_thickness"):
+        from .calculix_sections import make_section_deck, section_result
+
+        if analysis_type != "Linear":
+            raise SolverBackendError("Shell and beam elements require linear static analysis.")
+        section = make_section_deck(mesh, material, constraints, loads, beam_section)
 
     job_name = config.validated_job_name(default="pylcss_calculix")
     timeout_s = config.validated_timeout() if config.run_solver else config.timeout_s
@@ -175,7 +237,7 @@ def run_calculix_static(
     inp_path = work_dir / f"{job_name}.inp"
     try:
         inp_path.write_text(
-            _build_input_deck(
+            section.text if section is not None else _build_input_deck(
                 mesh,
                 material,
                 constraints,
@@ -243,17 +305,17 @@ def run_calculix_static(
                 )
             else:
                 try:
-                    result_payload = _ingest_frd_into_result(
-                        mesh,
-                        frd_path,
-                        visualization_mode,
-                        warnings,
-                        deformation_scale=deformation_scale,
-                        analysis_type=effective_analysis_type,
-                        constraints=constraints,
-                        loads=loads,
-                        material=material,
-                    )
+                    if section is not None:
+                        result_payload = section_result(
+                            section, frd_path, material, visualization_mode, deformation_scale, warnings,
+                        )
+                    else:
+                        result_payload = _ingest_frd_into_result(
+                            mesh, frd_path, visualization_mode, warnings,
+                            deformation_scale=deformation_scale,
+                            analysis_type=effective_analysis_type, constraints=constraints, loads=loads,
+                            material=material,
+                        )
                     rho = float(material.get("rho", material.get("density", 0.0)))
                     if rho > 0.0 and "volume" in result_payload:
                         result_payload["mass"] = float(result_payload["volume"] * rho)
@@ -331,6 +393,7 @@ def run_calculix_assembly(
         contact_stiffness=contact_stiffness,
         contact_pairs=contact_pairs,
         step_controls=step_controls,
+        sample_clearance=not config.run_solver,
     )
 
     job_name = config.validated_job_name(default="pylcss_calculix")
@@ -358,6 +421,8 @@ def run_calculix_assembly(
             )
         exe_dir = str(Path(executable).resolve().parent)
         thread_env = calculix_thread_environment(warnings, node_count=model_node_count(prepared.mesh))
+        missed_tie_path = work_dir / f"{job_name}_WarnNodeMissTiedContact.nam"
+        previous_tie_mtime = missed_tie_path.stat().st_mtime_ns if missed_tie_path.exists() else -1
         solver_threads = int(thread_env["OMP_NUM_THREADS"])
         started = time.perf_counter()
         proc = run_process(
@@ -385,6 +450,12 @@ def run_calculix_assembly(
                 + context
             )
         _warn_on_static_pivots(raw_stdout, warnings)
+        missed_nodes = _read_missed_tie_nodes(missed_tie_path, previous_tie_mtime)
+        if missed_nodes:
+            warnings.append(
+                f"CalculiX left {len(missed_nodes):,} secondary nodes untied. "
+                "Check the selected interfaces and mesh before using local stresses."
+            )
         status = "completed"
         frd_path = work_dir / f"{job_name}.frd"
         if not frd_path.is_file():
@@ -408,6 +479,10 @@ def run_calculix_assembly(
             result_payload.update(
                 _step_convergence_metadata(work_dir, job_name, warnings)
             )
+            result_payload["tie_diagnostics"] = {
+                "missed_node_count": len(missed_nodes),
+                "missed_solver_node_ids": missed_nodes,
+            }
         except Exception as exc:
             raise SolverBackendError(
                 f"CalculiX assembly FRD ingest failed: {exc}"

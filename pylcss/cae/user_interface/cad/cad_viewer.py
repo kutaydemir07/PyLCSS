@@ -18,7 +18,7 @@ from .viewer_interaction import ViewerInteractionMixin
 from .viewer_picking import PickingMixin
 from .viewer_quality import RenderQualityMixin
 from .viewer_scene import SceneRenderingMixin
-from .viewer_simulation import SimulationRenderingMixin
+from .viewer_simulation import SimulationRenderingMixin, parse_stress_scale
 from .vtk_widget import VTKRenderWidget
 
 __all__ = ["CQ3DViewer", "NavCubeWidget"]
@@ -39,6 +39,7 @@ class CQ3DViewer(
     """Professional embedded CadQuery/VTK viewer."""
 
     face_picked = QtCore.Signal(list)
+    placement_face_clicked = QtCore.Signal(int)
     edge_picked = QtCore.Signal(list)
     vertex_picked = QtCore.Signal(list)
     picking_cancelled = QtCore.Signal()
@@ -101,52 +102,39 @@ class CQ3DViewer(
         )
         tb_layout.addWidget(self._pick_count_lbl)
 
-        self._pick_hint_lbl = QtWidgets.QLabel(
-            "Ctrl+click add/remove · Shift+click remove"
-        )
+        self._pick_hint_lbl = QtWidgets.QLabel()
         self._pick_hint_lbl.setStyleSheet(
             "color: #aad4ff; font-size: 11px; margin-right: 16px;"
         )
         tb_layout.addWidget(self._pick_hint_lbl)
 
-        self._btn_lock = QtWidgets.QPushButton("Lock Pick")
-        self._btn_lock.setCheckable(True)
-        self._btn_lock.setChecked(True)
-        self._btn_lock.setToolTip(
-            "Locked: left-click picks geometry.\nRotate: left-drag orbits freely."
-        )
-        self._btn_lock.setStyleSheet(
-            "QPushButton { background:#555; color:white; border-radius:4px;"
-            "  padding:4px 12px; font-size:12px; }"
-            "QPushButton:checked { background:#b8860b; color:#ffe; }"
-            "QPushButton:hover { background:#777; }"
-        )
-        self._btn_lock.toggled.connect(self._on_lock_toggled)
-        tb_layout.addWidget(self._btn_lock)
-
-        btn_done = QtWidgets.QPushButton("Done")
-        btn_done.setStyleSheet(
+        self._btn_pick_done = QtWidgets.QPushButton("Done")
+        self._btn_pick_done.setStyleSheet(
             "QPushButton { background: #27ae60; color: white; border-radius: 4px;"
             "  padding: 4px 14px; font-weight: bold; font-size: 13px; }"
             "QPushButton:hover { background: #2ecc71; }"
         )
-        btn_done.clicked.connect(self._on_pick_done)
-        tb_layout.addWidget(btn_done)
+        self._btn_pick_done.clicked.connect(self._on_pick_done)
+        tb_layout.addWidget(self._btn_pick_done)
 
-        btn_cancel = QtWidgets.QPushButton("Cancel")
-        btn_cancel.setStyleSheet(
+        self._btn_pick_cancel = QtWidgets.QPushButton("Cancel")
+        self._btn_pick_cancel.setStyleSheet(
             "QPushButton { background: #c0392b; color: white; border-radius: 4px;"
             "  padding: 4px 14px; font-weight: bold; font-size: 13px; }"
             "QPushButton:hover { background: #e74c3c; }"
         )
-        btn_cancel.clicked.connect(self._on_pick_cancel)
-        tb_layout.addWidget(btn_cancel)
+        self._btn_pick_cancel.clicked.connect(self._on_pick_cancel)
+        tb_layout.addWidget(self._btn_pick_cancel)
+        self._stop_placement = QtGui.QShortcut(QtGui.QKeySequence("Esc"), self)
+        self._stop_placement.setEnabled(False)
+        self._stop_placement.activated.connect(self._on_pick_cancel)
 
         self._picking_toolbar.hide()
         self.main_layout.addWidget(self._picking_toolbar)
 
         # VTK Widget
         self.vtkWidget = VTKRenderWidget(self)
+        self.vtkWidget.left_clicked.connect(self._on_viewport_click)
         self.main_layout.addWidget(self.vtkWidget)
 
         # Renderer
@@ -230,6 +218,7 @@ class CQ3DViewer(
         self.actors = []  # List of all active actors
 
         # --- Picking State ---
+        self.face_placement_active = False
         self._picking_mode = False
         self._multi_select = True
         self._picked_face_indices = []  # list of int (OCC face indices)
@@ -239,10 +228,6 @@ class CQ3DViewer(
         self._all_occ_faces = []  # list of OCC face objects (from last render_shape)
         self._face_polydata_list = []  # per-face vtkPolyData for highlighting
         self._pickable_surface_dataset = None
-        self._pick_callback_id = None
-        self._rotation_locked = (
-            False  # True → no-op interactor style installed; left-click picks
-        )
 
         # --- Edge Display State ---
         # Shaded-with-edges is the default display style in every commercial
@@ -281,6 +266,8 @@ class CQ3DViewer(
         # still supported internally for exported/specialist views, but they
         # are not exposed as a raw numeric control in the primary toolbar.
         self._contour_bands = None
+        # Upper end of the von Mises colour scale: "Auto", a preset, or MPa.
+        self._stress_scale_choice = "Auto"
         self._show_extrema = False
         self._result_extrema_cache = []
         self._result_extrema_actors = []
@@ -293,7 +280,6 @@ class CQ3DViewer(
         self._all_occ_edges = []  # list of OCC edge objects (from last render_shape)
         self._edge_pd_list = []  # per-edge vtkPolyData for highlighting
         self._edge_cell_map = {}  # vtk_cell_id -> occ_edge_index (picking actor)
-        self._edge_pick_callback_id = None
 
         # --- Vertex Picking State ---
         self._vertex_picking_mode = False
@@ -302,7 +288,6 @@ class CQ3DViewer(
         self._vertex_highlight_actors = []
         self._all_occ_vertices = []
         self._vertex_actor = None
-        self._vertex_pick_callback_id = None
 
         # --- BC Overlay State ---
         self._bc_overlay_actors = []  # dedicated list for load/support overlay actors
@@ -327,12 +312,6 @@ class CQ3DViewer(
         self._crash_panel = self._build_crash_panel()
         self._crash_panel.hide()
         self.main_layout.addWidget(self._crash_panel)
-
-        # Cache the default trackball interactor style so we can restore it
-        # after picking. A no-op style is installed during locked picking to
-        # prevent the camera from rotating while the user clicks faces/edges.
-        self._default_interactor_style = self.interactor.GetInteractorStyle()
-        self._noop_interactor_style = vtk.vtkInteractorStyleUser()
 
         # Observers can be installed before initialization. OpenGL starts at
         # the first paint, once Qt has finished placing the native window.
@@ -648,6 +627,32 @@ class CQ3DViewer(
         self._add_toolbar_widget(self._scale_combo)
         self._set_toolbar_widget_visible(self._scale_combo, False)
 
+        # The stress colour scale is also display-only. It is editable so an
+        # upper limit in MPa can be typed next to the percentile presets.
+        self._stress_scale_label = QtWidgets.QLabel("Stress")
+        self._add_toolbar_widget(self._stress_scale_label)
+        self._set_toolbar_widget_visible(self._stress_scale_label, False)
+        self._stress_scale_combo = QtWidgets.QComboBox()
+        self._stress_scale_combo.setToolTip(
+            "Upper end of the stress colour scale. Auto clips isolated peaks; "
+            "Peak shows the full range; P99.5, P99 and P95 clip to that "
+            "percentile of the nodal values. Type a number to set the limit in "
+            "MPa. Result tables and the Min / Max markers keep the true peak."
+        )
+        self._stress_scale_combo.setEditable(True)
+        self._stress_scale_combo.setInsertPolicy(QtWidgets.QComboBox.NoInsert)
+        self._stress_scale_combo.addItems(["Auto", "Peak", "P99.5", "P99", "P95"])
+        self._stress_scale_combo.setMinimumContentsLength(8)
+        self._stress_scale_combo.setMaximumWidth(120)
+        self._stress_scale_combo.activated.connect(
+            lambda _index: self._switch_stress_scale(self._stress_scale_combo.currentText())
+        )
+        self._stress_scale_combo.lineEdit().editingFinished.connect(
+            lambda: self._switch_stress_scale(self._stress_scale_combo.currentText())
+        )
+        self._add_toolbar_widget(self._stress_scale_combo)
+        self._set_toolbar_widget_visible(self._stress_scale_combo, False)
+
         spacer = QtWidgets.QWidget()
         spacer.setSizePolicy(
             QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred
@@ -826,6 +831,7 @@ class CQ3DViewer(
                 self._last_result_data = None
                 self._set_toolbar_widget_visible(self._scale_label, False)
                 self._set_toolbar_widget_visible(self._scale_combo, False)
+                self._show_stress_scale(False)
                 self.set_result_animation(False)
                 self._set_toolbar_widget_visible(self._btn_animate, False)
             return
@@ -842,6 +848,7 @@ class CQ3DViewer(
             self._set_toolbar_widget_visible(self._field_combo, False)
             self._set_toolbar_widget_visible(self._scale_label, False)
             self._set_toolbar_widget_visible(self._scale_combo, False)
+            self._show_stress_scale(False)
             self.set_result_animation(False)
             self._set_toolbar_widget_visible(self._btn_animate, False)
             return
@@ -870,6 +877,11 @@ class CQ3DViewer(
         has_displacement = data.get("displacement") is not None and not data.get("is_envelope")
         self._set_toolbar_widget_visible(self._scale_label, has_displacement)
         self._set_toolbar_widget_visible(self._scale_combo, has_displacement)
+        self._show_stress_scale(
+            data.get("type") in {"fea", "external_solver"}
+            and data.get("stress") is not None
+            and not data.get("is_envelope")
+        )
         animated = has_displacement and data.get("type") in {"fea", "external_solver", "modal"}
         self._set_toolbar_widget_visible(self._btn_animate, animated)
         if not animated:
@@ -941,6 +953,38 @@ class CQ3DViewer(
         self.render_simulation(payload)
         if payload.get("type") in {"fea", "external_solver", "modal"}:
             self.deformation_scale_changed.emit(float(scale), payload["_scale_choice"])
+
+    def _show_stress_scale(self, visible):
+        self._set_toolbar_widget_visible(self._stress_scale_label, visible)
+        self._set_toolbar_widget_visible(self._stress_scale_combo, visible)
+
+    def _switch_stress_scale(self, choice):
+        """Re-render the cached result with another upper end of the stress scale."""
+        scale = parse_stress_scale(choice)
+        combo = self._stress_scale_combo
+
+        def text_of(value):
+            return value if isinstance(value, str) else f"{value:g} MPa"
+
+        if scale is None:
+            # Restore the last valid choice instead of keeping the typo.
+            combo.setCurrentText(text_of(self._stress_scale_choice))
+            return
+        combo.setCurrentText(text_of(scale))
+        if scale == self._stress_scale_choice:
+            return
+        self._stress_scale_choice = scale
+        if self._updating_field_selector or not self._last_result_data:
+            return
+        payload = dict(self._last_result_data)
+        payload["visualization_mode"] = (
+            self._active_result_mode or payload.get("visualization_mode")
+        )
+        self.render_simulation(payload)
+
+    def set_stress_scale(self, choice: str):
+        """Set the stress colour scale: Auto, Peak, P99.5, P99, P95, or a limit in MPa."""
+        self._switch_stress_scale(choice)
 
     def _switch_contour_bands(self, choice):
         """Set discrete contour banding and re-render the cached result."""

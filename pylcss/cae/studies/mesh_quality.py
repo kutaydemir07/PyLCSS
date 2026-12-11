@@ -48,6 +48,7 @@ class MeshQualityReport(TypedDict):
     p05_quad_jacobian_ratio: NotRequired[float]
     min_quad_angle_deg: NotRequired[float]
     max_quad_angle_deg: NotRequired[float]
+    worst_element_indices: NotRequired[list[int]]
 
 
 _TET_EDGES = np.asarray(
@@ -84,6 +85,20 @@ def assess_mesh_quality(mesh: MeshLike) -> MeshQualityReport:
 
     nodes = int(points.shape[1])
     elements = int(connectivity.shape[1])
+    if connectivity.shape[0] == 2:
+        report = _empty_report("line", nodes, elements)
+        if not elements or not nodes:
+            return report
+        if np.any(connectivity < 0) or np.any(connectivity >= nodes):
+            raise ValueError("Beam connectivity references a node outside the point array.")
+        lengths = np.linalg.norm(points[:, connectivity[1]] - points[:, connectivity[0]], axis=0)
+        valid = np.isfinite(lengths) & (lengths > 0.0)
+        if not valid.all():
+            return report
+        report.update(valid_element_count=elements, degenerate_element_count=0, solver_ready=True,
+                      min_mean_ratio=1.0, p05_mean_ratio=1.0, mean_mean_ratio=1.0, max_edge_ratio=1.0,
+                      assessment="Valid beam segments", worst_element_indices=[])
+        return report
     if connectivity.shape[0] >= 4:
         kind = "tetrahedron"
         width = 4
@@ -184,6 +199,7 @@ def assess_mesh_quality(mesh: MeshLike) -> MeshQualityReport:
         "max_edge_ratio": maximum_edge_ratio,
         "solver_ready": bool(solver_ready),
         "assessment": assessment,
+        "worst_element_indices": np.argsort(np.where(valid, mean_ratio, -np.inf), kind="stable")[:8].tolist(),
     }
     if kind == "triangle":
         report.update(_shell_element_metrics(mesh, points, elements))
@@ -202,6 +218,7 @@ def assess_mesh_quality(mesh: MeshLike) -> MeshQualityReport:
             jac_valid = valid_jacobians(bounds)
             report["min_jacobian_ratio_bound"] = float(bounds.min())
             report["invalid_jacobian_count"] = int(np.count_nonzero(~jac_valid))
+            report["worst_element_indices"] = np.argsort(bounds, kind="stable")[:8].tolist()
             report["valid_element_count"] = int(np.count_nonzero(valid & jac_valid))
             if not jac_valid.all():
                 report["solver_ready"] = False

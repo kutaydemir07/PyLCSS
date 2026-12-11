@@ -181,6 +181,22 @@ def _viz_faces(faces: list[Any], *, with_bbox: bool) -> list[dict[str, Any]]:
     return result
 
 
+def _declare_vector_frame(block: SettingsBlock) -> None:
+    block.create_property("vector_frame", "Global", widget_type="combo", items=["Global", "Rotated Cartesian"])
+    for axis in "xyz":
+        block.create_property(f"vector_angle_{axis}", 0.0, widget_type="float")
+
+
+def _vector_rotation(block: SettingsBlock) -> np.ndarray:
+    from scipy.spatial.transform import Rotation
+
+    angles = [
+        require_number(block.get_property(f"vector_angle_{axis}"), f"Rotation about {axis.upper()}")
+        for axis in "xyz"
+    ]
+    return Rotation.from_euler("xyz", angles, degrees=True).as_matrix()
+
+
 class SupportSettings(ConditionSettings):
     """A fixed, symmetry, roller/frictionless, cylindrical, or displacement support."""
 
@@ -200,6 +216,7 @@ class SupportSettings(ConditionSettings):
             self.create_property(f"displacement_{axis}", 0.0, widget_type="float")
         for axis in "xyz":
             self.create_property(f"displacement_{axis}_enabled", True, widget_type="bool")
+        _declare_vector_frame(self)
 
     def type_name(self) -> str:
         return str(self.get_property("support_type") or "Fixed")
@@ -258,6 +275,8 @@ class SupportSettings(ConditionSettings):
             record["foundation_stiffness"] = require_number(
                 self.get_property("foundation_stiffness"), "Foundation stiffness", positive=True
             )
+        if support_type == "Displacement" and self.get_property("vector_frame") == "Rotated Cartesian":
+            record["cartesian_axes"] = _vector_rotation(self).T[:2].tolist()
         if support_type in LOCAL_FRAME_SUPPORT_TYPES:
             if self.selection.is_condition():
                 raise StudyError(
@@ -312,6 +331,7 @@ class LoadSettings(ConditionSettings):
         self.create_property("rotation_axis", "Z", widget_type="combo", items=ROTATION_AXES)
         for axis in "xyz":
             self.create_property(f"rotation_origin_{axis}", 0.0, widget_type="float")
+        _declare_vector_frame(self)
         self.create_property("pressure", 1.0, widget_type="float")
         self.create_property("direction", "Inward", widget_type="combo", items=["Inward", "Outward"])
         self.create_property("gravity_accel", 9810.0, widget_type="float")
@@ -343,7 +363,12 @@ class LoadSettings(ConditionSettings):
         )
         if float(np.linalg.norm(vector)) <= 1e-12:
             raise StudyError(f"{self.name()}: enter at least one non-zero force component.")
-        return vector.tolist()
+        return self._global_vector(vector)
+
+    def _global_vector(self, vector: np.ndarray) -> list[float]:
+        if self.get_property("vector_frame") != "Rotated Cartesian":
+            return vector.tolist()
+        return (_vector_rotation(self) @ vector).tolist()
 
     def _face_normal(self, faces: list[Any]) -> np.ndarray:
         """Area-weighted outward normal of the selected faces."""
@@ -383,9 +408,9 @@ class LoadSettings(ConditionSettings):
         )
         if float(np.linalg.norm(vector)) <= 1e-12:
             raise StudyError(f"{self.name()}: enter at least one non-zero moment component.")
-        return vector.tolist()
+        return self._global_vector(vector)
 
-    def payload(self, selection_payload: Any, mesh: Any = None) -> dict[str, Any]:
+    def payload(self, selection_payload: Any, mesh: Any = None, *, section_moment: bool = False) -> dict[str, Any]:
         load_type = self.load_type
         base = {"name": self.name(), "mesh": mesh, "weight": 1.0}
         if load_type == "Gravity":
@@ -412,7 +437,8 @@ class LoadSettings(ConditionSettings):
                     "pressure": pressure * sign,
                     "viz": {"load_type": "Pressure", "bbox": _bbox(faces[0]), "color": "#ff00ff"}}
         if load_type == "Moment":
-            if not self.selection.is_condition() and str(self.selection.get_property("entity_type") or "Face").title() != "Face":
+            entity = str(self.selection.get_property("entity_type") or "Face").title()
+            if not section_moment and not self.selection.is_condition() and entity != "Face":
                 raise StudyError(
                     f"{self.name()}: moment must be applied to a CAD face selection."
                 )
@@ -429,7 +455,7 @@ class LoadSettings(ConditionSettings):
                 raise StudyError(f"{self.name()}: the selection is empty.")
             record.update(
                 geometries=faces,
-                selection_entity_type="Face",
+                selection_entity_type=entity,
                 viz={"load_type": "Moment", "vector": vector,
                      "magnitude_Nmm": float(np.linalg.norm(vector)),
                      "faces": _viz_faces(faces, with_bbox=False)},

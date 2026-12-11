@@ -127,5 +127,5 @@ def mesh_with_gmsh(
                     "Mesh.RecombinationAlgorithm = 1;\n")
     run(f"Mesh.MeshSizeMax = {size}; Mesh.ElementOrder = {order};\n"
         "Mesh.SecondOrderLinear = 0; Mesh.MshFileVersion = 2.2;\n" + options + local_field,
-        ["-2" if mesh_type == "Shell" else "-3", "-o", "mesh.msh"])
+        [{"Beam": "-1", "Shell": "-2"}.get(mesh_type, "-3"), "-o", "mesh.msh"])
     return meshio.read(folder / "mesh.msh")

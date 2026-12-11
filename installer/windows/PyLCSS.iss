@@ -34,6 +34,7 @@ SetupIconFile={#StagingRoot}\launcher\PyLCSS.ico
 WizardImageFile={#StagingRoot}\launcher\PyLCSS-wizard.png
 WizardSmallImageFile={#StagingRoot}\launcher\PyLCSS-wizard-small.png
 SetupLogging=yes
+ChangesAssociations=yes
 UninstallDisplayIcon={app}\PyLCSS.exe
 VersionInfoVersion={#AppVersion}
 VersionInfoCompany={#AppPublisher}
@@ -79,6 +80,24 @@ Type: filesandordirs; Name: "{app}\app\pylcss"
 Type: filesandordirs; Name: "{app}\app\data"
 Type: filesandordirs; Name: "{app}\app\scripts"
 
+[Registry]
+Root: HKA; Subkey: "Software\Classes\.study"; ValueType: string; ValueData: "PyLCSS.Study"; Flags: createvalueifdoesntexist; Components: cae; Check: NoDefaultAssociation('.study')
+Root: HKA; Subkey: "Software\Classes\.study\OpenWithProgids"; ValueType: string; ValueName: "PyLCSS.Study"; Flags: uninsdeletevalue; Components: cae
+Root: HKA; Subkey: "Software\Classes\PyLCSS.Study"; ValueType: string; ValueData: "PyLCSS Study"; Flags: uninsdeletekey; Components: cae
+Root: HKA; Subkey: "Software\Classes\PyLCSS.Study\DefaultIcon"; ValueType: string; ValueData: """{app}\PyLCSS.exe"",0"; Components: cae
+Root: HKA; Subkey: "Software\Classes\PyLCSS.Study\shell\open\command"; ValueType: string; ValueData: """{app}\PyLCSS.exe"" --skip-update-check ""%1"""; Components: cae
+Root: HKA; Subkey: "Software\Classes\.caeproj"; ValueType: string; ValueData: "PyLCSS.CAEProject"; Flags: createvalueifdoesntexist; Components: cae; Check: NoDefaultAssociation('.caeproj')
+Root: HKA; Subkey: "Software\Classes\.caeproj\OpenWithProgids"; ValueType: string; ValueName: "PyLCSS.CAEProject"; Flags: uninsdeletevalue; Components: cae
+Root: HKA; Subkey: "Software\Classes\PyLCSS.CAEProject"; ValueType: string; ValueData: "PyLCSS CAE Project"; Flags: uninsdeletekey; Components: cae
+Root: HKA; Subkey: "Software\Classes\PyLCSS.CAEProject\DefaultIcon"; ValueType: string; ValueData: """{app}\PyLCSS.exe"",0"; Components: cae
+Root: HKA; Subkey: "Software\Classes\PyLCSS.CAEProject\shell\open\command"; ValueType: string; ValueData: """{app}\PyLCSS.exe"" --skip-update-check ""%1"""; Components: cae
+
+; Clear PyLCSS handlers if CAE is deselected during reinstall.
+Root: HKA; Subkey: "Software\Classes\.study\OpenWithProgids"; ValueName: "PyLCSS.Study"; Flags: deletevalue dontcreatekey; Components: not cae
+Root: HKA; Subkey: "Software\Classes\PyLCSS.Study"; Flags: deletekey dontcreatekey; Components: not cae
+Root: HKA; Subkey: "Software\Classes\.caeproj\OpenWithProgids"; ValueName: "PyLCSS.CAEProject"; Flags: deletevalue dontcreatekey; Components: not cae
+Root: HKA; Subkey: "Software\Classes\PyLCSS.CAEProject"; Flags: deletekey dontcreatekey; Components: not cae
+
 [Icons]
 Name: "{group}\PyLCSS"; Filename: "{app}\PyLCSS.exe"; WorkingDir: "{app}\app"
 Name: "{group}\PyLCSS MDAO"; Filename: "{app}\PyLCSS.exe"; Parameters: "--workspace mdao"; WorkingDir: "{app}\app"; Components: mdao
@@ -96,6 +115,11 @@ Type: filesandordirs; Name: "{app}\app\external_solvers"
 Type: filesandordirs; Name: "{app}\install"
 
 [Code]
+function NoDefaultAssociation(const Extension: String): Boolean;
+begin
+  Result := not RegValueExists(HKCR, Extension, '');
+end;
+
 function SelectedWorkspaces(): String;
 begin
   if WizardIsComponentSelected('mdao') and WizardIsComponentSelected('cae') then

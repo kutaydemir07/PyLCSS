@@ -9,6 +9,7 @@ import math
 
 import numpy as np
 import vtk
+from PySide6 import QtCore
 
 from .boundary_visuals import (
     BC_PALETTE,
@@ -144,24 +145,59 @@ def _prepared_lattice_polydata(mesh, *, section=False):
     return poly
 
 
-def _stress_display_range(values, stress_location=""):
-    """Return a useful contour range without hiding the reported raw peak.
+STRESS_SCALE_CHOICES = ("Auto", "Peak", "P99.5", "P99", "P95")
+_STRESS_SCALE_PERCENTILES = {"P99.5": 99.5, "P99": 99.0, "P95": 95.0}
 
-    CalculiX solid stresses are extrapolated from integration points to nodes.
-    At idealized fixed or bonded free edges, one or two extrapolated nodal
-    values can be orders of magnitude above the surrounding structural field.
-    Using that mathematical singularity as the mapper maximum collapses the
-    useful contour into one blue band.  Clip only the *display* range for this
-    explicitly identified result type; result tables and extrema still retain
-    the unmodified peak.
+
+def parse_stress_scale(text):
+    """Normalise a stress scale choice: a preset name or an upper limit in MPa.
+
+    Returns the preset name, the limit as a positive float, or None if invalid.
+    """
+    raw = str(text or "").strip()
+    for name in STRESS_SCALE_CHOICES:
+        if raw.lower() == name.lower():
+            return name
+    try:
+        limit = float(raw.lower().replace("mpa", "").strip())
+    except ValueError:
+        return None
+    return limit if np.isfinite(limit) and limit > 0.0 else None
+
+
+def _stress_display_range(values, stress_location="", scale="Auto"):
+    """Return ``(minimum, maximum, note)`` for the stress contour.
+
+    *scale* is a preset of ``STRESS_SCALE_CHOICES`` or an upper limit in MPa.
+    *note* names a clipped upper end for the scalar bar ("" when the full range
+    is shown). Result tables and extrema always keep the raw peak.
+
+    ``Auto`` guards against extrapolation artefacts: CalculiX solid stresses
+    are extrapolated from integration points to nodes, so at idealized fixed or
+    bonded free edges one or two nodal values can be far above the surrounding
+    field. Using such a singularity as the maximum collapses the contour into
+    one blue band, so the range is clipped to P99.5 when the peak is more than
+    three times higher.
     """
     finite = np.asarray(values, dtype=float).reshape(-1)
     finite = finite[np.isfinite(finite)]
     if finite.size == 0:
-        return 0.0, 1.0, False
+        return 0.0, 1.0, ""
 
     minimum = float(np.min(finite))
     maximum = float(np.max(finite))
+    if isinstance(scale, (int, float)) and not isinstance(scale, bool):
+        if scale > minimum:
+            return minimum, float(scale), "" if scale >= maximum else f"max {scale:g} MPa"
+        return minimum, maximum, ""
+    if scale in _STRESS_SCALE_PERCENTILES:
+        robust = float(np.percentile(finite, _STRESS_SCALE_PERCENTILES[scale]))
+        if minimum < robust < maximum:
+            return minimum, robust, scale
+        return minimum, maximum, ""
+    if scale == "Peak":
+        return minimum, maximum, ""
+
     location = str(stress_location or "").strip().lower()
     if (
         (location == "nodal_extrapolated" or "element-nodal" in location)
@@ -174,16 +210,13 @@ def _stress_display_range(values, stress_location=""):
             robust_maximum > minimum
             and maximum > 3.0 * robust_maximum
         ):
-            return minimum, robust_maximum, True
-    return minimum, maximum, False
+            return minimum, robust_maximum, f"P{_NODAL_STRESS_DISPLAY_PERCENTILE:g}"
+    return minimum, maximum, ""
 
 
-def _stress_scalar_bar_title(display_clipped):
-    if display_clipped:
-        return (
-            "Von Mises Stress\n"
-            f"(MPa; display P{_NODAL_STRESS_DISPLAY_PERCENTILE:g})"
-        )
+def _stress_scalar_bar_title(note=""):
+    if note:
+        return f"Von Mises Stress\n(MPa; display {note})"
     return "Von Mises Stress (MPa)"
 
 
@@ -1777,7 +1810,7 @@ class SimulationRenderingMixin:
 
             if dataset.GetPointData().GetScalars() is not None:
                 scalars = dataset.GetPointData().GetScalars()
-                stress_display_clipped = False
+                stress_display_clipped = ""
                 if locked_scalar_range is not None:
                     min_val, max_val = locked_scalar_range
                 elif (
@@ -1794,7 +1827,10 @@ class SimulationRenderingMixin:
                         min_val,
                         max_val,
                         stress_display_clipped,
-                    ) = _stress_display_range(stress_for_range, stress_location)
+                    ) = _stress_display_range(
+                        stress_for_range, stress_location,
+                        getattr(self, "_stress_scale_choice", "Auto"),
+                    )
                 else:
                     min_val, max_val = scalars.GetRange()
 
@@ -1879,7 +1915,7 @@ class SimulationRenderingMixin:
                     mapper.SetLookupTable(lut)
                     self._update_scalar_bar("Factor of Safety", min_s, max_s, lut)
                 else:
-                    stress_display_clipped = False
+                    stress_display_clipped = ""
                     if locked_scalar_range is not None:
                         min_s, max_s = locked_scalar_range
                     else:
@@ -1887,7 +1923,10 @@ class SimulationRenderingMixin:
                             min_s,
                             max_s,
                             stress_display_clipped,
-                        ) = _stress_display_range(stress_for_range, stress_location)
+                        ) = _stress_display_range(
+                            stress_for_range, stress_location,
+                            getattr(self, "_stress_scale_choice", "Auto"),
+                        )
 
                     if max_s - min_s < 1e-10:
                         max_s = min_s + 1.0

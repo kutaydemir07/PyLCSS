@@ -161,7 +161,10 @@ def collect_overlay(study, cache) -> ConditionOverlay:
         try:
             part, target, _mesh = _selection_target(study, load, cache, use_mesh=False)
             selection = _resolve(load, target) if load.needs_selection() else None
-            record = load.payload(selection)
+            if study.kind == "fea" and study.mesh.get_property("mesh_type") in {"Shell", "Beam"}:
+                record = load.payload(selection, section_moment=True)
+            else:
+                record = load.payload(selection)
         except (StudyError, ValueError) as exc:
             overlay.problems.append(str(exc))
             continue
@@ -241,6 +244,7 @@ def collect_overlay(study, cache) -> ConditionOverlay:
                     "vector": vector,
                     "magnitude_N": magnitude,
                     "quantity_type": "force",
+                    "load_kind": kind,
                     # One label per load, not one per selected face.
                     "label": f"F {_format_force(magnitude)}" if index == 0 else None,
                     "_suppress_label": index > 0,

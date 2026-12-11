@@ -440,6 +440,17 @@ def cad_facets_matching_geometries(mesh,geometries):
     return nodes_matching_geometries(mesh,geometries,return_facets=True)
 
 
+TET_FACE_CORNERS = np.asarray(((0, 1, 2), (0, 1, 3), (1, 2, 3), (0, 2, 3)), dtype=int)
+
+
+def external_tet_face_data(cells: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return unique boundary face node triples and their (element, face) owners."""
+    face_nodes = np.sort(cells[:, TET_FACE_CORNERS], axis=-1).reshape(-1, 3)
+    _, inverse, counts = np.unique(face_nodes, axis=0, return_inverse=True, return_counts=True)
+    exterior = np.flatnonzero(counts[inverse.reshape(-1)] == 1)
+    return face_nodes[exterior], np.column_stack((exterior // 4, exterior % 4 + 1))
+
+
 def tet_face_sets_for_geometries(
     mesh: Any,
     geometries: Sequence[Any],
@@ -448,45 +459,26 @@ def tet_face_sets_for_geometries(
     """Return 1-based CalculiX element/face ids on selected CAD boundaries."""
     if mesh is None or not hasattr(mesh, "p") or not hasattr(mesh, "t"):
         return []
+    if len(geometries) == 1 and isinstance(geometries[0], Mapping):
+        stored_faces = geometries[0].get("tet_faces")
+        if stored_faces is not None:
+            return [(int(element), int(face)) for element, face in stored_faces
+                    if 1 <= int(element) <= mesh.t.shape[1] and 1 <= int(face) <= 4]
     resolved_tolerance = getattr(mesh, 'geometry_selection_tolerance_mm', None)
     if resolved_tolerance is not None:
         tolerance = min(float(tolerance), float(resolved_tolerance))
     try:
-        points, cells = mesh_to_tet4(mesh, [])
+        _, cells = mesh_to_tet4(mesh, [])
     except SolverBackendError:
         return []
 
-    # CalculiX C3D4 S1..S4 local face-node positions.
-    local_faces = np.asarray(
-        ((0, 1, 2), (0, 1, 3), (1, 2, 3), (0, 2, 3)),
-        dtype=int,
-    )
-    owners: dict[tuple[int, int, int], list[tuple[int, int]]] = {}
-    for element_index, cell in enumerate(cells):
-        for face_index, local_nodes in enumerate(local_faces):
-            sorted_nodes = sorted(int(value) for value in cell[local_nodes])
-            key = (sorted_nodes[0], sorted_nodes[1], sorted_nodes[2])
-            owners.setdefault(key, []).append((element_index, face_index))
-
+    exterior_nodes, owners = external_tet_face_data(cells)
     native_facets=cad_facets_matching_geometries(mesh,geometries)
-    native_keys=(set(tuple(sorted(map(int,face))) for face in mesh.facets[:,native_facets].T)
-                 if native_facets is not None else None)
-    selected_nodes = set(
-        int(value)
-        for value in nodes_matching_geometries(
-            mesh,
-            geometries,
-            tolerance=tolerance,
-        )
-    )
-    result: list[tuple[int, int]] = []
-    for node_key, face_owners in owners.items():
-        if len(face_owners) != 1:
-            continue
-        if native_keys is not None and node_key not in native_keys:
-            continue
-        if native_keys is None and not set(node_key).issubset(selected_nodes):
-            continue
-        element_index, face_index = face_owners[0]
-        result.append((element_index + 1, face_index + 1))
-    return result
+    if native_facets is not None:
+        native_keys = set(map(tuple, np.sort(mesh.facets[:, native_facets].T, axis=1)))
+        matched = np.fromiter((tuple(face) in native_keys for face in exterior_nodes),
+                              dtype=bool, count=len(exterior_nodes))
+    else:
+        selected_nodes = nodes_matching_geometries(mesh, geometries, tolerance=tolerance)
+        matched = np.all(np.isin(exterior_nodes, selected_nodes), axis=1)
+    return [(int(element) + 1, int(face)) for element, face in owners[matched]]

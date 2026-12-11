@@ -958,6 +958,71 @@ class DetailedResultsWidget(QtWidgets.QWidget):
 
         data = self._data
         rtype = data.get("type", "")
+        shape_opt = data.get("shape_opt") or {}
+        trials = shape_opt.get("history") or []
+        if trials:
+            selected = shape_opt.get("selected_evaluation")
+            rows = [
+                ["Baseline" if trial["eval"] == 0 else str(trial["eval"]),
+                 "Selected" if trial["eval"] == selected else "",
+                 _fmt(trial.get("mass_kg"), "kg"), _fmt(trial.get("metric_stress_mpa"), "MPa"),
+                 _fmt(trial.get("peak_displacement_mm"), "mm"), _fmt(trial.get("objective")),
+                 ", ".join(_fmt(value) for value in trial.get("values", [])),
+                 str(trial.get("status") or "")]
+                for trial in trials
+            ]
+            table = self._create_table(
+                ["Evaluation", "Design", "Mass", "Stress metric", "Displacement", "Objective",
+                 "Variable values", "Status / rejection reason"], rows, is_dark=self._is_dark(),
+            )
+            table.setWordWrap(True)
+            table.setTextElideMode(QtCore.Qt.ElideNone)
+            table.verticalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeToContents)
+            self._subtabs_tables.addTab(table, "Design trials")
+            metrics = shape_opt.get("optimized") or {}
+            constraint_rows = [
+                [name, _fmt(metrics.get(metric), unit), _fmt(limit, unit),
+                 _fmt(float(limit) - float(metrics[metric]), unit) if metrics.get(metric) is not None else "—"]
+                for name, metric, limit, unit in (
+                    ("Stress metric", "metric_stress_mpa", shape_opt.get("stress_limit_mpa"), "MPa"),
+                    ("Displacement", "peak_displacement_mm", shape_opt.get("displacement_limit_mm"), "mm"),
+                    ("Mass", "mass_kg", shape_opt.get("mass_limit_kg"), "kg"),
+                ) if limit
+            ]
+            if constraint_rows:
+                self._subtabs_tables.addTab(self._create_table(
+                    ["Constraint", "Selected value", "Upper limit", "Margin"],
+                    constraint_rows, is_dark=self._is_dark(),
+                ), "Constraints")
+        verification = data.get("cad_verification") or shape_opt.get("verification") or {}
+        convergence = data.get("mesh_convergence") or {}
+        if convergence:
+            self._subtabs_tables.addTab(self._create_table(
+                ["Element size (mm)", f"{convergence['response']} ({convergence['unit']})",
+                 f"Change (%) · Target {convergence['target_pct']:g}%"],
+                [[_fmt(level["size_mm"]), _fmt(level["value"]), _fmt(level["change_pct"])]
+                 for level in convergence["levels"]],
+                is_dark=self._is_dark(),
+            ), "Mesh Convergence")
+        responses = verification.get("scoped_responses") or data.get("scoped_responses") or []
+        if responses:
+            rows = [
+                [row["case"], row["scope"], row["response"], _fmt(row["value"], row["unit"]),
+                 _fmt(row["limit"], row["unit"]), _fmt(row["limit"] - row["value"], row["unit"])]
+                for row in responses
+            ]
+            self._subtabs_tables.addTab(self._create_table(
+                ["Case", "Selection", "Response", "Value", "Limit", "Margin"],
+                rows, is_dark=self._is_dark(),
+            ), "Regional Limits")
+        if verification.get("results"):
+            rows = [[row["case"], _fmt(row["stress_mpa"], "MPa"), _fmt(row["peak_stress_mpa"], "MPa"),
+                     _fmt(row["displacement_mm"], "mm"), _fmt(row["mass_kg"], "kg"), row["untied_nodes"]]
+                    for row in verification["results"]]
+            self._subtabs_tables.addTab(self._create_table(
+                ["Case", "Stress metric", "Peak stress", "Displacement", "Mass", "Untied nodes"],
+                rows, is_dark=self._is_dark(),
+            ), "Independent FEA")
 
         cases = data.get("case_comparison") or []
         if len(cases) > 1:
@@ -1028,6 +1093,19 @@ class DetailedResultsWidget(QtWidgets.QWidget):
 
         analysis = fea_result(data)
         detail_data = analysis or data
+        comparison = detail_data.get("mesh_comparison") or {}
+        if comparison:
+            baseline = comparison["baseline"]
+            rows = [
+                [label, sample["elements"], _fmt(sample["stress_mpa"], "MPa"),
+                 _fmt(sample["peak_displacement_mm"], "mm"), _fmt(sample["distance_mm"], "mm"),
+                 ", ".join(_fmt(x) for x in sample["sampled_point_mm"])]
+                for label, sample in (("Reference mesh", baseline), ("Refined mesh", comparison))
+            ]
+            self._subtabs_tables.addTab(self._create_table(
+                ["Mesh", "Elements", "Nearest-node stress", "Peak displacement", "Offset from reference",
+                 "Sample X, Y, Z (mm)"], rows, is_dark=self._is_dark(),
+            ), "Fixed-Point Mesh Comparison")
         levels = (analysis.get("convergence_study") or {}).get("levels") or []
         if levels:
             rows = [[level.get("refine", "—"), level.get("n_nodes", "—"), level.get("n_elements", "—"),
@@ -1057,7 +1135,7 @@ class DetailedResultsWidget(QtWidgets.QWidget):
         # 2. Assembly Interfaces Table (Tied contact)
         connections = detail_data.get("connections")
         if isinstance(connections, list) and connections:
-            cols = ["Component Pair", "Connection Type", "Search Tolerance", "Defined By"]
+            cols = ["Component Pair", "Connection Type", "Search Tolerance", "Bounding Box Gap", "Defined By"]
             rows = []
             for conn in connections:
                 if not isinstance(conn, dict):
@@ -1066,8 +1144,14 @@ class DetailedResultsWidget(QtWidgets.QWidget):
                 tol = _fmt(conn.get("search_tolerance_mm"), "mm")
                 status = ("User defined" if conn.get("review_status") == "user_defined"
                           else "Automatic (review)")
-                rows.append([pair, str(conn.get("label") or "Bonded"), tol, status])
+                rows.append([pair, str(conn.get("label") or "Bonded"), tol,
+                             _fmt(conn.get("bounding_box_gap_mm"), "mm"), status])
             self._subtabs_tables.addTab(self._create_table(cols, rows, is_dark=self._is_dark()), "Assembly Interfaces")
+        missed_nodes = (detail_data.get("tie_diagnostics") or {}).get("missed_solver_node_ids")
+        if missed_nodes:
+            self._subtabs_tables.addTab(self._create_table(
+                ["CalculiX node"], [[str(node)] for node in missed_nodes], is_dark=self._is_dark(),
+            ), "Untied Nodes")
 
         # 3. Load Cases Table (TopOpt Multi-load & Cases)
         optimization = data.get("topology_source") or data
@@ -1335,6 +1419,26 @@ class DetailedResultsWidget(QtWidgets.QWidget):
         has_any_plot = False
         is_dark = self._is_dark()
         plot_bg = "#181b22" if is_dark else "#ffffff"
+        shape_opt = data.get("shape_opt") or {}
+        trials = shape_opt.get("history") or []
+        for key, title, unit, limit in (
+            ("metric_stress_mpa", "Stress metric", "MPa", shape_opt.get("stress_limit_mpa")),
+            ("mass_kg", "Mass", "kg", shape_opt.get("mass_limit_kg")),
+            ("peak_displacement_mm", "Displacement", "mm", shape_opt.get("displacement_limit_mm")),
+        ):
+            points = [(row["eval"], row[key]) for row in trials
+                      if row.get(key) is not None and np.isfinite(row[key])]
+            if len(points) < 2:
+                continue
+            plot = pg.PlotWidget(background=plot_bg)
+            self._configure_plot(plot, "Design evaluation", f"{title} ({unit})")
+            x, y = zip(*points)
+            plot.plot(x, y, symbol="o", pen=pg.mkPen("#58a6ff" if is_dark else "#0969da", width=2))
+            if limit:
+                plot.addItem(pg.InfiniteLine(pos=limit, angle=0, label="Upper limit",
+                    pen=pg.mkPen("#f85149", width=1, style=QtCore.Qt.DashLine)))
+            self._subtabs_graphs.addTab(plot, title)
+            has_any_plot = True
 
         # Each optimization response has its own units and interpretation.
         optimization = data.get("topology_source") or data

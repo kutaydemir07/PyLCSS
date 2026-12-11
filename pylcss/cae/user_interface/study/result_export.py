@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import json
+
 from datetime import datetime
 
 import numpy as np
@@ -180,6 +182,13 @@ def simulation_export_payload(study_name: str, result: dict, *, include_json: bo
         10: "tetra10",
     }
     cell_type = cell_type_map.get(nodes_per_cell, f"{nodes_per_cell}-node")
+    cell_blocks = getattr(mesh, "cell_blocks", None) if result.get("structural_elements") else None
+    if cell_blocks:
+        if len(cell_blocks) == 1:
+            cell_type, cells = cell_blocks[0]
+            cell_blocks = None
+        else:
+            cell_type = "mixed"
 
     def _as_numeric_array(value):
         if value is None:
@@ -188,6 +197,14 @@ def simulation_export_payload(study_name: str, result: dict, *, include_json: bo
         if arr.size == 0 or arr.dtype == object:
             return None
         return arr
+
+    def as_json_list(values):
+        array = np.asarray(values)
+        if array.dtype.kind == "f":
+            finite = np.isfinite(array)
+            if not finite.all():
+                return np.where(finite, array, None).tolist()
+        return array.tolist()
 
     point_data = {}
     cell_data = {}
@@ -230,6 +247,11 @@ def simulation_export_payload(study_name: str, result: dict, *, include_json: bo
             point_data["stress"] = stress
         elif stress.ndim == 1 and stress.size == n_cells:
             cell_data["stress"] = stress
+    for key in ("stress_tensor", "strain_tensor", "nodal_force", "equiv_strain",
+                "stress_error_pct", "safety_factor", "ener_nodal", "contact_pressure_mpa", "contact_opening_mm"):
+        values = _as_numeric_array(result.get(key))
+        if values is not None and values.ndim > 0 and values.shape[0] == n_points:
+            point_data[key] = values
 
     density = _as_numeric_array(result.get("density"))
     if density is not None:
@@ -347,13 +369,22 @@ def simulation_export_payload(study_name: str, result: dict, *, include_json: bo
         "point_count": int(n_points),
         "cell_count": int(n_cells),
     }
-    for key in ("load_case", "stress_location", "peak_stress_case", "peak_displacement_case"):
+    for key in ("load_case", "stress_location", "structural_elements", "peak_stress_case", "peak_displacement_case"):
         if result.get(key) is not None:
             metadata[key] = str(result[key])
     if result.get("is_envelope"):
         metadata["envelope_cases"] = list(result["envelope_cases"])
     if result.get("type") == "modal":
         metadata["mode_shape_amplitude"] = "relative"
+    if result.get("type") in {"fea", "external_solver", "modal"}:
+        metadata.update(
+            length_unit="mm", force_unit="N", stress_unit="MPa", strain_unit="1",
+            mass_unit="tonne", energy_unit="N·mm", frequency_unit="Hz",
+            displacement_unit="relative" if result.get("type") == "modal" else "mm",
+            stress_tensor_components="XX, YY, ZZ, XY, YZ, ZX",
+            strain_tensor_components="XX, YY, ZZ, XY, YZ, ZX",
+            nodal_energy_density_unit="N·mm/mm³",
+        )
 
     summary = {}
     for key in (
@@ -421,20 +452,33 @@ def simulation_export_payload(study_name: str, result: dict, *, include_json: bo
             for k, v in shape_opt.items()
             if k != "morphed_component_meshes"
         }
+    diagnostics = result.get("tie_diagnostics")
+    if isinstance(diagnostics, dict):
+        json_payload["tie_diagnostics"] = diagnostics
+    if "scoped_responses" in result:
+        json_payload["scoped_responses"] = result["scoped_responses"]
+    for key in ("mesh_comparison", "mesh_convergence", "cad_verification"):
+        if isinstance(result.get(key), dict):
+            json_payload[key] = result[key]
     if include_json:
         json_payload["mesh"] = {
             "points": points.tolist(),
             "cell_type": cell_type,
-            "cells": cells.tolist(),
         }
+        if cell_blocks:
+            json_payload["mesh"]["cell_blocks"] = [
+                {"cell_type": name, "cells": block.tolist()} for name, block in cell_blocks
+            ]
+        else:
+            json_payload["mesh"]["cells"] = cells.tolist()
         json_payload["point_data"] = {
-            name: np.asarray(values).tolist() for name, values in point_data.items()
+            name: as_json_list(values) for name, values in point_data.items()
         }
         json_payload["cell_data"] = {
-            name: np.asarray(values).tolist() for name, values in cell_data.items()
+            name: as_json_list(values) for name, values in cell_data.items()
         }
         json_payload["history"] = {
-            name: np.asarray(values).tolist() for name, values in history.items()
+            name: as_json_list(values) for name, values in history.items()
         }
         if recovered_shape is not None:
             json_payload["recovered_shape"] = {
@@ -442,16 +486,37 @@ def simulation_export_payload(study_name: str, result: dict, *, include_json: bo
                 "faces": recovered_shape["faces"].tolist(),
             }
 
-    hdf5_datasets = {
-        "mesh/points": points,
-        "mesh/cells": cells,
-    }
+    hdf5_datasets = {"mesh/points": points}
+    if cell_blocks:
+        for index, (name, block) in enumerate(cell_blocks):
+            hdf5_datasets[f"mesh/cell_blocks/{index}/{name}"] = block
+    else:
+        hdf5_datasets["mesh/cells"] = cells
     for name, values in point_data.items():
         hdf5_datasets[f"point_data/{name}"] = np.asarray(values)
     for name, values in cell_data.items():
         hdf5_datasets[f"cell_data/{name}"] = np.asarray(values)
     for name, values in history.items():
         hdf5_datasets[f"history/{name}"] = np.asarray(values)
+    if "shape_opt" in json_payload:
+        hdf5_datasets["optimization/report_json"] = np.frombuffer(
+            json.dumps(json_payload["shape_opt"], ensure_ascii=False).encode("utf-8"), dtype=np.uint8,
+        )
+    if "scoped_responses" in json_payload:
+        hdf5_datasets["optimization/scoped_responses_json"] = np.frombuffer(
+            json.dumps(json_payload["scoped_responses"], ensure_ascii=False, allow_nan=False).encode("utf-8"),
+            dtype=np.uint8,
+        )
+    for key in ("mesh_comparison", "mesh_convergence", "cad_verification"):
+        if key in json_payload:
+            hdf5_datasets[f"verification/{key}_json"] = np.frombuffer(
+                json.dumps(json_payload[key], ensure_ascii=False, allow_nan=False).encode("utf-8"),
+                dtype=np.uint8,
+            )
+    if isinstance(diagnostics, dict):
+        hdf5_datasets["connections/missed_solver_node_ids"] = np.asarray(
+            diagnostics.get("missed_solver_node_ids") or [], dtype=np.int64,
+        )
     if recovered_shape is not None:
         hdf5_datasets["recovered_shape/vertices"] = recovered_shape["vertices"]
         hdf5_datasets["recovered_shape/faces"] = recovered_shape["faces"]

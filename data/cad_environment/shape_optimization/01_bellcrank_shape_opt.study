@@ -99,8 +99,9 @@
   ],
   "loads": [
     {
-      "name": "Tip Load 4.0 kN",
+      "name": "Tip Load (-1 kN Y, -4 kN Z)",
       "settings": {
+        "force_y": -1000.0,
         "force_z": -4000.0
       },
       "selection": {
@@ -115,7 +116,7 @@
     "title": "Aerospace Bellcrank Lever — Shape Optimization",
     "purpose": "Reduce peak von Mises stress at the 90° inner elbow of a 10 mm thick steel bellcrank lever (imported STEP, no FreeCAD required) from 343.8 MPa (yielding) down to <= 170 MPa at minimum mass using Meta Nevergrad (NGOpt) and CalculiX.",
     "engineering_decision": "Determine the localized knee contour reinforcement and smooth free-shape/FFD arm taper that achieves a 1.47+ yield safety factor with minimal mass growth.",
-    "baseline": "Ready to run: 10 mm thick L-shaped bellcrank in structural steel (Sy = 250 MPa), fixed at the pivot bore and vertical actuator pin bore, loaded with 4.0 kN downward at the horizontal tip bore. Baseline peak stress is 343.8 MPa (SF = 0.73, mass 0.610 kg).",
+    "baseline": "The 10 mm structural-steel bellcrank is fixed at the pivot and vertical actuator bores. The horizontal tip bore receives -1.0 kN in Y and -4.0 kN in Z. The reference baseline is 343.8 MPa and 0.610 kg.",
     "design_variables": [
       "Knee Boss Contour (±X): localized symmetric thickness morph around the elbow [0 .. 9 mm]",
       "Stress-Guided Free-Shape: automatic normal growth driven by baseline hotspot stress [-1.5 .. 8 mm]",
@@ -123,18 +124,18 @@
       "Vertical Arm FFD (X): quadratic Bernstein contour taper along +Z [-2.5 .. 5 mm]"
     ],
     "load_cases": [
-      "Pivot bore (Ø22 mm) and vertical actuator bore (Ø16 mm) fixed; 4.0 kN downward force (-Z) on horizontal tip bore (Ø16 mm)."
+      "Pivot and vertical actuator bores fixed. Tip bore force components are -1.0 kN in Y and -4.0 kN in Z."
     ],
     "fidelity": "Linear-elastic Tet10 CalculiX FEA with C²-smooth mesh morphing and automatic Jacobian verification. Support and load bore faces remain frozen during Free-Shape and FFD morphing.",
     "visual_target": "Inspect Von Mises Stress (<= 170 MPa across the inner elbow) and switch the 3D field to Shape Change (mm) to see smooth material growth concentrated at the stressed knee.",
     "workflow": [
       "Open the Optimization page to review the 170 MPa stress constraint and four Shape variables.",
-      "Run the study (Meta Nevergrad NGOpt, 16 evaluations in an isolated background worker, ~30 s).",
-      "Inspect Von Mises Stress and Shape Change (mm) in the 3D viewer, then export the optimized STL."
+      "Run the baseline and 16 design trials.",
+      "Inspect von Mises stress and Shape Change (mm) in the 3D viewer. Export STL or STEP. The STEP export can use faceted surfaces when a smooth surface fit cannot be closed."
     ],
     "acceptance_criteria": [
-      "Feasible design satisfying Peak Nodal Von Mises <= 170 MPa (reference run: 169.3 MPa, SF = 1.48).",
-      "Minimal mass penalty (reference run: 0.610 kg -> 0.621 kg, +1.7% mass for -50.8% stress).",
+      "Reference selected trial reaches 141.7 MPa with a minimum yield safety factor of 1.76.",
+      "The reference mass changes from 0.610 kg to 0.761 kg.",
       "Zero inverted or folded Tet10 elements."
     ]
   }

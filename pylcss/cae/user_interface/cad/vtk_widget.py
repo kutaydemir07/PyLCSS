@@ -17,12 +17,14 @@ class VTKRenderWidget(QVTKRenderWindowInteractor):
     """
 
     _render_requested = QtCore.Signal()
+    left_clicked = QtCore.Signal(int, int, bool, bool)
 
     def __init__(self, parent=None):
         # Qt sends native-window events during the base constructor.
         self._closed = False
         self._context_active = False
         self._bound_window_id = None
+        self._click_start = None
         super().__init__(parent)
         self._render_requested.connect(
             self._schedule_render, QtCore.Qt.ConnectionType.QueuedConnection
@@ -101,6 +103,41 @@ class VTKRenderWidget(QVTKRenderWindowInteractor):
     def resizeEvent(self, event):
         if not self._closed:
             super().resizeEvent(event)
+
+    def mousePressEvent(self, event):
+        self._click_start = None
+        if (
+            event.type() == QtCore.QEvent.Type.MouseButtonPress
+            and event.button() == QtCore.Qt.MouseButton.LeftButton
+            and not (event.modifiers() & ~(QtCore.Qt.ControlModifier | QtCore.Qt.ShiftModifier))
+        ):
+            self._click_start = event.position()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._click_start is not None and self._moved_past_click(event):
+            self._click_start = None
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        clicked = (
+            self._click_start is not None
+            and event.button() == QtCore.Qt.MouseButton.LeftButton
+            and not self._moved_past_click(event)
+            and self.rect().contains(event.position().toPoint())
+        )
+        self._click_start = None
+        super().mouseReleaseEvent(event)
+        if clicked:
+            mods = event.modifiers()
+            self.left_clicked.emit(
+                *self._Iren.GetEventPosition(),
+                bool(mods & QtCore.Qt.ControlModifier), bool(mods & QtCore.Qt.ShiftModifier),
+            )
+
+    def _moved_past_click(self, event):
+        distance = (event.position() - self._click_start).manhattanLength()
+        return distance >= QtWidgets.QApplication.startDragDistance()
 
     def CreateTimer(self, obj, event):
         if not self._closed and self._context_active and self.isVisible():
