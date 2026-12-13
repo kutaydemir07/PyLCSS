@@ -968,11 +968,15 @@ class DetailedResultsWidget(QtWidgets.QWidget):
                  _fmt(trial.get("mass_kg"), "kg"), _fmt(trial.get("metric_stress_mpa"), "MPa"),
                  _fmt(trial.get("peak_displacement_mm"), "mm"), _fmt(trial.get("objective")),
                  ", ".join(_fmt(value) for value in trial.get("values", [])),
-                 str(trial.get("status") or "")]
+                 str(trial.get("status") or "")
+                 + (" · asked design failed the mesh check; pulled back toward the baseline"
+                    if trial.get("repaired_from") else "")
+                 + (f" · same design as trial {trial['reused_evaluation']}"
+                    if trial.get("reused_evaluation") is not None else "")]
                 for trial in trials
             ]
             table = self._create_table(
-                ["Evaluation", "Design", "Mass", "Stress metric", "Displacement", "Objective",
+                ["Trial", "Design", "Mass", "Stress metric", "Displacement", "Objective",
                  "Variable values", "Status / rejection reason"], rows, is_dark=self._is_dark(),
             )
             table.setWordWrap(True)
@@ -982,16 +986,20 @@ class DetailedResultsWidget(QtWidgets.QWidget):
             metrics = shape_opt.get("optimized") or {}
             constraint_rows = [
                 [name, _fmt(metrics.get(metric), unit), _fmt(limit, unit),
-                 _fmt(float(limit) - float(metrics[metric]), unit) if metrics.get(metric) is not None else "—"]
+                 _fmt(float(limit) - float(metrics[metric]), unit) if metrics.get(metric) is not None else "—",
+                 ("Violated" if float(metrics[metric]) > float(limit) * 1.000001
+                  else "Active (within 2 %)" if float(metrics[metric]) >= 0.98 * float(limit)
+                  else "Inactive") if metrics.get(metric) is not None else "—"]
                 for name, metric, limit, unit in (
-                    ("Stress metric", "metric_stress_mpa", shape_opt.get("stress_limit_mpa"), "MPa"),
+                    ("Stress metric", "metric_stress_mpa",
+                     shape_opt.get("stress_design_limit_mpa", shape_opt.get("stress_limit_mpa")), "MPa"),
                     ("Displacement", "peak_displacement_mm", shape_opt.get("displacement_limit_mm"), "mm"),
                     ("Mass", "mass_kg", shape_opt.get("mass_limit_kg"), "kg"),
                 ) if limit
             ]
             if constraint_rows:
                 self._subtabs_tables.addTab(self._create_table(
-                    ["Constraint", "Selected value", "Upper limit", "Margin"],
+                    ["Constraint", "Selected value", "Upper limit", "Margin", "State"],
                     constraint_rows, is_dark=self._is_dark(),
                 ), "Constraints")
         verification = data.get("cad_verification") or shape_opt.get("verification") or {}
@@ -1421,23 +1429,83 @@ class DetailedResultsWidget(QtWidgets.QWidget):
         plot_bg = "#181b22" if is_dark else "#ffffff"
         shape_opt = data.get("shape_opt") or {}
         trials = shape_opt.get("history") or []
+        selected_eval = shape_opt.get("selected_evaluation")
+        line_col = "#58a6ff" if is_dark else "#0969da"
+        ok_col, bad_col = ("#3fb950", "#8b949e") if is_dark else ("#1a7f37", "#6e7781")
+        analysed = [row for row in trials if row.get("mass_kg") is not None]
+
+        # Convergence: the best feasible objective found so far, trial by trial.
+        objective_name = str(shape_opt.get("objective") or "Minimize Mass")
+        objective_axis = {
+            "Minimize Mass": ("Mass", "kg"),
+            "Minimize Peak Stress": ("Stress metric", "MPa"),
+            "Minimize Compliance": ("Compliance", "N·mm"),
+            "Minimize Displacement": ("Displacement", "mm"),
+        }.get(objective_name, ("Objective", ""))
+        best_x, best_y, best = [], [], None
+        for row in analysed:
+            value = row.get("objective")
+            if row.get("feasible") and value is not None and np.isfinite(value):
+                best = value if best is None else min(best, value)
+            if best is not None:
+                best_x.append(row["eval"])
+                best_y.append(best)
+        if len(analysed) >= 2:
+            plot = pg.PlotWidget(background=plot_bg)
+            self._configure_plot(plot, "Trial", f"Best feasible {objective_axis[0].lower()} ({objective_axis[1]})")
+            if best_x:
+                plot.plot(best_x, best_y, stepMode=None, pen=pg.mkPen(line_col, width=2),
+                          symbol="o", symbolSize=5, symbolBrush=line_col, name="Best feasible so far")
+            else:
+                plot.addItem(pg.TextItem("No trial has met every constraint yet.", color=bad_col))
+            self._subtabs_graphs.addTab(plot, "Convergence")
+            has_any_plot = True
+
         for key, title, unit, limit in (
-            ("metric_stress_mpa", "Stress metric", "MPa", shape_opt.get("stress_limit_mpa")),
+            ("metric_stress_mpa", "Stress metric", "MPa",
+             shape_opt.get("stress_design_limit_mpa", shape_opt.get("stress_limit_mpa"))),
             ("mass_kg", "Mass", "kg", shape_opt.get("mass_limit_kg")),
             ("peak_displacement_mm", "Displacement", "mm", shape_opt.get("displacement_limit_mm")),
         ):
-            points = [(row["eval"], row[key]) for row in trials
+            points = [(row["eval"], row[key], bool(row.get("feasible"))) for row in trials
                       if row.get(key) is not None and np.isfinite(row[key])]
             if len(points) < 2:
                 continue
             plot = pg.PlotWidget(background=plot_bg)
-            self._configure_plot(plot, "Design evaluation", f"{title} ({unit})")
-            x, y = zip(*points)
-            plot.plot(x, y, symbol="o", pen=pg.mkPen("#58a6ff" if is_dark else "#0969da", width=2))
+            self._configure_plot(plot, "Trial", f"{title} ({unit})")
+            x, y, feasible = zip(*points)
+            plot.plot(x, y, pen=pg.mkPen(line_col, width=1, style=QtCore.Qt.DotLine))
+            for flag, colour, label in ((True, ok_col, "Meets constraints"), (False, bad_col, "Violates a constraint")):
+                xs = [xi for xi, fi in zip(x, feasible) if fi is flag]
+                ys = [yi for yi, fi in zip(y, feasible) if fi is flag]
+                if xs:
+                    plot.plot(xs, ys, pen=None, symbol="o", symbolSize=8, symbolBrush=colour, name=label)
+            chosen = [(xi, yi) for xi, yi in zip(x, y) if xi == selected_eval]
+            if chosen:
+                plot.plot([chosen[0][0]], [chosen[0][1]], pen=None, symbol="star", symbolSize=16,
+                          symbolBrush="#d29922", name="Selected design")
             if limit:
                 plot.addItem(pg.InfiniteLine(pos=limit, angle=0, label="Upper limit",
                     pen=pg.mkPen("#f85149", width=1, style=QtCore.Qt.DashLine)))
             self._subtabs_graphs.addTab(plot, title)
+            has_any_plot = True
+
+        # Where each variable sat in its range, trial by trial.
+        variables = shape_opt.get("best_variables") or []
+        rows_with_values = [row for row in trials if len(row.get("values") or []) == len(variables)]
+        if variables and len(rows_with_values) >= 2:
+            plot = pg.PlotWidget(background=plot_bg)
+            self._configure_plot(plot, "Trial", "Position in range (0 = lower, 1 = upper)")
+            palette = ("#58a6ff", "#3fb950", "#d29922", "#f85149", "#bc8cff", "#39c5cf", "#ff7b72", "#e3b341")
+            trial_x = [row["eval"] for row in rows_with_values]
+            for index, var in enumerate(variables):
+                lo, hi = float(var.get("min", 0.0)), float(var.get("max", 1.0))
+                span = hi - lo if hi > lo else 1.0
+                values = [(float(row["values"][index]) - lo) / span for row in rows_with_values]
+                plot.plot(trial_x, values, pen=pg.mkPen(palette[index % len(palette)], width=2),
+                          symbol="o", symbolSize=5, symbolBrush=palette[index % len(palette)],
+                          name=str(var.get("name") or f"Variable {index + 1}"))
+            self._subtabs_graphs.addTab(plot, "Variables")
             has_any_plot = True
 
         # Each optimization response has its own units and interpretation.
@@ -1671,6 +1739,8 @@ class DetailedResultsWidget(QtWidgets.QWidget):
             ax = plot.getAxis(ax_name)
             ax.setPen(QtGui.QColor(fg_col))
             ax.setTextPen(QtGui.QColor(fg_col))
+            # Units are already in the label; an automatic "(x0.001)" prefix would contradict them.
+            ax.enableAutoSIPrefix(False)
         plot.addLegend(offset=(10, 10), labelTextColor=fg_col)
 
     # ── Summary Tab Population ────────────────────────────────────────

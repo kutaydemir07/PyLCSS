@@ -282,10 +282,10 @@ def mesh_layout(study: Study) -> list:
                        "are meshed as they are.")]
           if study.kind in {"crash", "fea"} else []),
         Field("element_size", "Element size (mm)", minimum=0.0),
-        *([Field("refinement_size", "Local face size (mm)", face_mesh, minimum=0.0,
+        *([Field("refinement_size", "Local face size (mm)", face_mesh, minimum=0.0, special_zero="Off",
                  tooltip="Target size on the selected CAD faces. Zero disables local refinement.")]
           if study.kind in {"fea", "shape_opt", "size_opt"} else []),
-        Section("Sizing and algorithm", [
+        Section("Sizing and Algorithm", [
             Field("curvature_elements", "Elements per circle", face_mesh, minimum=0, maximum=360,
                   special_zero="Off",
                   tooltip="Refines curved faces so that a full circle of the curvature carries at "
@@ -536,12 +536,6 @@ def fea_solver_layout(study: Study) -> list:
             "Frictionless Contact", "Frictional Contact",
         } or bool(pair_types(block) & {"Frictionless", "Frictional"})
 
-    def connected(block):
-        return not modal(block) and (
-            block.get_property("assembly_connection") != "None (Disconnected)"
-            or bool(pair_types(block) - {"None"})
-        )
-
     def uses_increments(block):
         return not modal(block) and (study.fea_is_nonlinear() or (len(study.parts) > 1 and contact(block)))
 
@@ -565,22 +559,7 @@ def fea_solver_layout(study: Study) -> list:
               tooltip="Find the modes of the part as the loads of the first load case stress it, "
                       "with stress stiffening (tension raises frequencies, compression lowers them)."),
     ]
-    if len(study.parts) > 1:
-        fields.append(Section("Assembly connections", [
-            Field("assembly_connection", "Connection type", _not("analysis_type", "Modal")),
-            Field("connection_tolerance_mm", "Search tolerance (mm)", connected,
-                  minimum=0.0, tooltip="Maximum gap used to search for automatic interfaces."),
-            Field("contact_friction", "Friction coefficient",
-                  lambda block: not modal(block) and block.get_property("assembly_connection") == "Frictional Contact",
-                  minimum=0.0),
-            Field("contact_stiffness", "Contact stiffness (N/mm³)",
-                  lambda block: not modal(block) and contact(block), minimum=0.0, special_zero="Automatic"),
-            Field("contact_pairs", "Pair overrides", _not("analysis_type", "Modal"),
-                  options={"span": True, "editor": lambda block, commit: ContactPairTable(
-                      block, [part.name for part in study.parts], commit,
-                      selection_sets=study.selection_sets)}),
-        ]))
-    fields.append(Section("Load increments", [
+    fields.append(Section("Load Increments", [
         Field("step_controls", "Increments",
               tooltip="Program Controlled uses the default CalculiX increment controls; "
                       "Manual sets them here."),
@@ -592,7 +571,7 @@ def fea_solver_layout(study: Study) -> list:
     fields.append(Section("CalculiX", [
         Field("external_work_dir", "Working folder"),
         Field("external_timeout_s", "Timeout (s)", minimum=1.0),
-    ]))
+    ], collapsed=True))
     return fields
 
 
@@ -638,58 +617,57 @@ def crash_solver_layout(study: Study | None = None) -> list:
 
 
 def shape_opt_solver_layout(study: Study) -> list:
-    """Goal, constraints, Nevergrad optimizer, morphing protection, and FEA connection controls."""
-    def contact(block):
-        pairs = {
-            str(pair.get("type"))
-            for pair in block.get_property("contact_pairs") or []
-            if isinstance(pair, dict)
-        }
-        return block.get_property("assembly_connection") in {
-            "Frictionless Contact", "Frictional Contact",
-        } or bool(pairs & {"Frictionless", "Frictional"})
+    """Objective and limits, trials, morphing rules, and the analysis run for each trial.
 
-    def connected(block):
-        pairs = {
-            str(pair.get("type"))
-            for pair in block.get_property("contact_pairs") or []
-            if isinstance(pair, dict)
-        }
-        return (
-            block.get_property("assembly_connection") != "None (Disconnected)"
-            or bool(pairs - {"None"})
-        )
-
-    fields: list = [
-        Section("Goal and Constraints", [
+    The search method is chosen by the run itself (a surrogate model search for continuous
+    variables, differential evolution for allowed-value lists), as every trial is a full
+    FE analysis. Connections between parts have their own outline item.
+    """
+    return [
+        Section("Objective and Limits", [
             Field("objective", "Objective",
                   tooltip="Quantity minimized while satisfying every active constraint."),
             Field("stress_limit_mpa", "von Mises limit (MPa)", minimum=0.0, special_zero="Off",
                   tooltip="Upper stress limit (e.g. 170 MPa). Zero disables the stress constraint."),
+            Field("stress_design_margin_pct", "Design margin below the limit (%)", minimum=0.0, maximum=50.0,
+                  special_zero="Off",
+                  visible=lambda b: float(b.get_property("stress_limit_mpa") or 0.0) > 0.0,
+                  tooltip="The optimizer aims this far below the limit. An exported design analysed on a "
+                          "new mesh typically reads a few percent higher at the peak, and STEP "
+                          "verification checks the limit itself."),
             Field("stress_metric", "Stress metric",
                   visible=lambda b: float(b.get_property("stress_limit_mpa") or 0.0) > 0.0
                   or str(b.get_property("objective")) == "Minimize Peak Stress",
                   options={"labels": {"Peak Nodal": "Maximum nodal von Mises",
-                                      "P99.5 (Robust)": "99.5th percentile nodal von Mises",
-                                      "P99 (Robust)": "99th percentile nodal von Mises"}},
-                  tooltip="Percentile metrics allow some nodes to exceed the limit. "
-                          "The maximum is reported separately."),
+                                      "P99.5 (Robust)": "von Mises exceeded in 0.5 % of the volume",
+                                      "P99 (Robust)": "von Mises exceeded in 1 % of the volume"}},
+                  tooltip="Percentile metrics are weighted by element volume, so they do not depend "
+                          "on local mesh density. The maximum is always reported separately."),
+            Field("stress_exclusion_mm", "Ignore stress near supports, loads and contact edges (mm)", minimum=0.0,
+                  special_zero="Off",
+                  visible=lambda b: float(b.get_property("stress_limit_mpa") or 0.0) > 0.0
+                  or str(b.get_property("objective")) == "Minimize Peak Stress",
+                  tooltip="Nodes closer than this to a support or load face, or to the edge where one "
+                          "bonded part leaves another, do not count toward the stress metric. Idealized "
+                          "supports, loads and perfect bonds produce local peaks that grow with mesh "
+                          "refinement and that the design cannot remove; assess those regions separately."),
             Field("displacement_limit_mm", "Max displacement (mm)", minimum=0.0, special_zero="Off",
                   tooltip="Upper displacement limit in mm. Zero disables the displacement constraint."),
             Field("mass_limit_kg", "Max mass (kg)", minimum=0.0, special_zero="Off",
                   tooltip="Upper total mass limit in kg. Zero disables the mass constraint."),
         ]),
-        Section("Run Settings", [
-            Field("budget", "Evaluations", minimum=2, maximum=500,
-                  tooltip="Number of design evaluations beyond the baseline (16–30 is typical)."),
+        Section("Trials", [
+            Field("budget", "Trials", minimum=2, maximum=500,
+                  tooltip="FE analyses beyond the baseline. Plan on at least 4 per variable "
+                          "(e.g. 16 for 4 variables) and more when several constraints compete."),
+            Field("stall_limit", "Stop after trials without improvement", minimum=0, maximum=500,
+                  special_zero="Off",
+                  tooltip="End the run early when the best design has not improved for this many trials."),
         ]),
-        Section("Advanced", [
-            Field("optimizer_name", "Algorithm",
-                  tooltip="NGOpt adapts automatically to variable count and budget (recommended)."),
-            Field("seed", "Random seed", minimum=0, maximum=999999, special_zero="Random",
-                  tooltip="Fixed seed for repeatable runs (0 = random)."),
+        Section("Morphing", [
             Field("freeze_supports", "Keep support faces fixed during morphing",
                   tooltip="Hold the selected support mesh nodes in place during mesh morphing. "
+                          "Cylindrical, frictionless and elastic supports are always held. "
                           "For CAD dimensions, review the support scope on the rebuilt geometry."),
             Field("freeze_loads", "Keep load faces fixed during morphing",
                   tooltip="Hold the selected load mesh nodes in place during mesh morphing. "
@@ -697,25 +675,52 @@ def shape_opt_solver_layout(study: Study) -> list:
             Field("symmetry_plane", "Symmetry plane",
                   tooltip="Keep nodes on the part midplane fixed normal to this axis."),
             Field("mesh_quality_min_jacobian", "Minimum element mean ratio", minimum=0.001, maximum=0.5,
-                  tooltip="Reject morphed elements below this shape-quality limit. "
-                          "Positive element Jacobians are checked separately."),
-            Field("large_deflection", "Large deflection"),
+                  tooltip="Reject morphed elements below this shape-quality limit (1 = regular "
+                          "tetrahedron). Below about 0.1 stresses lose accuracy. Positive Tet10 "
+                          "Jacobians are checked separately."),
+        ], collapsed=True),
+        Section("Analysis and Solver", [
+            Field("large_deflection", "Large deflection",
+                  tooltip="Include geometric nonlinearity (NLGEOM) in every trial."),
             Field("external_work_dir", "Working folder"),
             Field("external_timeout_s", "Timeout (s)", minimum=1.0),
         ], collapsed=True),
     ]
-    if len(study.parts) > 1:
-        fields.append(Section("Assembly connections", [
-            Field("assembly_connection", "Connection type"),
-            Field("connection_tolerance_mm", "Search tolerance (mm)", connected, minimum=0.0),
-            Field("contact_friction", "Friction coefficient",
-                  lambda b: b.get_property("assembly_connection") == "Frictional Contact",
-                  minimum=0.0),
-            Field("contact_stiffness", "Contact stiffness (N/mm³)", contact, minimum=0.0,
-                  special_zero="Automatic"),
-            Field("contact_pairs", "Pair overrides",
-                  options={"span": True, "editor": lambda block, commit: ContactPairTable(
-                      block, [part.name for part in study.parts], commit,
-                      selection_sets=study.selection_sets)}),
-        ], collapsed=True))
-    return fields
+
+
+def connections_layout(study: Study) -> list:
+    """How the parts of an assembly are joined: automatic interfaces and pair overrides."""
+
+    def pair_types(block) -> set[str]:
+        return {
+            str(pair.get("type"))
+            for pair in block.get_property("contact_pairs") or []
+            if isinstance(pair, dict)
+        }
+
+    def contact(block):
+        return block.get_property("assembly_connection") in {
+            "Frictionless Contact", "Frictional Contact",
+        } or bool(pair_types(block) & {"Frictionless", "Frictional"})
+
+    def connected(block):
+        return (
+            block.get_property("assembly_connection") != "None (Disconnected)"
+            or bool(pair_types(block) - {"None"})
+        )
+
+    return [
+        Field("assembly_connection", "Connection type",
+              tooltip="How touching parts are joined where no pair override applies."),
+        Field("connection_tolerance_mm", "Search tolerance (mm)", connected,
+              minimum=0.0, tooltip="Maximum gap used to search for automatic interfaces."),
+        Field("contact_friction", "Friction coefficient",
+              lambda block: block.get_property("assembly_connection") == "Frictional Contact",
+              minimum=0.0),
+        Field("contact_stiffness", "Contact stiffness (N/mm³)", contact, minimum=0.0,
+              special_zero="Automatic"),
+        Field("contact_pairs", "Pair overrides",
+              options={"span": True, "editor": lambda block, commit: ContactPairTable(
+                  block, [part.name for part in study.parts], commit,
+                  selection_sets=study.selection_sets)}),
+    ]

@@ -45,12 +45,142 @@ class Field:
 
 @dataclass(frozen=True)
 class Section:
-    """A titled group of fields; a collapsed one opens from its header."""
+    """A titled group of fields; its header opens and closes it, *collapsed* sets how it starts."""
 
     title: str
     fields: Sequence[Field]
     visible: Callable[[SettingsBlock], bool] | None = None
     collapsed: bool = False
+
+
+# Open or closed state of each section title while the application runs: pages are rebuilt
+# whenever another item is selected, and a section the user opened should stay open.
+_SECTION_EXPANDED: dict[str, bool] = {}
+
+
+def _chevron(expanded: bool) -> QtGui.QIcon:
+    try:
+        import qtawesome as qta
+
+        return qta.icon("fa5s.chevron-down" if expanded else "fa5s.chevron-right", color="#9aa4b2")
+    except Exception:
+        return QtGui.QIcon()
+
+
+class SectionPanel(QtWidgets.QWidget):
+    """A titled part of an editor page. Clicking the full-width header opens or closes it.
+
+    Put the content into :attr:`body_layout`. Every section of the editor column uses
+    this one header, so open and closed sections look alike.
+    """
+
+    toggled = QtCore.Signal(bool)
+
+    def __init__(self, title: str, *, collapsed: bool = False,
+                 parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("SectionPanel")
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        self.header = QtWidgets.QPushButton()
+        self.header.setObjectName("SectionHeader")
+        self.header.setCheckable(True)
+        self.header.setCursor(QtCore.Qt.PointingHandCursor)
+        self.header.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+        self.header.setIconSize(QtCore.QSize(10, 10))
+        self.body = QtWidgets.QWidget()
+        self.body.setObjectName("SectionBody")
+        self.body_layout = QtWidgets.QVBoxLayout(self.body)
+        self.body_layout.setContentsMargins(4, 8, 4, 10)
+        self.body_layout.setSpacing(6)
+        outer.addWidget(self.header)
+        outer.addWidget(self.body)
+        self._title = ""
+        self.setTitle(title)
+        expanded = _SECTION_EXPANDED.get(title, not collapsed)
+        self.header.setChecked(expanded)
+        self._show(expanded)
+        self.header.toggled.connect(self._toggled)
+
+    def title(self) -> str:
+        return self._title
+
+    def setTitle(self, title: str) -> None:  # noqa: N802 - Qt naming, as QGroupBox
+        self._title = str(title)
+        self.header.setText(self._title.replace("&", "&&"))
+
+    def is_expanded(self) -> bool:
+        return self.header.isChecked()
+
+    def set_expanded(self, expanded: bool) -> None:
+        self.header.setChecked(bool(expanded))
+
+    def _toggled(self, expanded: bool) -> None:
+        _SECTION_EXPANDED[self._title] = bool(expanded)
+        self._show(expanded)
+        self.toggled.emit(bool(expanded))
+
+    def _show(self, expanded: bool) -> None:
+        self.body.setVisible(bool(expanded))
+        self.header.setIcon(_chevron(bool(expanded)))
+
+
+class FieldGrid(QtWidgets.QWidget):
+    """Rows of a label and its editor.
+
+    Labels take two fifths of the width and wrap onto more lines; editors keep the other
+    three fifths, so a long label never squeezes its editor. Check boxes and tables span
+    the whole row.
+    """
+
+    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.grid = QtWidgets.QGridLayout(self)
+        self.grid.setContentsMargins(0, 0, 0, 0)
+        self.grid.setHorizontalSpacing(10)
+        self.grid.setVerticalSpacing(6)
+        self.grid.setColumnStretch(0, 2)
+        self.grid.setColumnStretch(1, 3)
+        self._next = 0
+        self._labels: dict[int, QtWidgets.QWidget] = {}
+
+    def add_row(self, label: QtWidgets.QWidget | str | None, editor: QtWidgets.QWidget,
+                *, wide: bool = False) -> QtWidgets.QLabel | None:
+        """Add *editor* with *label*; without a label (a check box) or when *wide*, it spans the row."""
+        if isinstance(label, str):
+            label = QtWidgets.QLabel(label)
+        if isinstance(label, QtWidgets.QLabel):
+            label.setWordWrap(True)
+            # The column stretch, not the text length, sets the label width.
+            label.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+        editor.setSizePolicy(QtWidgets.QSizePolicy.Ignored, editor.sizePolicy().verticalPolicy())
+        if label is not None and wide:
+            self.grid.addWidget(label, self._next, 0, 1, 2)
+            self._next += 1
+            self.grid.addWidget(editor, self._next, 0, 1, 2)
+        elif label is not None:
+            self.grid.addWidget(label, self._next, 0, QtCore.Qt.AlignVCenter)
+            self.grid.addWidget(editor, self._next, 1)
+        else:
+            self.grid.addWidget(editor, self._next, 0, 1, 2)
+        self._next += 1
+        if label is not None:
+            self._labels[id(editor)] = label
+        return label
+
+    def add_wide(self, item: QtWidgets.QWidget | QtWidgets.QLayout) -> None:
+        if isinstance(item, QtWidgets.QLayout):
+            host = QtWidgets.QWidget()
+            item.setContentsMargins(0, 0, 0, 0)
+            host.setLayout(item)
+            item = host
+        self.grid.addWidget(item, self._next, 0, 1, 2)
+        self._next += 1
+
+    def label_for(self, editor: QtWidgets.QWidget) -> QtWidgets.QWidget | None:
+        """The label of *editor*'s row, as QFormLayout.labelForField."""
+        return self._labels.get(id(editor))
 
 
 def property_label(name: str) -> str:
@@ -290,8 +420,8 @@ class SettingsForm(QtWidgets.QWidget):
         self.block = block
         self._base_dir = base_dir
         self._code_editor = code_editor
-        self._rows: list[tuple[Field, QtWidgets.QFormLayout, QtWidgets.QWidget, QtWidgets.QWidget]] = []
-        self._groups: list[tuple[Section, QtWidgets.QWidget]] = []
+        self._rows: list[tuple[Field, FieldGrid, QtWidgets.QWidget | None, QtWidgets.QWidget]] = []
+        self._groups: list[tuple[Section, SectionPanel]] = []
         self.widgets: dict[str, QtWidgets.QWidget] = {}
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -304,49 +434,24 @@ class SettingsForm(QtWidgets.QWidget):
             if loose:
                 layout.addWidget(self._form_widget(loose))
                 loose = []
-            group = self._collapsed_group(item) if item.collapsed else QtWidgets.QGroupBox(item.title)
-            if not item.collapsed:
-                group_layout = QtWidgets.QVBoxLayout(group)
-                group_layout.setContentsMargins(8, 6, 8, 8)
-                group_layout.addWidget(self._form_widget(item.fields))
+            group = SectionPanel(item.title, collapsed=item.collapsed)
+            group.body_layout.addWidget(self._form_widget(item.fields))
             layout.addWidget(group)
             self._groups.append((item, group))
         if loose:
             layout.addWidget(self._form_widget(loose))
         self.refresh_visibility()
 
-    # -- construction ------------------------------------------------------
-    def _collapsed_group(self, section: Section) -> QtWidgets.QWidget:
-        host = QtWidgets.QWidget()
-        host_layout = QtWidgets.QVBoxLayout(host)
-        host_layout.setContentsMargins(0, 0, 0, 0)
-        host_layout.setSpacing(4)
-        toggle = QtWidgets.QToolButton()
-        toggle.setText(section.title)
-        toggle.setCheckable(True)
-        toggle.setArrowType(QtCore.Qt.RightArrow)
-        toggle.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
-        toggle.setAutoRaise(True)
-        content = self._form_widget(section.fields)
-        content.setVisible(False)
-        toggle.toggled.connect(content.setVisible)
-        toggle.toggled.connect(lambda expanded: toggle.setArrowType(
-            QtCore.Qt.DownArrow if expanded else QtCore.Qt.RightArrow
-        ))
-        host_layout.addWidget(toggle, alignment=QtCore.Qt.AlignLeft)
-        host_layout.addWidget(content)
-        host.toggle = toggle
-        return host
+    def section(self, title: str) -> SectionPanel | None:
+        """The section with *title*, to add buttons or notes under its fields."""
+        for section, group in self._groups:
+            if section.title == title:
+                return group
+        return None
 
+    # -- construction ------------------------------------------------------
     def _form_widget(self, fields: Sequence[Field]) -> QtWidgets.QWidget:
-        host = QtWidgets.QWidget()
-        form = QtWidgets.QFormLayout(host)
-        form.setContentsMargins(0, 0, 0, 0)
-        form.setRowWrapPolicy(QtWidgets.QFormLayout.WrapLongRows)
-        form.setFieldGrowthPolicy(QtWidgets.QFormLayout.AllNonFixedFieldsGrow)
-        form.setLabelAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter)
-        form.setHorizontalSpacing(8)
-        form.setVerticalSpacing(5)
+        form = FieldGrid()
         for spec in fields:
             if not self.block.has_property(spec.name):
                 logger.debug("%s has no setting %s", type(self.block).__name__, spec.name)
@@ -357,20 +462,16 @@ class SettingsForm(QtWidgets.QWidget):
                 editor.setToolTip(str(tooltip))
             widget_type = self.block.spec(spec.name).widget_type
             if widget_type in {"bool", "checkbox"}:
-                label = QtWidgets.QLabel("")
+                label = None
             else:
                 label = QtWidgets.QLabel(spec.label or property_label(spec.name))
                 if tooltip:
                     label.setToolTip(str(tooltip))
-            if spec.options.get("span"):
-                # A wide editor (a table) gets the full row under its label.
-                form.addRow(label)
-                form.addRow(editor)
-            else:
-                form.addRow(label, editor)
+            # A wide editor (a table) gets the full row under its label.
+            form.add_row(label, editor, wide=bool(spec.options.get("span")))
             self.widgets[spec.name] = editor
             self._rows.append((spec, form, label, editor))
-        return host
+        return form
 
     def _editor(self, spec: Field) -> QtWidgets.QWidget:
         block = self.block
@@ -500,9 +601,9 @@ class SettingsForm(QtWidgets.QWidget):
                     shown = bool(spec.visible(self.block))
                 except Exception:
                     logger.debug("Visibility rule of %s failed.", spec.name, exc_info=True)
-            form.setRowVisible(editor, shown)
-            if spec.options.get("span"):
-                form.setRowVisible(label, shown)
+            editor.setVisible(shown)
+            if label is not None:
+                label.setVisible(shown)
             if shown:
                 self.widgets[spec.name] = editor
         for section, group in self._groups:

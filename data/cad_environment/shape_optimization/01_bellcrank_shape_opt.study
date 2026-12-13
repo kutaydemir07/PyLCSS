@@ -2,8 +2,8 @@
   "format": "pylcss-study",
   "version": 1,
   "kind": "shape_opt",
-  "name": "Aerospace Bellcrank Lever — Shape Optimization",
-  "description": "FreeCAD-free surface shape optimization of a 90° L-shaped aerospace bellcrank lever (imported STEP) using Meta Nevergrad and CalculiX to cut knee stress below 170 MPa at minimum mass.",
+  "name": "Bellcrank Lever — Shape Optimization",
+  "description": "Shape optimization of a 90° L-shaped steel bellcrank (imported STEP): thicken the knee, grow its fillet and thin the arms to bring knee stress below 170 MPa at minimum mass.",
   "parts": [
     {
       "name": "Bellcrank",
@@ -21,60 +21,65 @@
   ],
   "solver": {
     "stress_limit_mpa": 170.0,
-    "budget": 16,
+    "stress_design_margin_pct": 3.0,
+    "budget": 24,
     "design_variables": [
       {
-        "name": "Knee Boss Contour (±X)",
+        "name": "Knee Thickness (±X)",
         "enabled": true,
         "kind": "face_offset",
         "part": "Bellcrank",
         "direction": "±X (Symmetric)",
-        "region_filter": "(y < 60) & (z < 60)",
-        "blend_radius_mm": 32.0,
+        "region_filter": "",
+        "blend_radius_mm": 36.0,
         "min": 0.0,
-        "max": 9.0,
-        "initial": 0.0,
-        "coupled": false
-      },
-      {
-        "name": "Stress-Guided Free-Shape",
-        "enabled": true,
-        "kind": "free_shape",
-        "part": "Bellcrank",
-        "mode_index": 0,
-        "blend_radius_mm": 28.0,
-        "min": -1.5,
         "max": 8.0,
         "initial": 0.0,
+        "coupled": false,
+        "region_faces": "2"
+      },
+      {
+        "name": "Knee Fillet Growth",
+        "enabled": true,
+        "kind": "face_offset",
+        "part": "Bellcrank",
+        "direction": "Outward Normal",
+        "region_filter": "",
+        "region_faces": "2",
+        "blend_radius_mm": 30.0,
+        "min": 0.0,
+        "max": 7.0,
+        "initial": 0.0,
         "coupled": false
       },
       {
-        "name": "Horizontal Arm FFD (X)",
+        "name": "Horizontal Arm Taper (X)",
         "enabled": true,
         "kind": "ffd_axis",
         "part": "Bellcrank",
         "axes": "X",
         "ffd_region": "Right (+Y)",
         "blend_radius_mm": 24.0,
-        "min": -2.5,
-        "max": 6.0,
+        "min": -3.0,
+        "max": 2.0,
         "initial": 0.0,
         "coupled": false
       },
       {
-        "name": "Vertical Arm FFD (X)",
+        "name": "Vertical Arm Taper (X)",
         "enabled": true,
         "kind": "ffd_axis",
         "part": "Bellcrank",
         "axes": "X",
         "ffd_region": "Top (+Z)",
         "blend_radius_mm": 24.0,
-        "min": -2.5,
-        "max": 5.0,
+        "min": -3.0,
+        "max": 2.0,
         "initial": 0.0,
         "coupled": false
       }
-    ]
+    ],
+    "stress_exclusion_mm": 6.0
   },
   "mesh": {
     "element_size": 6.0
@@ -82,7 +87,12 @@
   "supports": [
     {
       "name": "Pivot Bore",
-      "settings": {},
+      "settings": {
+        "support_type": "Cylindrical",
+        "cylindrical_radial_fixed": true,
+        "cylindrical_axial_fixed": true,
+        "cylindrical_tangential_fixed": false
+      },
       "selection": {
         "part": "Bellcrank",
         "picked_entity_indices": "10"
@@ -90,7 +100,12 @@
     },
     {
       "name": "Actuator Pin Bore",
-      "settings": {},
+      "settings": {
+        "support_type": "Cylindrical",
+        "cylindrical_radial_fixed": true,
+        "cylindrical_axial_fixed": true,
+        "cylindrical_tangential_fixed": false
+      },
       "selection": {
         "part": "Bellcrank",
         "picked_entity_indices": "11"
@@ -99,10 +114,11 @@
   ],
   "loads": [
     {
-      "name": "Tip Load (-1 kN Y, -4 kN Z)",
+      "name": "Tip Bearing Load (-0.6 kN Y, -2.5 kN Z)",
       "settings": {
-        "force_y": -1000.0,
-        "force_z": -4000.0
+        "force_y": -600.0,
+        "force_z": -2500.0,
+        "load_type": "Bearing Load"
       },
       "selection": {
         "part": "Bellcrank",
@@ -113,30 +129,30 @@
   "info": {
     "copyright": "Copyright (c) 2026 Kutay Demir.",
     "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
-    "title": "Aerospace Bellcrank Lever — Shape Optimization",
-    "purpose": "Reduce peak von Mises stress at the 90° inner elbow of a 10 mm thick steel bellcrank lever (imported STEP, no FreeCAD required) from 343.8 MPa (yielding) down to <= 170 MPa at minimum mass using Meta Nevergrad (NGOpt) and CalculiX.",
-    "engineering_decision": "Determine the localized knee contour reinforcement and smooth free-shape/FFD arm taper that achieves a 1.47+ yield safety factor with minimal mass growth.",
-    "baseline": "The 10 mm structural-steel bellcrank is fixed at the pivot and vertical actuator bores. The horizontal tip bore receives -1.0 kN in Y and -4.0 kN in Z. The reference baseline is 343.8 MPa and 0.610 kg.",
+    "title": "Bellcrank Lever — Shape Optimization",
+    "purpose": "Reduce the von Mises stress at the inner knee of a 10 mm thick steel bellcrank from 237.8 MPa (safety factor 1.05 against the 250 MPa yield strength) to 170 MPa or less at minimum mass.",
+    "engineering_decision": "How much to thicken the knee and grow its fillet, and how far the lightly loaded arm ends can be thinned, for a yield safety factor of at least 1.47.",
+    "baseline": "The bellcrank turns on the pivot bore and is held by a pin in the actuator bore: both bores are cylindrical supports, fixed radially and axially and free to rotate. A bearing load of -0.6 kN in Y and -2.5 kN in Z acts on the tip bore. Baseline: 237.8 MPa at the knee, 0.610 kg.",
     "design_variables": [
-      "Knee Boss Contour (±X): localized symmetric thickness morph around the elbow [0 .. 9 mm]",
-      "Stress-Guided Free-Shape: automatic normal growth driven by baseline hotspot stress [-1.5 .. 8 mm]",
-      "Horizontal Arm FFD (X): quadratic Bernstein contour taper along +Y [-2.5 .. 6 mm]",
-      "Vertical Arm FFD (X): quadratic Bernstein contour taper along +Z [-2.5 .. 5 mm]"
+      "Knee Thickness (±X): thickens both side faces around the picked knee fillet face [0 .. 8 mm per side]",
+      "Knee Fillet Growth: pushes the knee fillet face outward along its normal, which widens both arms at the knee [0 .. 7 mm]",
+      "Horizontal Arm Taper (X): thickness change growing toward the tip of the horizontal arm [-3 .. 2 mm per side]",
+      "Vertical Arm Taper (X): thickness change growing toward the top of the vertical arm [-3 .. 2 mm per side]"
     ],
     "load_cases": [
-      "Pivot and vertical actuator bores fixed. Tip bore force components are -1.0 kN in Y and -4.0 kN in Z."
+      "Pivot and actuator bores pinned (radial and axial fixed, rotation free). Bearing load on the tip bore: -0.6 kN Y, -2.5 kN Z."
     ],
-    "fidelity": "Linear-elastic Tet10 CalculiX FEA with C²-smooth mesh morphing and automatic Jacobian verification. Support and load bore faces remain frozen during Free-Shape and FFD morphing.",
-    "visual_target": "Inspect Von Mises Stress (<= 170 MPa across the inner elbow) and switch the 3D field to Shape Change (mm) to see smooth material growth concentrated at the stressed knee.",
+    "fidelity": "Linear-elastic Tet10 static analysis in CalculiX at 6 mm elements. The mesh is morphed, never remeshed; support and load faces keep their size and position, and every trial is checked for inverted elements and a mean-ratio quality of at least 0.1. Stress within 6 mm of the bores is left out of the stress limit because the idealized pin supports overstate it there; the maximum over all nodes is reported next to it. The optimizer aims 3 % below the limit (164.9 MPa) because the exported STEP, meshed anew, reads a few percent higher at the knee.",
+    "visual_target": "Compare von Mises stress before and after: the peak stays at the knee and drops below 170 MPa. Switch the field to Shape Change (mm) to see the thicker knee and the thinner arm ends.",
     "workflow": [
-      "Open the Optimization page to review the 170 MPa stress constraint and four Shape variables.",
-      "Run the baseline and 16 design trials.",
-      "Inspect von Mises stress and Shape Change (mm) in the 3D viewer. Export STL or STEP. The STEP export can use faceted surfaces when a smooth surface fit cannot be closed."
+      "Open Optimization to review the four variables, the 170 MPa limit and the mass objective.",
+      "Run the baseline and 24 trials (about one minute).",
+      "Review the Convergence and Variables plots, then use Verify Design with FEA to analyse the exported STEP independently."
     ],
     "acceptance_criteria": [
-      "Reference selected trial reaches 141.7 MPa with a minimum yield safety factor of 1.76.",
-      "The reference mass changes from 0.610 kg to 0.761 kg.",
-      "Zero inverted or folded Tet10 elements."
+      "All 24 trials give valid meshes; the selected trial reaches 163.4 MPa at 0.535 kg (baseline 237.8 MPa, 0.610 kg; mass -12 %).",
+      "The exported STEP is a smooth closed solid within 0.75 mm (mean 0.03 mm) of the analysed mesh.",
+      "Verify Design with FEA maps both bores and the tip load onto the exported faces without manual picking and passes: 167.3 MPa at 6 mm and 169.3 MPa at 3 mm elements, 0.534 kg."
     ]
   }
 }

@@ -46,7 +46,7 @@ from pylcss.cae.studies.project import (
 from pylcss.cae.studies.runner import (
     GeometryCache, StudyResult, part_mesh_controls, prepare_density_settings, run_study,
 )
-from pylcss.cae.studies.selection import SelectionSettings, _canonical_selector_type
+from pylcss.cae.studies.selection import SelectionSettings
 from pylcss.cae.studies.settings import StudyError
 from pylcss.cae.studies.solvers import FEASolverSettings
 from pylcss.cae.user_interface.cad.cad_viewer import CQ3DViewer
@@ -172,7 +172,7 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         self.results.deform_scale_requested.connect(self._on_results_deform_scale_requested)
         self.results.hidden_parts_requested.connect(self._on_results_hidden_parts_requested)
         self.left_stack = QtWidgets.QStackedWidget()
-        self.left_stack.setMinimumWidth(320)
+        self.left_stack.setMinimumWidth(540)
         self.left_stack.addWidget(self._build_welcome())
         self.left_stack.addWidget(self._build_study_column())
 
@@ -199,7 +199,8 @@ class StudyWorkbench(QtWidgets.QMainWindow):
             self.main_splitter.setCollapsible(index, False)
         self.main_splitter.setStretchFactor(0, 0)
         self.main_splitter.setStretchFactor(1, 1)
-        self.main_splitter.setSizes([400, 1200])
+        # Outline about 250 px and the editor about 400 px; the 3D view takes the rest.
+        self.main_splitter.setSizes([650, 950])
         self.setCentralWidget(self.main_splitter)
 
         status = self.statusBar()
@@ -302,16 +303,24 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         self.add_menu = QtWidgets.QMenu(self.add_button)
         self.add_button.setMenu(self.add_menu)
         header_layout.addWidget(self.add_button)
-        layout.addWidget(header)
 
-        splitter = QtWidgets.QSplitter(QtCore.Qt.Vertical)
+        # The outline and the editor of its selected item stand side by side, each the full
+        # height of the window, as the model tree and settings window of most CAE programs.
+        splitter = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
+        outline = QtWidgets.QWidget()
+        outline_layout = QtWidgets.QVBoxLayout(outline)
+        outline_layout.setContentsMargins(0, 0, 0, 0)
+        outline_layout.setSpacing(0)
+        outline_layout.addWidget(header)
         self.tree = QtWidgets.QTreeWidget()
         self.tree.setHeaderHidden(True)
         self.tree.setIndentation(14)
         self.tree.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._tree_menu)
         self.tree.currentItemChanged.connect(self._on_item_changed)
-        splitter.addWidget(self.tree)
+        outline_layout.addWidget(self.tree, 1)
+        outline.setMinimumWidth(190)
+        splitter.addWidget(outline)
 
         self.editor_stack = QtWidgets.QStackedWidget()
         self.page_scroll = QtWidgets.QScrollArea()
@@ -350,13 +359,14 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         self._results_header = None
         self.results_scroll.setWidget(self.results_column)
         self.editor_stack.addWidget(self.results_scroll)
+        self.editor_stack.setMinimumWidth(330)
         splitter.addWidget(self.editor_stack)
+        for index in range(2):
+            splitter.setCollapsible(index, False)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
-        splitter.setSizes([230, 600])
+        splitter.setSizes([250, 400])
         self.tree_splitter = splitter
-        self._tree_sized_by_user = False
-        splitter.splitterMoved.connect(lambda *_: setattr(self, "_tree_sized_by_user", True))
         layout.addWidget(splitter, 1)
         # Kept for the TopOpt result tools, which look for the panel by this name.
         self.properties = self.topopt_panel
@@ -419,7 +429,6 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         self._last_render_data = self._last_rendered_node = self._last_rendered_geom = None
         self._displayed_part_name = None
         self._overlay = None
-        self._tree_sized_by_user = False
         self.results.clear_results()
         self.results.setVisible(False)
         self.viewer.set_hidden_result_parts((), rerender=False)
@@ -752,22 +761,6 @@ class StudyWorkbench(QtWidgets.QMainWindow):
     # ======================================================================
     # Outline
     # ======================================================================
-    def _fit_tree_height(self) -> None:
-        """Give the outline the height of its rows, up to half the column."""
-        if self._tree_sized_by_user:
-            return
-        total = sum(self.tree_splitter.sizes())
-        if total <= 0:
-            return
-        rows, index = 0, self.tree.model().index(0, 0)
-        while index.isValid():
-            rows += 1
-            index = self.tree.indexBelow(index)
-        row_height = max(self.tree.sizeHintForRow(0), 18)
-        wanted = rows * row_height + 2 * self.tree.frameWidth() + 8
-        height = max(min(wanted, total // 2), min(160, total // 3))
-        self.tree_splitter.setSizes([height, total - height])
-
     def refresh_outline(self) -> None:
         study = self.study
         if study is None:
@@ -828,6 +821,8 @@ class StudyWorkbench(QtWidgets.QMainWindow):
                 hidden = part.name in self._session.hidden_geometry_parts
                 label = f"{part.name} (hidden)" if hidden else part.name
                 add(parts, label, ("part", part), icon="fa5s.eye-slash" if hidden else "fa5s.cube")
+        if self._has_connections():
+            add(root, self._connections_label(), ("connections", None), icon="fa5s.link")
         if study.uses_mesh:
             mesh = study.mesh
             text = f"Mesh · {mesh.get_property('mesh_type')} {mesh.get_property('element_size'):g} mm"
@@ -877,7 +872,21 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         self._update_add_menu()
         self._refresh_setup_checks()
         self._show_page(self._current_key)
-        QtCore.QTimer.singleShot(0, self._fit_tree_height)
+
+    def _has_connections(self) -> bool:
+        """Whether the study joins several parts: static FEA and size or shape optimization."""
+        study = self.study
+        if study is None or len(study.parts) < 2 or study.kind not in {"fea", "shape_opt", "size_opt"}:
+            return False
+        return not (study.kind == "fea" and getattr(study.solver, "is_modal", False))
+
+    def _connections_label(self) -> str:
+        solver = self.study.solver
+        kind = str(solver.get_property("assembly_connection") or "")
+        kind = kind.replace("Automatic ", "").replace(" (Disconnected)", "")
+        pairs = len(solver.get_property("contact_pairs") or [])
+        text = f"Connections · {kind}" if kind else "Connections"
+        return f"{text} + {pairs} pair{'s' if pairs != 1 else ''}" if pairs else text
 
     @staticmethod
     def _condition_label(condition) -> str:
@@ -1005,7 +1014,8 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         page.align_label_columns()
         self.editor_stack.setCurrentWidget(self.page_scroll)
         page.shown()
-        if kind in {"study", "parts", "mesh", "supports", "loads", "load_cases", "selection_sets", "solver"}:
+        if kind in {"study", "parts", "mesh", "supports", "loads", "load_cases", "selection_sets", "solver",
+                    "connections"}:
             picking_page = kind in {"mesh", "supports", "loads", "selection_sets"}
             if not (picking_page and self._shows_selectable_geometry()):
                 self.show_all_parts()
@@ -1045,6 +1055,8 @@ class StudyWorkbench(QtWidgets.QMainWindow):
             return pages.SelectionSetPage(self, obj)
         if kind == "solver":
             return pages.SolverPage(self)
+        if kind == "connections":
+            return pages.ConnectionsPage(self)
         collections = {
             "supports": ("Supports", "Add Support", self.add_support),
             "loads": ("Loads", "Add Load", self.add_load),
@@ -1382,6 +1394,8 @@ class StudyWorkbench(QtWidgets.QMainWindow):
             target = "loads"
         elif issue.startswith("Load case"):
             target = "load_cases"
+        elif issue.startswith("Connections:") and self._has_connections():
+            target = "connections"
         elif issue.startswith(("Connections:", "Solver:", "Modal", "Optimization:")):
             target = "solver"
         elif issue.startswith("Mesh"):
@@ -1441,6 +1455,8 @@ class StudyWorkbench(QtWidgets.QMainWindow):
             elif kind == "load_cases":
                 count = len(study.load_cases)
                 item.setText(0, f"Load Cases ({count})" if count else "Load Cases")
+            elif kind == "connections":
+                item.setText(0, self._connections_label())
             elif kind == "results":
                 label, warn = self._results_outline_status()
                 item.setText(0, label)
@@ -3773,7 +3789,10 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         if not path:
             return
         from pylcss.cae.studies.shape_morphing import export_optimized_study_step
-        from pylcss.cae.studies.shape_optimization import export_verification_signature
+        from pylcss.cae.studies.shape_optimization import (
+            export_verification_signature,
+            map_verification_selections,
+        )
 
         case_names = list(self.result.results)
         model, notes = derive_study(study, "fea", name=f"{study.name} (FEA Verification)")
@@ -3796,22 +3815,25 @@ class StudyWorkbench(QtWidgets.QMainWindow):
                     "translate_x": 0.0, "translate_y": 0.0, "translate_z": 0.0,
                     "rotation_angle_deg": 0.0,
                 })
-            reselect_geometry = False
-            for selection in model.selections():
-                method = _canonical_selector_type(selection.get_property("selector_type"))
-                if method == "Index" or (method == "Picked" and selection.picked_indices()):
-                    selection.set_property("selector_type", "Picked", push_undo=False)
-                    selection.set_property("face_index", 0, push_undo=False)
-                    selection.set_picked_entities([])
-                    reselect_geometry = True
-            if reselect_geometry:
-                notes.append("Reselect picked or indexed entities on the exported CAD before solving.")
+            unmapped, gap = map_verification_selections(study, opt, model)
+            reselect_geometry = bool(unmapped)
+            if unmapped:
+                notes.append("Pick these selections on the exported CAD before solving: " + ", ".join(unmapped) + ".")
+            else:
+                notes.append(f"Supports and loads were moved to the matching exported faces (largest gap {gap:.2g} mm).")
             if details.get("faceted_parts"):
                 notes.append("STEP contains faceted faces on " + ", ".join(details["faceted_parts"]) + ".")
+            for name, deviation in (details.get("surface_deviation") or {}).items():
+                if name not in (details.get("faceted_parts") or []):
+                    notes.append(
+                        f"{name}: the smooth STEP surface lies within {deviation['max_mm']:.2g} mm "
+                        f"(mean {deviation['mean_mm']:.2g} mm) of the analysed mesh."
+                    )
             model.info["optimization_verification"] = {
                 **{key: opt.get(key) for key in ("stress_metric", "stress_limit_mpa",
                                                "displacement_limit_mm", "mass_limit_kg",
-                                               "response_limits", "bonded_pairs")},
+                                               "response_limits", "bonded_pairs",
+                                               "stress_exclusion_mm")},
                 "cases": case_names,
                 "faceted_parts": details.get("faceted_parts", []),
                 "signature_includes_scopes": True,
@@ -3832,6 +3854,7 @@ class StudyWorkbench(QtWidgets.QMainWindow):
                 "faceted_parts": details.get("faceted_parts", []),
             }
             opt["verification"] = report
+            opt["step_export"] = dict(details)
             self._add_session(_Session(verified_model, None, modified=True, verification_report=report),
                               list(dict.fromkeys(notes)))
             if not requires_review:

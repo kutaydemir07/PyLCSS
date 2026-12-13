@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""FreeCAD-free mesh morphing, Jacobian repair, and STL export for Shape & Size Optimization.
+"""Mesh morphing, element-quality repair, and STL/STEP export for shape and size optimization.
 
 All transformations operate directly on Tet4 / Tet10 finite-element meshes using
 NumPy and SciPy (BSD-3-Clause), with optional C²-smooth coupling across touching
@@ -227,6 +227,91 @@ def _default_blend_radius(surface: SurfaceInfo, blend_radius_mm: float) -> float
     return max(0.18 * surface.diag, 5.0)
 
 
+def _frozen_attenuation(points: np.ndarray, mask: np.ndarray | None, radius: float) -> np.ndarray:
+    """Weight that is 0 on *mask* nodes and rises smoothly (C²) to 1 away from them."""
+    att = np.ones(points.shape[0], dtype=np.float64)
+    if mask is None or not np.any(mask):
+        return att
+    distance, _ = cKDTree(points[mask]).query(points, workers=1)
+    return 1.0 - wendland_c2(distance, max(0.35 * float(radius), 2.0))
+
+
+class FrozenMasks(list):
+    """Per-body masks of the support and load nodes a morph must not shift.
+
+    ``pinned`` marks, per body, the nodes of supports that are applied to their original
+    faces (cylindrical, frictionless and elastic supports): those may not even be resized.
+    """
+
+    def __init__(self, masks: Sequence[np.ndarray], pinned: Sequence[np.ndarray] | None = None):
+        super().__init__(masks)
+        self.pinned = list(pinned) if pinned is not None else None
+
+
+def _translating_frozen_nodes(
+    deltas: Sequence[np.ndarray],
+    base_coords_list: Sequence[np.ndarray],
+    frozen_masks: Sequence[np.ndarray] | None,
+) -> list[np.ndarray] | None:
+    """The frozen nodes whose face would move as a whole; faces only resized in place are left out.
+
+    Each support or load face is a connected group of frozen nodes. A symmetric thickness
+    change lengthens a bore that runs through the thickness without moving it (its mean
+    displacement is zero) and may do so; it must not push a face that lies across the
+    thickness direction, whose nodes all move the same way. Groups holding a pinned node
+    (see :class:`FrozenMasks`) are always held.
+    """
+    if frozen_masks is None:
+        return None
+    from scipy.sparse.csgraph import connected_components
+
+    pinned_masks = getattr(frozen_masks, "pinned", None) or [None] * len(frozen_masks)
+    out = []
+    for delta, points, mask, pinned in zip(deltas, base_coords_list, frozen_masks, pinned_masks):
+        if mask is None or not np.any(mask) or not np.any(delta[mask]):
+            out.append(mask)
+            continue
+        nodes = np.flatnonzero(mask)
+        tree = cKDTree(points[nodes])
+        spacing = float(np.median(tree.query(points[nodes], k=2, workers=1)[0][:, 1]))
+        graph = tree.sparse_distance_matrix(tree, max(3.0 * spacing, 1e-6), output_type="coo_matrix")
+        _, labels = connected_components(graph, directed=False)
+        held = np.zeros_like(mask)
+        for label in np.unique(labels):
+            group = nodes[labels == label]
+            motion = delta[group]
+            if float(np.linalg.norm(motion.mean(axis=0))) > max(0.1 * float(np.abs(motion).max()), 1e-6) or (
+                pinned is not None and np.any(pinned[group])
+            ):
+                held[group] = True
+        out.append(held)
+    return out
+
+
+def _hold_frozen_nodes(
+    deltas: list[np.ndarray],
+    base_coords_list: Sequence[np.ndarray],
+    frozen_masks: Sequence[np.ndarray] | None,
+    radius: float,
+    parts: Sequence[int] | None = None,
+) -> list[np.ndarray]:
+    """Blend each part's motion to zero at its frozen support/load nodes.
+
+    Zeroing the frozen nodes alone would leave a step next to them, so the motion is
+    attenuated smoothly over a fraction of the blend radius and then set to exactly zero.
+    """
+    if frozen_masks is None:
+        return deltas
+    for j in (range(len(deltas)) if parts is None else parts):
+        mask = frozen_masks[j]
+        if mask is None or not np.any(mask) or not np.any(deltas[j]):
+            continue
+        att = _frozen_attenuation(base_coords_list[j], mask, radius)
+        deltas[j] = deltas[j] * att[:, None]
+        deltas[j][mask] = 0.0
+    return deltas
+
+
 def compute_region_weights(
     base_coords_list: Sequence[np.ndarray],
     surfaces: Sequence[SurfaceInfo],
@@ -235,12 +320,13 @@ def compute_region_weights(
     region_filter: str = "",
     blend_radius_mm: float = 0.0,
     coupled: bool = False,
-    rigid_neighbors: bool = False,
+    region_nodes: np.ndarray | None = None,
 ) -> list[np.ndarray]:
     """Compute smooth C² ``[0, 1]`` influence weights across all components.
 
-    With *rigid_neighbors*, bodies touching a fully weighted target get weight 1 everywhere so
-    an affine morph (scaling) moves them as a whole instead of shearing them with a falloff.
+    The region is seeded by *region_nodes* (e.g. the mesh nodes of picked CAD faces) when
+    given, narrowed by the coordinate expression *region_filter*, and blended out over the
+    blend radius.
     """
     n_parts = len(base_coords_list)
     weights = [np.zeros(pts.shape[0], dtype=np.float64) for pts in base_coords_list]
@@ -248,6 +334,10 @@ def compute_region_weights(
     radius = _default_blend_radius(surfaces[target_idx], blend_radius_mm)
 
     seed_mask = evaluate_region_mask(pts_target, region_filter)
+    if region_nodes is not None:
+        picked = np.zeros(pts_target.shape[0], dtype=bool)
+        picked[np.asarray(region_nodes, dtype=int)] = True
+        seed_mask &= picked
     if not np.any(seed_mask):
         return weights
 
@@ -269,15 +359,11 @@ def compute_region_weights(
         active_surf = surf_target[weights[target_idx][surf_target] > 0.5]
         ref_pts = pts_target[active_surf] if active_surf.size > 0 else seed_pts
         tree = cKDTree(ref_pts)
-        touch_tol = max(0.02 * surfaces[target_idx].diag, 0.5)
         for j in range(n_parts):
             if j == target_idx:
                 continue
             dist, _ = tree.query(base_coords_list[j], workers=1)
-            if rigid_neighbors and np.all(seed_mask) and float(dist.min()) <= touch_tol:
-                weights[j][:] = 1.0
-            else:
-                weights[j] = wendland_c2(dist, radius)
+            weights[j] = wendland_c2(dist, radius)
     return weights
 
 
@@ -316,18 +402,20 @@ def morph_region_scale(
     blend_radius_mm: float = 0.0,
     coupled: bool = True,
     frozen_masks: Sequence[np.ndarray] | None = None,
-    freeze_untargeted_bc: bool = False,
+    region_nodes: np.ndarray | None = None,
 ) -> list[np.ndarray]:
-    """Return displacement deltas scaling *target_idx* (and coupled neighbors) along *axes*."""
+    """Return displacement deltas scaling *target_idx* along *axes* about the region centroid.
+
+    Support and load nodes inside the scaled region scale with it (the region is resized as
+    a whole); frozen nodes outside it stay put. With *coupled*, a touching part follows the
+    scaled part: it translates with the mean motion of the contact patch, and the rest of the
+    contact motion (e.g. a bore growing around a thicker shaft) blends out over the blend
+    radius. Parts are therefore not stretched end to end by a neighbour's scale factor.
+    """
     deltas = [np.zeros_like(pts) for pts in base_coords_list]
     if abs(float(scale_factor) - 1.0) <= 1e-12:
         return deltas
 
-    protected = None
-    if freeze_untargeted_bc and frozen_masks is not None:
-        fixed_points = [pts[mask] for pts, mask in zip(base_coords_list, frozen_masks) if np.any(mask)]
-        if fixed_points:
-            protected = cKDTree(np.concatenate(fixed_points))
     radius = _default_blend_radius(surfaces[target_idx], blend_radius_mm)
     weights = compute_region_weights(
         base_coords_list,
@@ -335,31 +423,55 @@ def morph_region_scale(
         target_idx,
         region_filter=region_filter,
         blend_radius_mm=blend_radius_mm,
-        coupled=coupled,
-        rigid_neighbors=not freeze_untargeted_bc,
+        coupled=False,
+        region_nodes=region_nodes,
     )
+    pts_t = base_coords_list[target_idx]
     w_target = weights[target_idx]
     w_sum = float(np.sum(w_target))
     if w_sum <= 1e-12:
         return deltas
 
     # Weighted centroid of the scaled region so scaling expands symmetrically around its center.
-    centroid = np.sum(base_coords_list[target_idx] * w_target[:, None], axis=0) / w_sum
+    centroid = np.sum(pts_t * w_target[:, None], axis=0) / w_sum
     ax_ids = _axes_indices(axes)
     factor_minus_one = float(scale_factor) - 1.0
 
-    for j, (pts, w) in enumerate(zip(base_coords_list, weights)):
-        if protected is not None:
-            distance, _ = protected.query(pts, workers=1)
-            # Use the same attenuation field on both sides of a mating interface.
-            w = w * (1.0 - wendland_c2(distance, radius))
-        active = w > 1e-12
-        if not np.any(active):
-            continue
-        d = np.zeros_like(pts)
+    def scaled_motion(points: np.ndarray, weight: np.ndarray) -> np.ndarray:
+        d = np.zeros_like(points)
         for ax in ax_ids:
-            d[active, ax] = factor_minus_one * w[active] * (pts[active, ax] - centroid[ax])
-        deltas[j] = d
+            d[:, ax] = factor_minus_one * weight * (points[:, ax] - centroid[ax])
+        return d
+
+    deltas[target_idx] = scaled_motion(pts_t, w_target)
+    if frozen_masks is not None and np.any(frozen_masks[target_idx]):
+        outside = frozen_masks[target_idx] & (w_target < 0.999)
+        if np.any(outside):
+            held = list(frozen_masks)
+            held[target_idx] = outside
+            _hold_frozen_nodes(deltas, base_coords_list, held, radius, parts=[target_idx])
+
+    if coupled and len(base_coords_list) > 1:
+        surf_t = surfaces[target_idx].surface_nodes
+        active = surf_t[w_target[surf_t] > 1e-6]
+        if active.size:
+            tree = cKDTree(pts_t[active])
+            touch_tol = max(0.02 * surfaces[target_idx].diag, 0.5)
+            for j, pts in enumerate(base_coords_list):
+                if j == target_idx:
+                    continue
+                dist, nearest = tree.query(pts, workers=1)
+                falloff = wendland_c2(dist, radius)
+                if not np.any(falloff > 1e-12):
+                    continue
+                # The scaled part's motion field evaluated at this part's own nodes: exact on a
+                # shared interface, so both sides of a bonded contact move together.
+                follow = scaled_motion(pts, w_target[active[nearest]])
+                touching = dist <= touch_tol
+                shift = follow[touching].mean(axis=0) if np.any(touching) else np.zeros(3)
+                deltas[j] = shift[None, :] + falloff[:, None] * (follow - shift[None, :])
+            others = [j for j in range(len(base_coords_list)) if j != target_idx]
+            _hold_frozen_nodes(deltas, base_coords_list, frozen_masks, radius, parts=others)
     return deltas
 
 
@@ -374,6 +486,7 @@ def morph_face_offset(
     blend_radius_mm: float = 0.0,
     coupled: bool = False,
     frozen_masks: Sequence[np.ndarray] | None = None,
+    region_nodes: np.ndarray | None = None,
 ) -> list[np.ndarray]:
     """Push/pull exterior faces of *target_idx* along *direction* with smooth volume propagation."""
     deltas = [np.zeros_like(pts) for pts in base_coords_list]
@@ -391,6 +504,7 @@ def morph_face_offset(
         region_filter=region_filter,
         blend_radius_mm=radius,
         coupled=coupled,
+        region_nodes=region_nodes,
     )
     wt = region_w[target_idx]
     if float(np.max(wt)) <= 1e-12:
@@ -419,11 +533,10 @@ def morph_face_offset(
                 continue
             rel = np.clip((pts[:, ax] - mid) / half_span, -1.0, 1.0)
             deltas[j][:, ax] = offset * w * rel
-        if frozen_masks is not None:
-            for j, fmask in enumerate(frozen_masks):
-                if j != target_idx and np.any(fmask):
-                    deltas[j][fmask] = 0.0
-        return deltas
+        # Support and load faces keep their position: a face across the thickness is held,
+        # a bore through it grows in length with the wall.
+        held = _translating_frozen_nodes(deltas, base_coords_list, frozen_masks)
+        return _hold_frozen_nodes(deltas, base_coords_list, held, radius)
 
     # Directional face push/pull ("+X", "-X", ..., or "Outward Normal").
     dir_vecs = {
@@ -456,11 +569,7 @@ def morph_face_offset(
             else:
                 falloff = falloff * region_w[j]
             deltas[j] = (offset * falloff)[:, None] * vec[None, :]
-        if frozen_masks is not None:
-            for j, fmask in enumerate(frozen_masks):
-                if np.any(fmask):
-                    deltas[j][fmask] = 0.0
-        return deltas
+        return _hold_frozen_nodes(deltas, base_coords_list, frozen_masks, radius)
 
     # Outward Normal offset on non-frozen surface nodes, smoothed into the volume.
     free_s = s_nodes[wt[s_nodes] > 0.1]
@@ -590,12 +699,13 @@ def build_free_shape_mode_field(
     coupled: bool = False,
     frozen_masks: Sequence[np.ndarray] | None = None,
 ) -> list[np.ndarray]:
-    """Compute a unit-amplitude (max 1.0 mm) smooth Free-Shape displacement basis field.
+    """Compute a unit-amplitude (max 1.0 mm) smooth surface-normal displacement field.
 
-    ``mode_index == 0`` builds a **stress-guided normal growth mode** from
-    *baseline_stress* (growing high-stress zones outward and thinning low-stress
-    zones inward). ``mode_index >= 1`` builds smooth low-frequency orthogonal
-    surface normal modes along the part's bounding box axes.
+    ``mode_index == 0`` is the stress-guided offset: the normal amplitude follows the
+    smoothed *baseline_stress* relative to the stress limit, so a positive variable moves
+    overstressed surface outward and understressed surface inward. ``mode_index`` 1–8 are
+    fixed low-frequency cosine patterns over the part's bounding box (1 = uniform offset).
+    They are smooth and independent but not orthogonal on the surface.
     """
     pts_t = base_coords_list[target_idx]
     surf = surfaces[target_idx]
@@ -644,7 +754,7 @@ def build_free_shape_mode_field(
             np.cos(2.0 * np.pi * u[:, 1]),
             np.cos(2.0 * np.pi * u[:, 0]),
         )
-        amp_surf = patterns[(idx - 1) % len(patterns)].astype(np.float64)
+        amp_surf = patterns[min(idx, len(patterns)) - 1].astype(np.float64)
 
     # Zero smoothly near frozen support/load nodes.
     bc_att = np.ones(n_t, dtype=np.float64)
@@ -705,12 +815,15 @@ def validate_and_repair_morphed_mesh(
     base_mesh: Any,
     morphed_points_nx3: np.ndarray,
     *,
-    min_jacobian: float = 0.05,
+    min_jacobian: float = 0.1,
+    fixed_nodes: np.ndarray | None = None,
 ) -> tuple[Any | None, float, int]:
     """Validate (and straighten folded Tet10 edges of) a morphed tetrahedral mesh.
 
     Returns ``(morphed_mesh_or_None, min_mean_ratio, n_invalid)`` for the
     shape-quality check. Failed determinant checks return the determinant ratio.
+    Nodes in the boolean mask *fixed_nodes* (support and load faces) are never moved by
+    the straightening; an element that only straightening could save is rejected instead.
     """
     pts = np.ascontiguousarray(morphed_points_nx3, dtype=np.float64).copy()
     if not np.all(np.isfinite(pts)):
@@ -755,7 +868,12 @@ def validate_and_repair_morphed_mesh(
     if tet10 is not None:
         cells10 = tet10.T.copy()
         # Straighten any curved midside nodes folded by strong local morphing.
+        held = None
+        if fixed_nodes is not None and np.any(fixed_nodes):
+            held = pts[fixed_nodes].copy()
         straighten_folded_tet10(pts, cells10)
+        if held is not None:
+            pts[fixed_nodes] = held
         bounds = jacobian_ratio_bounds(pts, cells10)
         # Match CalculiX's exact positive-Jacobian validity criterion (valid_jacobians).
         ok = valid_jacobians(bounds)
@@ -797,31 +915,21 @@ def export_morphed_meshes_stl(
     return target
 
 
-def _subsample_spatial_indices(points_nx3: np.ndarray, max_points: int = 600) -> np.ndarray:
-    """Deterministically select up to *max_points* spatially spread indices across all 3 axes."""
+def _spread_subset(points_nx3: np.ndarray, max_points: int) -> np.ndarray:
+    """Indices of at most *max_points* points spread evenly through space (one per grid cell)."""
     n = points_nx3.shape[0]
     if n <= max_points:
-        return np.arange(n, dtype=int)
-    bmin = points_nx3.min(axis=0)
-    bmax = points_nx3.max(axis=0)
-    span = np.maximum(bmax - bmin, 1e-6)
-    # Normalize each axis to [0, 1] independently so thin plates sample both opposing faces evenly.
-    norm = (points_nx3 - bmin) / span
-    grid = int(np.clip(round((max_points * 2.5) ** (1.0 / 3.0)), 6, 32))
-    ijk = np.floor(np.clip(norm, 0.0, 0.999999) * float(grid)).astype(np.int64)
-    _, first_idx = np.unique(ijk, axis=0, return_index=True)
-    # Always include bounding-box extrema along every axis for full 3-D rank coverage.
-    extrema = np.unique(np.concatenate([np.argmin(points_nx3, axis=0), np.argmax(points_nx3, axis=0)]))
-    idx = np.unique(np.concatenate([first_idx, extrema]))
-    if idx.size > max_points:
-        rest = np.setdiff1d(idx, extrema, assume_unique=True)
-        keep_rest = max(0, max_points - extrema.size)
-        if keep_rest > 0 and rest.size > 0:
-            pick = np.linspace(0, rest.size - 1, keep_rest, dtype=int)
-            idx = np.unique(np.concatenate([extrema, rest[pick]]))
-        else:
-            idx = extrema[:max_points]
-    return idx
+        return np.arange(n)
+    lo = points_nx3.min(axis=0)
+    span = np.maximum(points_nx3.max(axis=0) - lo, 1e-9)
+    cell = float(np.cbrt(np.prod(span) / max_points))
+    for _ in range(40):
+        keys = np.floor((points_nx3 - lo) / cell).astype(np.int64)
+        _, first = np.unique(keys, axis=0, return_index=True)
+        if first.size <= max_points:
+            return np.sort(first)
+        cell *= 1.15
+    return np.sort(first[:max_points])
 
 
 def build_rbf_displacement_field(
@@ -829,9 +937,15 @@ def build_rbf_displacement_field(
     morphed_points_nx3: np.ndarray,
     *,
     surface_nodes: np.ndarray | None = None,
-    max_control_points: int = 600,
+    max_points: int = 4000,
 ):
-    """Fit a smooth C² thin-plate-spline RBF interpolator ``u(pts) -> du`` from mesh morphing."""
+    """Smooth field ``u(pts) -> du`` that reproduces the mesh-morph displacement of the surface.
+
+    One global thin-plate spline through the surface nodes (corner and mid-side), with a
+    small smoothing term so neighbouring nodes cannot make it oscillate. Surfaces with more
+    than *max_points* nodes use an evenly spread subset. The field must be globally smooth:
+    adjacent CAD faces are fitted separately and only meet if they see the same field.
+    """
     from scipy.interpolate import RBFInterpolator
 
     base_pts = np.asarray(base_points_nx3, dtype=np.float64)
@@ -846,27 +960,74 @@ def build_rbf_displacement_field(
     else:
         src_pts = base_pts
         src_du = du_all
-
-    sel = _subsample_spatial_indices(src_pts, max_points=max_control_points)
-    ctrl_pts = src_pts[sel]
-    ctrl_du = src_du[sel]
+    _, unique = np.unique(np.round(src_pts, 9), axis=0, return_index=True)
+    keep = unique[_spread_subset(src_pts[unique], max_points)]
+    src_pts, src_du = src_pts[keep], src_du[keep]
     try:
-        rbf = RBFInterpolator(
-            ctrl_pts,
-            ctrl_du,
-            kernel="thin_plate_spline",
-            degree=1,
-            smoothing=1e-3,
-        )
+        rbf = RBFInterpolator(src_pts, src_du, kernel="thin_plate_spline", degree=1, smoothing=1e-2)
     except np.linalg.LinAlgError:
-        rbf = RBFInterpolator(
-            ctrl_pts,
-            ctrl_du,
-            kernel="linear",
-            degree=0,
-            smoothing=1e-3,
-        )
+        rbf = RBFInterpolator(src_pts, src_du, kernel="linear", degree=0, smoothing=1e-2)
     return lambda query: np.asarray(rbf(np.asarray(query, dtype=np.float64)), dtype=np.float64)
+
+
+def _closest_points_on_triangles(p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> np.ndarray:
+    """Closest point to each ``p[i]`` on triangle ``(a[i], b[i], c[i])`` (Ericson, RTCD 5.1.5)."""
+    def dot(u, v):
+        return np.einsum("ij,ij->i", u, v)
+
+    def ratio(num, den):
+        return np.divide(num, den, out=np.zeros_like(num), where=np.abs(den) > 1e-30)
+
+    ab, ac, ap = b - a, c - a, p - a
+    d1, d2 = dot(ab, ap), dot(ac, ap)
+    bp = p - b
+    d3, d4 = dot(ab, bp), dot(ac, bp)
+    cp = p - c
+    d5, d6 = dot(ab, cp), dot(ac, cp)
+    vc, vb, va = d1 * d4 - d3 * d2, d5 * d2 - d1 * d6, d3 * d6 - d5 * d4
+    den = va + vb + vc
+    v_in, w_in = ratio(vb, den), ratio(vc, den)
+    out = a + ab * v_in[:, None] + ac * w_in[:, None]
+    cases = (
+        ((va <= 0) & (d4 - d3 >= 0) & (d5 - d6 >= 0),
+         b + (c - b) * ratio(d4 - d3, (d4 - d3) + (d5 - d6))[:, None]),
+        ((vb <= 0) & (d2 >= 0) & (d6 <= 0), a + ac * ratio(d2, d2 - d6)[:, None]),
+        ((vc <= 0) & (d1 >= 0) & (d3 <= 0), a + ab * ratio(d1, d1 - d3)[:, None]),
+        ((d6 >= 0) & (d5 <= d6), c),
+        ((d3 >= 0) & (d4 <= d3), b),
+        ((d1 <= 0) & (d2 <= 0), a),
+    )
+    # Later regions take precedence, matching the order of the scalar algorithm.
+    for mask, point in cases:
+        out[mask] = point[mask]
+    return out
+
+
+def surface_deviation(shape: Any, points_nx3: np.ndarray, *, tolerance: float = 0.002) -> np.ndarray:
+    """Distance from every point to the surface of a CadQuery *shape* (tessellated to *tolerance*)."""
+    vertices, faces = shape.tessellate(tolerance, 0.05)
+    verts = np.array([(v.x, v.y, v.z) for v in vertices], dtype=np.float64)
+    tris = verts[np.asarray(faces, dtype=int)]
+    points = np.asarray(points_nx3, dtype=np.float64)
+    # Candidate triangles: those owning the nearest of a dense set of samples on every triangle.
+    spacing = 1.0
+    samples, owner = [], []
+    for index, (a, b, c) in enumerate(tris):
+        n = int(np.clip(np.ceil(max(np.linalg.norm(b - a), np.linalg.norm(c - b), np.linalg.norm(a - c)) / spacing), 1, 200))
+        i, j = np.meshgrid(np.arange(n + 1), np.arange(n + 1), indexing="ij")
+        keep = i + j <= n
+        u, v = i[keep] / n, j[keep] / n
+        samples.append(a + np.outer(u, b - a) + np.outer(v, c - a))
+        owner.append(np.full(u.size, index))
+    tree = cKDTree(np.vstack(samples))
+    owners = np.concatenate(owner)
+    _, nearest = tree.query(points, k=8, workers=-1)
+    best = np.full(points.shape[0], np.inf)
+    for column in range(nearest.shape[1]):
+        tri = tris[owners[nearest[:, column]]]
+        closest = _closest_points_on_triangles(points, tri[:, 0], tri[:, 1], tri[:, 2])
+        best = np.minimum(best, np.linalg.norm(points - closest, axis=1))
+    return best
 
 
 def _flat_knots(bs: Any, along_u: bool) -> np.ndarray:
@@ -1049,8 +1210,8 @@ def morph_brep_solid(
         p01, p11 = bs.Value(u1, v2), bs.Value(u2, v2)
         span_u = max(p00.Distance(p10), p01.Distance(p11))
         span_v = max(p00.Distance(p01), p10.Distance(p11))
-        n_u = int(np.clip(np.ceil(span_u / max(float(max_knot_span_mm), 2.0)), 2, 12))
-        n_v = int(np.clip(np.ceil(span_v / max(float(max_knot_span_mm), 2.0)), 2, 12))
+        n_u = int(np.clip(np.ceil(span_u / max(float(max_knot_span_mm), 1.0)), 2, 48))
+        n_v = int(np.clip(np.ceil(span_v / max(float(max_knot_span_mm), 1.0)), 2, 48))
         if n_u > 1:
             for ku in np.linspace(u1, u2, n_u + 1)[1:-1]:
                 bs.InsertUKnot(float(ku), 1, 1e-6, False)
@@ -1203,6 +1364,56 @@ def morph_brep_solid(
     return best_shape, False
 
 
+def match_exported_faces(
+    source_shape: Any,
+    face_indices: Sequence[int],
+    base_mesh: Any,
+    morphed_points: np.ndarray,
+    exported_shape: Any,
+) -> tuple[list[int], float]:
+    """Faces of *exported_shape* that carry the source faces *face_indices*, and the worst gap.
+
+    The analysed mesh links the two: the source faces' mesh nodes, at their morphed
+    positions, lie on the exported faces. A faceted export is built from those very nodes,
+    so a triangle belongs to the selection when all of its corners are selected nodes. A
+    smooth export keeps one face per source face; each source face maps to the exported face
+    its nodes lie closest to (median distance, which is returned as the gap).
+    """
+    from pylcss.cae.solver_backends.selection import nodes_matching_geometries
+
+    source_faces = source_shape.faces().vals()
+    exported_faces = exported_shape.faces().vals()
+    faceted = len(exported_faces) > 3 * max(len(source_faces), 1)
+    matched: set[int] = set()
+    worst = 0.0
+    keys_by_face = None
+    for index in face_indices:
+        if not 0 <= int(index) < len(source_faces):
+            return [], float("inf")
+        nodes = nodes_matching_geometries(
+            base_mesh, [source_faces[int(index)]], tolerance=0.02, cap_to_mesh_tolerance=False,
+        )
+        if not len(nodes):
+            return [], float("inf")
+        points = np.asarray(morphed_points, dtype=np.float64)[np.asarray(nodes, dtype=int)]
+        if faceted:
+            if keys_by_face is None:
+                keys_by_face = [
+                    [tuple(np.round((v.X, v.Y, v.Z), 5)) for v in face.Vertices()] for face in exported_faces
+                ]
+            selected = {tuple(key) for key in np.round(points, 5)}
+            hits = [i for i, keys in enumerate(keys_by_face) if keys and all(key in selected for key in keys)]
+            if not hits:
+                return [], float("inf")
+            matched.update(hits)
+            continue
+        gaps = [float(np.median(surface_deviation(face, points))) for face in exported_faces]
+        best = int(np.argmin(gaps))
+        matched.add(best)
+        worst = max(worst, gaps[best])
+    return sorted(matched), worst
+
+
 def _faceted_step_solid(mesh: Any) -> Any:
     """Build a solid from the analyzed mesh boundary, including Tet10 midside nodes."""
     import cadquery as cq
@@ -1326,6 +1537,11 @@ def export_optimized_study_step(
         raise StudyError("No solid CAD bodies are available to export as STEP.")
 
     has_morph = bool(shape_opt_report.get("has_morphed_meshes"))
+    element_size = float(cloned.mesh.get_property("element_size") or 5.0)
+    # A smooth surface counts as matching when it lies within 2 % of an element of every
+    # analysed surface node (0.12 mm for 6 mm elements), never tighter than 0.05 mm.
+    deviation_tolerance = max(0.05, 0.02 * element_size)
+    deviations: dict[str, dict[str, float]] = {}
     comp_entries = shape_opt_report.get("morphed_component_meshes") or []
     entry_by_name = {str(e.get("name") or ""): e for e in comp_entries if isinstance(e, dict)}
 
@@ -1357,15 +1573,40 @@ def export_optimized_study_step(
             disp_fn = build_rbf_displacement_field(
                 base_pts, morphed_pts, surface_nodes=surf_info.surface_nodes
             )
-            occt_solid, valid = morph_brep_solid(src_wp, disp_fn)
-            if valid:
-                body = cq.Shape.cast(occt_solid)
+            surface_points = morphed_pts[surf_info.surface_nodes]
+            best = None
+            # Finer knot spacing follows the analysed surface more closely, but adjacent faces
+            # stop meeting once the spacing gets too fine; keep the closest closed solid.
+            for span in (18.0, 12.0, 9.0, 7.0, 5.5, 4.5):
+                if span < 0.6 * element_size and best is not None:
+                    break
+                occt_solid, valid = morph_brep_solid(src_wp, disp_fn, max_knot_span_mm=span)
+                if not valid:
+                    if best is not None:
+                        break
+                    continue
+                candidate = cq.Shape.cast(occt_solid)
+                gap = surface_deviation(candidate, surface_points)
+                if best is None or float(gap.max()) < float(best[1].max()):
+                    best = (candidate, gap)
+                if float(gap.max()) <= deviation_tolerance:
+                    break
+            if best is not None:
+                body, gap = best
+                deviations[sname] = {
+                    "max_mm": float(gap.max()),
+                    "mean_mm": float(gap.mean()),
+                    "p99_mm": float(np.percentile(gap, 99.0)),
+                    "tolerance_mm": deviation_tolerance,
+                }
         if body is None:
             try:
                 body = _faceted_step_solid(mesh)
             except Exception as exc:
                 raise StudyError(f"{sname}: STEP export failed. {exc}") from exc
             faceted_parts.append(sname)
+            deviations[sname] = {"max_mm": 0.0, "mean_mm": 0.0, "p99_mm": 0.0,
+                                 "tolerance_mm": deviation_tolerance}
         exported_solids.append((sname, body))
 
     with TemporaryDirectory(prefix="pylcss-step-", dir=target.parent) as folder:
@@ -1385,4 +1626,8 @@ def export_optimized_study_step(
         staged.replace(target)
     if details is not None:
         details["faceted_parts"] = faceted_parts
+        details["surface_deviation"] = deviations
+        details["smooth_parts_outside_tolerance"] = [
+            name for name, gap in deviations.items() if gap["max_mm"] > gap["tolerance_mm"]
+        ]
     return target

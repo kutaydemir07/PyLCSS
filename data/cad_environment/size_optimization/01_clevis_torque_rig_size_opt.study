@@ -3,7 +3,7 @@
   "version": 1,
   "kind": "size_opt",
   "name": "Double-D Torque Shaft and Arm Rig — Size Optimization",
-  "description": "FreeCAD-free multi-body size optimization of a Double-D torque shaft and tapered clevis arm (imported 2-solid STEP assembly) using Meta Nevergrad and CalculiX to bring both parts below 170 MPa at minimum mass.",
+  "description": "Size optimization of a bonded two-body assembly (imported STEP): a Double-D torque shaft and a tapered clevis arm, sized to keep both parts below 170 MPa at minimum mass.",
   "parts": [
     {
       "name": "Torque Shaft",
@@ -36,13 +36,21 @@
   ],
   "solver": {
     "stress_limit_mpa": 170.0,
+    "stress_metric": "P99.5 (Robust)",
+    "stress_design_margin_pct": 10.0,
     "budget": 16,
     "freeze_supports": false,
     "contact_pairs": [
       {
-        "parts": ["Torque Shaft", "Torque Arm"],
+        "parts": [
+          "Torque Shaft",
+          "Torque Arm"
+        ],
         "type": "Bonded",
-        "selection_sets": ["Shaft mating surface", "Arm double-D bore"]
+        "selection_sets": [
+          "Shaft mating surface",
+          "Arm double-D bore"
+        ]
       }
     ],
     "design_variables": [
@@ -142,29 +150,29 @@
     "copyright": "Copyright (c) 2026 Kutay Demir.",
     "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
     "title": "Double-D Torque Shaft and Arm Rig — Size Optimization",
-    "purpose": "Size the shaft and clevis arm to keep the peak nodal von Mises stress below 170 MPa while minimizing mass.",
-    "engineering_decision": "Simultaneously size the mated shaft/bore cross-section, thicken the stressed arm hub, and slim the under-stressed outer arm web to meet SF >= 1.47 across the assembly.",
-    "baseline": "The two structural-steel bodies are bonded at their named mating faces. Both shaft ends are fixed in the analysis and may resize with the shaft during the design search. A 3.0 kN bearing load acts along -Z at the clevis bore. The reference baseline is 325.4 MPa and 0.987 kg.",
+    "purpose": "Size the shaft and the clevis arm so that von Mises stress stays below 170 MPa in all but 0.5 % of the material, at minimum mass.",
+    "engineering_decision": "Resize the mated shaft and bore section together, thicken the arm hub where it grips the shaft, and slim the lightly loaded outer arm web.",
+    "baseline": "The two structural-steel bodies are bonded at their named mating faces. Both shaft ends are fixed and resize with the shaft during the search. A 3.0 kN bearing load acts along -Z at the clevis eye. Baseline: 194.9 MPa (exceeded in 0.5 % of the volume), maximum 325.4 MPa, 0.987 kg.",
     "design_variables": [
-      "Shaft and Bore Section (YZ): coupled cross-section scale resizing shaft and mating arm bore together [1.0 .. 1.45 x]",
-      "Arm Hub Thickness (±X): localized symmetric hub thickening around the shaft interface [0 .. 12 mm]",
-      "Arm Web Thickness (±X): outer arm thickness sizing to trim excess mass [-3.5 .. 4 mm]",
-      "Arm Web Height (Z): outer arm profile height scaling [0.65 .. 1.2 x]"
+      "Shaft and Bore Section (YZ): scales the shaft cross-section and the mating arm bore together [1.0 .. 1.45 x]",
+      "Arm Hub Thickness (±X): thickens the arm around the shaft on both sides [0 .. 12 mm per side]",
+      "Arm Web Thickness (±X): changes the thickness of the outer arm [-3.5 .. 4 mm per side]",
+      "Arm Web Height (Z): scales the height of the outer arm profile [0.65 .. 1.2 x]"
     ],
     "load_cases": [
       "Both shaft ends are fixed. A 3.0 kN bearing load acts along -Z on the Ø22 mm eye at Y = 175 mm."
     ],
-    "fidelity": "Linear-elastic Tet10 analysis in CalculiX with an explicitly scoped bonded interface and Jacobian checks on morphed elements.",
-    "visual_target": "Review the peak stress, the resized shaft and hub, and the thinner outer arm web.",
+    "fidelity": "Linear-elastic Tet10 analysis in CalculiX with an explicitly scoped bonded interface; morphed meshes are checked for inverted and low-quality elements. The maximum stress sits on the edge where the shaft leaves the bonded arm. A perfect bond makes that edge a stress singularity: its value rises with every mesh refinement and is not a design value, so the limit applies to the stress exceeded in 0.5 % of the volume, which converges. The optimizer aims 10 % below the limit because a fresh mesh of the exported STEP reads up to 9 % higher than the morphed mesh.",
+    "visual_target": "Review the stress around the hub, the resized shaft and bore, and the thinner, taller outer arm web.",
     "workflow": [
-      "Inspect the two separate bodies (Torque Shaft and Torque Arm) and the Optimization design variables.",
-      "Run the baseline and 16 design trials.",
-      "Review the selected trial and verify its exported STEP geometry in a separate FEA study."
+      "Inspect the two bodies (Torque Shaft and Torque Arm), the bonded interface, and the Optimization variables.",
+      "Run the baseline and 16 trials (about one minute).",
+      "Use Verify Design with FEA to analyse the exported STEP independently."
     ],
     "acceptance_criteria": [
-      "On the optimization mesh, the reference trial reaches 169.5 MPa at 1.224 kg with zero untied nodes.",
-      "Reselect the supports and bearing load on the exported STEP and review the named mating scopes before reanalysis.",
-      "Independent STEP reanalysis reached 219.9 MPa at 5.5 mm and 260.1 MPa at 3.85 mm target element size. Both runs reported zero untied nodes and exceeded the 170 MPa limit. Peak nodal stress changed by 15.5%, above the 5% convergence tolerance."
+      "All 16 trials give valid meshes; the selected trial reaches 150.5 MPa at 0.776 kg (baseline 194.9 MPa, 0.987 kg; mass -21 %).",
+      "The exported STEP has smooth surfaces: the shaft within 0.09 mm and the arm within 0.22 mm (mean 0.01 mm) of the analysed meshes.",
+      "Verify Design with FEA maps the shaft ends and the eye load onto the exported faces, reports zero untied nodes and passes: 159.5 MPa at 5.5 mm and 160.5 MPa at 3.85 mm elements, 0.776 kg. The maximum at the shaft exit reads 306 and 335 MPa, the singularity described above."
     ]
   }
 }

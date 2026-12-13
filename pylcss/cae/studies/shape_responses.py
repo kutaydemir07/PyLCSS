@@ -11,7 +11,15 @@ from pylcss.cae.solver_backends.selection import nodes_matching_geometries
 
 from .settings import StudyError, require_number
 
-RESPONSE_UNITS = {"Stress": "MPa", "Displacement": "mm"}
+RESPONSE_UNITS = {
+    "Stress": "MPa",
+    "Displacement": "mm",
+    "Displacement X": "mm",
+    "Displacement Y": "mm",
+    "Displacement Z": "mm",
+}
+# Directional limits bound the size of one component, |u_x|, |u_y| or |u_z|.
+_DISPLACEMENT_AXES = {"Displacement X": 0, "Displacement Y": 1, "Displacement Z": 2}
 
 
 def validate_response_limits(study, rows):
@@ -19,7 +27,7 @@ def validate_response_limits(study, rows):
     cases = {case.name for case in study.load_case_list()}
     for row in rows:
         if not isinstance(row, dict) or row.get("response") not in RESPONSE_UNITS:
-            raise StudyError("Choose stress or displacement for each regional response limit.")
+            raise StudyError("Choose stress, displacement or a displacement component for each response limit.")
         name = row["response"]
         require_number(row.get("limit"), f"{name} limit", positive=True)
         if row.get("case") and row["case"] not in cases:
@@ -64,6 +72,8 @@ def measure_response_limits(case, payload, rows, scopes, stress_metric):
         name = row.get("scope") or "Whole model"
         if response == "Stress":
             values = np.asarray(payload["stress"], dtype=float)
+        elif response in _DISPLACEMENT_AXES:
+            values = np.abs(np.asarray(payload["displacement"], dtype=float).reshape(-1, 3)[:, _DISPLACEMENT_AXES[response]])
         else:
             values = np.linalg.norm(np.asarray(payload["displacement"], dtype=float).reshape(-1, 3), axis=1)
         indices = scopes.get(row.get("scope"))
@@ -71,7 +81,10 @@ def measure_response_limits(case, payload, rows, scopes, stress_metric):
             values = values[indices]
         if not values.size or not np.all(np.isfinite(values)):
             raise StudyError(f"{case}: {response.lower()} is missing or non-finite on {name!r}.")
-        value = _compute_stress_metric({"stress": values}, stress_metric)[0] if response == "Stress" else float(values.max())
+        value = (
+            _compute_stress_metric(payload, stress_metric, node_indices=indices)[0]
+            if response == "Stress" else float(values.max())
+        )
         limit = float(row["limit"])
         measured.append({
             "id": index, "response": response, "case": case, "scope": name,

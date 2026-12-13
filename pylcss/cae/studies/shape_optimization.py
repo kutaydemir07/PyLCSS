@@ -1,16 +1,17 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Shape & Size Optimization study settings and Meta Nevergrad solver engine.
+"""Shape and size optimization: study settings and the optimization loop.
 
-Supports:
-* **FreeCAD-free Shape & Size Optimization** directly on imported STEP/IGES/BREP
-  or mesh files via C² smooth mesh morphing (Region Scale, Face Offset, FFD Box,
-  and Stress-Guided Free-Shape modes), including coupled multi-body assemblies.
-* **Parametric Size Optimization** on Box, Cylinder, CadQuery Script, and
-  FreeCAD Part geometries.
-* **Meta Nevergrad** (MIT) gradient-free optimization with native constraint
-  handling, progress streaming, clean cancellation, and Jacobian validation.
+* Shape variables morph one baseline Tet4/Tet10 mesh (region scale, face offset,
+  axial taper, stress-guided offset and smooth shape modes), including bonded
+  multi-body assemblies, so imported STEP/IGES/BREP or mesh files need no CAD rebuild.
+* CAD dimension variables rebuild and remesh Box, Cylinder, CadQuery Script and
+  FreeCAD Part geometry for every trial.
+* The search is derivative-free and chosen by the run: a constrained RBF surrogate
+  search (COBRA) for continuous variables, Nevergrad's TwoPointsDE for allowed-value
+  lists. Every trial is a CalculiX static analysis, and morphed meshes are checked
+  for element quality first.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from typing import Any, Callable, Mapping, Sequence
 import numpy as np
 from scipy.spatial import cKDTree
 
+from pylcss.cae.solver_backends.mesh import tet10_connectivity
 from pylcss.cae.solver_backends.selection import (
     dict_geometries,
     nodes_matching_condition,
@@ -40,9 +42,11 @@ from .shape_morphing import (
     DIRECTION_OPTIONS,
     FFD_REGION_OPTIONS,
     SYMMETRY_OPTIONS,
+    FrozenMasks,
     SurfaceInfo,
     build_free_shape_mode_field,
     extract_surface_info,
+    mesh_corner_cells,
     mesh_points_nx3,
     morph_face_offset,
     morph_ffd_axis,
@@ -70,13 +74,14 @@ SHAPE_OPT_STRESS_METRICS = (
     "P99.5 (Robust)",
     "P99 (Robust)",
 )
-SHAPE_OPT_OPTIMIZERS = (
-    "NGOpt",
-    "CMA",
-    "TwoPointsDE",
-    "OnePlusOne",
-    "PSO",
-)
+# The search method is not a setting. Every trial is a full FE analysis, so continuous
+# variables use a constrained RBF surrogate search (COBRA) and allowed-value lists use
+# Nevergrad's TwoPointsDE. Studies saved with an "optimizer_name" load and run this way.
+_METHOD_LABELS = {
+    "RBF Surrogate": "RBF surrogate search (COBRA)",
+    "TwoPointsDE": "Differential evolution (Nevergrad TwoPointsDE)",
+}
+_REJECTED_LOSS = 1e6
 VARIABLE_KINDS = (
     "cad_param",
     "region_scale",
@@ -86,10 +91,10 @@ VARIABLE_KINDS = (
 )
 VARIABLE_KIND_LABELS = {
     "cad_param": "CAD Dimension",
-    "region_scale": "Cross-Section Scale",
+    "region_scale": "Region Scale",
     "face_offset": "Face Offset",
-    "free_shape": "Stress-Guided / Smooth Mesh Morph",
-    "ffd_axis": "Contour Bulge / Taper (FFD)",
+    "free_shape": "Shape Mode (stress-guided or smooth)",
+    "ffd_axis": "Taper / Bulge",
 }
 MORPH_VARIABLE_KINDS = frozenset({"region_scale", "face_offset", "free_shape", "ffd_axis"})
 
@@ -138,11 +143,11 @@ def normalize_design_variable(raw: Mapping[str, Any], default_part: str = "") ->
         elif kind == "ffd_axis":
             region = str(raw.get("ffd_region") or "Top (+Z)")
             ax = str(raw.get("axes") or "X")
-            name = f"{part} FFD {region} ({ax})" if part else f"FFD {region} ({ax})"
+            name = f"{part} Taper {region} ({ax})" if part else f"Taper {region} ({ax})"
         else:
             mode_i = int(raw.get("mode_index", 0) or 0)
-            tag = "Stress-Guided" if mode_i == 0 else f"Mode {mode_i}"
-            name = f"{part} Free-Shape ({tag})" if part else f"Free-Shape ({tag})"
+            tag = "Stress-Guided Offset" if mode_i == 0 else f"Shape Mode {mode_i}"
+            name = f"{part} {tag}" if part else tag
 
     axes = str(raw.get("axes") or ("YZ" if kind == "region_scale" else "X")).upper()
     if axes not in AXES_OPTIONS:
@@ -167,8 +172,12 @@ def normalize_design_variable(raw: Mapping[str, Any], default_part: str = "") ->
         "direction": direction,
         "ffd_region": ffd_region,
         "region_filter": str(raw.get("region_filter") or "").strip(),
+        "region_faces": ", ".join(
+            str(int(token)) for token in str(raw.get("region_faces") or "").replace(";", ",").split(",")
+            if token.strip().lstrip("-").isdigit() and int(token) >= 0
+        ),
         "blend_radius_mm": max(0.0, float(raw.get("blend_radius_mm", 0.0) or 0.0)),
-        "mode_index": max(0, int(raw.get("mode_index", 0) or 0)),
+        "mode_index": min(8, max(0, int(raw.get("mode_index", 0) or 0))),
         "coupled": bool(raw.get("coupled", kind == "region_scale")),
         "min": lo,
         "max": hi,
@@ -186,6 +195,151 @@ def variable_unit(var: Mapping[str, Any]) -> str:
     return ""
 
 
+def _part_solid(part: Any, shapes: dict[str, Any]) -> Any:
+    """The part's CAD solid (cached in *shapes*), or None for mesh files and failed builds."""
+    if part.name not in shapes:
+        try:
+            from .geometry import build_part_geometry
+
+            built = build_part_geometry(part.geometry)
+            shapes[part.name] = built.val() if hasattr(built, "val") else built
+            if not hasattr(shapes[part.name], "Faces"):
+                shapes[part.name] = None
+        except Exception:
+            shapes[part.name] = None
+    return shapes[part.name]
+
+
+def _part_anchor_faces(study: Any, part: Any, shapes: dict[str, Any]) -> list[list[Any]]:
+    """Faces of *part* that tie it to the rest of the model, one list per support, load and neighbour.
+
+    Sizing may resize these faces in place but must not move them apart or push them.
+    """
+    solid = _part_solid(part, shapes)
+    groups: list[list[Any]] = []
+    first = study.parts[0].name if study.parts else ""
+    for condition in [*study.supports, *study.loads]:
+        selection = getattr(condition, "selection", None)
+        if selection is None or selection.is_condition():
+            continue
+        if str(selection.get_property("part") or first) != part.name:
+            continue
+        try:
+            faces = [f for f in selection.resolve(solid).get("entities") or [] if hasattr(f, "Area")]
+        except Exception:
+            faces = []
+        if faces:
+            groups.append(faces)
+    box = solid.BoundingBox()
+    for other in study.parts:
+        other_solid = _part_solid(other, shapes) if other is not part else None
+        if other_solid is None:
+            continue
+        ob = other_solid.BoundingBox()
+        if not _boxes_touch(box, ob):
+            continue
+        touching = [
+            face for face in solid.Faces()
+            if _boxes_touch(face.BoundingBox(), ob) and _face_lies_on(face, other_solid)
+        ]
+        if touching:
+            groups.append(touching)
+    return groups
+
+
+def _boxes_touch(a: Any, b: Any, gap: float = 0.1) -> bool:
+    return not (a.xmin > b.xmax + gap or a.xmax < b.xmin - gap or a.ymin > b.ymax + gap
+                or a.ymax < b.ymin - gap or a.zmin > b.zmax + gap or a.zmax < b.zmin - gap)
+
+
+def _face_lies_on(face: Any, other: Any, tolerance: float = 0.05) -> bool:
+    """Whether part of *face* lies on *other* (shared area, not just a shared edge)."""
+    import cadquery as cq
+
+    try:
+        if face.distance(other) > tolerance:
+            return False
+        vertices, triangles = face.tessellate(0.5, 0.5)
+    except Exception:
+        return False
+    if not triangles:
+        return False
+    corners = np.array([v.toTuple() for v in vertices], dtype=float)[np.asarray(triangles, dtype=int)]
+    centroids = corners.mean(axis=1)
+    picks = centroids[np.linspace(0, len(centroids) - 1, min(len(centroids), 16)).astype(int)]
+    on = sum(cq.Vertex.makeVertex(*point).distance(other) <= tolerance for point in picks)
+    return on >= max(1, 0.15 * len(picks))
+
+
+def _auto_sizing_from_geometry(
+    study: Any, part: Any, shapes: dict[str, Any], multi_part: bool,
+) -> list[dict[str, Any]] | None:
+    """Sizing variables that suit the form of a CAD part, or None when it has no CAD solid.
+
+    A plate (one dimension well below the others) gets a thickness change across that
+    dimension, unless a support, load or contact face lies across it (the offset would push
+    that face). A bar (one dimension well above the others) gets a cross-section scale
+    about its length, unless its supports, loads and contacts sit at different positions
+    in the section (scaling would move them apart and drag neighbours along). Other forms
+    get nothing: pick faces and add variables by hand.
+    """
+    solid = _part_solid(part, shapes)
+    if solid is None:
+        return None
+    box = solid.BoundingBox()
+    extent = np.array([box.xlen, box.ylen, box.zlen], dtype=float)
+    thin, middle, long_ = (int(i) for i in np.argsort(extent))
+    anchors = _part_anchor_faces(study, part, shapes)
+    axes = "XYZ"
+    proposed: list[dict[str, Any]] = []
+    if extent[thin] <= 0.6 * extent[middle]:
+        unit = np.eye(3)[thin]
+        pushed = False
+        for faces in anchors:
+            for face in faces:
+                if face.geomType() == "PLANE":
+                    normal = face.normalAt()
+                    pushed |= abs(float(np.dot((normal.x, normal.y, normal.z), unit))) > 0.9
+        if not pushed:
+            step = 0.5
+            thickness = float(extent[thin])
+            proposed.append(normalize_design_variable({
+                "name": f"{part.name} Thickness (±{axes[thin]})",
+                "enabled": True,
+                "kind": "face_offset",
+                "part": part.name,
+                "direction": f"±{axes[thin]} (Symmetric)",
+                "min": -max(step, round(0.2 * thickness / step) * step),
+                "max": max(step, round(0.5 * thickness / step) * step),
+                "initial": 0.0,
+                "blend_radius_mm": 0.0,
+                "coupled": False,
+            }))
+        return proposed
+    if extent[long_] >= 1.3 * extent[middle]:
+        section = sorted((thin, middle))
+        centres = []
+        for faces in anchors:
+            area = sum(float(face.Area()) for face in faces)
+            centre = sum((np.array(face.Center().toTuple()) * float(face.Area()) for face in faces), np.zeros(3))
+            centres.append(centre / max(area, 1e-12))
+        spread = np.ptp(np.array(centres)[:, section], axis=0).max() if len(centres) > 1 else 0.0
+        if spread <= 0.1 * extent[middle]:
+            proposed.append(normalize_design_variable({
+                "name": f"{part.name} Cross-Section Scale ({axes[section[0]]}{axes[section[1]]})",
+                "enabled": True,
+                "kind": "region_scale",
+                "part": part.name,
+                "axes": axes[section[0]] + axes[section[1]],
+                "min": 0.85,
+                "max": 1.3,
+                "initial": 1.0,
+                "blend_radius_mm": 0.0,
+                "coupled": multi_part,
+            }))
+    return proposed
+
+
 def auto_design_variables(study: Any) -> list[dict[str, Any]]:
     """Propose starter Shape Optimization or Size Optimization design variables for *study*."""
     variables: list[dict[str, Any]] = []
@@ -194,6 +348,7 @@ def auto_design_variables(study: Any) -> list[dict[str, Any]]:
 
     study_kind = str(getattr(study, "kind", "size_opt") or "size_opt")
     multi_part = len(study.parts) > 1
+    shapes: dict[str, Any] = {}
     for part in study.parts:
         geom = part.geometry
         src = geom.source
@@ -280,7 +435,11 @@ def auto_design_variables(study: Any) -> list[dict[str, Any]]:
                     "initial": val,
                 }))
         else:
-            # FreeCAD-free raw CAD File / Mesh File sizing variables.
+            proposed = _auto_sizing_from_geometry(study, part, shapes, multi_part)
+            if proposed is not None:
+                variables.extend(proposed)
+                continue
+            # A mesh file has no CAD faces to judge its form by: offer the generic pair.
             variables.append(normalize_design_variable({
                 "name": f"{part.name} Cross-Section Scale (YZ)",
                 "enabled": True,
@@ -309,7 +468,7 @@ def auto_design_variables(study: Any) -> list[dict[str, Any]]:
 
 
 class ShapeOptSolverSettings(SettingsBlock):
-    """Settings for Meta Nevergrad Shape & Size Optimization backed by CalculiX FEA."""
+    """Settings for shape and size optimization backed by CalculiX static analysis."""
 
     KIND = "shape_opt"
     TITLE = "Optimization"
@@ -318,20 +477,24 @@ class ShapeOptSolverSettings(SettingsBlock):
         # Goal & constraints
         self.create_property("objective", "Minimize Mass", widget_type="combo", items=SHAPE_OPT_OBJECTIVES)
         self.create_property("stress_limit_mpa", 0.0, widget_type="float")
+        # The optimizer aims this far below the stress limit; the exported design is then
+        # verified against the limit itself (remeshing changes the peak by a few percent).
+        self.create_property("stress_design_margin_pct", 0.0, widget_type="float")
         self.create_property("stress_metric", "Peak Nodal", widget_type="combo", items=SHAPE_OPT_STRESS_METRICS)
+        self.create_property("stress_exclusion_mm", 0.0, widget_type="float")
         self.create_property("displacement_limit_mm", 0.0, widget_type="float")
         self.create_property("mass_limit_kg", 0.0, widget_type="float")
         self.create_property("response_limits", [], widget_type="response_limits")
-        # Meta Nevergrad optimizer controls
-        self.create_property("optimizer_name", "NGOpt", widget_type="combo", items=SHAPE_OPT_OPTIMIZERS)
+        # Search controls
         self.create_property("budget", 24, widget_type="int")
+        self.create_property("stall_limit", 0, widget_type="int")
         self.create_property("seed", 42, widget_type="int")
         # Morphing / BC protection
         self.create_property("freeze_supports", True, widget_type="bool")
         self.create_property("freeze_loads", True, widget_type="bool")
         self.create_property("protected_selection_sets", [], widget_type="selection_sets")
         self.create_property("symmetry_plane", "None", widget_type="combo", items=SYMMETRY_OPTIONS)
-        self.create_property("mesh_quality_min_jacobian", 0.05, widget_type="float")
+        self.create_property("mesh_quality_min_jacobian", 0.1, widget_type="float")
         # Design variables list (persisted directly in the .study JSON)
         self.create_property("design_variables", [], widget_type="design_variables")
         # Underlying CalculiX FEA controls (carried over when deriving from FEA)
@@ -428,27 +591,96 @@ class ShapeOptSolverSettings(SettingsBlock):
         return proxy
 
 
-def _compute_stress_metric(payload: Mapping[str, Any], metric_name: str) -> tuple[float, float]:
-    """Return ``(metric_stress_mpa, peak_nodal_stress_mpa)`` from a CalculiX result payload."""
+def _nodal_volumes(payload: Mapping[str, Any]) -> np.ndarray | None:
+    """Volume each node stands for: every tetrahedron's volume shared equally by its nodes."""
+    cached = payload.get("_node_volumes") if isinstance(payload, Mapping) else None
+    if cached is not None:
+        return cached
+    mesh = payload.get("mesh")
+    if mesh is None:
+        return None
+    try:
+        points = mesh_points_nx3(mesh)
+        corners = mesh_corner_cells(mesh)
+        tet10 = tet10_connectivity(mesh)
+    except Exception:
+        return None
+    v0, v1, v2, v3 = (points[corners[:, i]] for i in range(4))
+    volume = np.abs(np.einsum("ij,ij->i", np.cross(v1 - v0, v2 - v0), v3 - v0)) / 6.0
+    cells = tet10.T if tet10 is not None else corners
+    weights = np.zeros(points.shape[0], dtype=float)
+    np.add.at(weights, cells.ravel(), np.repeat(volume / cells.shape[1], cells.shape[1]))
+    if isinstance(payload, dict):
+        payload["_node_volumes"] = weights
+    return weights
+
+
+def _weighted_percentile(values: np.ndarray, weights: np.ndarray, percent: float) -> float:
+    order = np.argsort(values)
+    cumulative = np.cumsum(weights[order])
+    if cumulative[-1] <= 0.0:
+        return float(np.percentile(values, percent))
+    index = int(np.searchsorted(cumulative, percent / 100.0 * cumulative[-1]))
+    return float(values[order][min(index, values.size - 1)])
+
+
+def stress_exclusion_mask(payload: Mapping[str, Any], points: np.ndarray, distance_mm: float) -> np.ndarray | None:
+    """Nodes of *payload*'s mesh within *distance_mm* of any of *points* (support/load nodes)."""
+    mesh = payload.get("mesh")
+    if mesh is None or distance_mm <= 0.0 or points is None or not len(points):
+        return None
+    xyz = mesh_points_nx3(mesh)
+    gap, _ = cKDTree(np.asarray(points, dtype=float)).query(xyz, workers=1)
+    return gap <= float(distance_mm)
+
+
+def _compute_stress_metric(
+    payload: Mapping[str, Any],
+    metric_name: str,
+    excluded: np.ndarray | None = None,
+    node_indices: np.ndarray | None = None,
+) -> tuple[float, float]:
+    """Return ``(metric_stress_mpa, peak_nodal_stress_mpa)`` from a CalculiX result payload.
+
+    Percentile metrics are weighted by the volume each node stands for, so "P99.5" is the
+    stress exceeded in 0.5 % of the material rather than at 0.5 % of the nodes (which would
+    change with local mesh density). Nodes in *excluded* (near supports and loads) do not
+    count toward the metric; the returned peak always covers every node. *node_indices*
+    restricts both to a region.
+    """
     peak = float(payload.get("peak_stress_nodal", payload.get("max_stress_gauss", 0.0)) or 0.0)
     stress_arr = payload.get("stress")
     if stress_arr is None:
         return peak, peak
     vals = np.asarray(stress_arr, dtype=float).reshape(-1)
-    vals = vals[np.isfinite(vals)]
-    if vals.size == 0:
+    weights = _nodal_volumes(payload)
+    if weights is not None and weights.size != vals.size:
+        weights = None
+    keep = np.isfinite(vals)
+    if node_indices is not None:
+        region = np.zeros(vals.size, dtype=bool)
+        region[np.asarray(node_indices, dtype=int)] = True
+        keep &= region
+        peak = 0.0
+    if not np.any(keep):
         return peak, peak
-    peak = max(peak, float(np.max(vals)))
+    peak = max(peak, float(np.max(vals[keep])))
+    if excluded is not None and excluded.size == vals.size and np.any(keep & ~excluded):
+        keep &= ~excluded
+    metric_vals = vals[keep]
     key = str(metric_name or "Peak Nodal")
-    if key.startswith("P99.5"):
-        return float(np.percentile(vals, 99.5)), peak
-    if key.startswith("P99"):
-        return float(np.percentile(vals, 99.0)), peak
-    return peak, peak
+    for prefix, percent in (("P99.5", 99.5), ("P99", 99.0)):
+        if key.startswith(prefix):
+            if weights is None:
+                return float(np.percentile(metric_vals, percent)), peak
+            return _weighted_percentile(metric_vals, weights[keep], percent), peak
+    return float(np.max(metric_vals)), peak
 
 
-def _extract_metrics(payload: Mapping[str, Any], stress_metric: str) -> dict[str, Any]:
-    metric_stress, peak_stress = _compute_stress_metric(payload, stress_metric)
+def _extract_metrics(
+    payload: Mapping[str, Any], stress_metric: str, excluded: np.ndarray | None = None,
+) -> dict[str, Any]:
+    metric_stress, peak_stress = _compute_stress_metric(payload, stress_metric, excluded)
     mass_tonne = float(payload.get("mass", 0.0) or 0.0)
     mass_kg = mass_tonne * 1000.0
     peak_disp = float(payload.get("peak_displacement", 0.0) or 0.0)
@@ -513,11 +745,53 @@ def _bonded_pairs(payload: Mapping[str, Any]) -> set[tuple[str, str]]:
     }
 
 
+def condition_face_points(study: Any, spacing_mm: float = 1.0) -> np.ndarray:
+    """Points every *spacing_mm* on the faces of all supports and loads of *study*.
+
+    The stress exclusion zone of an independent verification run is measured from these,
+    as the optimization measures it from the support and load nodes of its own mesh.
+    """
+    from .geometry import build_part_geometry
+
+    shapes: dict[str, Any] = {}
+    chunks = []
+    for condition in [*study.supports, *study.loads]:
+        selection = getattr(condition, "selection", None)
+        if selection is None or selection.is_condition():
+            continue
+        name = str(selection.get_property("part") or (study.parts[0].name if study.parts else ""))
+        try:
+            if name not in shapes:
+                shapes[name] = build_part_geometry(study.part(name or None).geometry)
+            entities = selection.resolve(shapes[name]).get("entities") or []
+        except Exception:
+            continue
+        for entity in entities:
+            try:
+                vertices, triangles = entity.tessellate(0.05, 0.1)
+            except Exception:
+                continue
+            verts = np.array([(v.x, v.y, v.z) for v in vertices], dtype=float)
+            for a, b, c in verts[np.asarray(triangles, dtype=int)]:
+                n = int(np.clip(np.ceil(max(np.linalg.norm(b - a), np.linalg.norm(c - a)) / spacing_mm), 1, 200))
+                i, j = np.meshgrid(np.arange(n + 1), np.arange(n + 1), indexing="ij")
+                keep = i + j <= n
+                chunks.append(a + np.outer(i[keep] / n, b - a) + np.outer(j[keep] / n, c - a))
+    return np.vstack(chunks) if chunks else np.zeros((0, 3))
+
+
 def evaluate_export_verification(
     specification: Mapping[str, Any], case_results: Mapping[str, Mapping[str, Any]],
+    condition_points: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Evaluate the exported design against the same criteria on its independent mesh."""
+    """Evaluate the exported design against the same criteria on its independent mesh.
+
+    With a stress exclusion distance in *specification*, stress within that distance of
+    *condition_points* (points on the support and load faces) and of the rims of contact
+    between bodies does not count, as in the optimization.
+    """
     metric = str(specification.get("stress_metric") or "Peak Nodal")
+    exclusion_mm = float(specification.get("stress_exclusion_mm") or 0.0)
     limits = {
         "Stress": float(specification.get("stress_limit_mpa") or 0.0),
         "Displacement": float(specification.get("displacement_limit_mm") or 0.0),
@@ -531,7 +805,12 @@ def evaluate_export_verification(
         if result is None or result.get("stress") is None or result.get("displacement") is None:
             failures.append(f"{name}: required results are missing.")
             continue
-        values = _extract_metrics(result, metric)
+        points = condition_points
+        if exclusion_mm > 0.0 and result.get("mesh") is not None:
+            rim = merged_mesh_contact_rim_points(result["mesh"])
+            points = rim if points is None else np.vstack((np.asarray(points, dtype=float).reshape(-1, 3), rim))
+        excluded = stress_exclusion_mask(result, points, exclusion_mm)
+        values = _extract_metrics(result, metric, excluded)
         measured = dict(zip(limits, (
             values["metric_stress_mpa"], values["peak_displacement_mm"], values["mass_kg"],
         )))
@@ -573,9 +852,73 @@ def evaluate_export_verification(
         "scoped_responses": scoped,
         "failures": failures,
         "stress_metric": metric,
+        "stress_exclusion_mm": exclusion_mm,
         "limits": limits,
         "faceted_parts": list(specification.get("faceted_parts") or []),
     }
+
+
+def map_verification_selections(study: Any, opt: Mapping[str, Any], model: Any) -> tuple[list[str], float]:
+    """Point the picked/indexed face selections of *model* at the exported STEP faces.
+
+    *model* is the FEA study derived from *study* whose parts now load the exported STEP;
+    its selections still carry the face numbers of the original CAD. Each is moved to the
+    exported faces that carry those faces in the analysed design. Returns the selections
+    that could not be mapped (they are cleared for manual picking) and the largest median
+    gap between a source face's analysed nodes and its exported face.
+    """
+    from .geometry import build_part_geometry
+    from .selection import _canonical_selector_type
+    from .shape_morphing import clone_mesh_with_points, match_exported_faces
+
+    entries = {
+        str(entry.get("name") or ""): entry
+        for entry in opt.get("morphed_component_meshes") or []
+        if isinstance(entry, Mapping)
+    }
+    shapes: dict[tuple[str, str], Any] = {}
+
+    def shape_of(owner, name):
+        key = (id(owner), name)
+        if key not in shapes:
+            shapes[key] = build_part_geometry(owner.part(name or None).geometry)
+        return shapes[key]
+
+    unmapped: list[str] = []
+    worst = 0.0
+    for selection in model.selections():
+        method = _canonical_selector_type(selection.get_property("selector_type"))
+        if method not in {"Picked", "Index"}:
+            continue
+        indices = selection.picked_indices() if method == "Picked" else [int(selection.get_property("face_index") or 0)]
+        if method == "Picked" and not indices:
+            continue
+        part = str(selection.get_property("part") or (model.parts[0].name if model.parts else ""))
+        entry = entries.get(part)
+        faces: list[int] = []
+        if (
+            str(selection.get_property("entity_type") or "Face").title() == "Face"
+            and entry is not None
+            and entry.get("mesh") is not None
+            and entry.get("base_points") is not None
+        ):
+            try:
+                base_mesh = clone_mesh_with_points(entry["mesh"], np.asarray(entry["base_points"], dtype=float))
+                faces, gap = match_exported_faces(
+                    shape_of(study, part), indices, base_mesh, mesh_points_nx3(entry["mesh"]),
+                    shape_of(model, part),
+                )
+            except Exception as exc:
+                logger.debug("Face mapping failed for %s: %s", selection.name(), exc)
+                faces = []
+            if faces:
+                worst = max(worst, gap)
+        selection.set_property("selector_type", "Picked", push_undo=False)
+        selection.set_property("face_index", 0, push_undo=False)
+        selection.set_picked_entities(faces)
+        if not faces:
+            unmapped.append(selection.name())
+    return unmapped, worst
 
 
 def export_verification_signature(study: Any, *, include_scopes: bool = False) -> str:
@@ -876,6 +1219,97 @@ def _resolve_target_component_index(
     return 0
 
 
+def _contact_rim_nodes(points: np.ndarray, triangles: np.ndarray, surface_nodes: np.ndarray,
+                       labels: np.ndarray) -> np.ndarray:
+    """Surface nodes on the rim of a contact patch between bodies labelled differently.
+
+    A node is in contact when it lies on the surface of another body (distance to that
+    body's surface triangles). The rim runs through the triangles that have corners both in
+    contact and free; all their corners are returned, so the rim is bracketed to within one
+    element on either side.
+    """
+    from .shape_morphing import _closest_points_on_triangles
+
+    if np.unique(labels[surface_nodes]).size < 2:
+        return np.zeros(0, dtype=int)
+    edge = float(np.median(np.linalg.norm(points[triangles[:, 0]] - points[triangles[:, 1]], axis=1)))
+    # Bonded faces coincide up to the faceting of curved faces.
+    tolerance = max(0.05, 0.08 * edge)
+    owner = labels[triangles[:, 0]]
+    touching = np.zeros(points.shape[0], dtype=bool)
+    for label in np.unique(labels[surface_nodes]):
+        own = surface_nodes[labels[surface_nodes] == label]
+        foreign = triangles[owner != label]
+        if not len(foreign) or not len(own):
+            continue
+        corners = points[foreign]
+        _, candidates = cKDTree(corners.mean(axis=1)).query(points[own], k=min(12, len(foreign)), workers=1)
+        candidates = np.atleast_2d(candidates.T).T if candidates.ndim == 1 else candidates
+        gap = np.full(own.size, np.inf)
+        for column in range(candidates.shape[1]):
+            tri = corners[candidates[:, column]]
+            closest = _closest_points_on_triangles(points[own], tri[:, 0], tri[:, 1], tri[:, 2])
+            gap = np.minimum(gap, np.linalg.norm(points[own] - closest, axis=1))
+        touching[own[gap <= tolerance]] = True
+    corners = touching[triangles]
+    # Triangles that cross the rim: their corners bracket it from both sides.
+    mixed = corners.any(axis=1) & ~corners.all(axis=1)
+    return np.unique(triangles[mixed])
+
+
+def contact_rim_points(components: Sequence[dict[str, Any]]) -> np.ndarray:
+    """Points where one body leaves the surface of another (a pin leaving the bore of a lug).
+
+    A perfect bond turns that rim into a re-entrant edge whose stress grows without bound as
+    the mesh is refined, so the stress exclusion zone is measured from it as well.
+    """
+    if len(components) < 2:
+        return np.zeros((0, 3))
+    points, triangles, nodes, labels, offset = [], [], [], [], 0
+    for label, component in enumerate(components):
+        xyz = mesh_points_nx3(component["mesh"])
+        surface = extract_surface_info(component["mesh"])
+        points.append(xyz)
+        triangles.append(surface.triangles + offset)
+        nodes.append(surface.surface_nodes + offset)
+        labels.append(np.full(xyz.shape[0], label))
+        offset += xyz.shape[0]
+    xyz = np.vstack(points)
+    rim = _contact_rim_nodes(xyz, np.vstack(triangles), np.concatenate(nodes), np.concatenate(labels))
+    return xyz[rim]
+
+
+def merged_mesh_contact_rim_points(mesh: Any) -> np.ndarray:
+    """:func:`contact_rim_points` for one mesh holding several unconnected bodies."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    cells = mesh_corner_cells(mesh)
+    xyz = mesh_points_nx3(mesh)
+    rows = np.repeat(cells[:, 0], cells.shape[1] - 1)
+    cols = cells[:, 1:].reshape(-1)
+    graph = coo_matrix((np.ones(rows.size), (rows, cols)), shape=(xyz.shape[0], xyz.shape[0]))
+    count, labels = connected_components(graph, directed=False)
+    if count < 2:
+        return np.zeros((0, 3))
+    surface = extract_surface_info(mesh)
+    return xyz[_contact_rim_nodes(xyz, surface.triangles, surface.surface_nodes, labels)]
+
+
+def _condition_points(
+    components: Sequence[dict[str, Any]],
+    resolved_supports: Sequence[tuple[int, dict[str, Any], np.ndarray]],
+    resolved_cases: Sequence[tuple[str, Sequence[tuple[int, dict[str, Any], np.ndarray]]]],
+) -> np.ndarray:
+    """Current coordinates of every support and load node."""
+    chunks = []
+    for records in (resolved_supports, *(records for _name, records in resolved_cases)):
+        for comp_idx, _record, nodes in records:
+            if comp_idx >= 0 and len(nodes):
+                chunks.append(mesh_points_nx3(components[comp_idx]["mesh"])[np.asarray(nodes, dtype=int)])
+    return np.vstack(chunks) if chunks else np.zeros((0, 3))
+
+
 def _solve_all_cases(
     components: list[dict[str, Any]],
     supports: list[dict[str, Any]],
@@ -886,8 +1320,13 @@ def _solve_all_cases(
     evaluation: int,
     selection_sets: dict,
     response_limits: Sequence[dict[str, Any]] = (),
+    exclusion: tuple[np.ndarray, float] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any], str]:
-    """Solve every active load case and return ``(case_results, worst_metrics, worst_case_name)``."""
+    """Solve every active load case and return ``(case_results, worst_metrics, worst_case_name)``.
+
+    *exclusion* is ``(support_and_load_points, distance_mm)``: nodes that close to a support
+    or load face do not count toward the stress metric.
+    """
     case_results: dict[str, dict[str, Any]] = {}
     worst_metrics: dict[str, Any] | None = None
     worst_case = ""
@@ -903,7 +1342,10 @@ def _solve_all_cases(
                 cname, payload, response_limits, response_nodes, stress_metric,
             )
         case_results[cname] = payload
-        m = _extract_metrics(payload, stress_metric)
+        excluded = stress_exclusion_mask(payload, *exclusion) if exclusion is not None else None
+        if excluded is not None:
+            payload["stress_excluded_nodes"] = excluded
+        m = _extract_metrics(payload, stress_metric, excluded)
         if worst_metrics is None:
             worst_metrics = dict(m)
             worst_case = cname
@@ -956,10 +1398,23 @@ def _morph_part_group(
         coords = [np.vstack([base_coords[i] for i in group])] + [base_coords[i] for i in others]
         surfs = [_merge_surfaces([surfaces[i] for i in group], sizes)] + [surfaces[i] for i in others]
         frozen = [np.concatenate([frozen_masks[i] for i in group])] + [frozen_masks[i] for i in others]
+        pinned = getattr(frozen_masks, "pinned", None)
+        if pinned is not None:
+            pinned = [np.concatenate([pinned[i] for i in group])] + [pinned[i] for i in others]
+        frozen = FrozenMasks(frozen, pinned)
     else:
-        coords, surfs, frozen = list(base_coords), list(surfaces), list(frozen_masks)
+        coords, surfs = list(base_coords), list(surfaces)
+        frozen = FrozenMasks(frozen_masks, getattr(frozen_masks, "pinned", None))
     target = 0 if len(group) > 1 else group[0]
     blend = float(var.get("blend_radius_mm") or 0.0)
+    region_nodes = None
+    picked = var.get("_region_nodes")
+    if picked:
+        offsets = np.cumsum([0, *[base_coords[i].shape[0] for i in group]])
+        region_nodes = np.concatenate([
+            np.asarray(picked.get(index, ()), dtype=int) + (offsets[pos] if len(group) > 1 else 0)
+            for pos, index in enumerate(group)
+        ])
 
     if kind == "region_scale":
         du = morph_region_scale(
@@ -969,7 +1424,7 @@ def _morph_part_group(
             blend_radius_mm=blend,
             coupled=bool(var.get("coupled", True)),
             frozen_masks=frozen,
-            freeze_untargeted_bc=False,
+            region_nodes=region_nodes,
         )
     elif kind == "face_offset":
         du = morph_face_offset(
@@ -979,6 +1434,7 @@ def _morph_part_group(
             blend_radius_mm=blend,
             coupled=bool(var.get("coupled", False)),
             frozen_masks=frozen,
+            region_nodes=region_nodes,
         )
     else:
         du = morph_ffd_axis(
@@ -1017,6 +1473,67 @@ def _penetration_depth(points: np.ndarray, coords: np.ndarray, surface: SurfaceI
 
     skin = trimesh.Trimesh(vertices=coords, faces=surface.triangles, process=False)
     return np.asarray(signed_distance(skin, points), dtype=float)
+
+
+def dragged_geometry(
+    var: Mapping[str, Any],
+    components: Sequence[dict[str, Any]],
+    base_coords: Sequence[np.ndarray],
+    surfaces: Sequence[SurfaceInfo],
+    frozen_masks: Sequence[np.ndarray],
+    part_to_comp: Mapping[str, list[int]],
+    resolved_supports: Sequence[tuple[int, dict[str, Any], np.ndarray]],
+    resolved_cases: Sequence[tuple[str, Sequence[tuple[int, dict[str, Any], np.ndarray]]]],
+    symmetry_plane: str = "None",
+) -> list[str]:
+    """What a morph variable moves at its bounds that sizing must leave in place.
+
+    A variable may resize support and load faces where they are, but moving them as a whole
+    changes the load path. It must not drag a neighbouring part along that is held by its
+    own supports or loads either: the neighbour would bend. Both show as the mean
+    displacement of the faces concerned, which stays near zero for growth in place.
+    """
+    if var.get("kind") in {"cad_param", "free_shape"}:
+        return []
+    target = _resolve_target_component_index(var, components, part_to_comp)
+    group = list(part_to_comp.get(str(var.get("part") or "").strip()) or [target])
+    names = [str(component.get("name") or f"Body {index + 1}") for index, component in enumerate(components)]
+
+    def edge(index):
+        triangles = surfaces[index].triangles
+        points = base_coords[index]
+        return float(np.median(np.linalg.norm(points[triangles[:, 0]] - points[triangles[:, 1]], axis=1)))
+
+    tree = cKDTree(np.vstack([base_coords[i][surfaces[i].surface_nodes] for i in group]))
+    touching = {}
+    for index in range(len(base_coords)):
+        if index in group or not np.any(frozen_masks[index]):
+            continue
+        nodes = surfaces[index].surface_nodes
+        gap, _ = tree.query(base_coords[index][nodes], workers=1)
+        near = nodes[gap <= max(0.25, 0.3 * edge(index))]
+        if near.size:
+            touching[index] = near
+    conditions = [(comp, record, nodes, "support") for comp, record, nodes in resolved_supports]
+    conditions += [(comp, record, nodes, "load") for _name, records in resolved_cases for comp, record, nodes in records]
+    found: dict[str, str] = {}
+    for value in dict.fromkeys((float(var["min"]), float(var["max"]))):
+        deltas = _morph_part_group(var, value, base_coords, surfaces, frozen_masks, group, symmetry_plane)
+        for comp, record, nodes, label in conditions:
+            if comp < 0 or not len(nodes):
+                continue
+            shift = float(np.linalg.norm(deltas[comp][np.asarray(nodes, dtype=int)].mean(axis=0)))
+            name = str(record.get("name") or label)
+            if shift > max(1.0, 0.5 * edge(comp)) and name not in found:
+                found[name] = f"at {value:g} it moves the {label} '{name}' by {shift:.3g} mm"
+        for index, nodes in touching.items():
+            shift = float(np.linalg.norm(deltas[index][nodes].mean(axis=0)))
+            if shift > max(1.0, 0.5 * edge(index)) and names[index] not in found:
+                found[names[index]] = (
+                    f"at {value:g} it drags {names[index]} {shift:.3g} mm where the parts touch while "
+                    f"{names[index]}'s supports and loads hold it in place, so {names[index]} would bend"
+                )
+    return list(found.values())
 
 
 def _find_interfaces(
@@ -1108,12 +1625,13 @@ def _morph_components(
     morphed_components: list[dict[str, Any]] = []
     morphed_deltas: list[np.ndarray] = []
     worst_q = 1.0
-    for comp, base_pts, du in zip(base_components, base_coords, total_du):
+    for index, (comp, base_pts, du) in enumerate(zip(base_components, base_coords, total_du)):
         if protected_weights:
-            du *= protected_weights[len(morphed_components)][:, None]
+            du *= protected_weights[index][:, None]
         candidate_pts = base_pts + du
         morphed_mesh, q, n_bad = validate_and_repair_morphed_mesh(
-            comp["mesh"], candidate_pts, min_jacobian=min_jacobian
+            comp["mesh"], candidate_pts, min_jacobian=min_jacobian,
+            fixed_nodes=frozen_masks[index] if index < len(frozen_masks) else None,
         )
         if morphed_mesh is None or n_bad > 0:
             return None, None, q
@@ -1124,6 +1642,34 @@ def _morph_components(
         morphed_components.append(new_comp)
         morphed_deltas.append(np.linalg.norm(mesh_points_nx3(morphed_mesh) - base_pts, axis=1))
     return morphed_components, morphed_deltas, worst_q
+
+
+def _attach_region_faces(variables, components, part_to_comp) -> None:
+    """Resolve each variable's picked region faces to mesh nodes (``var["_region_nodes"]``)."""
+    from .selection import SelectionSettings
+
+    for var in variables:
+        var.pop("_region_nodes", None)
+        faces = [int(token) for token in str(var.get("region_faces") or "").split(",") if token.strip()]
+        if not faces or var.get("kind") not in {"region_scale", "face_offset"}:
+            continue
+        indices = part_to_comp.get(str(var.get("part") or "").strip()) or []
+        if len(indices) != 1 or components[indices[0]].get("shape") is None:
+            raise StudyError(
+                f"{var['name']}: picked region faces need a single-solid CAD part. "
+                "Use a coordinate expression for this part instead."
+            )
+        index = indices[0]
+        scope = SelectionSettings("Region")
+        scope.set_property("part", var.get("part") or "")
+        scope.set_property("selector_type", "Picked")
+        scope.set_property("entity_type", "Face")
+        scope.set_picked_entities(faces)
+        entities = scope.resolve(components[index]["shape"])["entities"]
+        nodes = nodes_matching_geometries(components[index]["mesh"], entities) if entities else []
+        if not len(nodes):
+            raise StudyError(f"{var['name']}: the picked region faces match no mesh nodes. Pick them again.")
+        var["_region_nodes"] = {index: np.asarray(nodes, dtype=int)}
 
 
 def _protected_motion_weights(study, components, part_to_comp) -> list[np.ndarray]:
@@ -1160,13 +1706,19 @@ def _protected_motion_weights(study, components, part_to_comp) -> list[np.ndarra
 
 def _fixed_morph_nodes(coords, supports, cases, *, freeze_supports, freeze_loads):
     masks = [np.zeros(len(points), dtype=bool) for points in coords]
+    pinned = [np.zeros(len(points), dtype=bool) for points in coords]
     records = list(supports) if freeze_supports else []
     if freeze_loads:
         records.extend(record for _, loads in cases for record in loads)
-    for index, _, nodes in records:
+    for index, record, nodes in records:
         if index >= 0:
             masks[index][nodes] = True
-    return masks
+    # Supports applied to their original faces must keep every node in place (see _rebind_records).
+    for index, record, nodes in supports:
+        if index >= 0 and record.get("support_type") in LOCAL_FRAME_SUPPORT_TYPES:
+            masks[index][nodes] = True
+            pinned[index][nodes] = True
+    return FrozenMasks(masks, pinned)
 
 
 def preview_design_variable(study, cache, variable, value, cancel_callback=None):
@@ -1181,6 +1733,8 @@ def preview_design_variable(study, cache, variable, value, cancel_callback=None)
         return {"shapes": shapes, "message": "CAD preview. Review the span and load/support locations."}
 
     components, supports, cases, part_to_comp = _build_fea_baseline(study, cache, None, cancel_callback)
+    variable = dict(variable)
+    _attach_region_faces([variable], components, part_to_comp)
     coords = [mesh_points_nx3(component["mesh"]) for component in components]
     surfaces = [extract_surface_info(component["mesh"]) for component in components]
     masks = _fixed_morph_nodes(
@@ -1224,9 +1778,21 @@ def preview_design_variable(study, cache, variable, value, cancel_callback=None)
         for component, delta in zip(result, deltas)
         if np.any(delta > 1e-8)
     ) or "none"
+    held = [delta[mask] for delta, mask in zip(deltas, masks) if np.any(mask)]
+    held_move = max((float(np.max(values)) for values in held), default=0.0)
     message = f"Minimum mean ratio {quality:.3g}. Maximum movement by part · {movement}."
+    if held:
+        message += f" Support and load faces held fixed move {held_move:.3g} mm."
     if problem:
         message += f" Interface check · {problem}."
+    supports_resolved = _pre_resolve_conditions(components, supports, is_load=False)
+    cases_resolved = [(name, _pre_resolve_conditions(components, loads, is_load=True)) for name, loads in cases]
+    dragging = dragged_geometry(
+        {**variable, "min": value, "max": value}, components, coords, surfaces, masks, part_to_comp,
+        supports_resolved, cases_resolved, symmetry,
+    )
+    if dragging:
+        message += " Not allowed in a run · " + "; ".join(dragging) + "."
     return {"meshes": [(component["name"], component["mesh"]) for component in result], "message": message}
 
 
@@ -1237,15 +1803,17 @@ def _free_shape_amplitude_limit(
     sign: float,
     max_amp: float,
     min_jacobian: float,
+    frozen_masks: Sequence[np.ndarray] = (),
 ) -> float:
     """Largest amplitude (<= *max_amp*) at which *basis* still yields valid morphed meshes."""
 
     def valid(amp: float) -> bool:
-        for comp, pts, field in zip(components, base_coords, basis):
+        for index, (comp, pts, field) in enumerate(zip(components, base_coords, basis)):
             if not np.any(field):
                 continue
             mesh, _q, n_bad = validate_and_repair_morphed_mesh(
-                comp["mesh"], pts + sign * amp * field, min_jacobian=min_jacobian
+                comp["mesh"], pts + sign * amp * field, min_jacobian=min_jacobian,
+                fixed_nodes=frozen_masks[index] if index < len(frozen_masks) else None,
             )
             if mesh is None or n_bad > 0:
                 return False
@@ -1269,11 +1837,10 @@ def run_shape_optimization(
     progress_callback: ProgressCallback | None = None,
     cancel_callback: CancelCallback | None = None,
 ) -> Any:
-    """Run Meta Nevergrad Shape & Size Optimization and return a ``StudyResult``."""
+    """Run a shape or size optimization and return a ``StudyResult``."""
     try:
         import nevergrad as ng
         from nevergrad.common.errors import TellNotAskedNotSupportedError
-        from nevergrad.optimization.recaster import RecastOptimizer
     except ImportError as exc:
         raise StudyError(
             "Nevergrad is required for Shape & Size Optimization (pip install nevergrad)."
@@ -1317,17 +1884,23 @@ def run_shape_optimization(
         size_choices[index] = values
 
     objective_name = str(settings.get_property("objective") or "Minimize Mass")
-    stress_limit = max(0.0, float(settings.get_property("stress_limit_mpa") or 0.0))
+    stress_requirement = max(0.0, float(settings.get_property("stress_limit_mpa") or 0.0))
+    design_margin_pct = min(max(0.0, float(settings.get_property("stress_design_margin_pct") or 0.0)), 50.0)
+    stress_limit = stress_requirement * (1.0 - design_margin_pct / 100.0)
     stress_metric = str(settings.get_property("stress_metric") or "Peak Nodal")
+    stress_exclusion = max(0.0, float(settings.get_property("stress_exclusion_mm") or 0.0))
     disp_limit = max(0.0, float(settings.get_property("displacement_limit_mm") or 0.0))
     mass_limit = max(0.0, float(settings.get_property("mass_limit_kg") or 0.0))
-    optimizer_name = str(settings.get_property("optimizer_name") or "NGOpt")
+    # Continuous variables: surrogate models of the objective and constraints. Allowed-value
+    # lists need a sampling method instead.
+    optimizer_name = "TwoPointsDE" if size_choices else "RBF Surrogate"
     budget = max(2, int(settings.get_property("budget") or 24))
+    stall_limit = max(0, int(settings.get_property("stall_limit") or 0))
     seed_val = int(settings.get_property("seed") or 0)
     freeze_supports = bool(settings.get_property("freeze_supports"))
     freeze_loads = bool(settings.get_property("freeze_loads"))
     symmetry_plane = str(settings.get_property("symmetry_plane") or "None")
-    min_jacobian = max(1e-4, float(settings.get_property("mesh_quality_min_jacobian") or 0.05))
+    min_jacobian = max(1e-4, float(settings.get_property("mesh_quality_min_jacobian") or 0.1))
     fea_proxy = settings.fea_solver_proxy()
 
     cad_indices = [i for i, v in enumerate(active_vars) if v["kind"] == "cad_param"]
@@ -1369,33 +1942,62 @@ def run_shape_optimization(
     base_components, base_supports, base_cases, part_to_comp = _build_fea_baseline(
         study, cache, progress_callback, cancel_callback
     )
-    base_case_results, base_metrics, base_worst_case = _solve_all_cases(
-        base_components, base_supports, base_cases, fea_proxy, cancel_callback, stress_metric, 0,
-        study.selection_sets, response_limits,
-    )
-    base_obj = max(abs(_objective_value(base_metrics, objective_name)), 1e-9)
-
-    # Precompute mesh-morphing structures when pure morphing is active (huge speedup: 1 mesh total!).
-    base_coords = [mesh_points_nx3(c["mesh"]) for c in base_components]
-    base_surfaces = [extract_surface_info(c["mesh"]) for c in base_components]
-    protected_weights = _protected_motion_weights(study, base_components, part_to_comp)
+    _attach_region_faces(active_vars, base_components, part_to_comp)
     resolved_supports = _pre_resolve_conditions(base_components, base_supports, is_load=False)
     resolved_cases = [
         (cname, _pre_resolve_conditions(base_components, cloads, is_load=True))
         for cname, cloads in base_cases
     ]
 
+    def _exclusion(components, supports_resolved, cases_resolved):
+        if stress_exclusion <= 0.0:
+            return None
+        points = np.vstack((
+            _condition_points(components, supports_resolved, cases_resolved),
+            contact_rim_points(components),
+        ))
+        return points, stress_exclusion
+
+    base_case_results, base_metrics, base_worst_case = _solve_all_cases(
+        base_components, base_supports, base_cases, fea_proxy, cancel_callback, stress_metric, 0,
+        study.selection_sets, response_limits,
+        _exclusion(base_components, resolved_supports, resolved_cases),
+    )
+    base_obj = max(abs(_objective_value(base_metrics, objective_name)), 1e-9)
+
+    # Mesh-morphing variables reuse this one baseline mesh for every trial.
+    base_coords = [mesh_points_nx3(c["mesh"]) for c in base_components]
+    base_surfaces = [extract_surface_info(c["mesh"]) for c in base_components]
+    protected_weights = _protected_motion_weights(study, base_components, part_to_comp)
+
     frozen_masks = _fixed_morph_nodes(
         base_coords, resolved_supports, resolved_cases,
         freeze_supports=freeze_supports, freeze_loads=freeze_loads,
     )
+    dragging = []
+    for var_idx in morph_indices:
+        var = active_vars[var_idx]
+        problems = dragged_geometry(
+            var, base_components, base_coords, base_surfaces, frozen_masks, part_to_comp,
+            resolved_supports, resolved_cases, symmetry_plane,
+        )
+        if problems:
+            dragging.append(f"{var['name']}: " + "; ".join(problems) + ".")
+    if dragging:
+        raise StudyError(
+            "These variables move geometry that sizing must leave in place:\n"
+            + "\n".join(dragging)
+            + "\nLimit each to a region that excludes those faces (region or picked faces), "
+            "turn off Coupled, or disable it."
+        )
 
     # Precompute Free-Shape mode displacement fields (including Stress-Guided Mode 0 from baseline!).
     free_shape_bases: dict[int, list[np.ndarray]] = {}
+    per_comp_stress: list[np.ndarray | None] = []
+    limited_bounds: dict[int, tuple[float, float]] = {}
     if has_morph_vars:
         base_primary = base_case_results[base_worst_case]
         full_stress = np.asarray(base_primary.get("stress", []), dtype=float).reshape(-1)
-        per_comp_stress: list[np.ndarray | None] = []
         offset = 0
         for pts in base_coords:
             n = pts.shape[0]
@@ -1431,19 +2033,21 @@ def run_shape_optimization(
                 new_lo, new_hi = lower[var_idx], upper[var_idx]
                 if new_hi > 0.0:
                     pos = _free_shape_amplitude_limit(
-                        base_components, base_coords, basis, 1.0, float(new_hi), min_jacobian
+                        base_components, base_coords, basis, 1.0, float(new_hi), min_jacobian, frozen_masks
                     )
                     new_hi = min(new_hi, 0.85 * pos)
                 if new_lo < 0.0:
                     neg = _free_shape_amplitude_limit(
-                        base_components, base_coords, basis, -1.0, float(-new_lo), min_jacobian
+                        base_components, base_coords, basis, -1.0, float(-new_lo), min_jacobian, frozen_masks
                     )
                     new_lo = max(new_lo, -0.85 * neg)
                 if new_hi - new_lo > 1e-6:
-                    logger.info(
-                        "Free-shape variable %r limited to [%.3g, %.3g] by mesh quality.",
-                        active_vars[var_idx]["name"], new_lo, new_hi,
-                    )
+                    if new_lo > lower[var_idx] + 1e-9 or new_hi < upper[var_idx] - 1e-9:
+                        limited_bounds[var_idx] = (float(new_lo), float(new_hi))
+                        logger.info(
+                            "Free-shape variable %r limited to [%.3g, %.3g] by mesh quality.",
+                            active_vars[var_idx]["name"], new_lo, new_hi,
+                        )
                     lower[var_idx], upper[var_idx] = new_lo, new_hi
             x0 = np.clip(x0, lower, upper)
             span = np.maximum(upper - lower, 1e-12)
@@ -1485,11 +2089,33 @@ def run_shape_optimization(
         violations.extend(scoped)
         return violations
 
+    def margins_for(metrics, case_results):
+        """Signed constraint margins (positive = inside the limit), in active_constraint_names order."""
+        margins = [
+            1.0 - float(metrics[key]) / limit
+            for key, limit in (
+                ("metric_stress_mpa", stress_limit),
+                ("peak_displacement_mm", disp_limit),
+                ("mass_kg", mass_limit),
+            )
+            if limit > 0.0
+        ]
+        if check_interfaces:
+            margins.append(-1.0 if (_interface_failures(case_results) or missing_bonds(case_results)) else 1.0)
+        scoped = [math.inf] * len(response_limits)
+        for payload in case_results.values():
+            for measured in payload.get("scoped_responses", ()):
+                index = measured["id"]
+                scoped[index] = min(scoped[index], 1.0 - float(measured["value"]) / float(measured["limit"]))
+        margins.extend(value if math.isfinite(value) else 1.0 for value in scoped)
+        return margins
+
     base_violations = violations_for(base_metrics, base_case_results)
 
     best_feasible: dict[str, Any] | None = None
     best_infeasible: dict[str, Any] | None = None
     baseline_record: dict[str, Any] | None = None
+    last_improvement_eval = 0
 
     def _record_candidate(
         eval_num: int,
@@ -1501,15 +2127,15 @@ def run_shape_optimization(
         shape_change_parts: list[np.ndarray] | None,
         unmorphed_coords: list[np.ndarray] | None = None,
     ) -> tuple[float, list[float]]:
-        nonlocal best_feasible, best_infeasible, baseline_record
+        nonlocal best_feasible, best_infeasible, baseline_record, last_improvement_eval
         obj_raw = _objective_value(metrics, objective_name)
         norm_obj = obj_raw / base_obj
         max_v = max(violations) if violations else 0.0
         sum_v = float(sum(violations))
         eligible = eval_num != 0 or baseline_in_bounds
         feasible = eligible and max_v <= 1e-6
-        # Guarantee every Nevergrad sub-optimizer (including Powell/Cobyla/CMA inside NGOpt)
-        # strictly prioritizes satisfying constraints before minimizing the objective.
+        # Any infeasible design scores worse than every feasible one, so a sampler
+        # satisfies the constraints before it minimizes the objective.
         loss = norm_obj if feasible else (10.0 + 100.0 * sum_v + 0.05 * norm_obj)
         entry = {
             "eval": eval_num,
@@ -1522,6 +2148,7 @@ def run_shape_optimization(
             "objective": obj_raw,
             "violation": sum_v,
             "constraint_violations": dict(zip(active_constraint_names, violations)),
+            "constraint_margins": dict(zip(active_constraint_names, margins_for(metrics, case_results))),
             "untied_nodes_by_case": _interface_failures(case_results),
             "missing_bonds_by_case": missing_bonds(case_results),
             "feasible": feasible,
@@ -1553,8 +2180,17 @@ def run_shape_optimization(
         if not eligible:
             return loss, violations
         if feasible:
+            if best_feasible is None or obj_raw < best_feasible["entry"]["objective"] * (1.0 - 1e-4):
+                last_improvement_eval = eval_num
             if best_feasible is None or obj_raw < best_feasible["entry"]["objective"]:
                 best_feasible = record
+        elif best_feasible is None:
+            if best_infeasible is None or (sum_v, obj_raw) < (
+                best_infeasible["entry"]["violation"],
+                best_infeasible["entry"]["objective"],
+            ):
+                last_improvement_eval = eval_num
+                best_infeasible = record
         else:
             if best_infeasible is None or (sum_v, obj_raw) < (
                 best_infeasible["entry"]["violation"],
@@ -1597,6 +2233,7 @@ def run_shape_optimization(
 
         # Build candidate meshes (either via parametric CAD rebuild or fast mesh morphing)
         unmorphed_used: list[np.ndarray] | None = None
+        cand_resolved = None
         if has_cad_vars:
             cad_vals = [float(x_vec[i]) for i in cad_indices]
             cad_vars_list = [active_vars[i] for i in cad_indices]
@@ -1620,15 +2257,25 @@ def run_shape_optimization(
                     cand_coords, cand_res_supp, cand_res_cases,
                     freeze_supports=freeze_supports, freeze_loads=freeze_loads,
                 )
-                morph_vars_list = [active_vars[i] for i in morph_indices]
+                morph_vars_list = [dict(active_vars[i]) for i in morph_indices]
+                _attach_region_faces(morph_vars_list, cand_components, cand_p2c)
                 morph_vals = [float(x_vec[i]) for i in morph_indices]
                 cand_bases = {}
                 for m_pos, var in enumerate(morph_vars_list):
                     if var["kind"] == "free_shape":
                         ti = _resolve_target_component_index(var, cand_components, cand_p2c)
+                        mode = int(var.get("mode_index", 0) or 0)
+                        # The rebuilt part has a new mesh: carry the baseline stress over by
+                        # nearest node so the stress-guided mode keeps its meaning.
+                        mapped_stress = None
+                        if mode == 0 and ti < len(per_comp_stress) and per_comp_stress[ti] is not None:
+                            _, nearest = cKDTree(base_coords[ti]).query(cand_coords[ti], workers=1)
+                            mapped_stress = per_comp_stress[ti][nearest]
                         cand_bases[m_pos] = build_free_shape_mode_field(
                             cand_coords, cand_surfs, ti,
-                            mode_index=max(1, int(var.get("mode_index", 1) or 1)),
+                            mode_index=mode,
+                            baseline_stress=mapped_stress,
+                            target_stress_mpa=stress_limit,
                             blend_radius_mm=float(var.get("blend_radius_mm") or 0.0),
                             symmetry_plane=symmetry_plane,
                             coupled=bool(var.get("coupled", False)),
@@ -1653,6 +2300,12 @@ def run_shape_optimization(
                 cand_components = morphed_comps
                 cand_supports = _rebind_records(cand_res_supp, cand_components)
                 cand_cases = [(cn, _rebind_records(rls, cand_components)) for cn, rls in cand_res_cases]
+                cand_resolved = (cand_res_supp, cand_res_cases)
+            elif stress_exclusion > 0.0:
+                cand_resolved = (
+                    _pre_resolve_conditions(cand_components, cand_supports, is_load=False),
+                    [(cn, _pre_resolve_conditions(cand_components, cl, is_load=True)) for cn, cl in cand_cases],
+                )
         else:
             morph_vars_list = [active_vars[i] for i in morph_indices]
             morph_vals = [float(x_vec[i]) for i in morph_indices]
@@ -1684,10 +2337,12 @@ def run_shape_optimization(
             cand_cases = [
                 (cn, _rebind_records(rls, cand_components)) for cn, rls in resolved_cases
             ]
+            cand_resolved = (resolved_supports, resolved_cases)
 
         case_results, metrics, _worst = _solve_all_cases(
             cand_components, cand_supports, cand_cases, fea_proxy, cancel_callback, stress_metric, eval_counter,
             study.selection_sets, response_limits,
+            _exclusion(cand_components, *cand_resolved) if cand_resolved is not None else None,
         )
         violations = violations_for(metrics, case_results)
         return _record_candidate(
@@ -1701,7 +2356,15 @@ def run_shape_optimization(
             unmorphed_coords=unmorphed_used,
         )
 
-    def _evaluate_physical(x_vec: np.ndarray) -> tuple[float, list[float]]:
+    optimizer_label = _METHOD_LABELS[optimizer_name]
+
+    def _evaluate_physical(x_vec: np.ndarray) -> tuple[float, list[float], np.ndarray]:
+        """Evaluate *x_vec*; return its loss, violations and the design actually analysed.
+
+        A step the mesh cannot take is pulled back toward the baseline design and the pulled-back
+        design is analysed instead. Rejection happens before the FEA solve, so retries are cheap.
+        The caller must not credit the asked design with the repaired design's result.
+        """
         nonlocal eval_counter
         _check_cancel(cancel_callback)
         eval_counter += 1
@@ -1709,20 +2372,18 @@ def run_shape_optimization(
         best_tag = ""
         if cur_best is not None:
             bm = cur_best["metrics"]
-            feas_txt = "OK" if cur_best["entry"]["feasible"] else "searching"
+            feas_txt = "feasible" if cur_best["entry"]["feasible"] else "not yet feasible"
             best_tag = f" · Best: {bm['mass_kg']:.3g} kg, {bm['metric_stress_mpa']:.1f} MPa ({feas_txt})"
         _stage(
             progress_callback,
-            f"Nevergrad {used_optimizer} · Eval {eval_counter}/{budget}{best_tag}",
+            f"{optimizer_label} · Trial {eval_counter}/{budget}{best_tag}",
             eval_counter,
             budget,
         )
-        # A step the mesh cannot take is pulled back toward the baseline design instead of
-        # being wasted. Rejection happens before the FEA solve, so retries are cheap.
-        x_try = x_vec
+        x_try = x_vec.copy()
         for attempt in range(_REPAIR_STEPS + 1):
             try:
-                result = _evaluate_candidate(x_try)
+                loss, violations = _evaluate_candidate(x_try)
             except _MorphRejected:
                 if attempt == _REPAIR_STEPS:
                     raise
@@ -1732,130 +2393,207 @@ def run_shape_optimization(
                 continue
             if attempt:
                 history[-1]["repaired_from"] = [float(v) for v in x_vec.tolist()]
-            return result
+            return loss, violations, x_try
         raise AssertionError("unreachable")
 
-    # 2. Run Meta Nevergrad optimization in normalized [0, 1] coordinates
+    def _record_rejection(x_val: np.ndarray, exc: Exception) -> None:
+        history.append({
+            "eval": eval_counter,
+            "mass_kg": None,
+            "peak_stress_mpa": None,
+            "metric_stress_mpa": None,
+            "peak_displacement_mm": None,
+            "compliance": None,
+            "min_safety_factor": None,
+            "objective": None,
+            "violation": None,
+            "feasible": False,
+            "values": [float(v) for v in x_val.tolist()],
+            "status": f"rejected: {exc}",
+        })
+
+    def _stalled() -> bool:
+        return stall_limit > 0 and eval_counter - last_improvement_eval >= stall_limit
+
+    # 2. Run the optimizer in normalized [0, 1] coordinates
     u0 = (x0 - lower) / span
     baseline_u = (baseline_values - lower) / span
     dim = int(u0.size)
-    u_init = np.full(dim, 0.5, dtype=float)
-    opt_names = [optimizer_name]
-    if optimizer_name != "TwoPointsDE":
-        opt_names.append("TwoPointsDE")
+    stop_reason = "Evaluation budget used"
+    fallback_note = ""
 
-    # Deterministic space-filling warm-start suggestions so low-budget 3D FEA runs
-    # immediately sample the interior & upper-stiffness region instead of hugging u0=0.
-    warm_suggestions: list[np.ndarray] = []
-    if budget >= 4:
-        warm_suggestions.append(np.full(dim, 0.5, dtype=float))
-        warm_suggestions.append(np.full(dim, 0.85, dtype=float))
-        if budget >= 8:
-            rng = np.random.default_rng(seed_val if seed_val > 0 else 42)
-            n_lhs = min(max(dim, 2), max(2, budget // 4))
-            for k in range(n_lhs):
-                # Stratified sampling across [0.1, 0.9]
-                pt = (k + rng.uniform(0.15, 0.85, size=dim)) / n_lhs
-                warm_suggestions.append(np.clip(0.1 + 0.8 * pt, 0.05, 0.95))
+    if optimizer_name == "RBF Surrogate":
+        from .shape_surrogate import SurrogateSample, rbf_constrained_search
 
-    base_loss = (
-        1.0
-        if not base_violations or max(base_violations) <= 1e-6
-        else (10.0 + 100.0 * float(sum(base_violations)) + 0.05)
-    )
-    remaining = max(1, budget)
-    used_optimizer = optimizer_name
-    for attempt_name in opt_names:
-        used_optimizer = attempt_name
-        parametrization = ng.p.Array(init=u_init.copy())
-        parametrization.set_mutation(sigma=0.3)
-        parametrization.set_bounds(0.0, 1.0)
-        if seed_val > 0:
-            parametrization.random_state.seed(seed_val)
-        opt_cls = ng.optimizers.registry.get(attempt_name, ng.optimizers.registry["NGOpt"])
-        optimizer = opt_cls(parametrization=parametrization, budget=remaining, num_workers=1)
-        delegate = optimizer.optim if attempt_name == "NGOpt" else optimizer
-        if isinstance(delegate, RecastOptimizer):
-            # The SciPy recaster waits on a second thread in ask(). It can
-            # block the study indefinitely when evaluations are pre-seeded.
-            optimizer = ng.optimizers.TwoPointsDE(
-                parametrization=parametrization, budget=remaining, num_workers=1,
-            )
-            used_optimizer = "TwoPointsDE"
-        # Inform Nevergrad of the already-evaluated baseline and queue space-filling seeds.
-        if baseline_in_bounds:
-            base_cand = optimizer.parametrization.spawn_child(new_value=baseline_u.copy())
+        # Last margin: mesh validity of the asked design (+0.5 when it meshed as asked,
+        # below -0.5 when it had to be pulled back toward the baseline or was rejected).
+        n_margins = len(active_constraint_names) + 1
+        known: dict[tuple[float, ...], tuple[float, np.ndarray]] = {}
+        samples: list[SurrogateSample] = []
+
+        def _key(u: np.ndarray) -> tuple[float, ...]:
+            return tuple(np.round(np.clip(np.asarray(u, dtype=float), 0.0, 1.0), 12).tolist())
+
+        def _margins(entry: Mapping[str, Any], mesh_margin: float) -> np.ndarray:
+            return np.array([*entry["constraint_margins"].values(), mesh_margin], dtype=float)
+
+        if baseline_in_bounds and baseline_record is not None:
+            entry = baseline_record["entry"]
+            known[_key(baseline_u)] = (float(entry["objective"]) / base_obj, _margins(entry, 0.5))
+            samples.append(SurrogateSample(np.array(_key(baseline_u)), *known[_key(baseline_u)]))
+
+        def _analyse(u: np.ndarray) -> list[SurrogateSample]:
+            key = _key(u)
+            u_key = np.array(key)
+            if key in known:
+                return [SurrogateSample(u_key, *known[key])]
+            x_val = lower + u_key * span
             try:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", RuntimeWarning)
-                    if base_violations:
-                        optimizer.tell(base_cand, float(base_loss), [float(v) for v in base_violations])
-                    else:
-                        optimizer.tell(base_cand, float(base_loss))
-            except TellNotAskedNotSupportedError:
-                optimizer.suggest(baseline_u.copy())
-        if eval_counter == 0:
-            for u_seed in warm_suggestions:
-                if float(np.linalg.norm(u_seed - baseline_u)) > 1e-3:
-                    try:
-                        optimizer.suggest(u_seed)
-                    except Exception:
-                        break
-            if not np.allclose(u0, baseline_u):
-                optimizer.suggest(u0.copy())
-        try:
-            while eval_counter < budget:
-                _check_cancel(cancel_callback)
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", RuntimeWarning)
-                    candidate = optimizer.ask()
-                u_val = np.clip(np.asarray(candidate.value, dtype=float), 0.0, 1.0)
-                x_val = lower + u_val * span
-                for index, values in size_choices.items():
-                    x_val[index] = values[np.argmin(np.abs(values - x_val[index]))]
+                _loss, _violations, x_used = _evaluate_physical(x_val)
+            except StudyCancelled:
+                raise
+            except Exception as exc:
+                logger.debug("Shape/Size candidate rejected at %s: %s", x_val, exc)
+                _record_rejection(x_val, exc)
+                unknown = np.full(n_margins, np.nan)
+                unknown[-1] = -1.0
+                worst = max((value[0] for value in known.values()), default=1.0)
+                known[key] = (worst + 1.0, np.where(np.isnan(unknown), -1.0, unknown))
+                return [SurrogateSample(u_key, None, unknown)]
+            entry = history[-1]
+            objective = float(entry["objective"]) / base_obj
+            if np.allclose(x_used, x_val, rtol=0.0, atol=1e-12):
+                known[key] = (objective, _margins(entry, 0.5))
+                return [SurrogateSample(u_key, *known[key])]
+            # The asked design could not be meshed; the pulled-back design was analysed.
+            pulled_back = float(np.linalg.norm((x_val - x_used) / span))
+            u_used = np.clip((x_used - lower) / span, 0.0, 1.0)
+            known[_key(u_used)] = (objective, _margins(entry, 0.5))
+            known[key] = (objective, _margins(entry, -0.5 - pulled_back))
+            asked = np.full(n_margins, np.nan)
+            asked[-1] = -0.5 - pulled_back
+            return [SurrogateSample(u_key, None, asked), SurrogateSample(u_used, *known[_key(u_used)])]
+
+        def _stall_reason() -> str | None:
+            return f"No improvement in {stall_limit} trials" if _stalled() else None
+
+        stop_reason = rbf_constrained_search(
+            _analyse, samples, dim, budget - eval_counter,
+            n_initial=max(dim + 1, min(2 * (dim + 1), budget // 3)),
+            seed=seed_val if seed_val > 0 else 42,
+            stop_reason=_stall_reason,
+        )
+        used_optimizer = optimizer_name
+    else:
+        u_init = np.full(dim, 0.5, dtype=float)
+        opt_names = [optimizer_name]
+
+        # Space-filling start: the centre, a stiff corner (all variables at 85 % of their range,
+        # which finds a feasible design quickly when the baseline is overstressed) and a Latin
+        # hypercube sample across [0.1, 0.9].
+        warm_suggestions: list[np.ndarray] = []
+        if budget >= 4:
+            warm_suggestions.append(np.full(dim, 0.5, dtype=float))
+            warm_suggestions.append(np.full(dim, 0.85, dtype=float))
+            if budget >= 8:
+                from scipy.stats import qmc
+
+                n_lhs = min(max(dim, 2), max(2, budget // 4))
+                sampler = qmc.LatinHypercube(d=dim, rng=seed_val if seed_val > 0 else 42)
+                for point in sampler.random(n_lhs):
+                    warm_suggestions.append(0.1 + 0.8 * point)
+
+        def _tell(optimizer, candidate, loss, violations):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                if violations:
+                    optimizer.tell(candidate, float(loss), [float(v) for v in violations])
+                else:
+                    optimizer.tell(candidate, float(loss))
+
+        base_loss = (
+            1.0
+            if not base_violations or max(base_violations) <= 1e-6
+            else (10.0 + 100.0 * float(sum(base_violations)) + 0.05)
+        )
+        remaining = max(1, budget)
+        used_optimizer = optimizer_name
+        for attempt_name in opt_names:
+            used_optimizer = attempt_name
+            parametrization = ng.p.Array(init=u_init.copy())
+            parametrization.set_mutation(sigma=0.3)
+            parametrization.set_bounds(0.0, 1.0)
+            if seed_val > 0:
+                parametrization.random_state.seed(seed_val)
+            opt_cls = ng.optimizers.registry[attempt_name]
+            optimizer = opt_cls(parametrization=parametrization, budget=remaining, num_workers=1)
+            # Inform Nevergrad of the already-evaluated baseline and queue space-filling seeds.
+            if baseline_in_bounds:
+                base_cand = optimizer.parametrization.spawn_child(new_value=baseline_u.copy())
                 try:
-                    loss, violations = _evaluate_physical(x_val)
-                except StudyCancelled:
-                    raise
-                except Exception as exc:
-                    err_text = str(exc)
-                    if "0-dimensional arrays" in err_text or "size-1 arrays" in err_text:
+                    _tell(optimizer, base_cand, base_loss, base_violations)
+                except TellNotAskedNotSupportedError:
+                    optimizer.suggest(baseline_u.copy())
+            if eval_counter == 0:
+                for u_seed in warm_suggestions:
+                    if float(np.linalg.norm(u_seed - baseline_u)) > 1e-3:
+                        try:
+                            optimizer.suggest(u_seed)
+                        except Exception:
+                            break
+                if not np.allclose(u0, baseline_u):
+                    optimizer.suggest(u0.copy())
+            try:
+                while eval_counter < budget:
+                    _check_cancel(cancel_callback)
+                    if _stalled():
+                        stop_reason = f"No improvement in {stall_limit} trials"
+                        break
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", RuntimeWarning)
+                        candidate = optimizer.ask()
+                    u_val = np.clip(np.asarray(candidate.value, dtype=float), 0.0, 1.0)
+                    x_val = lower + u_val * span
+                    for index, values in size_choices.items():
+                        x_val[index] = values[np.argmin(np.abs(values - x_val[index]))]
+                    try:
+                        loss, violations, x_used = _evaluate_physical(x_val)
+                    except StudyCancelled:
                         raise
-                    logger.debug("Shape/Size candidate rejected at %s: %s", x_val, exc)
-                    history.append({
-                        "eval": eval_counter,
-                        "mass_kg": None,
-                        "peak_stress_mpa": None,
-                        "metric_stress_mpa": None,
-                        "peak_displacement_mm": None,
-                        "compliance": None,
-                        "min_safety_factor": None,
-                        "objective": None,
-                        "violation": None,
-                        "feasible": False,
-                        "values": [float(v) for v in x_val.tolist()],
-                        "status": f"rejected: {exc}",
-                    })
-                    loss = 1e6
-                    violations = [10.0] * len(active_constraint_names)
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", RuntimeWarning)
-                    if violations:
-                        optimizer.tell(candidate, float(loss), [float(v) for v in violations])
-                    else:
-                        optimizer.tell(candidate, float(loss))
-            break
-        except StudyCancelled:
-            raise
-        except Exception as exc:
-            err_text = str(exc)
-            if attempt_name != "TwoPointsDE" and (
-                "0-dimensional arrays" in err_text or "size-1 arrays" in err_text
-            ):
-                logger.warning("Nevergrad %s hit metamodel edge case; continuing with TwoPointsDE.", attempt_name)
-                remaining = max(1, budget - eval_counter)
-                continue
-            raise
+                    except Exception as exc:
+                        err_text = str(exc)
+                        if "0-dimensional arrays" in err_text or "size-1 arrays" in err_text:
+                            raise
+                        logger.debug("Shape/Size candidate rejected at %s: %s", x_val, exc)
+                        _record_rejection(x_val, exc)
+                        _tell(optimizer, candidate, _REJECTED_LOSS, [10.0] * len(active_constraint_names))
+                        continue
+                    if np.allclose(x_used, x_val, rtol=0.0, atol=1e-12):
+                        _tell(optimizer, candidate, loss, violations)
+                        continue
+                    # The asked design cannot be meshed: report it as rejected, and report the
+                    # pulled-back design under its own coordinates when the optimizer allows it.
+                    _tell(optimizer, candidate, _REJECTED_LOSS, [10.0] * len(active_constraint_names))
+                    try:
+                        child = optimizer.parametrization.spawn_child(
+                            new_value=np.clip((x_used - lower) / span, 0.0, 1.0)
+                        )
+                        _tell(optimizer, child, loss, violations)
+                    except TellNotAskedNotSupportedError:
+                        pass
+                break
+            except StudyCancelled:
+                raise
+            except Exception as exc:
+                err_text = str(exc)
+                if attempt_name != "TwoPointsDE" and (
+                    "0-dimensional arrays" in err_text or "size-1 arrays" in err_text
+                ):
+                    logger.warning("Nevergrad %s hit metamodel edge case; continuing with TwoPointsDE.", attempt_name)
+                    fallback_note = f"{attempt_name} failed after {eval_counter} trials; TwoPointsDE finished the run."
+                    remaining = max(1, budget - eval_counter)
+                    continue
+                raise
 
     # 3. Assemble final StudyResult using the winning feasible (or lowest-violation) design
     winner = best_feasible or best_infeasible or baseline_record
@@ -1878,6 +2616,9 @@ def run_shape_optimization(
             "optimal": float(opt_v),
             "min": float(var["min"]),
             "max": float(var["max"]),
+            "searched_min": float(lower[index]),
+            "searched_max": float(upper[index]),
+            "limited_by_mesh": index in limited_bounds,
             "unit": variable_unit(var),
             "allowed_values": size_choices[index].tolist() if index in size_choices else [],
         })
@@ -1898,15 +2639,31 @@ def run_shape_optimization(
         "baseline_retained": baseline_retained,
         "baseline_in_bounds": baseline_in_bounds,
         "selected_evaluation": winner["entry"]["eval"],
-        "optimizer": f"Nevergrad ({used_optimizer})",
-        "requested_optimizer": optimizer_name,
+        "optimizer": _METHOD_LABELS.get(used_optimizer, used_optimizer),
+        "stop_reason": stop_reason,
+        "optimizer_note": fallback_note,
+        "notes": [
+            note for note in (
+                fallback_note,
+                *(
+                    f"{active_vars[i]['name']}: searched {lo:.3g} to {hi:.3g} "
+                    f"{variable_unit(active_vars[i])} instead of {active_vars[i]['min']:.3g} to "
+                    f"{active_vars[i]['max']:.3g}, because larger amplitudes push elements "
+                    f"below the mesh quality limit ({min_jacobian:g})."
+                    for i, (lo, hi) in limited_bounds.items()
+                ),
+            ) if note
+        ],
         "budget": budget,
         "evaluations": len(history) - 1,
         "valid_evaluations": valid_evals,
         "feasible_evaluations": feasible_evals,
         "objective": objective_name,
-        "stress_limit_mpa": stress_limit,
+        "stress_limit_mpa": stress_requirement,
+        "stress_design_limit_mpa": stress_limit,
+        "stress_design_margin_pct": design_margin_pct,
         "stress_metric": stress_metric,
+        "stress_exclusion_mm": stress_exclusion,
         "displacement_limit_mm": disp_limit,
         "mass_limit_kg": mass_limit,
         "response_limits": response_limits,

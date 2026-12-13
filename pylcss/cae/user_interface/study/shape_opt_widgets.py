@@ -22,13 +22,20 @@ from pylcss.cae.studies.shape_optimization import (
     variable_unit,
 )
 
+from .forms import FieldGrid, SectionPanel
 
 _KIND_HELP = {
     "cad_param": "Varies a CAD dimension (Box, Cylinder, CadQuery or FreeCAD) and rebuilds the solid.",
-    "region_scale": "Scales the part or chosen region around its center (1.0 = unchanged, 1.2 = +20%).",
-    "face_offset": "Thickens (+mm) or thins (-mm) the chosen faces with a smooth transition.",
-    "free_shape": "Mode 0 automatically grows high-stress areas outward (+mm) and slims low-stress areas (-mm).",
-    "ffd_axis": "Smoothly bulges (+mm) or tapers (-mm) one side or end of the part.",
+    "region_scale": "Scales the part or chosen region about its centre along the chosen axes "
+                    "(1.0 = unchanged, 1.2 = 20 % larger).",
+    "face_offset": "Moves the chosen faces by the value in mm, blended smoothly into the part. "
+                   "A symmetric direction changes the thickness by twice the value.",
+    "free_shape": "Mode 0 moves the surface along its normal by an amount set from the baseline stress: "
+                  "a positive value adds material where the stress is above the limit and removes it "
+                  "where the stress is well below it; a negative value does the opposite. "
+                  "Modes 1–8 are fixed smooth patterns (1 = uniform offset).",
+    "ffd_axis": "Changes the size along the chosen axes by up to the value in mm, growing "
+                "smoothly toward the chosen side (Center = bulge in the middle, All = uniform).",
 }
 
 
@@ -59,13 +66,13 @@ class _RegionPickBridge:
         self._editor._set_region_pick_count(count)
 
 
-class DesignVariablesEditor(QtWidgets.QGroupBox):
-    """Compact sidebar list + selected-variable editor for Shape and Size Optimization."""
+class DesignVariablesEditor(QtWidgets.QWidget):
+    """The design variable list and the editor of the selected one, for Shape and Size Optimization."""
 
     changed = QtCore.Signal()
 
     def __init__(self, study, parent: QtWidgets.QWidget | None = None, *, workbench=None) -> None:
-        super().__init__("Design Variables", parent)
+        super().__init__(parent)
         self.study = study
         self.workbench = workbench
         self._syncing = False
@@ -73,12 +80,12 @@ class DesignVariablesEditor(QtWidgets.QGroupBox):
         self._variables: list[dict[str, Any]] = list(study.solver.design_variables())
 
         root = QtWidgets.QVBoxLayout(self)
-        root.setContentsMargins(8, 8, 8, 8)
+        root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(6)
 
         is_shape = getattr(study, "kind", "") == "shape_opt"
         hint = QtWidgets.QLabel(
-            "Choose which contours can reshape, or click Suggest to create starter variables."
+            "Choose how the surface may change, or click Suggest to create starter variables."
             if is_shape
             else "Choose which dimensions or thicknesses can resize, or click Suggest to detect them from your parts."
         )
@@ -118,19 +125,18 @@ class DesignVariablesEditor(QtWidgets.QGroupBox):
 
         self.list_widget = QtWidgets.QListWidget()
         self.list_widget.setMinimumHeight(62)
-        self.list_widget.setMaximumHeight(96)
+        self.list_widget.setMaximumHeight(150)
         self.list_widget.currentRowChanged.connect(self._load_selected_row)
         self.list_widget.itemChanged.connect(self._item_checked)
         root.addWidget(self.list_widget)
 
-        self.detail_box = QtWidgets.QGroupBox("Selected Variable")
-        form = QtWidgets.QFormLayout(self.detail_box)
-        form.setContentsMargins(8, 8, 8, 8)
-        form.setSpacing(5)
+        self.detail_box = SectionPanel("Selected Variable")
+        form = FieldGrid()
+        self.detail_box.body_layout.addWidget(form)
 
         self.name_edit = QtWidgets.QLineEdit()
         self.name_edit.editingFinished.connect(self._commit_detail)
-        form.addRow("Name", self.name_edit)
+        form.add_row("Name", self.name_edit)
 
         self.kind_combo = QtWidgets.QComboBox()
         ordered_kinds = (
@@ -141,44 +147,44 @@ class DesignVariablesEditor(QtWidgets.QGroupBox):
         for k in ordered_kinds:
             self.kind_combo.addItem(VARIABLE_KIND_LABELS[k], k)
         self.kind_combo.currentIndexChanged.connect(self._kind_changed)
-        form.addRow("Type", self.kind_combo)
+        form.add_row("Type", self.kind_combo)
 
         self.kind_help = QtWidgets.QLabel("")
         self.kind_help.setWordWrap(True)
         self.kind_help.setStyleSheet("color: #9aa4b2; font-size: 11px;")
-        form.addRow("", self.kind_help)
+        form.add_row("", self.kind_help)
 
         self.part_combo = QtWidgets.QComboBox()
         self._refresh_part_choices()
         self.part_combo.currentTextChanged.connect(self._part_changed)
-        form.addRow("Part", self.part_combo)
+        form.add_row("Part", self.part_combo)
 
         self.param_combo = QtWidgets.QComboBox()
         self.param_combo.setEditable(True)
         self.param_combo.currentTextChanged.connect(self._commit_detail)
-        form.addRow("Parameter", self.param_combo)
+        form.add_row("Parameter", self.param_combo)
 
         self.axes_combo = QtWidgets.QComboBox()
         self.axes_combo.addItems(list(AXES_OPTIONS))
         self.axes_combo.currentTextChanged.connect(self._commit_detail)
-        form.addRow("Axes", self.axes_combo)
+        form.add_row("Axes", self.axes_combo)
 
         self.dir_combo = QtWidgets.QComboBox()
         self.dir_combo.addItems(list(DIRECTION_OPTIONS))
         self.dir_combo.currentTextChanged.connect(self._commit_detail)
-        form.addRow("Direction", self.dir_combo)
+        form.add_row("Direction", self.dir_combo)
 
         self.ffd_combo = QtWidgets.QComboBox()
         self.ffd_combo.addItems(list(FFD_REGION_OPTIONS))
         self.ffd_combo.currentTextChanged.connect(self._commit_detail)
-        form.addRow("Side / End", self.ffd_combo)
+        form.add_row("Side / End", self.ffd_combo)
 
         self.mode_spin = QtWidgets.QSpinBox()
-        self.mode_spin.setRange(0, 12)
+        self.mode_spin.setRange(0, 8)
         self.mode_spin.setSpecialValueText("0 (Stress-guided)")
         self.mode_spin.setKeyboardTracking(False)
         self.mode_spin.valueChanged.connect(self._commit_detail)
-        form.addRow("Mode", self.mode_spin)
+        form.add_row("Mode", self.mode_spin)
 
         # Region controls: Whole Part, Pick Faces in 3D, or optional coordinate expression
         self.region_widget = QtWidgets.QWidget()
@@ -189,7 +195,10 @@ class DesignVariablesEditor(QtWidgets.QGroupBox):
         reg_btns.setContentsMargins(0, 0, 0, 0)
         reg_btns.setSpacing(4)
         self.pick_region_btn = QtWidgets.QPushButton("Pick Faces in 3D")
-        self.pick_region_btn.setToolTip("Click faces on the 3D model to limit this variable to that region.")
+        self.pick_region_btn.setToolTip(
+            "Click faces on the 3D model. The variable acts on those faces and blends out "
+            "over the transition distance."
+        )
         self.pick_region_btn.clicked.connect(self._toggle_region_pick)
         self.clear_region_btn = QtWidgets.QPushButton("Whole Part")
         self.clear_region_btn.setToolTip("Apply to the entire part (clears the region filter).")
@@ -197,11 +206,19 @@ class DesignVariablesEditor(QtWidgets.QGroupBox):
         reg_btns.addWidget(self.pick_region_btn)
         reg_btns.addWidget(self.clear_region_btn)
         reg_layout.addLayout(reg_btns)
+        self._region_faces = ""
+        self.region_faces_label = QtWidgets.QLabel("")
+        self.region_faces_label.setWordWrap(True)
+        self.region_faces_label.setStyleSheet("color: #9aa4b2; font-size: 11px;")
+        reg_layout.addWidget(self.region_faces_label)
         self.filter_edit = QtWidgets.QLineEdit()
-        self.filter_edit.setPlaceholderText("Whole part (or pick faces / enter e.g. z > -65)")
+        self.filter_edit.setPlaceholderText("Optional coordinate limit, e.g. z > -65")
+        self.filter_edit.setToolTip(
+            "Coordinate expression in mm. With picked faces it narrows them; without, it defines the region."
+        )
         self.filter_edit.editingFinished.connect(self._commit_detail)
         reg_layout.addWidget(self.filter_edit)
-        form.addRow("Region", self.region_widget)
+        form.add_row("Region", self.region_widget)
 
         self.blend_spin = QtWidgets.QDoubleSpinBox()
         self.blend_spin.setLocale(QtCore.QLocale.c())
@@ -211,14 +228,14 @@ class DesignVariablesEditor(QtWidgets.QGroupBox):
         self.blend_spin.setKeyboardTracking(False)
         self.blend_spin.setToolTip("Smooth transition distance around the moved region.")
         self.blend_spin.valueChanged.connect(self._commit_detail)
-        form.addRow("Transition (mm)", self.blend_spin)
+        form.add_row("Transition (mm)", self.blend_spin)
 
         self.coupled_check = QtWidgets.QCheckBox("Keep touching parts matched")
         self.coupled_check.setToolTip(
             "Resize mating faces on neighbouring parts together so bonded/contact interfaces stay flush."
         )
         self.coupled_check.toggled.connect(self._commit_detail)
-        form.addRow("Interface", self.coupled_check)
+        form.add_row("Interface", self.coupled_check)
 
         # Clean stacked bounds (clear labels + units instead of cramped inline boxes)
         self.min_spin = QtWidgets.QDoubleSpinBox()
@@ -227,7 +244,7 @@ class DesignVariablesEditor(QtWidgets.QGroupBox):
         self.min_spin.setDecimals(3)
         self.min_spin.setKeyboardTracking(False)
         self.min_spin.valueChanged.connect(self._commit_detail)
-        form.addRow("Lower bound", self.min_spin)
+        form.add_row("Lower bound", self.min_spin)
 
         self.max_spin = QtWidgets.QDoubleSpinBox()
         self.max_spin.setLocale(QtCore.QLocale.c())
@@ -235,7 +252,7 @@ class DesignVariablesEditor(QtWidgets.QGroupBox):
         self.max_spin.setDecimals(3)
         self.max_spin.setKeyboardTracking(False)
         self.max_spin.valueChanged.connect(self._commit_detail)
-        form.addRow("Upper bound", self.max_spin)
+        form.add_row("Upper bound", self.max_spin)
 
         self.init_spin = QtWidgets.QDoubleSpinBox()
         self.init_spin.setLocale(QtCore.QLocale.c())
@@ -243,12 +260,12 @@ class DesignVariablesEditor(QtWidgets.QGroupBox):
         self.init_spin.setDecimals(3)
         self.init_spin.setKeyboardTracking(False)
         self.init_spin.valueChanged.connect(self._commit_detail)
-        form.addRow("Starting value", self.init_spin)
+        form.add_row("Starting value", self.init_spin)
         self.sizes_edit = QtWidgets.QLineEdit()
         self.sizes_edit.setPlaceholderText("Continuous")
         self.sizes_edit.setToolTip("Optional allowed values in this variable's units, e.g. 8, 10, 12.")
         self.sizes_edit.editingFinished.connect(self._commit_detail)
-        form.addRow("Allowed values", self.sizes_edit)
+        form.add_row("Allowed values", self.sizes_edit)
         if self.workbench is not None:
             preview = QtWidgets.QHBoxLayout()
             for bound, label in (("min", "Preview Lower"), ("max", "Preview Upper")):
@@ -256,7 +273,7 @@ class DesignVariablesEditor(QtWidgets.QGroupBox):
                 button.setToolTip("Show this variable at its bound with the other variables at baseline.")
                 button.clicked.connect(lambda _checked=False, key=bound: self._preview_bound(key))
                 preview.addWidget(button)
-            form.addRow(preview)
+            form.add_wide(preview)
 
         self._form = form
         root.addWidget(self.detail_box)
@@ -267,16 +284,16 @@ class DesignVariablesEditor(QtWidgets.QGroupBox):
         is_shape = getattr(self.study, "kind", "") == "shape_opt"
         if is_shape:
             entries = [
-                ("Stress-guided Mesh Morph", "free_shape_stress"),
-                ("Local Boss / Face Offset (±mm)", "face_offset"),
-                ("Contour Bulge / Taper (FFD)", "ffd_axis"),
-                ("Smooth Surface Mode", "free_shape_smooth"),
+                ("Stress-Guided Offset", "free_shape_stress"),
+                ("Face Offset (±mm)", "face_offset"),
+                ("Taper / Bulge (±mm)", "ffd_axis"),
+                ("Smooth Shape Mode", "free_shape_smooth"),
             ]
         else:
             entries = [
                 ("CAD Dimension (Box / Cylinder / Script)", "cad_param"),
                 ("Wall / Plate Thickness (±mm)", "face_offset"),
-                ("Cross-Section Scale (Shaft / Width)", "region_scale"),
+                ("Region Scale (Shaft / Width)", "region_scale"),
             ]
         for label, preset in entries:
             menu.addAction(label, lambda p=preset: self._add_preset_variable(p))
@@ -350,15 +367,15 @@ class DesignVariablesEditor(QtWidgets.QGroupBox):
         self.changed.emit()
 
     def _set_row_visible(self, widget: QtWidgets.QWidget, visible: bool) -> None:
-        label = self._form.labelForField(widget)
+        label = self._form.label_for(widget)
         widget.setVisible(visible)
         if label is not None:
             label.setVisible(visible)
 
     def _update_bound_labels(self, kind: str) -> None:
         unit = " (×)" if kind == "region_scale" else (" (mm)" if kind != "cad_param" else "")
-        min_lbl = self._form.labelForField(self.min_spin)
-        max_lbl = self._form.labelForField(self.max_spin)
+        min_lbl = self._form.label_for(self.min_spin)
+        max_lbl = self._form.label_for(self.max_spin)
         if min_lbl is not None:
             min_lbl.setText(f"Lower bound{unit}")
         if max_lbl is not None:
@@ -400,6 +417,7 @@ class DesignVariablesEditor(QtWidgets.QGroupBox):
             self.ffd_combo.setCurrentText(str(var.get("ffd_region") or "Top (+Z)"))
             self.mode_spin.setValue(int(var.get("mode_index", 0) or 0))
             self.filter_edit.setText(str(var.get("region_filter") or ""))
+            self._set_region_faces(str(var.get("region_faces") or ""))
             self.blend_spin.setValue(float(var.get("blend_radius_mm", 0.0) or 0.0))
             self.coupled_check.setChecked(bool(var.get("coupled", False)))
             self.min_spin.setValue(float(var.get("min", 0.0)))
@@ -469,6 +487,7 @@ class DesignVariablesEditor(QtWidgets.QGroupBox):
             "ffd_region": self.ffd_combo.currentText().strip(),
             "mode_index": self.mode_spin.value(),
             "region_filter": self.filter_edit.text().strip(),
+            "region_faces": self._region_faces,
             "blend_radius_mm": self.blend_spin.value(),
             "coupled": self.coupled_check.isChecked(),
             "min": self.min_spin.value(),
@@ -511,49 +530,23 @@ class DesignVariablesEditor(QtWidgets.QGroupBox):
         if count > 0:
             self.pick_region_btn.setText(f"Done ({count} face{'s' if count != 1 else ''})")
 
+    def _set_region_faces(self, faces: str) -> None:
+        self._region_faces = faces
+        count = len([token for token in faces.split(",") if token.strip()])
+        self.region_faces_label.setText(
+            f"Picked faces: {faces} ({count} face{'s' if count != 1 else ''})" if count else "Whole part"
+        )
+
     def _apply_picked_region_faces(self, indices: list[int]) -> None:
-        if not indices or self.workbench is None:
+        if not indices:
             return
-        part_name = self.part_combo.currentText().strip()
-        try:
-            part = self.study.part(part_name or None)
-        except Exception:
-            return
-        shape = self.workbench._cached_shape(part)
-        if shape is None:
-            return
-        try:
-            faces = list(shape.faces().vals())
-            picked = [faces[i] for i in indices if 0 <= i < len(faces)]
-            if not picked:
-                return
-            full_bb = shape.val().BoundingBox() if hasattr(shape, "val") else shape.BoundingBox()
-            full_spans = (
-                max(full_bb.xmax - full_bb.xmin, 1e-3),
-                max(full_bb.ymax - full_bb.ymin, 1e-3),
-                max(full_bb.zmax - full_bb.zmin, 1e-3),
-            )
-            bbs = [f.BoundingBox() for f in picked]
-            lo = (min(b.xmin for b in bbs), min(b.ymin for b in bbs), min(b.zmin for b in bbs))
-            hi = (max(b.xmax for b in bbs), max(b.ymax for b in bbs), max(b.zmax for b in bbs))
-            # Keep axes where the picked faces are genuinely localized (< 78% of full span).
-            clauses: list[str] = []
-            for ax_name, a_lo, a_hi, full_span in zip(("x", "y", "z"), lo, hi, full_spans):
-                if (a_hi - a_lo) < 0.78 * full_span:
-                    pad = max(2.0, 0.05 * full_span)
-                    clauses.append(f"({ax_name} >= {a_lo - pad:.1f}) & ({ax_name} <= {a_hi + pad:.1f})")
-            expr = " & ".join(clauses)
-            self.filter_edit.setText(expr)
-            self._commit_detail()
-            if expr:
-                self._show_feedback(f"Region set from {len(picked)} picked face(s).")
-            else:
-                self._show_feedback("Picked faces cover the full part; applying to Whole Part.")
-        except Exception:
-            pass
+        self._set_region_faces(", ".join(str(int(i)) for i in sorted(set(indices))))
+        self._commit_detail()
+        self._show_feedback(f"Region set to {len(set(indices))} picked face(s).")
 
     def _clear_region_filter(self) -> None:
         self.filter_edit.setText("")
+        self._set_region_faces("")
         self._commit_detail()
         self._show_feedback("Region reset to Whole Part.")
 
@@ -605,7 +598,7 @@ class DesignVariablesEditor(QtWidgets.QGroupBox):
             }
         elif preset == "region_scale":
             spec = {
-                "name": f"{part_name} Cross-Section {idx}" if part_name else f"Cross-Section {idx}",
+                "name": f"{part_name} Region Scale {idx}" if part_name else f"Region Scale {idx}",
                 "enabled": True,
                 "kind": "region_scale",
                 "part": part_name,
@@ -617,7 +610,7 @@ class DesignVariablesEditor(QtWidgets.QGroupBox):
             }
         elif preset == "ffd_axis":
             spec = {
-                "name": f"{part_name} Contour Taper {idx}" if part_name else f"Contour Taper {idx}",
+                "name": f"{part_name} Taper {idx}" if part_name else f"Taper {idx}",
                 "enabled": True,
                 "kind": "ffd_axis",
                 "part": part_name,
@@ -629,7 +622,7 @@ class DesignVariablesEditor(QtWidgets.QGroupBox):
             }
         elif preset == "free_shape_stress":
             spec = {
-                "name": f"{part_name} Stress-guided Mesh Morph" if part_name else "Stress-guided Mesh Morph",
+                "name": f"{part_name} Stress-Guided Offset" if part_name else "Stress-Guided Offset",
                 "enabled": True,
                 "kind": "free_shape",
                 "part": part_name,

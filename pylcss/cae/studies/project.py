@@ -143,6 +143,11 @@ def derive_study(source: Study, kind: str, name: str | None = None) -> tuple[Stu
                 study.solver.set_property(
                     "stress_limit_mpa", round(min(yields) / 1.5, 1), push_undo=False
                 )
+        if float(study.solver.get_property("stress_exclusion_mm") or 0.0) <= 0.0:
+            # Fixed faces, point-like loads and perfect bonds give peaks that grow with every mesh
+            # refinement; one element away from them the stress is a design value again.
+            size = float(study.mesh.get_property("element_size") or 5.0)
+            study.solver.set_property("stress_exclusion_mm", round(size, 1), push_undo=False)
     return study, notes
 
 

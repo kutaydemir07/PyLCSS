@@ -1024,9 +1024,14 @@ def run_study(
     result.elapsed_s = time.perf_counter() - started
     verification = study.info.get("optimization_verification")
     if study.kind == "fea" and not input_file_dir and isinstance(verification, dict) and verification.get("cases"):
-        from .shape_optimization import evaluate_export_verification, export_verification_signature
+        from .shape_optimization import (
+            condition_face_points,
+            evaluate_export_verification,
+            export_verification_signature,
+        )
 
-        report = evaluate_export_verification(verification, result.results)
+        points = condition_face_points(study) if float(verification.get("stress_exclusion_mm") or 0.0) > 0 else None
+        report = evaluate_export_verification(verification, result.results, points)
         include_scopes = bool(verification.get("signature_includes_scopes"))
         if verification.get("setup_signature") != export_verification_signature(study, include_scopes=include_scopes):
             report["status"] = "Setup changed"

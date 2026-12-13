@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import html
 import logging
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from PySide6 import QtCore, QtWidgets
@@ -18,7 +19,7 @@ from pylcss.cae.studies.settings import StudyError
 from pylcss.user_interface.common.ui_kit import SegmentedControl
 
 from . import layouts
-from .forms import Field, NumberEdit, Section, SettingsForm
+from .forms import Field, FieldGrid, NumberEdit, Section, SectionPanel, SettingsForm
 
 if TYPE_CHECKING:  # pragma: no cover
     from .workbench import StudyWorkbench
@@ -31,6 +32,13 @@ def _title(text: str) -> QtWidgets.QLabel:
     label.setObjectName("StudyPageTitle")
     label.setStyleSheet("font-size: 14px; font-weight: 600; padding: 2px 0 4px 0;")
     return label
+
+
+def _section_host(section: SectionPanel) -> QtWidgets.QWidget:
+    """A plain widget in *section*'s body to hold a layout of its own."""
+    host = QtWidgets.QWidget()
+    section.body_layout.addWidget(host)
+    return host
 
 
 def _hint(text: str) -> QtWidgets.QLabel:
@@ -82,7 +90,7 @@ class Page(QtWidgets.QWidget):
             host = form.parentWidget()
             inside_group = False
             while host is not None and host is not self:
-                if isinstance(host, QtWidgets.QGroupBox):
+                if isinstance(host, (QtWidgets.QGroupBox, SectionPanel)):
                     inside_group = True
                     break
                 host = host.parentWidget()
@@ -103,10 +111,9 @@ class Page(QtWidgets.QWidget):
     def name_edit(self, value: str, on_commit) -> QtWidgets.QLineEdit:
         edit = QtWidgets.QLineEdit(value)
         edit.editingFinished.connect(lambda: on_commit(edit))
-        row = QtWidgets.QFormLayout()
-        row.setContentsMargins(0, 0, 0, 0)
-        row.addRow("Name", edit)
-        self.body.addLayout(row)
+        row = FieldGrid()
+        row.add_row("Name", edit)
+        self.body.addWidget(row)
         return edit
 
     def shown(self) -> None:
@@ -119,10 +126,10 @@ class StudyPage(Page):
     def __init__(self, workbench) -> None:
         super().__init__(workbench, workbench.study.title + " Study")
         study = self.study
-        form = QtWidgets.QFormLayout()
+        form = FieldGrid()
         name = QtWidgets.QLineEdit(study.name)
         name.editingFinished.connect(lambda: self._rename(name.text()))
-        form.addRow("Name", name)
+        form.add_row("Name", name)
         description = QtWidgets.QPlainTextEdit(study.description)
         description.setMaximumHeight(90)
 
@@ -133,8 +140,8 @@ class StudyPage(Page):
                 workbench._set_modified()
 
         description.textChanged.connect(_description_changed)
-        form.addRow("Description", description)
-        self.body.addLayout(form)
+        form.add_row("Description", description)
+        self.body.addWidget(form)
         self.body.addWidget(_hint(self._workflow_text()))
         self.checks = QtWidgets.QLabel()
         self.checks.setWordWrap(True)
@@ -238,8 +245,8 @@ class PartPage(Page):
         super().__init__(workbench, "Design Space" if workbench.study.kind == "topopt" else "Part")
         self.part = part
         self.name_edit(part.name, self._rename)
-        geometry_group = QtWidgets.QGroupBox("Geometry")
-        geometry_layout = QtWidgets.QVBoxLayout(geometry_group)
+        geometry_group = SectionPanel("Geometry")
+        geometry_layout = geometry_group.body_layout
         self.geometry_form = SettingsForm(
             part.geometry, layouts.geometry_layout(self.study),
             base_dir=workbench.project_dir, code_editor=workbench.edit_code,
@@ -266,8 +273,8 @@ class PartPage(Page):
         self.refresh_split_bodies_button()
         self.body.addWidget(geometry_group)
         if self.study.uses_material:
-            material_group = QtWidgets.QGroupBox("Material")
-            material_layout = QtWidgets.QVBoxLayout(material_group)
+            material_group = SectionPanel("Material")
+            material_layout = material_group.body_layout
             self.material_form = SettingsForm(part.material, layouts.material_layout(self.study))
             self.material_form.changed.connect(lambda *_: workbench.mark_dirty("material"))
             material_layout.addWidget(self.material_form)
@@ -277,8 +284,8 @@ class PartPage(Page):
             section = part.section if family == "Shell" else part.beam_section
             section_fields = (layouts.shell_section_layout(for_crash=self.study.kind == "crash")
                               if family == "Shell" else layouts.beam_section_layout())
-            section_group = QtWidgets.QGroupBox(section.TITLE)
-            section_layout = QtWidgets.QVBoxLayout(section_group)
+            section_group = SectionPanel(section.TITLE)
+            section_layout = section_group.body_layout
             self.section_form = SettingsForm(section, section_fields)
             self.section_form.changed.connect(lambda *_: workbench.mark_dirty("material"))
             section_layout.addWidget(self.section_form)
@@ -381,10 +388,10 @@ class MeshPage(Page):
                 size.committed.connect(lambda value, c=control: self._set_sizing_size(c, value))
                 remove = QtWidgets.QPushButton("Remove Sizing")
                 remove.clicked.connect(lambda _checked=False, c=control: self._remove_sizing(c))
-                row = QtWidgets.QFormLayout()
-                row.addRow("Element size (mm)", size)
-                scope.layout().insertLayout(0, row)
-                scope.layout().addWidget(remove)
+                row = FieldGrid()
+                row.add_row("Element size (mm)", size)
+                scope.body_layout.insertWidget(0, row)
+                scope.body_layout.addWidget(remove)
                 self.body.addWidget(scope)
 
         def update_refinement():
@@ -495,7 +502,7 @@ def _selection_fields(study: Study, refinement: bool = False, *, choose_part: bo
     return fields
 
 
-class SelectionEditor(QtWidgets.QGroupBox):
+class SelectionEditor(SectionPanel):
     """Where a condition applies: entities picked in the viewer or a selection rule."""
 
     def __init__(self, workbench, selection: SelectionSettings, *, title: str = "Applies To",
@@ -512,9 +519,7 @@ class SelectionEditor(QtWidgets.QGroupBox):
         study = workbench.study
         if not selection.get_property("part") and len(study.parts) == 1:
             selection.set_property("part", study.parts[0].name)
-        layout = QtWidgets.QVBoxLayout(self)
-        layout.setContentsMargins(8, 6, 8, 8)
-        layout.setSpacing(6)
+        layout = self.body_layout
         if optional_text:
             layout.addWidget(_hint(optional_text))
         # Picked entities that a rule now overrides; they come back with Picked.
@@ -921,14 +926,13 @@ class LoadCasesPage(Page):
         buttons.addWidget(add)
         buttons.addWidget(self.remove_button)
         self.body.addLayout(buttons)
-        self.loads_group = QtWidgets.QGroupBox("Loads in This Case")
-        group_layout = QtWidgets.QVBoxLayout(self.loads_group)
-        group_layout.setContentsMargins(8, 6, 8, 8)
+        self.loads_group = SectionPanel("Loads in This Case")
+        group_layout = self.loads_group.body_layout
         self.weight = None
         if self.study.kind == "topopt":
             # Weight of the case in the weighted-sum objective (Load cases:
             # Weighted Sum in the optimization settings).
-            weight_form = QtWidgets.QFormLayout()
+            weight_form = FieldGrid()
             self.weight = QtWidgets.QDoubleSpinBox()
             self.weight.setDecimals(3)
             self.weight.setRange(0.001, 1000.0)
@@ -937,21 +941,21 @@ class LoadCasesPage(Page):
             self.weight.setToolTip("Weight of this case in the weighted-sum compliance objective. "
                                    "Equal weights treat every case alike.")
             self.weight.valueChanged.connect(self._weight_changed)
-            weight_form.addRow("Objective weight", self.weight)
-            group_layout.addLayout(weight_form)
+            weight_form.add_row("Objective weight", self.weight)
+            group_layout.addWidget(weight_form)
         self.loads = QtWidgets.QListWidget()
         self.loads.itemChanged.connect(self._load_toggled)
         group_layout.addWidget(self.loads)
         self.factor = None
         if self.study.kind in {"fea", "shape_opt", "size_opt"}:
-            row = QtWidgets.QFormLayout()
+            row = FieldGrid()
             self.factor = NumberEdit(1.0)
             self.factor.setEnabled(False)
             self.factor.setToolTip("Multiplier on the selected load in this case. Zero omits the load.")
             self.factor.committed.connect(self._factor_changed)
             self.loads.currentItemChanged.connect(self._show_factor)
-            row.addRow("Selected load factor", self.factor)
-            group_layout.addLayout(row)
+            row.add_row("Selected load factor", self.factor)
+            group_layout.addWidget(row)
         self.body.addWidget(self.loads_group)
         self._fill()
 
@@ -1080,55 +1084,33 @@ class SolverPage(Page):
         if study.kind in {"shape_opt", "size_opt"}:
             from .shape_opt_widgets import DesignVariablesEditor
 
-            self.variables_editor = DesignVariablesEditor(study, self, workbench=workbench)
+            variables = SectionPanel("Design Variables")
+            self.variables_editor = DesignVariablesEditor(study, variables, workbench=workbench)
             self.variables_editor.changed.connect(lambda: self.workbench.mark_dirty("solver"))
-            tabs = QtWidgets.QTabWidget()
-            tabs.addTab(self.variables_editor, "Variables")
-            form = SettingsForm(study.solver, layouts.shape_opt_solver_layout(study),
-                                base_dir=workbench.project_dir)
-            tabs.addTab(form, "Objective and Solver")
+            variables.body_layout.addWidget(self.variables_editor)
+            self.body.addWidget(variables)
+            form = self.form(study.solver, layouts.shape_opt_solver_layout(study))
             form.changed.connect(self._changed)
-            self._add_protected_faces_tab(tabs)
-            self.body.addWidget(tabs)
             limits = QtWidgets.QPushButton("Regional and Load Case Limits…")
+            limits.setToolTip("Limits on one selection or one load case, and displacement components.")
             limits.clicked.connect(self._edit_response_limits)
-            self.body.addWidget(limits)
+            form.section("Objective and Limits").body_layout.addWidget(limits)
+            self._add_protected_faces(form.section("Morphing").body_layout)
             self._add_solver_tools(workbench)
-            if len(study.parts) > 1:
-                preview = QtWidgets.QPushButton("Preview Connections")
-                preview.clicked.connect(workbench.preview_connections)
-                self.body.addWidget(preview)
             self.write_input = None
             return
         if study.kind == "fea":
             form = self.form(study.solver, layouts.fea_solver_layout(study))
             form.changed.connect(self._changed)
-            if len(study.parts) > 1 and not study.solver.is_modal:
-                preview = QtWidgets.QPushButton("Preview Connections")
-                preview.clicked.connect(workbench.preview_connections)
-                self.body.addWidget(preview, alignment=QtCore.Qt.AlignLeft)
         else:
-            sections = layouts.crash_solver_layout(study)
-            # Spot welds join the parts; they stay in view, not under Advanced.
-            welds = [item for item in sections
-                     if isinstance(item, Section) and item.title == "Spot Welds"]
-            sections = [item for item in sections if item not in welds]
-            form = self.form(study.solver,
-                             [item for item in sections if isinstance(item, Field)] + welds)
+            # Spot welds join the parts and stay open; the other groups start closed.
+            sections = [
+                replace(item, collapsed=True)
+                if isinstance(item, Section) and item.title != "Spot Welds" else item
+                for item in layouts.crash_solver_layout(study)
+            ]
+            form = self.form(study.solver, sections)
             form.changed.connect(self._changed)
-            toggle = QtWidgets.QToolButton()
-            toggle.setText("Advanced settings")
-            toggle.setCheckable(True)
-            toggle.setArrowType(QtCore.Qt.RightArrow)
-            toggle.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
-            self.body.addWidget(toggle, alignment=QtCore.Qt.AlignLeft)
-            advanced = self.form(study.solver, [item for item in sections if isinstance(item, Section)])
-            advanced.changed.connect(self._changed)
-            advanced.hide()
-            toggle.toggled.connect(advanced.setVisible)
-            toggle.toggled.connect(lambda expanded: toggle.setArrowType(
-                QtCore.Qt.DownArrow if expanded else QtCore.Qt.RightArrow
-            ))
         solver = "CalculiX" if study.kind == "fea" else "OpenCourant"
         write_input = QtWidgets.QPushButton("Write Input File…")
         write_input.setToolTip(f"Write the {solver} input of this study to a folder without solving.")
@@ -1226,10 +1208,11 @@ class SolverPage(Page):
         buttons.accepted.connect(commit)
         dialog.exec()
 
-    def _add_protected_faces_tab(self, tabs) -> None:
-        page = QtWidgets.QWidget()
-        layout = QtWidgets.QVBoxLayout(page)
+    def _add_protected_faces(self, layout: QtWidgets.QVBoxLayout) -> None:
+        """The saved face selections that must not move during morphing."""
+        layout.addWidget(QtWidgets.QLabel("Protected faces"))
         regions = QtWidgets.QListWidget()
+        regions.setMaximumHeight(120)
         labels = self.study.selection_sets
         enabled = set(self.study.solver.get_property("protected_selection_sets") or [])
         for name, scope in labels.items():
@@ -1253,8 +1236,6 @@ class SolverPage(Page):
             ))
         else:
             layout.addWidget(_hint("Save a CAD face selection from an Applies To panel to protect it here."))
-            layout.addStretch(1)
-        tabs.addTab(page, "Protected Faces")
 
     def _changed(self, name, _value) -> None:
         if name in {"visualization", "deformation_scale", "disp_scale"}:
@@ -1267,6 +1248,23 @@ class SolverPage(Page):
             self.workbench.refresh_outline()
         else:
             self.workbench.mark_dirty("solver")
+
+
+class ConnectionsPage(Page):
+    """How the parts of an assembly are joined."""
+
+    def __init__(self, workbench) -> None:
+        super().__init__(workbench, "Connections")
+        self.body.addWidget(_hint(
+            "Touching parts are joined automatically by the connection type. Add a pair to set "
+            "another type, friction or faces for two parts."
+        ))
+        form = self.form(self.study.solver, layouts.connections_layout(self.study))
+        form.changed.connect(lambda *_: workbench.mark_dirty("solver"))
+        preview = QtWidgets.QPushButton("Preview Connections")
+        preview.setToolTip("Find the interfaces between the parts and show them in the 3D view.")
+        preview.clicked.connect(workbench.preview_connections)
+        self.body.addWidget(preview)
 
 
 # -- results -------------------------------------------------------------------------
@@ -1320,14 +1318,14 @@ class ResultsPage(Page):
             self.body.addWidget(_hint(text))
             return
         if len(result.results) > 1:
-            form = QtWidgets.QFormLayout()
+            form = FieldGrid()
             cases = QtWidgets.QComboBox()
             cases.addItems(list(result.results))
             cases.setCurrentText(workbench.active_case or next(iter(result.results)))
             cases.currentTextChanged.connect(workbench.show_case)
             self._case_combo = cases
-            form.addRow("Load case", cases)
-            self.body.addLayout(form)
+            form.add_row("Load case", cases)
+            self.body.addWidget(form)
             self.display_index = self.body.count()
         payload = result.case(workbench.active_case) if workbench.active_case else result.primary
         payload = payload or {}
@@ -1340,8 +1338,8 @@ class ResultsPage(Page):
             converge.clicked.connect(workbench.run_mesh_convergence)
             self.body.addWidget(converge)
         if self.study.kind == "crash":
-            self.status_box = QtWidgets.QGroupBox("Run status")
-            self._status_form = QtWidgets.QFormLayout(self.status_box)
+            self.status_box = SectionPanel("Run Status")
+            self._status_form = QtWidgets.QFormLayout(_section_host(self.status_box))
             self.body.addWidget(self.status_box)
             self.display_index = self.body.count()
         if self.study.kind == "topopt":
@@ -1358,9 +1356,9 @@ class ResultsPage(Page):
             self.body.addLayout(actions)
             self.cad_status = _hint("")
             self.body.addWidget(self.cad_status)
-        self.summary_box = QtWidgets.QGroupBox("Summary")
-        self._summary_form = QtWidgets.QFormLayout(self.summary_box)
-        self._summary_form.setContentsMargins(8, 6, 8, 8)
+        self.summary_box = SectionPanel("Summary")
+        self._summary_form = QtWidgets.QFormLayout(_section_host(self.summary_box))
+        self._summary_form.setContentsMargins(0, 0, 0, 0)
         self._summary_form.setHorizontalSpacing(10)
         self._summary_form.setVerticalSpacing(4)
         self._summary_form.setLabelAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter)
@@ -1370,8 +1368,8 @@ class ResultsPage(Page):
         self.topology_warnings = None
         if self.study.kind == "topopt":
             self.topology_warnings = _hint("")
-            warnings_box = QtWidgets.QGroupBox("Warnings")
-            QtWidgets.QVBoxLayout(warnings_box).addWidget(self.topology_warnings)
+            warnings_box = SectionPanel("Warnings")
+            warnings_box.body_layout.addWidget(self.topology_warnings)
         self.update_summary(payload)
         if self.study.kind == "topopt":
             self.display_index = self.body.count()
@@ -1386,8 +1384,8 @@ class ResultsPage(Page):
         if self.topology_warnings is not None:
             self.body.addWidget(warnings_box)
         elif result.warnings:
-            box = QtWidgets.QGroupBox("Warnings")
-            box_layout = QtWidgets.QVBoxLayout(box)
+            box = SectionPanel("Warnings")
+            box_layout = box.body_layout
             for warning in dict.fromkeys(result.warnings):
                 box_layout.addWidget(_hint(str(warning)))
             self.body.addWidget(box)
@@ -1445,9 +1443,9 @@ class ResultsPage(Page):
             opt = payload.get("shape_opt") if isinstance(payload.get("shape_opt"), dict) else {}
             best_vars = opt.get("best_variables") or []
             if best_vars:
-                vars_box = QtWidgets.QGroupBox("Optimized Variables")
-                vars_form = QtWidgets.QFormLayout(vars_box)
-                vars_form.setContentsMargins(8, 6, 8, 8)
+                vars_box = SectionPanel("Optimized Variables")
+                vars_form = QtWidgets.QFormLayout(_section_host(vars_box))
+                vars_form.setContentsMargins(0, 0, 0, 0)
                 vars_form.setHorizontalSpacing(10)
                 vars_form.setVerticalSpacing(4)
                 for bv in best_vars:
@@ -1594,8 +1592,8 @@ class ResultsPage(Page):
         if values is None:
             return
         applied = round(100 * float(payload.get("density_cutoff", .3)))
-        box = QtWidgets.QGroupBox("Retained Threshold")
-        form = QtWidgets.QFormLayout(box)
+        box = SectionPanel("Retained Threshold")
+        form = QtWidgets.QFormLayout(_section_host(box))
         threshold = QtWidgets.QSlider(QtCore.Qt.Horizontal)
         threshold.setRange(1, 95)
         threshold.setValue(round(100 * float(payload.get("_density_preview_cutoff", applied / 100))))
@@ -1686,6 +1684,14 @@ class ResultsPage(Page):
         verification = payload.get("cad_verification") or (payload.get("shape_opt") or {}).get("verification") or {}
         if verification:
             rows.append(("STEP verification", str(verification.get("status") or "Pending")))
+            exclusion = float(verification.get("stress_exclusion_mm") or 0.0)
+            for row in verification.get("results") or []:
+                text = f"{float(row['stress_mpa']):.1f} MPa"
+                if exclusion > 0.0:
+                    text += (f" ({exclusion:g} mm from supports, loads and contact edges; "
+                             f"all nodes {float(row['peak_stress_mpa']):.1f})")
+                label = "Verified stress" + (f" · {row['case']}" if len(verification.get("results")) > 1 else "")
+                rows.append((label, text))
             if verification.get("failures"):
                 rows.append(("Verification findings", "\n".join(verification["failures"])))
         convergence = payload.get("mesh_convergence") or {}
@@ -1695,16 +1701,43 @@ class ResultsPage(Page):
                 rows.append(("Verification selections", str(verification["scope_note"])))
         if self.study.kind in {"shape_opt", "size_opt"} and isinstance(payload.get("shape_opt"), dict):
             opt = payload["shape_opt"]
-            rows.append(("Optimization mesh", str(opt.get("status") or "")))
-            faceted = (opt.get("step_export") or verification).get("faceted_parts") or []
+            rows.append(("Optimization result", str(opt.get("status") or "")))
+            step_export = opt.get("step_export") or verification
+            faceted = step_export.get("faceted_parts") or []
             if faceted:
                 rows.append(("STEP surface", "Faceted · " + ", ".join(faceted)))
+            smooth = {
+                name: gap for name, gap in (step_export.get("surface_deviation") or {}).items()
+                if name not in faceted
+            }
+            if smooth:
+                rows.append(("STEP surface", "\n".join(
+                    f"Smooth · {name}: within {gap['max_mm']:.2g} mm of the analysed mesh "
+                    f"(mean {gap['mean_mm']:.2g} mm)"
+                    for name, gap in smooth.items()
+                )))
             rows.append((
                 "Optimizer",
-                f"{opt.get('optimizer', 'Nevergrad')}\n"
-                f"{int(opt.get('valid_evaluations', 0))}/{int(opt.get('evaluations', 0))} valid · "
+                f"{opt.get('optimizer', '')}\n"
+                f"{int(opt.get('valid_evaluations', 0))}/{int(opt.get('evaluations', 0))} trials valid · "
                 f"{int(opt.get('feasible_evaluations', 0))} feasible",
             ))
+            if opt.get("stop_reason"):
+                rows.append(("Stopped", str(opt["stop_reason"])))
+            history = opt.get("history") or []
+            selected = int(opt.get("selected_evaluation", -1))
+            margins = next(
+                (entry.get("constraint_margins") or {} for entry in history if entry.get("eval") == selected),
+                {},
+            )
+            if margins:
+                rows.append(("Constraint margin", "\n".join(
+                    f"{name}: {100.0 * float(value):+.1f} %"
+                    + (" (active)" if abs(float(value)) <= 0.02 else "")
+                    for name, value in margins.items()
+                )))
+            for note in opt.get("notes") or []:
+                rows.append(("Note", str(note)))
             base = opt.get("baseline") or {}
             best = opt.get("optimized") or {}
             if base.get("mass_kg") is not None and best.get("mass_kg") is not None:
@@ -1712,11 +1745,28 @@ class ResultsPage(Page):
                 rows.append(("Mass", f"{float(base['mass_kg']):.3g} → {float(best['mass_kg']):.3g} kg ({pct:+.1f}%)"))
             if base.get("metric_stress_mpa") is not None and best.get("metric_stress_mpa") is not None:
                 lim = float(opt.get("stress_limit_mpa") or 0.0)
+                design = float(opt.get("stress_design_limit_mpa") or lim)
                 lim_txt = f" (limit {lim:g})" if lim > 0.0 else ""
+                if 0.0 < design < lim - 1e-9:
+                    lim_txt = f" (limit {lim:g}, optimized to {design:.4g})"
+                metric_label = {
+                    "Peak Nodal": "Maximum von Mises",
+                    "P99.5 (Robust)": "von Mises at 99.5 % of volume",
+                    "P99 (Robust)": "von Mises at 99 % of volume",
+                }.get(str(opt.get("stress_metric") or "Peak Nodal"), "Stress")
+                exclusion = float(opt.get("stress_exclusion_mm") or 0.0)
+                if exclusion > 0.0:
+                    metric_label += f", {exclusion:g} mm from supports, loads and contact edges"
                 rows.append((
-                    f"Stress ({opt.get('stress_metric', 'Peak Nodal')})",
+                    metric_label,
                     f"{float(base['metric_stress_mpa']):.1f} → {float(best['metric_stress_mpa']):.1f} MPa{lim_txt}",
                 ))
+                if exclusion > 0.0 or not str(opt.get("stress_metric") or "Peak Nodal").startswith("Peak"):
+                    rows.append((
+                        "Maximum von Mises, all nodes",
+                        f"{float(base.get('peak_stress_mpa') or 0.0):.1f} → "
+                        f"{float(best.get('peak_stress_mpa') or 0.0):.1f} MPa",
+                    ))
         if rtype == "modal":
             modes = payload.get("modes") or []
             rows.append(("Modes", str(len(modes))))

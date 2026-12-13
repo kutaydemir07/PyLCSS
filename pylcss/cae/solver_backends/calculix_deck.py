@@ -170,6 +170,53 @@ def _planar_face_normal(geoms: list[Any], label: str) -> np.ndarray:
     return ref
 
 
+def _fitted_cylinder_axis(geoms: list[Any], label: str) -> tuple[np.ndarray, np.ndarray]:
+    """Least-squares cylinder axis through faces that are cylindrical in shape only.
+
+    Exported or morphed CAD stores bores as B-spline or triangulated faces. The axis is the
+    direction most nearly perpendicular to every surface normal (area weighted); its
+    position is the circle fitted to the face points projected along it. Raises when the
+    faces deviate from one common cylinder by more than 2 % of its radius.
+    """
+    corners = []
+    for geom in geoms:
+        try:
+            vertices, triangles = geom.tessellate(0.01, 0.1)
+        except Exception as exc:
+            raise SolverBackendError(f"{label}: could not sample the selected faces ({exc}).") from exc
+        if triangles:
+            verts = np.array([(v.x, v.y, v.z) for v in vertices], dtype=float)
+            corners.append(verts[np.asarray(triangles, dtype=int)])
+    if not corners:
+        raise SolverBackendError(f"{label}: Cylindrical support requires cylindrical faces (e.g. bores or shafts).")
+    tri = np.concatenate(corners)
+    area_normals = 0.5 * np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    values, vectors = np.linalg.eigh(area_normals.T @ (area_normals / np.maximum(
+        np.linalg.norm(area_normals, axis=1, keepdims=True), 1e-30)))
+    direction = vectors[:, 0]
+    if values[1] < 0.02 * values[2]:
+        # All normals point the same way: a flat face, not part of a cylinder.
+        raise SolverBackendError(f"{label}: Cylindrical support requires cylindrical faces (e.g. bores or shafts).")
+    points = tri.reshape(-1, 3)
+    helper = np.array([1.0, 0.0, 0.0]) if abs(direction[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+    e1 = np.cross(direction, helper)
+    e1 /= np.linalg.norm(e1)
+    e2 = np.cross(direction, e1)
+    xy = np.column_stack((points @ e1, points @ e2))
+    # Algebraic circle fit: x² + y² = 2 a x + 2 b y + c.
+    lhs = np.column_stack((2.0 * xy, np.ones(len(xy))))
+    (a, b, c), *_ = np.linalg.lstsq(lhs, (xy**2).sum(axis=1), rcond=None)
+    radius = float(np.sqrt(max(c + a * a + b * b, 0.0)))
+    spread = np.abs(np.linalg.norm(xy - (a, b), axis=1) - radius)
+    if radius <= 0.0 or float(spread.max()) > 0.02 * radius + 1e-3:
+        raise SolverBackendError(
+            f"{label}: Cylindrical support requires cylindrical faces (e.g. bores or shafts); "
+            f"the selection deviates from a cylinder by up to {float(spread.max()):.3g} mm."
+        )
+    origin = a * e1 + b * e2 + float(np.mean(points @ direction)) * direction
+    return origin, direction / np.linalg.norm(direction)
+
+
 def _cylindrical_face_axis(geoms: list[Any], label: str) -> tuple[np.ndarray, np.ndarray]:
     """Return shared ``(origin, unit_axis)`` of coaxial cylindrical CAD face(s)."""
     from OCP.BRepAdaptor import BRepAdaptor_Surface
@@ -182,11 +229,11 @@ def _cylindrical_face_axis(geoms: list[Any], label: str) -> tuple[np.ndarray, np
             raise SolverBackendError(
                 f"{label}: Cylindrical support requires cylindrical CAD face selection(s)."
             )
-        surf = BRepAdaptor_Surface(wrapped)
+    for geom in geoms:
+        surf = BRepAdaptor_Surface(geom.wrapped)
         if surf.GetType() != GeomAbs_Cylinder:
-            raise SolverBackendError(
-                f"{label}: Cylindrical support requires cylindrical faces (e.g. bores or shafts)."
-            )
+            # A bore exported as B-spline or triangles: fit the axis to the faces' shape.
+            return _fitted_cylinder_axis(geoms, label)
         ax = surf.Cylinder().Axis()
         loc = ax.Location()
         d = ax.Direction()
