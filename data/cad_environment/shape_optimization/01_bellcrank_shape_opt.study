@@ -78,8 +78,7 @@
         "initial": 0.0,
         "coupled": false
       }
-    ],
-    "stress_exclusion_mm": 6.0
+    ]
   },
   "mesh": {
     "element_size": 6.0

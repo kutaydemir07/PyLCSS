@@ -619,9 +619,8 @@ def crash_solver_layout(study: Study | None = None) -> list:
 def shape_opt_solver_layout(study: Study) -> list:
     """Objective and limits, trials, morphing rules, and the analysis run for each trial.
 
-    The search method is chosen by the run itself (a surrogate model search for continuous
-    variables, differential evolution for allowed-value lists), as every trial is a full
-    FE analysis. Connections between parts have their own outline item.
+    The search uses SciPy's derivative-free constrained optimizer (COBYLA), as every
+    trial is a full FE analysis. Connections between parts have their own outline item.
     """
     return [
         Section("Objective and Limits", [
@@ -643,14 +642,6 @@ def shape_opt_solver_layout(study: Study) -> list:
                                       "P99 (Robust)": "von Mises exceeded in 1 % of the volume"}},
                   tooltip="Percentile metrics are weighted by element volume, so they do not depend "
                           "on local mesh density. The maximum is always reported separately."),
-            Field("stress_exclusion_mm", "Ignore stress near supports, loads and contact edges (mm)", minimum=0.0,
-                  special_zero="Off",
-                  visible=lambda b: float(b.get_property("stress_limit_mpa") or 0.0) > 0.0
-                  or str(b.get_property("objective")) == "Minimize Peak Stress",
-                  tooltip="Nodes closer than this to a support or load face, or to the edge where one "
-                          "bonded part leaves another, do not count toward the stress metric. Idealized "
-                          "supports, loads and perfect bonds produce local peaks that grow with mesh "
-                          "refinement and that the design cannot remove; assess those regions separately."),
             Field("displacement_limit_mm", "Max displacement (mm)", minimum=0.0, special_zero="Off",
                   tooltip="Upper displacement limit in mm. Zero disables the displacement constraint."),
             Field("mass_limit_kg", "Max mass (kg)", minimum=0.0, special_zero="Off",

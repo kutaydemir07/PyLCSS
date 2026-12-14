@@ -8,10 +8,9 @@
   multi-body assemblies, so imported STEP/IGES/BREP or mesh files need no CAD rebuild.
 * CAD dimension variables rebuild and remesh Box, Cylinder, CadQuery Script and
   FreeCAD Part geometry for every trial.
-* The search is derivative-free and chosen by the run: a constrained RBF surrogate
-  search (COBRA) for continuous variables, Nevergrad's TwoPointsDE for allowed-value
-  lists. Every trial is a CalculiX static analysis, and morphed meshes are checked
-  for element quality first.
+* The search uses SciPy's derivative-free constrained optimizer (COBYLA). Every
+  trial is a CalculiX static analysis, and morphed meshes are checked for element
+  quality first.
 """
 
 from __future__ import annotations
@@ -74,14 +73,10 @@ SHAPE_OPT_STRESS_METRICS = (
     "P99.5 (Robust)",
     "P99 (Robust)",
 )
-# The search method is not a setting. Every trial is a full FE analysis, so continuous
-# variables use a constrained RBF surrogate search (COBRA) and allowed-value lists use
-# Nevergrad's TwoPointsDE. Studies saved with an "optimizer_name" load and run this way.
-_METHOD_LABELS = {
-    "RBF Surrogate": "RBF surrogate search (COBRA)",
-    "TwoPointsDE": "Differential evolution (Nevergrad TwoPointsDE)",
-}
-_REJECTED_LOSS = 1e6
+# The search method is not a setting. Every trial is a full FE analysis, and
+# SciPy's COBYLA handles bounds and nonlinear constraints directly without surrogates.
+# Studies saved with an "optimizer_name" still load and run with COBYLA.
+_OPTIMIZER_LABEL = "COBYLA (SciPy)"
 VARIABLE_KINDS = (
     "cad_param",
     "region_scale",
@@ -481,7 +476,6 @@ class ShapeOptSolverSettings(SettingsBlock):
         # verified against the limit itself (remeshing changes the peak by a few percent).
         self.create_property("stress_design_margin_pct", 0.0, widget_type="float")
         self.create_property("stress_metric", "Peak Nodal", widget_type="combo", items=SHAPE_OPT_STRESS_METRICS)
-        self.create_property("stress_exclusion_mm", 0.0, widget_type="float")
         self.create_property("displacement_limit_mm", 0.0, widget_type="float")
         self.create_property("mass_limit_kg", 0.0, widget_type="float")
         self.create_property("response_limits", [], widget_type="response_limits")
@@ -624,29 +618,16 @@ def _weighted_percentile(values: np.ndarray, weights: np.ndarray, percent: float
     return float(values[order][min(index, values.size - 1)])
 
 
-def stress_exclusion_mask(payload: Mapping[str, Any], points: np.ndarray, distance_mm: float) -> np.ndarray | None:
-    """Nodes of *payload*'s mesh within *distance_mm* of any of *points* (support/load nodes)."""
-    mesh = payload.get("mesh")
-    if mesh is None or distance_mm <= 0.0 or points is None or not len(points):
-        return None
-    xyz = mesh_points_nx3(mesh)
-    gap, _ = cKDTree(np.asarray(points, dtype=float)).query(xyz, workers=1)
-    return gap <= float(distance_mm)
-
-
 def _compute_stress_metric(
     payload: Mapping[str, Any],
     metric_name: str,
-    excluded: np.ndarray | None = None,
     node_indices: np.ndarray | None = None,
 ) -> tuple[float, float]:
     """Return ``(metric_stress_mpa, peak_nodal_stress_mpa)`` from a CalculiX result payload.
 
     Percentile metrics are weighted by the volume each node stands for, so "P99.5" is the
     stress exceeded in 0.5 % of the material rather than at 0.5 % of the nodes (which would
-    change with local mesh density). Nodes in *excluded* (near supports and loads) do not
-    count toward the metric; the returned peak always covers every node. *node_indices*
-    restricts both to a region.
+    change with local mesh density). *node_indices* restricts both to a region.
     """
     peak = float(payload.get("peak_stress_nodal", payload.get("max_stress_gauss", 0.0)) or 0.0)
     stress_arr = payload.get("stress")
@@ -665,8 +646,6 @@ def _compute_stress_metric(
     if not np.any(keep):
         return peak, peak
     peak = max(peak, float(np.max(vals[keep])))
-    if excluded is not None and excluded.size == vals.size and np.any(keep & ~excluded):
-        keep &= ~excluded
     metric_vals = vals[keep]
     key = str(metric_name or "Peak Nodal")
     for prefix, percent in (("P99.5", 99.5), ("P99", 99.0)):
@@ -677,10 +656,8 @@ def _compute_stress_metric(
     return float(np.max(metric_vals)), peak
 
 
-def _extract_metrics(
-    payload: Mapping[str, Any], stress_metric: str, excluded: np.ndarray | None = None,
-) -> dict[str, Any]:
-    metric_stress, peak_stress = _compute_stress_metric(payload, stress_metric, excluded)
+def _extract_metrics(payload: Mapping[str, Any], stress_metric: str) -> dict[str, Any]:
+    metric_stress, peak_stress = _compute_stress_metric(payload, stress_metric)
     mass_tonne = float(payload.get("mass", 0.0) or 0.0)
     mass_kg = mass_tonne * 1000.0
     peak_disp = float(payload.get("peak_displacement", 0.0) or 0.0)
@@ -745,53 +722,11 @@ def _bonded_pairs(payload: Mapping[str, Any]) -> set[tuple[str, str]]:
     }
 
 
-def condition_face_points(study: Any, spacing_mm: float = 1.0) -> np.ndarray:
-    """Points every *spacing_mm* on the faces of all supports and loads of *study*.
-
-    The stress exclusion zone of an independent verification run is measured from these,
-    as the optimization measures it from the support and load nodes of its own mesh.
-    """
-    from .geometry import build_part_geometry
-
-    shapes: dict[str, Any] = {}
-    chunks = []
-    for condition in [*study.supports, *study.loads]:
-        selection = getattr(condition, "selection", None)
-        if selection is None or selection.is_condition():
-            continue
-        name = str(selection.get_property("part") or (study.parts[0].name if study.parts else ""))
-        try:
-            if name not in shapes:
-                shapes[name] = build_part_geometry(study.part(name or None).geometry)
-            entities = selection.resolve(shapes[name]).get("entities") or []
-        except Exception:
-            continue
-        for entity in entities:
-            try:
-                vertices, triangles = entity.tessellate(0.05, 0.1)
-            except Exception:
-                continue
-            verts = np.array([(v.x, v.y, v.z) for v in vertices], dtype=float)
-            for a, b, c in verts[np.asarray(triangles, dtype=int)]:
-                n = int(np.clip(np.ceil(max(np.linalg.norm(b - a), np.linalg.norm(c - a)) / spacing_mm), 1, 200))
-                i, j = np.meshgrid(np.arange(n + 1), np.arange(n + 1), indexing="ij")
-                keep = i + j <= n
-                chunks.append(a + np.outer(i[keep] / n, b - a) + np.outer(j[keep] / n, c - a))
-    return np.vstack(chunks) if chunks else np.zeros((0, 3))
-
-
 def evaluate_export_verification(
     specification: Mapping[str, Any], case_results: Mapping[str, Mapping[str, Any]],
-    condition_points: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Evaluate the exported design against the same criteria on its independent mesh.
-
-    With a stress exclusion distance in *specification*, stress within that distance of
-    *condition_points* (points on the support and load faces) and of the rims of contact
-    between bodies does not count, as in the optimization.
-    """
+    """Evaluate the exported design against the same criteria on its independent mesh."""
     metric = str(specification.get("stress_metric") or "Peak Nodal")
-    exclusion_mm = float(specification.get("stress_exclusion_mm") or 0.0)
     limits = {
         "Stress": float(specification.get("stress_limit_mpa") or 0.0),
         "Displacement": float(specification.get("displacement_limit_mm") or 0.0),
@@ -805,12 +740,7 @@ def evaluate_export_verification(
         if result is None or result.get("stress") is None or result.get("displacement") is None:
             failures.append(f"{name}: required results are missing.")
             continue
-        points = condition_points
-        if exclusion_mm > 0.0 and result.get("mesh") is not None:
-            rim = merged_mesh_contact_rim_points(result["mesh"])
-            points = rim if points is None else np.vstack((np.asarray(points, dtype=float).reshape(-1, 3), rim))
-        excluded = stress_exclusion_mask(result, points, exclusion_mm)
-        values = _extract_metrics(result, metric, excluded)
+        values = _extract_metrics(result, metric)
         measured = dict(zip(limits, (
             values["metric_stress_mpa"], values["peak_displacement_mm"], values["mass_kg"],
         )))
@@ -852,7 +782,6 @@ def evaluate_export_verification(
         "scoped_responses": scoped,
         "failures": failures,
         "stress_metric": metric,
-        "stress_exclusion_mm": exclusion_mm,
         "limits": limits,
         "faceted_parts": list(specification.get("faceted_parts") or []),
     }
@@ -1219,97 +1148,6 @@ def _resolve_target_component_index(
     return 0
 
 
-def _contact_rim_nodes(points: np.ndarray, triangles: np.ndarray, surface_nodes: np.ndarray,
-                       labels: np.ndarray) -> np.ndarray:
-    """Surface nodes on the rim of a contact patch between bodies labelled differently.
-
-    A node is in contact when it lies on the surface of another body (distance to that
-    body's surface triangles). The rim runs through the triangles that have corners both in
-    contact and free; all their corners are returned, so the rim is bracketed to within one
-    element on either side.
-    """
-    from .shape_morphing import _closest_points_on_triangles
-
-    if np.unique(labels[surface_nodes]).size < 2:
-        return np.zeros(0, dtype=int)
-    edge = float(np.median(np.linalg.norm(points[triangles[:, 0]] - points[triangles[:, 1]], axis=1)))
-    # Bonded faces coincide up to the faceting of curved faces.
-    tolerance = max(0.05, 0.08 * edge)
-    owner = labels[triangles[:, 0]]
-    touching = np.zeros(points.shape[0], dtype=bool)
-    for label in np.unique(labels[surface_nodes]):
-        own = surface_nodes[labels[surface_nodes] == label]
-        foreign = triangles[owner != label]
-        if not len(foreign) or not len(own):
-            continue
-        corners = points[foreign]
-        _, candidates = cKDTree(corners.mean(axis=1)).query(points[own], k=min(12, len(foreign)), workers=1)
-        candidates = np.atleast_2d(candidates.T).T if candidates.ndim == 1 else candidates
-        gap = np.full(own.size, np.inf)
-        for column in range(candidates.shape[1]):
-            tri = corners[candidates[:, column]]
-            closest = _closest_points_on_triangles(points[own], tri[:, 0], tri[:, 1], tri[:, 2])
-            gap = np.minimum(gap, np.linalg.norm(points[own] - closest, axis=1))
-        touching[own[gap <= tolerance]] = True
-    corners = touching[triangles]
-    # Triangles that cross the rim: their corners bracket it from both sides.
-    mixed = corners.any(axis=1) & ~corners.all(axis=1)
-    return np.unique(triangles[mixed])
-
-
-def contact_rim_points(components: Sequence[dict[str, Any]]) -> np.ndarray:
-    """Points where one body leaves the surface of another (a pin leaving the bore of a lug).
-
-    A perfect bond turns that rim into a re-entrant edge whose stress grows without bound as
-    the mesh is refined, so the stress exclusion zone is measured from it as well.
-    """
-    if len(components) < 2:
-        return np.zeros((0, 3))
-    points, triangles, nodes, labels, offset = [], [], [], [], 0
-    for label, component in enumerate(components):
-        xyz = mesh_points_nx3(component["mesh"])
-        surface = extract_surface_info(component["mesh"])
-        points.append(xyz)
-        triangles.append(surface.triangles + offset)
-        nodes.append(surface.surface_nodes + offset)
-        labels.append(np.full(xyz.shape[0], label))
-        offset += xyz.shape[0]
-    xyz = np.vstack(points)
-    rim = _contact_rim_nodes(xyz, np.vstack(triangles), np.concatenate(nodes), np.concatenate(labels))
-    return xyz[rim]
-
-
-def merged_mesh_contact_rim_points(mesh: Any) -> np.ndarray:
-    """:func:`contact_rim_points` for one mesh holding several unconnected bodies."""
-    from scipy.sparse import coo_matrix
-    from scipy.sparse.csgraph import connected_components
-
-    cells = mesh_corner_cells(mesh)
-    xyz = mesh_points_nx3(mesh)
-    rows = np.repeat(cells[:, 0], cells.shape[1] - 1)
-    cols = cells[:, 1:].reshape(-1)
-    graph = coo_matrix((np.ones(rows.size), (rows, cols)), shape=(xyz.shape[0], xyz.shape[0]))
-    count, labels = connected_components(graph, directed=False)
-    if count < 2:
-        return np.zeros((0, 3))
-    surface = extract_surface_info(mesh)
-    return xyz[_contact_rim_nodes(xyz, surface.triangles, surface.surface_nodes, labels)]
-
-
-def _condition_points(
-    components: Sequence[dict[str, Any]],
-    resolved_supports: Sequence[tuple[int, dict[str, Any], np.ndarray]],
-    resolved_cases: Sequence[tuple[str, Sequence[tuple[int, dict[str, Any], np.ndarray]]]],
-) -> np.ndarray:
-    """Current coordinates of every support and load node."""
-    chunks = []
-    for records in (resolved_supports, *(records for _name, records in resolved_cases)):
-        for comp_idx, _record, nodes in records:
-            if comp_idx >= 0 and len(nodes):
-                chunks.append(mesh_points_nx3(components[comp_idx]["mesh"])[np.asarray(nodes, dtype=int)])
-    return np.vstack(chunks) if chunks else np.zeros((0, 3))
-
-
 def _solve_all_cases(
     components: list[dict[str, Any]],
     supports: list[dict[str, Any]],
@@ -1320,13 +1158,8 @@ def _solve_all_cases(
     evaluation: int,
     selection_sets: dict,
     response_limits: Sequence[dict[str, Any]] = (),
-    exclusion: tuple[np.ndarray, float] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any], str]:
-    """Solve every active load case and return ``(case_results, worst_metrics, worst_case_name)``.
-
-    *exclusion* is ``(support_and_load_points, distance_mm)``: nodes that close to a support
-    or load face do not count toward the stress metric.
-    """
+    """Solve every active load case and return ``(case_results, worst_metrics, worst_case_name)``."""
     case_results: dict[str, dict[str, Any]] = {}
     worst_metrics: dict[str, Any] | None = None
     worst_case = ""
@@ -1342,10 +1175,7 @@ def _solve_all_cases(
                 cname, payload, response_limits, response_nodes, stress_metric,
             )
         case_results[cname] = payload
-        excluded = stress_exclusion_mask(payload, *exclusion) if exclusion is not None else None
-        if excluded is not None:
-            payload["stress_excluded_nodes"] = excluded
-        m = _extract_metrics(payload, stress_metric, excluded)
+        m = _extract_metrics(payload, stress_metric)
         if worst_metrics is None:
             worst_metrics = dict(m)
             worst_case = cname
@@ -1838,13 +1668,7 @@ def run_shape_optimization(
     cancel_callback: CancelCallback | None = None,
 ) -> Any:
     """Run a shape or size optimization and return a ``StudyResult``."""
-    try:
-        import nevergrad as ng
-        from nevergrad.common.errors import TellNotAskedNotSupportedError
-    except ImportError as exc:
-        raise StudyError(
-            "Nevergrad is required for Shape & Size Optimization (pip install nevergrad)."
-        ) from exc
+    from scipy.optimize import minimize
 
     from .model import Study
     from .runner import StudyCancelled, StudyResult, _check_cancel, _stage
@@ -1888,15 +1712,10 @@ def run_shape_optimization(
     design_margin_pct = min(max(0.0, float(settings.get_property("stress_design_margin_pct") or 0.0)), 50.0)
     stress_limit = stress_requirement * (1.0 - design_margin_pct / 100.0)
     stress_metric = str(settings.get_property("stress_metric") or "Peak Nodal")
-    stress_exclusion = max(0.0, float(settings.get_property("stress_exclusion_mm") or 0.0))
     disp_limit = max(0.0, float(settings.get_property("displacement_limit_mm") or 0.0))
     mass_limit = max(0.0, float(settings.get_property("mass_limit_kg") or 0.0))
-    # Continuous variables: surrogate models of the objective and constraints. Allowed-value
-    # lists need a sampling method instead.
-    optimizer_name = "TwoPointsDE" if size_choices else "RBF Surrogate"
     budget = max(2, int(settings.get_property("budget") or 24))
     stall_limit = max(0, int(settings.get_property("stall_limit") or 0))
-    seed_val = int(settings.get_property("seed") or 0)
     freeze_supports = bool(settings.get_property("freeze_supports"))
     freeze_loads = bool(settings.get_property("freeze_loads"))
     symmetry_plane = str(settings.get_property("symmetry_plane") or "None")
@@ -1949,19 +1768,9 @@ def run_shape_optimization(
         for cname, cloads in base_cases
     ]
 
-    def _exclusion(components, supports_resolved, cases_resolved):
-        if stress_exclusion <= 0.0:
-            return None
-        points = np.vstack((
-            _condition_points(components, supports_resolved, cases_resolved),
-            contact_rim_points(components),
-        ))
-        return points, stress_exclusion
-
     base_case_results, base_metrics, base_worst_case = _solve_all_cases(
         base_components, base_supports, base_cases, fea_proxy, cancel_callback, stress_metric, 0,
         study.selection_sets, response_limits,
-        _exclusion(base_components, resolved_supports, resolved_cases),
     )
     base_obj = max(abs(_objective_value(base_metrics, objective_name)), 1e-9)
 
@@ -2233,7 +2042,6 @@ def run_shape_optimization(
 
         # Build candidate meshes (either via parametric CAD rebuild or fast mesh morphing)
         unmorphed_used: list[np.ndarray] | None = None
-        cand_resolved = None
         if has_cad_vars:
             cad_vals = [float(x_vec[i]) for i in cad_indices]
             cad_vars_list = [active_vars[i] for i in cad_indices]
@@ -2300,12 +2108,6 @@ def run_shape_optimization(
                 cand_components = morphed_comps
                 cand_supports = _rebind_records(cand_res_supp, cand_components)
                 cand_cases = [(cn, _rebind_records(rls, cand_components)) for cn, rls in cand_res_cases]
-                cand_resolved = (cand_res_supp, cand_res_cases)
-            elif stress_exclusion > 0.0:
-                cand_resolved = (
-                    _pre_resolve_conditions(cand_components, cand_supports, is_load=False),
-                    [(cn, _pre_resolve_conditions(cand_components, cl, is_load=True)) for cn, cl in cand_cases],
-                )
         else:
             morph_vars_list = [active_vars[i] for i in morph_indices]
             morph_vals = [float(x_vec[i]) for i in morph_indices]
@@ -2337,12 +2139,10 @@ def run_shape_optimization(
             cand_cases = [
                 (cn, _rebind_records(rls, cand_components)) for cn, rls in resolved_cases
             ]
-            cand_resolved = (resolved_supports, resolved_cases)
 
         case_results, metrics, _worst = _solve_all_cases(
             cand_components, cand_supports, cand_cases, fea_proxy, cancel_callback, stress_metric, eval_counter,
             study.selection_sets, response_limits,
-            _exclusion(cand_components, *cand_resolved) if cand_resolved is not None else None,
         )
         violations = violations_for(metrics, case_results)
         return _record_candidate(
@@ -2356,7 +2156,7 @@ def run_shape_optimization(
             unmorphed_coords=unmorphed_used,
         )
 
-    optimizer_label = _METHOD_LABELS[optimizer_name]
+    optimizer_label = _OPTIMIZER_LABEL
 
     def _evaluate_physical(x_vec: np.ndarray) -> tuple[float, list[float], np.ndarray]:
         """Evaluate *x_vec*; return its loss, violations and the design actually analysed.
@@ -2415,185 +2215,98 @@ def run_shape_optimization(
     def _stalled() -> bool:
         return stall_limit > 0 and eval_counter - last_improvement_eval >= stall_limit
 
-    # 2. Run the optimizer in normalized [0, 1] coordinates
+    # 2. Run SciPy COBYLA in normalized [0, 1] coordinates
     u0 = (x0 - lower) / span
-    baseline_u = (baseline_values - lower) / span
     dim = int(u0.size)
     stop_reason = "Evaluation budget used"
     fallback_note = ""
 
-    if optimizer_name == "RBF Surrogate":
-        from .shape_surrogate import SurrogateSample, rbf_constrained_search
+    class _SearchStopped(Exception):
+        def __init__(self, reason: str) -> None:
+            super().__init__(reason)
+            self.reason = reason
 
-        # Last margin: mesh validity of the asked design (+0.5 when it meshed as asked,
-        # below -0.5 when it had to be pulled back toward the baseline or was rejected).
-        n_margins = len(active_constraint_names) + 1
-        known: dict[tuple[float, ...], tuple[float, np.ndarray]] = {}
-        samples: list[SurrogateSample] = []
+    # Last margin: mesh validity of the asked design (+0.5 when it meshed as asked,
+    # below -0.5 when it had to be pulled back toward the baseline or was rejected).
+    n_margins = len(active_constraint_names) + 1
+    known: dict[tuple[float, ...], tuple[float, np.ndarray]] = {}
 
-        def _key(u: np.ndarray) -> tuple[float, ...]:
-            return tuple(np.round(np.clip(np.asarray(u, dtype=float), 0.0, 1.0), 12).tolist())
+    def _x_key(x_val: np.ndarray) -> tuple[float, ...]:
+        return tuple(np.round(np.asarray(x_val, dtype=float), 10).tolist())
 
-        def _margins(entry: Mapping[str, Any], mesh_margin: float) -> np.ndarray:
-            return np.array([*entry["constraint_margins"].values(), mesh_margin], dtype=float)
+    def _margins(entry: Mapping[str, Any], mesh_margin: float) -> np.ndarray:
+        return np.array([*entry["constraint_margins"].values(), mesh_margin], dtype=float)
 
-        if baseline_in_bounds and baseline_record is not None:
-            entry = baseline_record["entry"]
-            known[_key(baseline_u)] = (float(entry["objective"]) / base_obj, _margins(entry, 0.5))
-            samples.append(SurrogateSample(np.array(_key(baseline_u)), *known[_key(baseline_u)]))
+    if baseline_in_bounds and baseline_record is not None:
+        entry = baseline_record["entry"]
+        known[_x_key(baseline_values)] = (float(entry["objective"]) / base_obj, _margins(entry, 0.5))
 
-        def _analyse(u: np.ndarray) -> list[SurrogateSample]:
-            key = _key(u)
-            u_key = np.array(key)
-            if key in known:
-                return [SurrogateSample(u_key, *known[key])]
-            x_val = lower + u_key * span
-            try:
-                _loss, _violations, x_used = _evaluate_physical(x_val)
-            except StudyCancelled:
-                raise
-            except Exception as exc:
-                logger.debug("Shape/Size candidate rejected at %s: %s", x_val, exc)
-                _record_rejection(x_val, exc)
-                unknown = np.full(n_margins, np.nan)
-                unknown[-1] = -1.0
-                worst = max((value[0] for value in known.values()), default=1.0)
-                known[key] = (worst + 1.0, np.where(np.isnan(unknown), -1.0, unknown))
-                return [SurrogateSample(u_key, None, unknown)]
-            entry = history[-1]
-            objective = float(entry["objective"]) / base_obj
-            if np.allclose(x_used, x_val, rtol=0.0, atol=1e-12):
-                known[key] = (objective, _margins(entry, 0.5))
-                return [SurrogateSample(u_key, *known[key])]
-            # The asked design could not be meshed; the pulled-back design was analysed.
-            pulled_back = float(np.linalg.norm((x_val - x_used) / span))
-            u_used = np.clip((x_used - lower) / span, 0.0, 1.0)
-            known[_key(u_used)] = (objective, _margins(entry, 0.5))
-            known[key] = (objective, _margins(entry, -0.5 - pulled_back))
-            asked = np.full(n_margins, np.nan)
-            asked[-1] = -0.5 - pulled_back
-            return [SurrogateSample(u_key, None, asked), SurrogateSample(u_used, *known[_key(u_used)])]
+    def _evaluate_u(u: np.ndarray) -> tuple[float, np.ndarray]:
+        u_clipped = np.clip(np.asarray(u, dtype=float), 0.0, 1.0)
+        x_val = lower + u_clipped * span
+        for index, values in size_choices.items():
+            x_val[index] = values[np.argmin(np.abs(values - x_val[index]))]
+        key = _x_key(x_val)
+        if key in known:
+            return known[key]
+        if _stalled():
+            raise _SearchStopped(f"No improvement in {stall_limit} trials")
+        if eval_counter >= budget:
+            raise _SearchStopped("Evaluation budget used")
+        try:
+            _loss, _violations, x_used = _evaluate_physical(x_val)
+        except StudyCancelled:
+            raise
+        except Exception as exc:
+            logger.debug("Shape/Size candidate rejected at %s: %s", x_val, exc)
+            _record_rejection(x_val, exc)
+            worst = max((val[0] for val in known.values()), default=1.0)
+            known[key] = (worst + 1.0, np.full(n_margins, -1.0, dtype=float))
+            return known[key]
+        entry = history[-1]
+        objective = float(entry["objective"]) / base_obj
+        if np.allclose(x_used, x_val, rtol=0.0, atol=1e-12):
+            known[key] = (objective, _margins(entry, 0.5))
+            return known[key]
+        # The asked design could not be meshed; the pulled-back design was analysed.
+        pulled_back = float(np.linalg.norm((x_val - x_used) / span))
+        known[_x_key(x_used)] = (objective, _margins(entry, 0.5))
+        worst = max((val[0] for val in known.values()), default=1.0)
+        known[key] = (worst + 1.0, _margins(entry, -0.5 - pulled_back))
+        return known[key]
 
-        def _stall_reason() -> str | None:
-            return f"No improvement in {stall_limit} trials" if _stalled() else None
+    def _cobyla_objective(u: np.ndarray) -> float:
+        return _evaluate_u(u)[0]
 
-        stop_reason = rbf_constrained_search(
-            _analyse, samples, dim, budget - eval_counter,
-            n_initial=max(dim + 1, min(2 * (dim + 1), budget // 3)),
-            seed=seed_val if seed_val > 0 else 42,
-            stop_reason=_stall_reason,
+    def _cobyla_constraints(u: np.ndarray) -> np.ndarray:
+        return _evaluate_u(u)[1]
+
+    rhobeg = 0.25
+    if size_choices:
+        max_gap = max(
+            float(np.max(np.diff(values)) / span[index]) if len(values) > 1 else 0.0
+            for index, values in size_choices.items()
         )
-        used_optimizer = optimizer_name
-    else:
-        u_init = np.full(dim, 0.5, dtype=float)
-        opt_names = [optimizer_name]
+        rhobeg = max(rhobeg, min(0.6, max_gap * 0.6))
 
-        # Space-filling start: the centre, a stiff corner (all variables at 85 % of their range,
-        # which finds a feasible design quickly when the baseline is overstressed) and a Latin
-        # hypercube sample across [0.1, 0.9].
-        warm_suggestions: list[np.ndarray] = []
-        if budget >= 4:
-            warm_suggestions.append(np.full(dim, 0.5, dtype=float))
-            warm_suggestions.append(np.full(dim, 0.85, dtype=float))
-            if budget >= 8:
-                from scipy.stats import qmc
-
-                n_lhs = min(max(dim, 2), max(2, budget // 4))
-                sampler = qmc.LatinHypercube(d=dim, rng=seed_val if seed_val > 0 else 42)
-                for point in sampler.random(n_lhs):
-                    warm_suggestions.append(0.1 + 0.8 * point)
-
-        def _tell(optimizer, candidate, loss, violations):
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", RuntimeWarning)
-                if violations:
-                    optimizer.tell(candidate, float(loss), [float(v) for v in violations])
-                else:
-                    optimizer.tell(candidate, float(loss))
-
-        base_loss = (
-            1.0
-            if not base_violations or max(base_violations) <= 1e-6
-            else (10.0 + 100.0 * float(sum(base_violations)) + 0.05)
-        )
-        remaining = max(1, budget)
-        used_optimizer = optimizer_name
-        for attempt_name in opt_names:
-            used_optimizer = attempt_name
-            parametrization = ng.p.Array(init=u_init.copy())
-            parametrization.set_mutation(sigma=0.3)
-            parametrization.set_bounds(0.0, 1.0)
-            if seed_val > 0:
-                parametrization.random_state.seed(seed_val)
-            opt_cls = ng.optimizers.registry[attempt_name]
-            optimizer = opt_cls(parametrization=parametrization, budget=remaining, num_workers=1)
-            # Inform Nevergrad of the already-evaluated baseline and queue space-filling seeds.
-            if baseline_in_bounds:
-                base_cand = optimizer.parametrization.spawn_child(new_value=baseline_u.copy())
-                try:
-                    _tell(optimizer, base_cand, base_loss, base_violations)
-                except TellNotAskedNotSupportedError:
-                    optimizer.suggest(baseline_u.copy())
-            if eval_counter == 0:
-                for u_seed in warm_suggestions:
-                    if float(np.linalg.norm(u_seed - baseline_u)) > 1e-3:
-                        try:
-                            optimizer.suggest(u_seed)
-                        except Exception:
-                            break
-                if not np.allclose(u0, baseline_u):
-                    optimizer.suggest(u0.copy())
-            try:
-                while eval_counter < budget:
-                    _check_cancel(cancel_callback)
-                    if _stalled():
-                        stop_reason = f"No improvement in {stall_limit} trials"
-                        break
-                    with warnings.catch_warnings():
-                        warnings.simplefilter("ignore", RuntimeWarning)
-                        candidate = optimizer.ask()
-                    u_val = np.clip(np.asarray(candidate.value, dtype=float), 0.0, 1.0)
-                    x_val = lower + u_val * span
-                    for index, values in size_choices.items():
-                        x_val[index] = values[np.argmin(np.abs(values - x_val[index]))]
-                    try:
-                        loss, violations, x_used = _evaluate_physical(x_val)
-                    except StudyCancelled:
-                        raise
-                    except Exception as exc:
-                        err_text = str(exc)
-                        if "0-dimensional arrays" in err_text or "size-1 arrays" in err_text:
-                            raise
-                        logger.debug("Shape/Size candidate rejected at %s: %s", x_val, exc)
-                        _record_rejection(x_val, exc)
-                        _tell(optimizer, candidate, _REJECTED_LOSS, [10.0] * len(active_constraint_names))
-                        continue
-                    if np.allclose(x_used, x_val, rtol=0.0, atol=1e-12):
-                        _tell(optimizer, candidate, loss, violations)
-                        continue
-                    # The asked design cannot be meshed: report it as rejected, and report the
-                    # pulled-back design under its own coordinates when the optimizer allows it.
-                    _tell(optimizer, candidate, _REJECTED_LOSS, [10.0] * len(active_constraint_names))
-                    try:
-                        child = optimizer.parametrization.spawn_child(
-                            new_value=np.clip((x_used - lower) / span, 0.0, 1.0)
-                        )
-                        _tell(optimizer, child, loss, violations)
-                    except TellNotAskedNotSupportedError:
-                        pass
-                break
-            except StudyCancelled:
-                raise
-            except Exception as exc:
-                err_text = str(exc)
-                if attempt_name != "TwoPointsDE" and (
-                    "0-dimensional arrays" in err_text or "size-1 arrays" in err_text
-                ):
-                    logger.warning("Nevergrad %s hit metamodel edge case; continuing with TwoPointsDE.", attempt_name)
-                    fallback_note = f"{attempt_name} failed after {eval_counter} trials; TwoPointsDE finished the run."
-                    remaining = max(1, budget - eval_counter)
-                    continue
-                raise
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            res = minimize(
+                _cobyla_objective,
+                u0.copy(),
+                method="COBYLA",
+                bounds=[(0.0, 1.0)] * dim,
+                constraints={"type": "ineq", "fun": _cobyla_constraints},
+                options={
+                    "rhobeg": rhobeg,
+                    "tol": 1e-3,
+                    "maxiter": max(budget * 10, 200),
+                },
+            )
+        stop_reason = "Converged" if res.success else str(res.message or "Evaluation budget used")
+    except _SearchStopped as stopped:
+        stop_reason = stopped.reason
 
     # 3. Assemble final StudyResult using the winning feasible (or lowest-violation) design
     winner = best_feasible or best_infeasible or baseline_record
@@ -2639,7 +2352,7 @@ def run_shape_optimization(
         "baseline_retained": baseline_retained,
         "baseline_in_bounds": baseline_in_bounds,
         "selected_evaluation": winner["entry"]["eval"],
-        "optimizer": _METHOD_LABELS.get(used_optimizer, used_optimizer),
+        "optimizer": _OPTIMIZER_LABEL,
         "stop_reason": stop_reason,
         "optimizer_note": fallback_note,
         "notes": [
@@ -2663,7 +2376,6 @@ def run_shape_optimization(
         "stress_design_limit_mpa": stress_limit,
         "stress_design_margin_pct": design_margin_pct,
         "stress_metric": stress_metric,
-        "stress_exclusion_mm": stress_exclusion,
         "displacement_limit_mm": disp_limit,
         "mass_limit_kg": mass_limit,
         "response_limits": response_limits,

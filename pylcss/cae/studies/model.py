@@ -1226,7 +1226,7 @@ class Study:
             except (TypeError, ValueError):
                 budget_val = 0
             if budget_val < 2:
-                issues.append("Optimization: Nevergrad evaluation budget must be at least 2.")
+                issues.append("Optimization: Evaluation budget must be at least 2.")
         return issues
 
     # -- persistence --------------------------------------------------------

@@ -3832,8 +3832,7 @@ class StudyWorkbench(QtWidgets.QMainWindow):
             model.info["optimization_verification"] = {
                 **{key: opt.get(key) for key in ("stress_metric", "stress_limit_mpa",
                                                "displacement_limit_mm", "mass_limit_kg",
-                                               "response_limits", "bonded_pairs",
-                                               "stress_exclusion_mm")},
+                                               "response_limits", "bonded_pairs")},
                 "cases": case_names,
                 "faceted_parts": details.get("faceted_parts", []),
                 "signature_includes_scopes": True,
@@ -3958,6 +3957,113 @@ class StudyWorkbench(QtWidgets.QMainWindow):
             if self._result_export_worker is worker:
                 self._result_export_worker = None
             QtWidgets.QMessageBox.critical(self, "Export Results", message)
+
+        worker.succeeded.connect(_done, queued)
+        worker.failed.connect(_failed, queued)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def export_report_pdf(self, *, viewer=None) -> None:
+        """Export a complete PDF engineering report (3-D views, setup, tables and charts)."""
+        payload = None
+        if self.result is not None:
+            payload = self.result.case(self.active_case) if self.active_case else self.result.primary
+        if not isinstance(payload, dict):
+            payload = self._last_render_data
+        if self.study is None or not isinstance(payload, dict) or not payload:
+            QtWidgets.QMessageBox.information(self, "Export Report (PDF)", "Run the study first.")
+            return
+        active_export = getattr(self, "_pdf_report_worker", None)
+        if active_export is not None and active_export.isRunning():
+            self.statusBar().showMessage("A PDF report export is already running.")
+            return
+
+        has_multi_case = (
+            self.active_case
+            and self.result is not None
+            and len(self.result.results) > 1
+        )
+        name = self.study.name + (f" {self.active_case}" if has_multi_case else "")
+        safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in name).strip("_") or "simulation"
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Export Report (PDF)", f"{safe}_report.pdf", "PDF Report (*.pdf)"
+        )
+        if not path:
+            return
+        if not path.lower().endswith(".pdf"):
+            path += ".pdf"
+
+        from datetime import datetime
+        from .report_export import (
+            build_report_html,
+            capture_viewer_snapshots,
+            render_html_to_pdf,
+            render_offscreen_snapshots,
+            render_report_charts,
+        )
+        from pylcss.cae.user_interface.cad.result_presentation import analysis_label
+
+        payload_snapshot = dict(payload)
+        study_snapshot = self.study
+        result_snapshot = self.result
+        active_case = str(self.active_case or "")
+        measurements = list(getattr(self.results, "_measurements", []) or [])
+        target_viewer = viewer if viewer is not None else self.viewer
+
+        self.statusBar().showMessage(f"Capturing 3-D views and building {Path(path).name}…")
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
+        try:
+            snapshots = capture_viewer_snapshots(target_viewer, payload_snapshot, study=study_snapshot)
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+
+        now = datetime.now()
+
+        def _build_report_payload():
+            snaps = snapshots or render_offscreen_snapshots(payload_snapshot, study=study_snapshot)
+            charts = render_report_charts(payload_snapshot, study=study_snapshot)
+            return build_report_html(
+                study_snapshot,
+                payload_snapshot,
+                study_result=result_snapshot,
+                active_case=active_case,
+                measurements=measurements,
+                snapshots=snaps,
+                charts=charts,
+                generated_at=now,
+            )
+
+        worker = TaskWorker(_build_report_payload, self)
+        self._pdf_report_worker = worker
+        queued = QtCore.Qt.ConnectionType.QueuedConnection
+
+        def _done(built) -> None:
+            if self._pdf_report_worker is worker:
+                self._pdf_report_worker = None
+            html_text, image_resources = built
+            try:
+                kind_label = analysis_label(payload_snapshot)
+                if getattr(study_snapshot, "kind", "") == "shape_opt":
+                    kind_label = "Shape Optimization"
+                elif getattr(study_snapshot, "kind", "") == "size_opt":
+                    kind_label = "Size Optimization"
+                out_path = render_html_to_pdf(
+                    path,
+                    html_text,
+                    image_resources,
+                    header_left=str(study_snapshot.name or "PyLCSS Simulation"),
+                    header_right=kind_label,
+                    footer_left=f"PyLCSS CAE Engineering Report · {now.strftime('%Y-%m-%d %H:%M')}",
+                )
+            except Exception as exc:
+                QtWidgets.QMessageBox.critical(self, "Export Report (PDF)", str(exc))
+                return
+            self.statusBar().showMessage(f"Exported PDF report: {out_path}", 10000)
+
+        def _failed(message: str) -> None:
+            if self._pdf_report_worker is worker:
+                self._pdf_report_worker = None
+            QtWidgets.QMessageBox.critical(self, "Export Report (PDF)", message)
 
         worker.succeeded.connect(_done, queued)
         worker.failed.connect(_failed, queued)

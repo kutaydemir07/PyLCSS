@@ -197,6 +197,7 @@ class CAEMainWindow(QtWidgets.QMainWindow):
         self.results_page.crash_curves_requested.connect(
             lambda: self.cad_widget.show_crash_curves(viewer=self.results_viewer)
         )
+        self.results_page.export_pdf_requested.connect(self._export_pdf_report)
         self.results_viewer.result_field_changed.connect(
             self._on_results_viewer_field_changed
         )
@@ -260,6 +261,9 @@ class CAEMainWindow(QtWidgets.QMainWindow):
 
         act_export = self.file_menu.addAction("Export Results…")
         act_export.triggered.connect(self.cad_widget._export_simulation_results)
+
+        act_export_pdf = self.file_menu.addAction("Export Report (PDF)…")
+        act_export_pdf.triggered.connect(self._export_pdf_report)
 
         self.file_menu.addSeparator()
 
@@ -486,6 +490,14 @@ class CAEMainWindow(QtWidgets.QMainWindow):
         )
         retheme_widget_styles(self, theme_name)
         self.menu_bar.update()
+
+    def _export_pdf_report(self) -> None:
+        active_viewer = (
+            self.results_viewer
+            if self.stack.currentWidget() is self.results_workspace
+            else self.cad_widget.viewer
+        )
+        self.cad_widget.export_report_pdf(viewer=active_viewer)
 
     def save_project(self) -> None:
         self.cad_widget._save_project()

@@ -722,7 +722,7 @@ def run_topopt_job(settings, progress_callback=None, cancel_callback=None, *, so
 
 
 def _external_run_shape_opt(study_dict, project_dir, *, progress_callback=None):
-    """Run Meta Nevergrad Shape & Size Optimization inside an isolated worker process."""
+    """Run Shape & Size Optimization (COBYLA) inside an isolated worker process."""
     from pylcss.cae.studies.model import Study
     from pylcss.cae.studies.runner import GeometryCache
     from pylcss.cae.studies.shape_optimization import run_shape_optimization

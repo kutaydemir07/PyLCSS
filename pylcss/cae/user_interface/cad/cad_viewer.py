@@ -1426,3 +1426,65 @@ class CQ3DViewer(
             logging.getLogger(__name__).debug(
                 "Optional UI operation failed.", exc_info=True
             )
+
+    def capture_png_bytes(self, *, light_background: bool = True) -> bytes | None:
+        """Capture the current 3-D VTK viewport as PNG bytes for reports.
+
+        Temporarily switches to a print-friendly light background when requested
+        and restores the viewer's previous theme before returning.
+        """
+        vtk_widget = getattr(self, "vtkWidget", None)
+        if vtk_widget is None or getattr(vtk_widget, "_closed", False):
+            return None
+        if not vtk_widget.isVisible() or vtk_widget.width() <= 0 or vtk_widget.height() <= 0:
+            return None
+
+        previous_light = bool(getattr(self, "_light_mode", False))
+        switched_theme = bool(light_background and not previous_light)
+        try:
+            if switched_theme:
+                self.apply_theme("light")
+            if getattr(vtk_widget, "_context_active", False):
+                rw = vtk_widget.GetRenderWindow()
+                rw.Render()
+                for read_front in (False, True):
+                    w2i = vtk.vtkWindowToImageFilter()
+                    w2i.SetInput(rw)
+                    w2i.SetInputBufferTypeToRGB()
+                    w2i.SetReadFrontBuffer(1 if read_front else 0)
+                    w2i.Modified()
+                    w2i.Update()
+                    img_data = w2i.GetOutput()
+                    if img_data is None:
+                        continue
+                    dims = img_data.GetDimensions()
+                    if dims[0] <= 0 or dims[1] <= 0:
+                        continue
+                    scalars = img_data.GetPointData().GetScalars()
+                    if scalars is None:
+                        continue
+                    lo, hi = scalars.GetRange()
+                    if not read_front and hi <= lo:
+                        continue
+                    writer = vtk.vtkPNGWriter()
+                    writer.SetInputConnection(w2i.GetOutputPort())
+                    writer.WriteToMemoryOn()
+                    writer.Write()
+                    raw = writer.GetResult()
+                    if raw is not None and raw.GetNumberOfTuples() > 0:
+                        return bytes(memoryview(raw))
+            pixmap = vtk_widget.grab()
+            if not pixmap.isNull():
+                buf = QtCore.QBuffer()
+                buf.open(QtCore.QIODevice.OpenModeFlag.WriteOnly)
+                if pixmap.save(buf, "PNG"):
+                    return bytes(buf.data())
+            return None
+        except Exception:
+            logging.getLogger(__name__).debug(
+                "Could not capture 3-D viewport snapshot.", exc_info=True
+            )
+            return None
+        finally:
+            if switched_theme:
+                self.apply_theme("dark")

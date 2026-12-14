@@ -64,7 +64,7 @@ class StudyRunWorker(QtCore.QThread):
                 if self.solved_result is not None:
                     settings_runner = partial(run_topopt_job, solved_result=self.solved_result)
             elif self.study.kind in {"shape_opt", "size_opt"}:
-                # Run Nevergrad optimization, mesh morphing, and CalculiX evaluations
+                # Run COBYLA optimization, mesh morphing, and CalculiX evaluations
                 # in an isolated OS worker process so the GUI stays responsive.
                 from pylcss.cae.user_interface.cad.execution_workers import run_shape_opt_job
 

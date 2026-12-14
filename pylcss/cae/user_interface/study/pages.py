@@ -1480,6 +1480,12 @@ class ResultsPage(Page):
             export.setToolTip("Save the result fields and key values as JSON or HDF5.")
             export.clicked.connect(lambda: workbench.export_results())
             self.body.addWidget(export)
+        export_pdf = QtWidgets.QPushButton("Export Report (PDF)…")
+        export_pdf.setToolTip(
+            "Save a complete PDF engineering report including 3-D views, setup, tables and charts."
+        )
+        export_pdf.clicked.connect(lambda: workbench.export_report_pdf())
+        self.body.addWidget(export_pdf)
         if self.study.kind == "topopt":
             self.refresh_topology_actions(payload)
 
@@ -1684,12 +1690,8 @@ class ResultsPage(Page):
         verification = payload.get("cad_verification") or (payload.get("shape_opt") or {}).get("verification") or {}
         if verification:
             rows.append(("STEP verification", str(verification.get("status") or "Pending")))
-            exclusion = float(verification.get("stress_exclusion_mm") or 0.0)
             for row in verification.get("results") or []:
                 text = f"{float(row['stress_mpa']):.1f} MPa"
-                if exclusion > 0.0:
-                    text += (f" ({exclusion:g} mm from supports, loads and contact edges; "
-                             f"all nodes {float(row['peak_stress_mpa']):.1f})")
                 label = "Verified stress" + (f" · {row['case']}" if len(verification.get("results")) > 1 else "")
                 rows.append((label, text))
             if verification.get("failures"):
@@ -1754,14 +1756,11 @@ class ResultsPage(Page):
                     "P99.5 (Robust)": "von Mises at 99.5 % of volume",
                     "P99 (Robust)": "von Mises at 99 % of volume",
                 }.get(str(opt.get("stress_metric") or "Peak Nodal"), "Stress")
-                exclusion = float(opt.get("stress_exclusion_mm") or 0.0)
-                if exclusion > 0.0:
-                    metric_label += f", {exclusion:g} mm from supports, loads and contact edges"
                 rows.append((
                     metric_label,
                     f"{float(base['metric_stress_mpa']):.1f} → {float(best['metric_stress_mpa']):.1f} MPa{lim_txt}",
                 ))
-                if exclusion > 0.0 or not str(opt.get("stress_metric") or "Peak Nodal").startswith("Peak"):
+                if not str(opt.get("stress_metric") or "Peak Nodal").startswith("Peak"):
                     rows.append((
                         "Maximum von Mises, all nodes",
                         f"{float(base.get('peak_stress_mpa') or 0.0):.1f} → "

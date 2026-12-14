@@ -399,6 +399,7 @@ class DetailedResultsWidget(QtWidgets.QWidget):
     case_requested = QtCore.Signal(str)
     switch_to_setup_requested = QtCore.Signal()
     crash_curves_requested = QtCore.Signal()
+    export_pdf_requested = QtCore.Signal()
 
     def __init__(self, parent: Optional[QtWidgets.QWidget] = None, *, show_crash_graphs: bool = True):
         super().__init__(parent)
@@ -609,6 +610,16 @@ class DetailedResultsWidget(QtWidgets.QWidget):
         bottom_bar = QtWidgets.QHBoxLayout()
         bottom_bar.setContentsMargins(0, 4, 0, 0)
         bottom_bar.setSpacing(10)
+
+        self._btn_export_pdf = QtWidgets.QPushButton("Export Report (PDF)…")
+        self._btn_export_pdf.setToolTip("Export a complete PDF engineering report with 3-D views, tables and charts")
+        self._btn_export_pdf.clicked.connect(self._on_export_pdf_clicked)
+        try:
+            import qtawesome as qta
+            self._btn_export_pdf.setIcon(qta.icon("fa5s.file-pdf", color="#e06c75"))
+        except Exception:
+            pass
+        bottom_bar.addWidget(self._btn_export_pdf)
 
         self._btn_export_csv = QtWidgets.QPushButton("Export CSV…")
         self._btn_export_csv.setToolTip("Export all result tables to CSV spreadsheet files")
@@ -1997,6 +2008,37 @@ class DetailedResultsWidget(QtWidgets.QWidget):
         self._summary_layout.addStretch(1)
 
     # ── Export & Clipboard ─────────────────────────────────────────────
+    def _on_export_pdf_clicked(self):
+        """Emit PDF report signal to the host window, or export directly when standalone."""
+        if self.receivers(QtCore.SIGNAL("export_pdf_requested()")) > 0:
+            self.export_pdf_requested.emit()
+            return
+        if not self._data:
+            QtWidgets.QMessageBox.information(self, "Export Report (PDF)", "No simulation results are loaded.")
+            return
+        name = str(self._data.get("study_name") or self._data.get("type") or "simulation")
+        safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in name).strip("_") or "simulation"
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Export Report (PDF)", f"{safe}_report.pdf", "PDF Report (*.pdf)"
+        )
+        if not path:
+            return
+        if not path.lower().endswith(".pdf"):
+            path += ".pdf"
+        try:
+            from pylcss.cae.user_interface.study.report_export import export_simulation_report_pdf
+
+            export_simulation_report_pdf(
+                path,
+                study=None,
+                payload=self._data,
+                measurements=self._measurements,
+            )
+        except Exception as exc:
+            QtWidgets.QMessageBox.critical(self, "Export Report (PDF)", str(exc))
+            return
+        QtWidgets.QMessageBox.information(self, "PDF Report Export Complete", f"Saved PDF report to:\n{path}")
+
     def _export_csv(self):
         """Export all populated data tables to CSV files."""
         folder = QtWidgets.QFileDialog.getExistingDirectory(
