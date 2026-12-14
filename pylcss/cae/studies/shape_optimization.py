@@ -298,18 +298,45 @@ def _auto_sizing_from_geometry(
         if not pushed:
             step = 0.5
             thickness = float(extent[thin])
+            min_off = -max(step, round(0.2 * thickness / step) * step)
+            max_off = max(step, round(0.5 * thickness / step) * step)
             proposed.append(normalize_design_variable({
                 "name": f"{part.name} Thickness (±{axes[thin]})",
                 "enabled": True,
                 "kind": "face_offset",
                 "part": part.name,
                 "direction": f"±{axes[thin]} (Symmetric)",
-                "min": -max(step, round(0.2 * thickness / step) * step),
-                "max": max(step, round(0.5 * thickness / step) * step),
+                "min": min_off,
+                "max": max_off,
                 "initial": 0.0,
                 "blend_radius_mm": 0.0,
                 "coupled": False,
             }))
+            # An elongated plate / arm (e.g. torque lug or bracket) carries different bending
+            # moments along its length, so offer thickness tapers toward both ends along the
+            # long axis (moves only along the thin axis — never drags bores or mating pins).
+            if extent[long_] >= 1.5 * extent[middle]:
+                end_regions = (
+                    ("Front (+X)", "Back (-X)"),
+                    ("Right (+Y)", "Left (-Y)"),
+                    ("Top (+Z)", "Bottom (-Z)"),
+                )[long_]
+                taper_min = -max(step, round(0.2 * thickness / step) * step)
+                taper_max = max(step, round(0.45 * thickness / step) * step)
+                for region in end_regions:
+                    proposed.append(normalize_design_variable({
+                        "name": f"{part.name} Taper {region} ({axes[thin]})",
+                        "enabled": True,
+                        "kind": "ffd_axis",
+                        "part": part.name,
+                        "axes": axes[thin],
+                        "ffd_region": region,
+                        "min": taper_min,
+                        "max": taper_max,
+                        "initial": 0.0,
+                        "blend_radius_mm": 0.0,
+                        "coupled": False,
+                    }))
         return proposed
     if extent[long_] >= 1.3 * extent[middle]:
         section = sorted((thin, middle))
@@ -348,7 +375,16 @@ def auto_design_variables(study: Any) -> list[dict[str, Any]]:
         geom = part.geometry
         src = geom.source
         if study_kind == "shape_opt":
-            # Shape Optimization: surface-contour & free-form morphing variables.
+            # Shape Optimization: surface-contour & free-form morphing variables aligned to part form.
+            solid = _part_solid(part, shapes)
+            taper_axis = "X"
+            taper_region = "Top (+Z)"
+            if solid is not None:
+                box = solid.BoundingBox()
+                ext = np.array([box.xlen, box.ylen, box.zlen], dtype=float)
+                thin_ax, _mid_ax, long_ax = (int(i) for i in np.argsort(ext))
+                taper_axis = "XYZ"[thin_ax]
+                taper_region = ("Front (+X)", "Right (+Y)", "Top (+Z)")[long_ax]
             variables.append(normalize_design_variable({
                 "name": f"{part.name} Free-Shape (Stress-Guided)",
                 "enabled": True,
@@ -362,12 +398,12 @@ def auto_design_variables(study: Any) -> list[dict[str, Any]]:
                 "coupled": multi_part,
             }))
             variables.append(normalize_design_variable({
-                "name": f"{part.name} FFD Contour (X)",
+                "name": f"{part.name} FFD Contour ({taper_axis})",
                 "enabled": True,
                 "kind": "ffd_axis",
                 "part": part.name,
-                "axes": "X",
-                "ffd_region": "Top (+Z)",
+                "axes": taper_axis,
+                "ffd_region": taper_region,
                 "min": -4.0,
                 "max": 10.0,
                 "initial": 0.0,
@@ -1833,32 +1869,61 @@ def run_shape_optimization(
                 frozen_masks=frozen_masks,
             )
 
-        # Free-Shape fields move whole surfaces, so large amplitudes fold thin tetrahedra.
-        # Keep each variable inside the range its mesh can take instead of wasting evaluations.
-        if not has_cad_vars and free_shape_bases:
-            _stage(progress_callback, "Checking mesh limits of free-shape variables")
-            for m_pos, basis in free_shape_bases.items():
-                var_idx = morph_indices[m_pos]
-                new_lo, new_hi = lower[var_idx], upper[var_idx]
-                if new_hi > 0.0:
-                    pos = _free_shape_amplitude_limit(
-                        base_components, base_coords, basis, 1.0, float(new_hi), min_jacobian, frozen_masks
-                    )
-                    new_hi = min(new_hi, 0.85 * pos)
-                if new_lo < 0.0:
-                    neg = _free_shape_amplitude_limit(
-                        base_components, base_coords, basis, -1.0, float(-new_lo), min_jacobian, frozen_masks
-                    )
-                    new_lo = max(new_lo, -0.85 * neg)
+        # Check each morph variable's mesh-quality range up front so COBYLA searches inside
+        # valid geometry instead of spending trials hitting inverted-element walls.
+        if not has_cad_vars and morph_indices:
+            _stage(progress_callback, "Checking mesh limits of morph variables")
+            morph_vars_all = [active_vars[i] for i in morph_indices]
+            base_morph_vals = [float(baseline_values[i]) for i in morph_indices]
+
+            def _morph_valid_at(m_pos: int, val: float) -> bool:
+                trial_vals = list(base_morph_vals)
+                trial_vals[m_pos] = val
+                morphed, _d, _q = _morph_components(
+                    base_components,
+                    base_coords,
+                    base_surfaces,
+                    morph_vars_all,
+                    trial_vals,
+                    part_to_comp,
+                    frozen_masks,
+                    free_shape_bases,
+                    symmetry_plane,
+                    min_jacobian,
+                    protected_weights,
+                )
+                return morphed is not None
+
+            def _bisect_limit(m_pos: int, base_v: float, target_v: float) -> float:
+                if _morph_valid_at(m_pos, target_v):
+                    return target_v
+                lo_t, hi_t = 0.0, 1.0
+                for _ in range(8):
+                    mid_t = 0.5 * (lo_t + hi_t)
+                    if _morph_valid_at(m_pos, base_v + mid_t * (target_v - base_v)):
+                        lo_t = mid_t
+                    else:
+                        hi_t = mid_t
+                return base_v + 0.9 * lo_t * (target_v - base_v)
+
+            for m_pos, var_idx in enumerate(morph_indices):
+                base_v = float(baseline_values[var_idx])
+                new_lo, new_hi = float(lower[var_idx]), float(upper[var_idx])
+                if new_hi > base_v + 1e-9:
+                    new_hi = _bisect_limit(m_pos, base_v, new_hi)
+                if new_lo < base_v - 1e-9:
+                    new_lo = _bisect_limit(m_pos, base_v, new_lo)
                 if new_hi - new_lo > 1e-6:
                     if new_lo > lower[var_idx] + 1e-9 or new_hi < upper[var_idx] - 1e-9:
                         limited_bounds[var_idx] = (float(new_lo), float(new_hi))
                         logger.info(
-                            "Free-shape variable %r limited to [%.3g, %.3g] by mesh quality.",
+                            "Morph variable %r limited to [%.3g, %.3g] by mesh quality.",
                             active_vars[var_idx]["name"], new_lo, new_hi,
                         )
                     lower[var_idx], upper[var_idx] = new_lo, new_hi
             x0 = np.clip(x0, lower, upper)
+            for index, values in size_choices.items():
+                x0[index] = values[np.argmin(np.abs(values - x0[index]))]
             span = np.maximum(upper - lower, 1e-12)
 
     interfaces: list[tuple[int, int, np.ndarray, float]] = []
@@ -2275,11 +2340,15 @@ def run_shape_optimization(
         known[key] = (worst + 1.0, _margins(entry, -0.5 - pulled_back))
         return known[key]
 
+    # Scale inequality margins moderately so Powell's COBYLA merit function prioritizes
+    # reaching feasibility without over-amplifying noisy constraint curvature.
+    _COBYLA_CONSTRAINT_SCALE = 3.0
+
     def _cobyla_objective(u: np.ndarray) -> float:
         return _evaluate_u(u)[0]
 
     def _cobyla_constraints(u: np.ndarray) -> np.ndarray:
-        return _evaluate_u(u)[1]
+        return _COBYLA_CONSTRAINT_SCALE * _evaluate_u(u)[1]
 
     rhobeg = 0.25
     if size_choices:
@@ -2288,6 +2357,11 @@ def run_shape_optimization(
             for index, values in size_choices.items()
         )
         rhobeg = max(rhobeg, min(0.6, max_gap * 0.6))
+
+    # Give COBYLA an exact evaluation cap when no discrete snapping duplicates occur so it
+    # stops cleanly without triggering SciPy's Fortran callback-abort message.
+    starts_at_baseline = bool(baseline_in_bounds and np.allclose(x0, baseline_values, rtol=0.0, atol=1e-10))
+    cobyla_maxiter = (budget + (1 if starts_at_baseline else 0)) if not size_choices else max(budget * 6, 60)
 
     try:
         with warnings.catch_warnings():
@@ -2300,11 +2374,18 @@ def run_shape_optimization(
                 constraints={"type": "ineq", "fun": _cobyla_constraints},
                 options={
                     "rhobeg": rhobeg,
-                    "tol": 1e-3,
-                    "maxiter": max(budget * 10, 200),
+                    "tol": 0.02,
+                    "maxiter": cobyla_maxiter,
                 },
             )
-        stop_reason = "Converged" if res.success else str(res.message or "Evaluation budget used")
+        if eval_counter >= budget:
+            stop_reason = "Evaluation budget used"
+        elif res.success:
+            stop_reason = "Converged"
+        elif best_feasible is not None:
+            stop_reason = "Converged (step tolerance reached)"
+        else:
+            stop_reason = "No further improvement within bounds"
     except _SearchStopped as stopped:
         stop_reason = stopped.reason
 

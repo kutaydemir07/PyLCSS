@@ -460,8 +460,15 @@ def morph_region_scale(
             for j, pts in enumerate(base_coords_list):
                 if j == target_idx:
                     continue
+                # When blend radius is automatic, span the receiving part's scale too so a
+                # small scaled pin does not crush a larger mating lug's bore elements.
+                j_radius = (
+                    float(blend_radius_mm)
+                    if float(blend_radius_mm) > 0.0
+                    else max(radius, _default_blend_radius(surfaces[j], 0.0))
+                )
                 dist, nearest = tree.query(pts, workers=1)
-                falloff = wendland_c2(dist, radius)
+                falloff = wendland_c2(dist, j_radius)
                 if not np.any(falloff > 1e-12):
                     continue
                 # The scaled part's motion field evaluated at this part's own nodes: exact on a
@@ -470,8 +477,7 @@ def morph_region_scale(
                 touching = dist <= touch_tol
                 shift = follow[touching].mean(axis=0) if np.any(touching) else np.zeros(3)
                 deltas[j] = shift[None, :] + falloff[:, None] * (follow - shift[None, :])
-            others = [j for j in range(len(base_coords_list)) if j != target_idx]
-            _hold_frozen_nodes(deltas, base_coords_list, frozen_masks, radius, parts=others)
+                _hold_frozen_nodes(deltas, base_coords_list, frozen_masks, j_radius, parts=[j])
     return deltas
 
 

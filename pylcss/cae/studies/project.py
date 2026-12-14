@@ -131,7 +131,11 @@ def derive_study(source: Study, kind: str, name: str | None = None) -> tuple[Stu
         from .shape_optimization import auto_design_variables
 
         if not study.solver.design_variables():
-            study.solver.set_property("design_variables", auto_design_variables(study), push_undo=False)
+            auto_vars = auto_design_variables(study)
+            study.solver.set_property("design_variables", auto_vars, push_undo=False)
+            if len(auto_vars) > 4:
+                current_budget = int(study.solver.get_property("budget") or 24)
+                study.solver.set_property("budget", max(current_budget, 5 * len(auto_vars)), push_undo=False)
         if float(study.solver.get_property("stress_limit_mpa") or 0.0) <= 0.0:
             yields = [
                 float(p.material.get_property("yield_strength") or 0.0)
@@ -143,6 +147,17 @@ def derive_study(source: Study, kind: str, name: str | None = None) -> tuple[Stu
                 study.solver.set_property(
                     "stress_limit_mpa", round(min(yields) / 1.5, 1), push_undo=False
                 )
+        if (
+            len(study.parts) > 1
+            and str(study.solver.get_property("assembly_connection") or "Automatic Bonded") == "Automatic Bonded"
+            and str(study.solver.get_property("stress_metric") or "Peak Nodal") == "Peak Nodal"
+        ):
+            study.solver.set_property("stress_metric", "P99.5 (Robust)", push_undo=False)
+            notes.append(
+                "Using volume-weighted P99.5 stress for the bonded multi-part assembly so a single "
+                "sharp tie-edge node does not dominate sizing; switch to Maximum nodal von Mises in "
+                "Objective and Limits if you want every node bounded."
+            )
     return study, notes
 
 
