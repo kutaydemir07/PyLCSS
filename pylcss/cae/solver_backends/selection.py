@@ -441,6 +441,53 @@ def cad_facets_matching_geometries(mesh,geometries):
 
 
 TET_FACE_CORNERS = np.asarray(((0, 1, 2), (0, 1, 3), (1, 2, 3), (0, 2, 3)), dtype=int)
+HEX_FACE_CORNERS: tuple[tuple[int, ...], ...] = (
+    (0, 1, 2, 3),
+    (4, 7, 6, 5),
+    (0, 1, 5, 4),
+    (1, 2, 6, 5),
+    (2, 3, 7, 6),
+    (3, 0, 4, 7),
+)
+WEDGE_FACE_CORNERS: tuple[tuple[int, ...], ...] = (
+    (0, 1, 2),
+    (3, 5, 4),
+    (0, 1, 4, 3),
+    (1, 2, 5, 4),
+    (2, 0, 3, 5),
+)
+
+
+def _cell_block_face_defs(cell_type: str) -> tuple[tuple[int, ...], ...]:
+    ctype = str(cell_type).strip().lower()
+    if ctype in ("tetra", "tetra10", "c3d4", "c3d10", "c3d10t"):
+        return tuple(tuple(int(i) for i in row) for row in TET_FACE_CORNERS)
+    if ctype in ("hexahedron", "hexahedron20", "c3d8", "c3d8r", "c3d8i", "c3d20", "c3d20r"):
+        return HEX_FACE_CORNERS
+    if ctype in ("wedge", "wedge15", "c3d6", "c3d15"):
+        return WEDGE_FACE_CORNERS
+    return ()
+
+
+def external_solid_face_data(
+    cell_blocks: Sequence[tuple[str, np.ndarray]],
+) -> list[tuple[tuple[int, ...], int, int]]:
+    """Return exterior faces for multi-type solid meshes as ``(corner_nodes, elem_1based, face_1based)``."""
+    face_map: dict[tuple[int, ...], list[tuple[tuple[int, ...], int, int]]] = {}
+    elem_id = 1
+    for ctype, conn in cell_blocks:
+        fdefs = _cell_block_face_defs(ctype)
+        arr = np.asarray(conn, dtype=int)
+        if arr.ndim != 2 or not fdefs:
+            elem_id += int(arr.shape[0]) if arr.ndim == 2 else 0
+            continue
+        for row in arr:
+            for face_idx, fcorners in enumerate(fdefs, start=1):
+                nodes = tuple(int(row[i]) for i in fcorners)
+                key = tuple(sorted(nodes))
+                face_map.setdefault(key, []).append((nodes, elem_id, face_idx))
+            elem_id += 1
+    return [entries[0] for entries in face_map.values() if len(entries) == 1]
 
 
 def external_tet_face_data(cells: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -463,10 +510,23 @@ def tet_face_sets_for_geometries(
         stored_faces = geometries[0].get("tet_faces")
         if stored_faces is not None:
             return [(int(element), int(face)) for element, face in stored_faces
-                    if 1 <= int(element) <= mesh.t.shape[1] and 1 <= int(face) <= 4]
+                    if 1 <= int(element) <= mesh.t.shape[1] and 1 <= int(face) <= 6]
     resolved_tolerance = getattr(mesh, 'geometry_selection_tolerance_mm', None)
     if resolved_tolerance is not None:
         tolerance = min(float(tolerance), float(resolved_tolerance))
+    cell_blocks = getattr(mesh, "cell_blocks", None)
+    if cell_blocks:
+        selected_set = set(
+            int(v)
+            for v in nodes_matching_geometries(mesh, geometries, tolerance=tolerance).tolist()
+        )
+        if not selected_set:
+            return []
+        result: list[tuple[int, int]] = []
+        for nodes, elem_id, face_idx in external_solid_face_data(cell_blocks):
+            if all(n in selected_set for n in nodes):
+                result.append((elem_id, face_idx))
+        return result
     try:
         _, cells = mesh_to_tet4(mesh, [])
     except SolverBackendError:

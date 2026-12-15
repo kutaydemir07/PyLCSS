@@ -278,12 +278,18 @@ class PartPage(Page):
             self.material_form = SettingsForm(part.material, layouts.material_layout(self.study))
             self.material_form.changed.connect(lambda *_: workbench.mark_dirty("material"))
             material_layout.addWidget(self.material_form)
+            if self.study.kind == "fea":
+                fit_btn = QtWidgets.QPushButton("Fit Hyperelastic Curve…")
+                fit_btn.setToolTip("Fit Neo-Hookean, Mooney-Rivlin, Yeoh, or Ogden constants from uniaxial test data.")
+                fit_btn.clicked.connect(self._open_hyperelastic_fitter)
+                material_layout.addWidget(fit_btn, alignment=QtCore.Qt.AlignLeft)
             self.body.addWidget(material_group)
         family = self.study.mesh.get_property("mesh_type")
-        if family in {"Shell", "Beam"} and self.study.kind in {"fea", "crash"}:
-            section = part.section if family == "Shell" else part.beam_section
+        if family in {"Shell", "Shell2", "Beam", "Beam2", "Truss"} and self.study.kind in {"fea", "crash"}:
+            is_shell = family in {"Shell", "Shell2"}
+            section = part.section if is_shell else part.beam_section
             section_fields = (layouts.shell_section_layout(for_crash=self.study.kind == "crash")
-                              if family == "Shell" else layouts.beam_section_layout())
+                              if is_shell else layouts.beam_section_layout())
             section_group = SectionPanel(section.TITLE)
             section_layout = section_group.body_layout
             self.section_form = SettingsForm(section, section_fields)
@@ -303,6 +309,21 @@ class PartPage(Page):
         splitter = getattr(self.workbench, "split_part_into_bodies", None)
         if callable(splitter):
             splitter(self.part)
+
+    def _open_hyperelastic_fitter(self) -> None:
+        from .advanced_dialogs import HyperelasticFitDialog
+
+        dlg = HyperelasticFitDialog(self)
+        if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted and dlg.fitted_result:
+            res = dlg.fitted_result
+            self.part.material.update({
+                "elasticity_model": "Hyperelastic",
+                "hyperelastic_model": res["model"],
+                "hyperelastic_coeffs": ", ".join(f"{c:.8g}" for c in res["coeffs"]),
+            })
+            if hasattr(self, "material_form"):
+                self.material_form.refresh()
+            self.workbench.mark_dirty("material")
 
     def refresh_split_bodies_button(self) -> None:
         count_fn = getattr(self.workbench, "cached_part_solid_count", None)
@@ -1122,13 +1143,42 @@ class SolverPage(Page):
 
     def _add_solver_tools(self, workbench) -> None:
         actions = QtWidgets.QHBoxLayout()
-        for label, callback in (
-            ("Check Model", workbench.check_calculix_model), ("Job Monitor", workbench.show_job_monitor),
-        ):
+        tools = [
+            ("Check Model", workbench.check_calculix_model),
+            ("Job Monitor", workbench.show_job_monitor),
+        ]
+        if self.study.kind == "fea":
+            tools.append(("Keyword Editor…", self._open_keyword_editor))
+        for label, callback in tools:
             button = QtWidgets.QPushButton(label)
             button.clicked.connect(callback)
             actions.addWidget(button)
         self.body.addLayout(actions)
+
+    def _open_keyword_editor(self) -> None:
+        from .advanced_dialogs import KeywordEditorDialog
+
+        existing = ""
+        for edit in getattr(self.study, "keyword_edits", []) or []:
+            if isinstance(edit, dict) and edit.get("action") in {"append_step", "append_model", "override_deck"}:
+                existing = str(edit.get("text") or "")
+        if not existing:
+            existing = (
+                "** Custom CalculiX keyword blocks appended to the analysis step\n"
+                "*CONTROLS, PARAMETERS=TIME INCREMENTATION\n"
+                "8, 10, 9, 16, 10, 4, , 10, , ,\n"
+            )
+        dlg = KeywordEditorDialog(existing, self)
+        if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted:
+            text = dlg.rendered_deck().strip()
+            edits = [
+                e for e in (getattr(self.study, "keyword_edits", None) or [])
+                if not (isinstance(e, dict) and e.get("source") == "keyword_editor_ui")
+            ]
+            if text:
+                edits.append({"action": "append_step", "step_index": 0, "text": text, "source": "keyword_editor_ui"})
+            self.study.keyword_edits = edits
+            self.workbench.mark_dirty("solver")
 
     def _edit_response_limits(self) -> None:
         from pylcss.cae.studies.shape_responses import RESPONSE_UNITS, validate_response_limits

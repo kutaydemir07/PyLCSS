@@ -29,7 +29,7 @@ from pylcss.cae.solver_backends.calculix_deck import (
 from pylcss.cae.solver_backends.calculix_results import _resolve_deformation_scale
 from pylcss.cae.solver_backends.calculix_runtime import calculix_thread_environment, model_node_count
 from pylcss.cae.solver_backends.execution import make_work_dir, run_process, tail
-from pylcss.cae.solver_backends.frd_reader import header_count, read_record_block
+from pylcss.cae.solver_backends.frd_reader import parse_100c_header, read_record_block
 from pylcss.cae.solver_backends.mesh import (
     id_lines,
     mesh_to_tet4,
@@ -84,7 +84,7 @@ def _build_prestressed_modal_deck(
     """
     from pylcss.cae.solver_backends.calculix_deck import _build_input_deck, _el_file_outputs
 
-    analysis = "Nonlinear (Geometric)"
+    analysis = "Nonlinear (Plastic)" if material.get("plastic") else "Nonlinear (Geometric)"
     deck = _build_input_deck(mesh, material, constraints, loads, warnings, analysis_type=analysis)
     static_output = f"*NODE FILE\nU, RF\n*EL FILE\n{_el_file_outputs(analysis)}\n*END STEP\n"
     if not deck.endswith(static_output):
@@ -368,15 +368,17 @@ def _parse_modal_dat_details(
     return modes, total_mass_ref or total_eff_mass, fractions
 
 
-def _reject_negative_eigenvalues(modes: list[dict[str, Any]], work_dir: Path) -> None:
+def _reject_negative_eigenvalues(
+    modes: list[dict[str, Any]], work_dir: Path, *, prestressed: bool = False
+) -> None:
     """Refuse an extraction that contains a negative eigenvalue beyond round-off.
 
-    K and M are positive semi-definite, so every eigenvalue is >= 0 up to
-    round-off; the rigid-body modes of an unsupported part land near
-    1e-4 rad^2/s^2. CalculiX prints a negative eigenvalue with a zero real
-    frequency, which would otherwise reach the results as a "0 Hz" mode.
-    The tolerance is an imaginary frequency of 0.1 Hz or 0.1 % of the highest
-    extracted frequency, whichever is larger.
+    For unstressed linear elastic models, K and M are positive semi-definite,
+    so a negative eigenvalue beyond round-off indicates a corrupted mesh or
+    solver issue. For prestressed models under compressive preload, a negative
+    eigenvalue indicates physical buckling instability (K + K_sigma is
+    indefinite because the compressive preload exceeds the critical buckling
+    load).
     """
     highest_hz = max(math.sqrt(abs(m["eigenvalue"])) for m in modes) / (2.0 * math.pi)
     tolerance_hz = max(0.1, 1e-3 * highest_hz)
@@ -384,6 +386,16 @@ def _reject_negative_eigenvalues(modes: list[dict[str, Any]], work_dir: Path) ->
         eigenvalue = mode["eigenvalue"]
         imaginary_hz = math.sqrt(-eigenvalue) / (2.0 * math.pi) if eigenvalue < 0.0 else 0.0
         if imaginary_hz > tolerance_hz:
+            if prestressed:
+                raise SolverBackendError(
+                    f"Prestressed modal analysis returned a negative eigenvalue for mode "
+                    f"{mode['mode']} ({eigenvalue:.4g} rad^2/s^2, imaginary frequency "
+                    f"{imaginary_hz:.4g} Hz). Under compressive preload this indicates "
+                    "physical buckling instability (the applied preload exceeds the critical "
+                    "buckling load so K + K_sigma is indefinite). Run a Linear Buckling "
+                    "analysis or reduce the compressive preload. Solver files: "
+                    + str(work_dir)
+                )
             raise SolverBackendError(
                 f"CalculiX returned a negative eigenvalue for mode {mode['mode']} "
                 f"({eigenvalue:.4g} rad^2/s^2, an imaginary frequency of "
@@ -414,7 +426,7 @@ def _parse_modal_frd(frd_path: Path, n_points: int) -> dict[int, np.ndarray]:
         stripped = lines[idx].strip()
 
         if stripped.startswith("100C"):
-            current_count = header_count(stripped, 3)
+            _val, current_count, _ictype, _numstp, _fmt = parse_100c_header(lines[idx])
             idx += 1
             continue
 
@@ -582,7 +594,7 @@ def run_calculix_modal(
                 )
             # The CalculiX totals count every extracted mode, not only those in the band.
             modal_mass_fractions = None
-        _reject_negative_eigenvalues(modes, work_dir)
+        _reject_negative_eigenvalues(modes, work_dir, prestressed=bool(loads_list))
         missing =[m["mode"] for m in modes if m["mode"] not in mode_shapes]
         if missing:
             warnings.append(

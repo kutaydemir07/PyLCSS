@@ -14,9 +14,45 @@ from .settings import SettingsBlock, StudyError
 
 logger = logging.getLogger(__name__)
 
-FEA_ANALYSIS_TYPES = ("Static Structural", "Modal")
+FEA_ANALYSIS_TYPES = (
+    "Static Structural",
+    "Modal",
+    "Linear Buckling",
+    "Heat Transfer",
+    "Coupled Thermo-Mechanical",
+    "Uncoupled Thermo-Mechanical",
+    "Dynamic",
+    "Modal Dynamic",
+    "Steady-State Dynamics",
+    "Complex Frequency",
+    "Submodel",
+    "Slip Wear",
+    "Multi-Step",
+)
+EQUATION_SOLVERS = (
+    "Default",
+    "PaStiX",
+    "Pardiso",
+    "SPOOLES",
+    "Iterative Scaling",
+    "Iterative Cholesky",
+)
+CONTACT_FORMULATIONS = ("Surface-to-Surface", "Node-to-Surface", "Mortar")
+CONTACT_SURFACE_BEHAVIORS = ("Linear", "Hard", "Exponential", "Tabular", "Tied")
 STEP_CONTROL_MODES = ("Program Controlled", "Manual")
-FEA_VISUALIZATIONS = ("Von Mises Stress", "Displacement", "Safety Factor")
+FEA_VISUALIZATIONS = (
+    "Von Mises Stress",
+    "Displacement",
+    "Safety Factor",
+    "Temperature",
+    "Heat Flux",
+    "Contact Pressure",
+    "Contact Shear",
+    "Contact Slip",
+    "Plastic Strain",
+    "Composite Failure Index",
+    "Wear Depth",
+)
 DEFORMATION_SCALES = ("Auto", "1x", "5x", "10x", "50x", "100x", "200x")
 CRASH_VISUALIZATIONS = ("Von Mises Stress", "Displacement", "Plastic Strain", "Failed Elements")
 CFC_CLASSES = ("60", "180", "600", "1000")
@@ -62,6 +98,36 @@ class FEASolverSettings(SettingsBlock):
         self.create_property("min_increment", 1e-5, widget_type="float")
         self.create_property("max_increment", 1.0, widget_type="float")
         self.create_property("max_increments", 200, widget_type="int")
+        self.create_property("time_period", 1.0, widget_type="float")
+        self.create_property("direct_increment", False, widget_type="bool")
+        self.create_property("equation_solver", "Default", widget_type="combo", items=EQUATION_SOLVERS)
+        self.create_property("output_format", "ASCII", widget_type="combo", items=("ASCII", "Binary"))
+        self.create_property("allow_partial_results", False, widget_type="bool")
+        # Thermal / Dynamics / Harmonic / Buckling / Submodel / Wear settings
+        self.create_property("steady_state", True, widget_type="bool")
+        self.create_property("dynamic_explicit", False, widget_type="bool")
+        self.create_property("dynamic_alpha", -0.05, widget_type="float")
+        self.create_property("modal_damping_ratio", 0.02, widget_type="float")
+        self.create_property("rayleigh_alpha", 0.0, widget_type="float")
+        self.create_property("rayleigh_beta", 0.0, widget_type="float")
+        self.create_property("ssd_min_freq_hz", 10.0, widget_type="float")
+        self.create_property("ssd_max_freq_hz", 1000.0, widget_type="float")
+        self.create_property("ssd_data_points", 20, widget_type="int")
+        self.create_property("ssd_bias", 3.0, widget_type="float")
+        self.create_property("ssd_harmonic", True, widget_type="bool")
+        self.create_property("coriolis", False, widget_type="bool")
+        self.create_property("submodel_global_frd", "", widget_type="string")
+        self.create_property("submodel_step", 1, widget_type="int")
+        self.create_property("slip_wear_cycles", 5, widget_type="int")
+        self.create_property("slip_wear_coeff", 1e-8, widget_type="float")
+        self.create_property("slip_wear_hardness", 1.0, widget_type="float")
+        self.create_property("slip_wear_scale", 1.0, widget_type="float")
+        # *CONTROLS overrides (comma-separated values or blank for default)
+        self.create_property("controls_reset", False, widget_type="bool")
+        self.create_property("controls_time_inc", "", widget_type="string")
+        self.create_property("controls_field", "", widget_type="string")
+        self.create_property("controls_contact", "", widget_type="string")
+        self.create_property("controls_line_search", "", widget_type="string")
         self.create_property(
             "assembly_connection", "Automatic Bonded", widget_type="combo",
             items=[
@@ -74,7 +140,13 @@ class FEASolverSettings(SettingsBlock):
         self.create_property("connection_tolerance_mm", 0.25, widget_type="float")
         self.create_property("contact_friction", 0.15, widget_type="float")
         self.create_property("contact_stiffness", 0.0, widget_type="float")
-        # Per-pair overrides of the connection type, as Ansys contact regions:
+        self.create_property("contact_formulation", "Surface-to-Surface", widget_type="combo", items=CONTACT_FORMULATIONS)
+        self.create_property("contact_surface_behavior", "Linear", widget_type="combo", items=CONTACT_SURFACE_BEHAVIORS)
+        self.create_property("contact_small_sliding", False, widget_type="bool")
+        self.create_property("contact_adjust", 0.0, widget_type="float")
+        self.create_property("contact_gap_conductance", 0.0, widget_type="float")
+        self.create_property("self_contact", False, widget_type="bool")
+        # Per-pair overrides of the connection type:
         # [{"parts": [a, b], "type": "Bonded" | "Frictionless" | "Frictional"
         # | "None", "friction": mu}]. Other touching pairs use assembly_connection.
         self.create_property("contact_pairs", [], widget_type="contact_pairs")
@@ -95,14 +167,39 @@ class FEASolverSettings(SettingsBlock):
             return "Nonlinear (Plastic)"
         return "Nonlinear (Geometric)" if bool(self.get_property("large_deflection")) else "Linear"
 
+    def _parse_controls_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        if bool(self.get_property("controls_reset")):
+            out["reset"] = True
+        for prop, key in (
+            ("controls_time_inc", "time_incrementation"),
+            ("controls_field", "field"),
+            ("controls_contact", "contact"),
+            ("controls_line_search", "line_search"),
+        ):
+            raw = str(self.get_property(prop) or "").strip()
+            if raw:
+                out[key] = [tok.strip() or None for tok in raw.split(",")]
+        return out
+
     def step_control_values(self) -> dict[str, Any]:
-        """Manual increment controls, or none for the program-controlled defaults."""
-        if str(self.get_property("step_controls") or "") != "Manual":
-            return {}
-        return {
-            name: self.get_property(name)
-            for name in ("initial_increment", "min_increment", "max_increment", "max_increments")
-        }
+        """Manual increment controls, equation solver, and *CONTROLS overrides."""
+        out: dict[str, Any] = {}
+        if str(self.get_property("step_controls") or "") == "Manual":
+            for name in ("initial_increment", "min_increment", "max_increment", "max_increments"):
+                out[name] = self.get_property(name)
+            tp = float(self.get_property("time_period") or 1.0)
+            if abs(tp - 1.0) > 1e-12:
+                out["time_period"] = tp
+        if bool(self.get_property("direct_increment")):
+            out["direct"] = True
+        eq_solver = str(self.get_property("equation_solver") or "Default").strip()
+        if eq_solver and eq_solver != "Default":
+            out["equation_solver"] = eq_solver
+        ctrls = self._parse_controls_dict()
+        if ctrls:
+            out["controls"] = ctrls
+        return out
 
     def rename_contact_part(self, old: str, new: str) -> None:
         """Follow a part rename in the per-pair connections."""
@@ -134,6 +231,7 @@ class FEASolverSettings(SettingsBlock):
             timeout_s=3600.0 if timeout is None else timeout,
             job_name=job_name,
             cancel_callback=cancel_callback,
+            allow_partial_results=bool(self.get_property("allow_partial_results")),
         )
         config.timeout_s = config.validated_timeout()
         return config
@@ -220,9 +318,15 @@ def run_static(
         raise StudyError("Add at least one support.")
     if not loads and not _has_prescribed_displacement(constraints):
         raise StudyError("Add at least one load or a non-zero prescribed displacement.")
+    has_gap = any(
+        str(c.get("support_type") or c.get("type") or "").strip().lower() in ("compression-only", "compression_only")
+        for c in constraints
+    )
     analysis_type = settings.calculix_analysis_type(
         plastic=any(bool(component["material"].get("plastic")) for component in components)
     )
+    if has_gap and analysis_type == "Linear":
+        analysis_type = "Nonlinear (Geometric)"
     step_controls = settings.step_control_values()
     common = {
         "constraints": constraints,

@@ -78,7 +78,7 @@ class GeometryCache:
 
     @staticmethod
     def _file_stamp(part: Part) -> tuple[str, int, int] | None:
-        if part.geometry.source not in {"CAD File", "Mesh File", "Shell Mesh (NPZ)", "FreeCAD Part"}:
+        if part.geometry.source not in {"CAD File", "Mesh File", "FEA Mesh File", "Shell Mesh (NPZ)", "FreeCAD Part"}:
             return None
         resolved = part.geometry.resolved_path()
         if resolved is None:
@@ -658,8 +658,6 @@ def _run_fea(study, cache, progress_callback, cancel_callback) -> StudyResult:
     from .solvers import run_modal, run_static
 
     settings = study.solver
-    if settings.is_modal and len(study.parts) != 1:
-        raise StudyError("Modal analysis runs on one part.")
     components = []
     expanded: dict[str, list[tuple[str, Any, Any]]] = {}
     used_component_names: set[str] = set()
@@ -674,13 +672,13 @@ def _run_fea(study, cache, progress_callback, cancel_callback) -> StudyResult:
             _stage(progress_callback, f"Meshing {part.name}")
             mesh = copy(cache.mesh(part, study.mesh, controls=controls, cancel_callback=cancel_callback))
             beam_section = None
-            if mesh_type == "Shell":
+            if mesh_type in {"Shell", "Shell2"}:
                 apply_shell_section(mesh, part.section, for_crash=False)
                 for warning in (solid_skin_warning(mesh), shell_thickness_warning(mesh)):
                     if warning:
                         expansion_notes.append(warning)
             else:
-                beam_section = part.beam_section.rectangular_section()
+                beam_section = part.beam_section.section_payload(truss=(mesh_type == "Truss"))
             components.append({
                 "type": "fea_component", "name": part.name, "mesh": mesh,
                 "shape": cache.shape(part, study.mesh), "material": material_payload, "beam_section": beam_section,
@@ -777,6 +775,32 @@ def _run_fea(study, cache, progress_callback, cancel_callback) -> StudyResult:
         loads_by_name = dict(zip((load.name() for load in active_loads), loads))
     result = StudyResult("fea")
     cases = study.load_case_list()
+
+    from pylcss.cae.solver_backends.calculix_study_compiler import (
+        compile_and_run_calculix_study,
+        study_requires_multistep_compiler,
+    )
+
+    first_case_loads = _loads_for_case(cases[0], loads_by_name) if cases else []
+    if study_requires_multistep_compiler(study, components, first_case_loads, supports):
+        atype = str(settings.get_property("analysis_type") or "Static Structural")
+        _stage(progress_callback, f"Solving {atype} (CalculiX)")
+        case_name = atype if atype != "Static Structural" else (cases[0].name if cases else "Load Case 1")
+        payload = compile_and_run_calculix_study(
+            study,
+            components,
+            supports,
+            first_case_loads,
+            settings,
+            cancel_callback=cancel_callback,
+            job_name=_input_job_name(case_name) if (settings.input_file_dir or str(settings.get_property("external_work_dir") or "").strip()) else "pylcss_calculix",
+        )
+        if expansion_notes:
+            payload.setdefault("warnings", []).extend(expansion_notes)
+        payload["load_case"] = case_name
+        result.results[case_name] = payload
+        return result
+
     if settings.is_modal:
         # A prestressed modal analysis is stressed by the first load case.
         prestress = _loads_for_case(cases[0], loads_by_name) if prestressed and cases else None

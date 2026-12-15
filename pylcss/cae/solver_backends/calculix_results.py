@@ -190,46 +190,143 @@ def _is_transformed_constraint(constraint: dict[str, Any]) -> bool:
     }
 
 
+def _node_constrained_axes(
+    local_frame: tuple[np.ndarray, np.ndarray, list[int]],
+) -> dict[int, np.ndarray]:
+    """Map 0-based node id -> ``(3, k)`` matrix of constrained unit directions."""
+    nodes0, bases, local_dofs = local_frame
+    dofs = [int(d) for d in local_dofs if 0 <= int(d) <= 2]
+    if not dofs or len(nodes0) == 0:
+        return {}
+    selected = bases[:, :, dofs]
+    return {int(nid): selected[idx] for idx, nid in enumerate(nodes0.tolist())}
+
+
 def compute_support_reactions(
     coords: np.ndarray,
     nodal_force: np.ndarray,
     external_nodal_force: np.ndarray | None,
-    support_masks: list[tuple[str, str, np.ndarray]],
+    support_masks: list[tuple[Any, ...]],
 ) -> tuple[list[dict[str, Any]], np.ndarray, np.ndarray, np.ndarray]:
-    """Return ``(per_support_rows, total_force, total_moment, combined_mask)``."""
+    """Return ``(per_support_rows, total_force, total_moment, combined_mask)``.
+
+    Each entry in ``support_masks`` is either ``(name, stype, mask)`` (global
+    Cartesian DOFs) or ``(name, stype, mask, local_frame)`` where
+    ``local_frame = (nodes0, bases_Q, local_dofs)`` projects nodal reactions
+    strictly onto the constrained local subspace (zeroing unconstrained local
+    directions even when external loads act on the same or shared nodes).
+    """
     n_points = int(coords.shape[0])
     combined = np.zeros((n_points, 3), dtype=bool)
     dof_owner_count = np.zeros((n_points, 3), dtype=int)
-    for _name, _stype, mask in support_masks:
-        combined |= mask
-        dof_owner_count += mask.astype(int)
+    node_local_axes: dict[int, list[np.ndarray]] = {}
+    parsed_entries: list[tuple[str, str, np.ndarray, dict[int, np.ndarray] | None]] = []
+
+    for entry in support_masks:
+        name, stype, mask = entry[0], entry[1], entry[2]
+        local_frame = entry[3] if len(entry) >= 4 else None
+        if local_frame is not None:
+            axes_map = _node_constrained_axes(local_frame)
+            if axes_map:
+                for nid, cols in axes_map.items():
+                    node_local_axes.setdefault(nid, []).append(cols)
+                    combined[nid] = True
+            parsed_entries.append((name, stype, mask, axes_map))
+        else:
+            combined |= mask
+            dof_owner_count += mask.astype(int)
+            parsed_entries.append((name, stype, mask, None))
 
     ext = (
         external_nodal_force
         if external_nodal_force is not None and external_nodal_force.shape == (n_points, 3)
         else np.zeros((n_points, 3), dtype=float)
     )
-    net_nodal_rx = np.where(combined, nodal_force - ext, 0.0)
+    diff = nodal_force - ext
+    net_nodal_rx = np.where(combined, diff, 0.0)
+
+    # On any node with a local-frame (*TRANSFORM) constraint, project diff onto
+    # the exact span of all constrained directions (global + local) at that node.
+    if node_local_axes:
+        eye3 = np.eye(3, dtype=float)
+        global_masks = [mask for _, _, mask, amap in parsed_entries if amap is None]
+        for nid, axis_list in node_local_axes.items():
+            cols_list = list(axis_list)
+            for gmask in global_masks:
+                for d in range(3):
+                    if gmask[nid, d]:
+                        cols_list.append(eye3[:, d : d + 1])
+            mat = np.hstack(cols_list)
+            u, s, _vt = np.linalg.svd(mat, full_matrices=False)
+            rank = int(np.count_nonzero(s > 1e-8))
+            if rank >= 3:
+                net_nodal_rx[nid] = diff[nid]
+            elif rank > 0:
+                basis = u[:, :rank]
+                net_nodal_rx[nid] = basis @ (basis.T @ diff[nid])
+            else:
+                net_nodal_rx[nid] = 0.0
+
     total_force = net_nodal_rx.sum(axis=0)
     total_moment = np.cross(coords, net_nodal_rx).sum(axis=0)
 
     rows: list[dict[str, Any]] = []
-    for name, stype, mask in support_masks:
-        if not mask.any():
-            continue
-        shared = bool(np.any(mask & (dof_owner_count > 1)))
-        local_rx = np.where(mask, nodal_force - ext, 0.0)
+    eye3 = np.eye(3, dtype=float)
+    for idx_e, (name, stype, mask, axes_map) in enumerate(parsed_entries):
+        if axes_map is not None:
+            if not axes_map:
+                continue
+            local_rx = np.zeros((n_points, 3), dtype=float)
+            node_indices = np.array(sorted(axes_map.keys()), dtype=int)
+            for nid in node_indices.tolist():
+                basis = axes_map[nid]
+                local_rx[nid] = basis @ (basis.T @ diff[nid])
+            shared = False
+            for idx_o, (_on, _os, omask, omap) in enumerate(parsed_entries):
+                if idx_o == idx_e:
+                    continue
+                for nid in node_indices.tolist():
+                    basis = axes_map[nid]
+                    if omap is not None:
+                        obasis = omap.get(nid)
+                        if obasis is not None and float(np.max(np.abs(basis.T @ obasis))) > 1e-6:
+                            shared = True
+                            break
+                    elif omask[nid].any():
+                        gcols = eye3[:, omask[nid]]
+                        if float(np.max(np.abs(basis.T @ gcols))) > 1e-6:
+                            shared = True
+                            break
+                if shared:
+                    break
+            centroid = coords[node_indices].mean(axis=0)
+            node_count = int(node_indices.size)
+        else:
+            if not mask.any():
+                continue
+            shared = bool(np.any(mask & (dof_owner_count > 1)))
+            if not shared and node_local_axes:
+                for nid in np.flatnonzero(mask.any(axis=1)).tolist():
+                    if nid in node_local_axes:
+                        gcols = eye3[:, mask[nid]]
+                        for obasis in node_local_axes[nid]:
+                            if float(np.max(np.abs(gcols.T @ obasis))) > 1e-6:
+                                shared = True
+                                break
+                    if shared:
+                        break
+            local_rx = np.where(mask, diff, 0.0)
+            centroid = coords[mask.any(axis=1)].mean(axis=0)
+            node_count = int(np.count_nonzero(mask.any(axis=1)))
+
         f_vec = local_rx.sum(axis=0)
         m_vec = np.cross(coords, local_rx).sum(axis=0)
-        # Moments about the centroid of the supported nodes, as commercial
-        # codes report a support reaction; the origin moments feed the balance.
-        centroid = coords[mask.any(axis=1)].mean(axis=0)
         m_centroid = m_vec - np.cross(centroid, f_vec)
         rows.append(
             {
                 "name": str(name or "Support"),
                 "support_type": str(stype or "Fixed"),
-                "node_count": int(np.count_nonzero(mask.any(axis=1))),
+                "node_count": node_count,
                 "fx": float(f_vec[0]),
                 "fy": float(f_vec[1]),
                 "fz": float(f_vec[2]),
@@ -323,15 +420,52 @@ def _ingest_frd_into_result(
 
     n_points = int(np.asarray(mesh.p).shape[1])
     frd_node_ids = np.asarray(parsed["node_ids"], dtype=int)
-    if not np.array_equal(frd_node_ids, np.arange(1, n_points + 1)):
+    if frd_node_ids.size < n_points or not np.array_equal(frd_node_ids[:n_points], np.arange(1, n_points + 1)):
         raise ValueError("CalculiX FRD node IDs do not match the analysis mesh.")
+    if frd_node_ids.size > n_points:
+        # Slice away auxiliary solver nodes (e.g., GAPUNI backing nodes, rigid-body ref/rot nodes)
+        parsed = dict(parsed)
+        parsed["node_ids"] = frd_node_ids[:n_points]
+        for key in (
+            "nodes", "displacement", "stress", "von_mises", "strain", "equiv_strain",
+            "peeq", "nodal_force", "ener", "temperature", "heat_flux", "heat_flux_mag",
+            "reaction_heat_flux", "displacement_imag", "stress_imag",
+        ):
+            val = parsed.get(key)
+            if isinstance(val, np.ndarray) and val.shape[0] == frd_node_ids.size:
+                parsed[key] = val[:n_points]
+        if isinstance(parsed.get("contact_fields"), dict):
+            parsed["contact_fields"] = {
+                k: (v[:n_points] if isinstance(v, np.ndarray) and v.shape[0] == frd_node_ids.size else v)
+                for k, v in parsed["contact_fields"].items()
+            }
     result = static_result_from_fields(
         mesh, parsed, visualization_mode, warnings,
         deformation_scale=deformation_scale, analysis_type=analysis_type,
         constraints=constraints, loads=loads, material=material,
     )
-    result.update(frd_file=str(frd_path), frd_steps=parsed.get("steps", []))
+    result.update(
+        frd_file=str(frd_path),
+        frd_steps=parsed.get("steps", []),
+        increments=parsed.get("increments", []),
+    )
+    if parsed.get("temperature") is not None and np.asarray(parsed["temperature"]).size == n_points:
+        result["temperature"] = parsed["temperature"]
+    if parsed.get("heat_flux") is not None and np.asarray(parsed["heat_flux"]).shape == (n_points, 3):
+        result["heat_flux"] = parsed["heat_flux"]
+        result["heat_flux_mag"] = parsed["heat_flux_mag"]
+    if parsed.get("reaction_heat_flux") is not None and np.asarray(parsed["reaction_heat_flux"]).size == n_points:
+        result["reaction_heat_flux"] = parsed["reaction_heat_flux"]
+    if parsed.get("displacement_imag") is not None and np.asarray(parsed["displacement_imag"]).shape == (n_points, 3):
+        result["displacement_imag"] = parsed["displacement_imag"]
+    if parsed.get("stress_imag") is not None and np.asarray(parsed["stress_imag"]).shape == (n_points, 6):
+        result["stress_imag"] = parsed["stress_imag"]
     result.update(parsed.get("contact_fields") or {})
+    dat_path = frd_path.with_suffix(".dat")
+    if dat_path.is_file():
+        from pylcss.cae.solver_backends.calculix_dat_reader import parse_calculix_dat
+
+        result["dat_history"] = parse_calculix_dat(dat_path)
     return result
 
 
@@ -385,8 +519,18 @@ def static_result_from_fields(
     coords = np.asarray(mesh.p, dtype=float).T
     eq_coords = (coords + disp_xyz) if analysis_type != "Linear" else coords
 
-    support_masks: list[tuple[str, str, np.ndarray]] = []
+    from pylcss.cae.solver_backends.calculix_deck import (
+        constraint_transform_spec,
+        elastic_support_reaction,
+        elastic_support_springs,
+        is_elastic_support,
+        node_local_basis_matrices,
+    )
+
+    support_masks: list[tuple[Any, ...]] = []
     for idx_c, constraint in enumerate(constraints or [], start=1):
+        if is_elastic_support(constraint):
+            continue
         geoms = dict_geometries(constraint)
         condition = str(constraint.get("condition", "") or "").strip()
         if geoms:
@@ -397,21 +541,42 @@ def static_result_from_fields(
             )
         else:
             continue
+        selected_arr = np.asarray(selected, dtype=int)
         mask = np.zeros((n_points, 3), dtype=bool)
-        if _is_transformed_constraint(constraint):
-            # Local-frame (*TRANSFORM) reactions appear across all 3 global components in FRD.
-            dofs = np.array([0, 1, 2], dtype=int)
+        local_frame = None
+        if _is_transformed_constraint(constraint) and selected_arr.size:
+            try:
+                local_dofs, transform_spec = constraint_transform_spec(
+                    constraint, geoms, f"Support {idx_c}"
+                )
+            except Exception:
+                local_dofs, transform_spec = [0, 1, 2], None
+            if transform_spec is not None:
+                bases = node_local_basis_matrices(transform_spec, coords[selected_arr])
+                local_frame = (selected_arr, bases, local_dofs)
+                mask[selected_arr, :] = True
+            else:
+                dofs = np.asarray([d for d in local_dofs if 0 <= d <= 2], dtype=int)
+                if dofs.size:
+                    mask[np.ix_(selected_arr, dofs)] = True
         else:
-            dofs = np.asarray(constraint.get("fixed_dofs", [0, 1, 2]), dtype=int)
-        if np.asarray(selected).size and dofs.size:
-            mask[np.ix_(np.asarray(selected, dtype=int), dofs)] = True
-        support_masks.append(
-            (
-                str(constraint.get("name") or f"Support {idx_c}"),
-                str(constraint.get("support_type") or constraint.get("type") or "Fixed"),
-                mask,
-            )
-        )
+            stype_low = str(constraint.get("support_type") or constraint.get("type") or "").strip().lower()
+            if stype_low in ("compression-only", "compression_only"):
+                if selected_arr.size:
+                    mask[selected_arr, :] = True
+            else:
+                dofs = np.asarray(
+                    [int(d) for d in constraint.get("fixed_dofs", [0, 1, 2]) if 0 <= int(d) <= 2],
+                    dtype=int,
+                )
+                if selected_arr.size and dofs.size:
+                    mask[np.ix_(selected_arr, dofs)] = True
+        sname = str(constraint.get("name") or f"Support {idx_c}")
+        stype = str(constraint.get("support_type") or constraint.get("type") or "Fixed")
+        if local_frame is not None:
+            support_masks.append((sname, stype, mask, local_frame))
+        else:
+            support_masks.append((sname, stype, mask))
     # CalculiX FRD FORC holds internal nodal force f_int = K*u; subtracting
     # equivalent external loads applied directly to constrained DOFs recovers
     # the true total support reaction R = f_int - f_ext.
@@ -432,19 +597,38 @@ def static_result_from_fields(
     )
     constrained_node_ids = np.flatnonzero(constrained_dofs.any(axis=1))
     # Elastic supports react through their springs: F = -k (u . n) n per node.
-    from pylcss.cae.solver_backends.calculix_deck import (
-        elastic_support_reaction,
-        elastic_support_springs,
-        is_elastic_support,
-    )
 
     for idx_c, constraint in enumerate(constraints or [], start=1):
         if not is_elastic_support(constraint):
             continue
         geoms = dict_geometries(constraint)
         node_ids = nodes_matching_geometries(mesh, geoms) + 1
-        springs = elastic_support_springs(mesh, node_ids, geoms, constraint, f"Support {idx_c}")
-        spring_forces, spring_nodes = elastic_support_reaction(springs, disp_xyz, eq_coords)
+        ky = float(constraint.get("foundation_stiffness_y", 0.0) or 0.0)
+        kz = float(constraint.get("foundation_stiffness_z", 0.0) or 0.0)
+        stiff_mode = str(constraint.get("stiffness_mode") or "Per Area")
+        if ky > 0.0 or kz > 0.0 or stiff_mode == "Total":
+            from pylcss.cae.solver_backends.calculix_deck import (
+                _consistent_surface_force_weights,
+                _surface_area_weights_from_mesh_selection,
+            )
+
+            w_map = (
+                _consistent_surface_force_weights(mesh, node_ids, geoms)
+                or _surface_area_weights_from_mesh_selection(geoms)
+            )
+            spring_nodes = np.asarray(node_ids, dtype=int) - 1
+            w = np.array([max(float(w_map.get(int(n), 0.0)), 0.0) for n in spring_nodes], dtype=float)
+            w_sum = float(w.sum())
+            if w_sum <= 1e-16:
+                scales = np.ones(len(spring_nodes), dtype=float) / max(len(spring_nodes), 1)
+            else:
+                scales = w if stiff_mode == "Per Area" else (w / w_sum)
+            k_xyz = np.array([float(constraint.get("foundation_stiffness", 100.0)), ky, kz], dtype=float)
+            spring_forces = np.zeros((eq_coords.shape[0], 3), dtype=float)
+            spring_forces[spring_nodes] = -disp_xyz[spring_nodes] * (scales[:, None] * k_xyz[None, :])
+        else:
+            springs = elastic_support_springs(mesh, node_ids, geoms, constraint, f"Support {idx_c}")
+            spring_forces, spring_nodes = elastic_support_reaction(springs, disp_xyz, eq_coords)
         f_vec = spring_forces.sum(axis=0)
         m_vec = np.cross(eq_coords, spring_forces).sum(axis=0)
         centroid = eq_coords[spring_nodes].mean(axis=0)
@@ -476,27 +660,64 @@ def static_result_from_fields(
     max_disp = float(np.max(np.linalg.norm(disp_xyz, axis=1))) if disp_xyz.size else 0.0
     peak_vm = float(np.max(vm)) if vm.size else 0.0
 
-    # Tet element volumes (used to integrate the nodal ENER density into the
-    # total elastic strain energy and to project ENER back per-element for SIMP).
-    quadratic_conn = tet10_connectivity(mesh)
-    energy_conn = (
-        quadratic_conn.T if quadratic_conn is not None else np.asarray(mesh.t).T[:, :4]
-    ).astype(int)
-    tets = energy_conn[:, :4]
+    # Element volumes (supports Tet4, Tet10, Hex8/20, Wedge6/15, and 2D elements).
     coords = np.asarray(mesh.p).T
-    if quadratic_conn is None:
-        corners = coords[tets]
-        elem_vol = np.abs(np.linalg.det(corners[:, 1:] - corners[:, :1])) / 6.
+    cell_blocks = getattr(mesh, "cell_blocks", None)
+    if cell_blocks and not hasattr(mesh, "shell_thickness"):
+        vol_parts: list[np.ndarray] = []
+        ener_parts: list[np.ndarray] = []
+        hex_tets = ((0, 1, 3, 4), (1, 2, 3, 6), (1, 4, 5, 6), (3, 4, 6, 7), (1, 3, 4, 6))
+        wedge_tets = ((0, 1, 2, 3), (1, 2, 3, 4), (2, 3, 4, 5))
+        for ctype, conn in cell_blocks:
+            arr = np.asarray(conn, dtype=int)
+            cname = str(ctype).lower()
+            if cname.startswith(("hex", "c3d8", "c3d20")):
+                v = np.zeros(len(arr), dtype=float)
+                for a, b, c, d in hex_tets:
+                    pts_t = coords[arr[:, [a, b, c, d]]]
+                    v += np.abs(np.linalg.det(pts_t[:, 1:] - pts_t[:, :1])) / 6.0
+                vol_parts.append(v)
+            elif cname.startswith(("wedge", "c3d6", "c3d15")):
+                v = np.zeros(len(arr), dtype=float)
+                for a, b, c, d in wedge_tets:
+                    pts_t = coords[arr[:, [a, b, c, d]]]
+                    v += np.abs(np.linalg.det(pts_t[:, 1:] - pts_t[:, :1])) / 6.0
+                vol_parts.append(v)
+            elif cname.startswith(("tetra", "c3d4", "c3d10")):
+                corners = coords[arr[:, :4]]
+                vol_parts.append(np.abs(np.linalg.det(corners[:, 1:] - corners[:, :1])) / 6.0)
+            else:
+                # 2D elements: area * thickness
+                t_2d = float(getattr(mesh, "plane_stress_thickness", 1.0) or 1.0)
+                c0, c1, c2 = coords[arr[:, 0]], coords[arr[:, 1]], coords[arr[:, 2]]
+                area = 0.5 * np.linalg.norm(np.cross(c1 - c0, c2 - c0), axis=1)
+                if arr.shape[1] >= 4 and cname.startswith(("quad", "cps4", "cps8", "cpe4", "cpe8", "cax4", "cax8")):
+                    c3 = coords[arr[:, 3]]
+                    area += 0.5 * np.linalg.norm(np.cross(c2 - c0, c3 - c0), axis=1)
+                vol_parts.append(area * t_2d)
+            if ener_nodal.size:
+                ener_parts.append(ener_nodal[arr].mean(axis=1))
+            else:
+                ener_parts.append(np.zeros(len(arr), dtype=float))
+        elem_vol = np.concatenate(vol_parts) if vol_parts else np.zeros(0, dtype=float)
+        elem_ener = np.concatenate(ener_parts) if ener_parts else np.zeros(0, dtype=float)
     else:
-        from .tet10_geometry import tet10_volumes
-        elem_vol = tet10_volumes(coords, energy_conn)
-
-    # Average every element node (4 for C3D4, 10 for C3D10).
-    elem_ener = (
-        ener_nodal[energy_conn].mean(axis=1)
-        if ener_nodal.size
-        else np.zeros(tets.shape[0])
-    )
+        quadratic_conn = tet10_connectivity(mesh)
+        energy_conn = (
+            quadratic_conn.T if quadratic_conn is not None else np.asarray(mesh.t).T[:, :4]
+        ).astype(int)
+        tets = energy_conn[:, :4]
+        if quadratic_conn is None:
+            corners = coords[tets]
+            elem_vol = np.abs(np.linalg.det(corners[:, 1:] - corners[:, :1])) / 6.
+        else:
+            from .tet10_geometry import tet10_volumes
+            elem_vol = tet10_volumes(coords, energy_conn)
+        elem_ener = (
+            ener_nodal[energy_conn].mean(axis=1)
+            if ener_nodal.size
+            else np.zeros(tets.shape[0])
+        )
 
     # Total elastic strain energy ≈ Σ_e (ENER_e × V_e); compliance = 2 × SE for
     # linear elasticity (C = u·f = u·K·u = 2·SE).
@@ -627,6 +848,7 @@ def static_result_from_fields(
         "backend": "CalculiX",
         "mesh": mesh,
         "displacement": flat_disp,
+        "displacement_xyz": disp_xyz,
         "stress": vm,
         "stress_tensor": stress_tensor,
         "strain_tensor": strain_tensor,

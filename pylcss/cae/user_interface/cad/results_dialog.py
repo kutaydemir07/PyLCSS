@@ -540,6 +540,17 @@ class DetailedResultsWidget(QtWidgets.QWidget):
         bar_layout.insertWidget(1, self._case_row)
         self._case_row.hide()
 
+        self._inc_row = QtWidgets.QWidget()
+        inc_layout = QtWidgets.QHBoxLayout(self._inc_row)
+        inc_layout.setContentsMargins(0, 0, 0, 0)
+        inc_layout.addWidget(QtWidgets.QLabel("Increment"))
+        self._inc_combo = QtWidgets.QComboBox()
+        self._inc_combo.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+        self._inc_combo.currentIndexChanged.connect(self._on_increment_changed)
+        inc_layout.addWidget(self._inc_combo, 1)
+        bar_layout.insertWidget(2, self._inc_row)
+        self._inc_row.hide()
+
         # 3D View Selector
         lbl_3d = QtWidgets.QLabel("3D Field:")
         lbl_3d.setStyleSheet("font-weight: 600; font-size: 11px;")
@@ -645,6 +656,11 @@ class DetailedResultsWidget(QtWidgets.QWidget):
         self._btn_crash_curves.setVisible(False)
         self._btn_crash_curves.clicked.connect(self.crash_curves_requested.emit)
         bottom_bar.addWidget(self._btn_crash_curves)
+
+        self._btn_derived_field = QtWidgets.QPushButton("Derived Field…")
+        self._btn_derived_field.setToolTip("Compute a custom field expression or rotate stress into a Cylindrical CSYS")
+        self._btn_derived_field.clicked.connect(self._on_derived_field_clicked)
+        bottom_bar.addWidget(self._btn_derived_field)
 
         bottom_bar.addStretch(1)
 
@@ -913,6 +929,46 @@ class DetailedResultsWidget(QtWidgets.QWidget):
             self._updating_controls = False
 
         self._update_field_controls(current)
+        self._populate_increments()
+
+    def _populate_increments(self):
+        incs = (self._data or {}).get("increments") or []
+        self._inc_combo.blockSignals(True)
+        self._inc_combo.clear()
+        if len(incs) > 1:
+            for i, snap in enumerate(incs):
+                step_no = snap.get("step", 1)
+                t_val = float(snap.get("time", i))
+                self._inc_combo.addItem(f"Step {step_no} · Inc {i + 1} (t = {t_val:.4g})")
+            active_idx = int((self._data or {}).get("active_increment", len(incs) - 1))
+            self._inc_combo.setCurrentIndex(max(0, min(active_idx, len(incs) - 1)))
+            self._inc_row.show()
+        else:
+            self._inc_row.hide()
+        self._inc_combo.blockSignals(False)
+
+    def _on_increment_changed(self, index: int):
+        if self._updating_controls or index < 0 or not isinstance(self._data, dict):
+            return
+        incs = self._data.get("increments") or []
+        if not (0 <= index < len(incs)):
+            return
+        from pylcss.cae.solver_backends.calculix_post import activate_result_increment
+
+        updated = activate_result_increment(self._data, index)
+        self._data.update(updated)
+        self.view_mode_requested.emit(self._current_mode or "Von Mises Stress")
+
+    def _on_derived_field_clicked(self):
+        if not isinstance(self._data, dict):
+            return
+        from pylcss.cae.user_interface.study.advanced_dialogs import DerivedFieldDialog
+
+        dlg = DerivedFieldDialog(self._data, self)
+        if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted and dlg.field_name:
+            if self._3d_mode_combo.findText(dlg.field_name) < 0:
+                self._3d_mode_combo.addItem(dlg.field_name)
+            self._3d_mode_combo.setCurrentText(dlg.field_name)
 
     def _update_field_controls(self, mode):
         from .result_fields import topopt_view_result
@@ -1235,6 +1291,65 @@ class DetailedResultsWidget(QtWidgets.QWidget):
                     self._subtabs_tables.addTab(table, "Reactions")
             except Exception:
                 logger.debug("Could not build the reaction table.", exc_info=True)
+
+        # 4b. Section Forces (*SECTION PRINT)
+        sec_forces = detail_data.get("section_forces") or (detail_data.get("dat_history") or {}).get("section_forces")
+        if isinstance(sec_forces, dict) and sec_forces:
+            sf_cols = ["Section", "Time", "FX (N)", "FY (N)", "FZ (N)", "|F| (N)", "MX (N·mm)", "MY (N·mm)", "MZ (N·mm)"]
+            sf_rows = []
+            for sname, entries in sec_forces.items():
+                for ent in entries or []:
+                    f = ent.get("force") or [0.0, 0.0, 0.0]
+                    m = ent.get("moment_cg") or ent.get("moment_origin") or [0.0, 0.0, 0.0]
+                    sf_rows.append([
+                        str(sname),
+                        format_number(float(ent.get("time", 0.0))),
+                        format_number(float(f[0])), format_number(float(f[1])), format_number(float(f[2])),
+                        format_number(float(ent.get("force_magnitude", np.linalg.norm(f)))),
+                        format_number(float(m[0])), format_number(float(m[1])), format_number(float(m[2])),
+                    ])
+            if sf_rows:
+                self._subtabs_tables.addTab(self._create_table(sf_cols, sf_rows, is_dark=self._is_dark()), "Section Forces")
+
+        # 4c. Linear Buckling Load Factors (*BUCKLE)
+        bfacs = detail_data.get("buckling_factors") or []
+        if isinstance(bfacs, list) and bfacs:
+            bf_cols = ["Mode", "Buckling Load Factor"]
+            bf_rows = [[str(b.get("mode", i)), format_number(float(b.get("factor", 0.0)))] for i, b in enumerate(bfacs, 1)]
+            self._subtabs_tables.addTab(self._create_table(bf_cols, bf_rows, is_dark=self._is_dark()), "Buckling Factors")
+
+        # 4d. Complex Eigenfrequencies (*COMPLEX FREQUENCY)
+        ceigs = detail_data.get("complex_eigenvalues") or []
+        if isinstance(ceigs, list) and ceigs:
+            ce_cols = ["Mode", "Freq Real (Hz)", "Freq Imag (Hz)", "Omega Real (rad/s)", "Omega Imag (rad/s)"]
+            ce_rows = [
+                [
+                    str(c.get("mode", i)),
+                    format_number(float(c.get("freq_hz_real", 0.0))),
+                    format_number(float(c.get("freq_hz_imag", 0.0))),
+                    format_number(float(c.get("freq_rad_real", 0.0))),
+                    format_number(float(c.get("freq_rad_imag", 0.0))),
+                ]
+                for i, c in enumerate(ceigs, 1)
+            ]
+            self._subtabs_tables.addTab(self._create_table(ce_cols, ce_rows, is_dark=self._is_dark()), "Complex Modes")
+
+        # 4e. Nonlinear Convergence History (.sta / .cvg)
+        conv_hist = detail_data.get("convergence_history") or detail_data.get("step_increments")
+        if isinstance(conv_hist, list) and conv_hist and isinstance(conv_hist[0], dict):
+            ch_cols = ["Step", "Inc", "Att", "Iters", "Total Time", "Inc Time"]
+            ch_rows = [
+                [
+                    str(row.get("step", "")),
+                    str(row.get("increment", row.get("inc", ""))),
+                    str(row.get("attempt", row.get("att", ""))),
+                    str(row.get("iterations", row.get("iters", ""))),
+                    format_number(float(row.get("total_time", 0.0))),
+                    format_number(float(row.get("inc_time", 0.0))),
+                ]
+                for row in conv_hist
+            ]
+            self._subtabs_tables.addTab(self._create_table(ch_cols, ch_rows, is_dark=self._is_dark()), "Convergence")
 
         # 5. Mesh Quality Metrics Table
         quality = detail_data.get("mesh_quality")

@@ -9,6 +9,15 @@ SHAPE_CHANGE_FIELD = "Shape Change (mm)"
 CONTACT_FIELDS = (
     ("Contact Pressure", "contact_pressure_mpa", "MPa"),
     ("Contact Opening", "contact_opening_mm", "mm"),
+    ("Contact Shear", "contact_shear_mpa", "MPa"),
+    ("Contact Slip", "contact_slip_mm", "mm"),
+)
+THERMAL_AND_EXTRA_FIELDS = (
+    ("Temperature", "temperature", "°C"),
+    ("Heat Flux", "heat_flux_mag", "mW/mm²"),
+    ("Reaction Heat Flux", "reaction_heat_flux", "mW"),
+    ("Composite Failure Index", "composite_failure_index", ""),
+    ("Wear Depth", "wear_depth", "mm"),
 )
 
 DISPLACEMENT_COMPONENT_FIELDS = ("Displacement X", "Displacement Y", "Displacement Z")
@@ -52,6 +61,10 @@ FIELD_UNITS = {
     "StressXX": "MPa", "StressYY": "MPa", "StressZZ": "MPa",
     "StressXY": "MPa", "StressYZ": "MPa", "StressZX": "MPa",
     "ShapeChange": "mm",
+    "temperature": "°C", "heat_flux_mag": "mW/mm²", "reaction_heat_flux": "mW",
+    "contact_pressure_mpa": "MPa", "contact_opening_mm": "mm",
+    "contact_shear_mpa": "MPa", "contact_slip_mm": "mm",
+    "wear_depth": "mm", "HarmonicDispAmp": "mm", "HarmonicDispPhase": "°",
 }
 
 
@@ -131,11 +144,29 @@ def derived_nodal_field(data, field):
     if mesh is None or not hasattr(mesh, "p"):
         return None
     n_points = int(np.asarray(mesh.p).shape[1])
-    for label, key, unit in CONTACT_FIELDS:
+    for label, key, unit in (*CONTACT_FIELDS, *THERMAL_AND_EXTRA_FIELDS):
         if field == label and has_field(data, key):
             values = np.asarray(data[key], dtype=float).reshape(-1)
             if values.size == n_points:
-                return values, key, f"{label} ({unit})"
+                title = f"{label} ({unit})" if unit else label
+                return values, key, title
+    custom_derived = data.get("derived_fields")
+    if isinstance(custom_derived, dict) and field in custom_derived:
+        values = np.asarray(custom_derived[field], dtype=float).reshape(-1)
+        if values.size == n_points:
+            return values, f"Derived_{field}", field
+    if field == "Harmonic Displacement Amplitude" and has_field(data, "displacement_imag"):
+        d_re = np.asarray(data.get("displacement_xyz") if data.get("displacement_xyz") is not None else np.asarray(data["displacement"]).reshape(-1, 3), dtype=float)[:n_pts] if (n_pts := n_points) else np.zeros((0, 3))
+        d_im = np.asarray(data["displacement_imag"], dtype=float)[:n_points]
+        if d_re.shape == (n_points, 3) and d_im.shape == (n_points, 3):
+            amp = np.sqrt(np.sum(d_re**2 + d_im**2, axis=1))
+            return amp, "HarmonicDispAmp", "Harmonic Displacement Amplitude (mm)"
+    if field == "Harmonic Displacement Phase" and has_field(data, "displacement_imag"):
+        d_re = np.asarray(data.get("displacement_xyz") if data.get("displacement_xyz") is not None else np.asarray(data["displacement"]).reshape(-1, 3), dtype=float)[:n_points]
+        d_im = np.asarray(data["displacement_imag"], dtype=float)[:n_points]
+        if d_re.shape == (n_points, 3) and d_im.shape == (n_points, 3):
+            phase = np.degrees(np.arctan2(np.linalg.norm(d_im, axis=1), np.linalg.norm(d_re, axis=1)))
+            return phase, "HarmonicDispPhase", "Harmonic Phase Angle (deg)"
     if field == SHAPE_CHANGE_FIELD:
         values = np.asarray(data.get("shape_change_mm") if data.get("shape_change_mm") is not None else [], dtype=float).reshape(-1)
         if values.size != n_points:
@@ -214,6 +245,18 @@ def available_result_fields(data):
         if has_field(data, "shape_change_mm"):
             fields.append(SHAPE_CHANGE_FIELD)
         fields.extend(label for label, key, _unit in CONTACT_FIELDS if has_field(data, key))
+        fields.extend(label for label, key, _unit in THERMAL_AND_EXTRA_FIELDS if has_field(data, key))
+        if has_field(data, "displacement_imag"):
+            fields.extend(("Harmonic Displacement Amplitude", "Harmonic Displacement Phase"))
+        if isinstance(data.get("derived_fields"), dict):
+            fields.extend(str(k) for k in data["derived_fields"].keys())
+        if isinstance(data.get("modes"), list) and data["modes"]:
+            for mode in data["modes"]:
+                num = int(mode.get("mode", 0))
+                if mode.get("buckling_factor") is not None:
+                    fields.append(f"Mode {num} (BLF={float(mode['buckling_factor']):.3g})")
+                else:
+                    fields.append(f"Mode {num} ({float(mode.get('frequency_hz', 0.0)):.1f} Hz)")
     elif kind == "topopt_voxel":
         source = data.get("topology_source") or data
         generated = bool(data.get("generated_lattice"))

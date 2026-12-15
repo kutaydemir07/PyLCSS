@@ -259,13 +259,18 @@ def _cylindrical_face_axis(geoms: list[Any], label: str) -> tuple[np.ndarray, np
     return ref_origin, ref_dir
 
 
-def _resolve_constraint_dofs_and_transform(
+def constraint_transform_spec(
     constraint: dict[str, Any],
     geoms: list[Any],
-    set_name: str,
     label: str,
-) -> tuple[list[int], list[str], bool]:
-    """Return ``(local_dofs_0based, transform_lines, uses_transform)``."""
+) -> tuple[list[int], tuple[str, np.ndarray] | None]:
+    """Return ``(local_dofs_0based, transform_spec)`` for a support constraint.
+
+    ``transform_spec`` is ``None`` when the constraint uses global Cartesian
+    axes, ``('R', [e1x, e1y, e1z, e2x, e2y, e2z])`` for a rectangular local
+    ``*TRANSFORM``, or ``('C', [p1x, p1y, p1z, p2x, p2y, p2z])`` for a
+    cylindrical local ``*TRANSFORM``.
+    """
     raw_kind = str(
         constraint.get("support_type") or constraint.get("type") or ""
     ).strip().lower()
@@ -274,26 +279,12 @@ def _resolve_constraint_dofs_and_transform(
         abs_n = np.abs(normal)
         major = int(np.argmax(abs_n))
         if abs_n[major] >= 1.0 - 1e-7:
-            return [major], [], False
+            return [major], None
         e1, e2 = _orthonormal_basis_from_normal(normal)
-        lines = [
-            f"*TRANSFORM, NSET={set_name}, TYPE=R",
-            (
-                f"{e1[0]:.12g}, {e1[1]:.12g}, {e1[2]:.12g}, "
-                f"{e2[0]:.12g}, {e2[1]:.12g}, {e2[2]:.12g}"
-            ),
-        ]
-        return [0], lines, True
+        return [0], ("R", np.concatenate([e1, e2]))
     if raw_kind in {"cylindrical", "cylindrical_support", "pin"}:
         origin, direction = _cylindrical_face_axis(geoms, label)
         p2 = origin + direction * 100.0
-        lines = [
-            f"*TRANSFORM, NSET={set_name}, TYPE=C",
-            (
-                f"{origin[0]:.12g}, {origin[1]:.12g}, {origin[2]:.12g}, "
-                f"{p2[0]:.12g}, {p2[1]:.12g}, {p2[2]:.12g}"
-            ),
-        ]
         # In CalculiX cylindrical *TRANSFORM: DOF 1 = radial, DOF 2 = tangential, DOF 3 = axial.
         dofs = [
             dof for dof, (key, default) in enumerate((
@@ -305,7 +296,7 @@ def _resolve_constraint_dofs_and_transform(
         ]
         if not dofs:
             raise SolverBackendError(f"{label}: fix at least one cylindrical direction.")
-        return dofs, lines, True
+        return dofs, ("C", np.concatenate([origin, p2]))
     if is_elastic_support(constraint):
         raise SolverBackendError(f"{label}: Elastic Support works in single-part studies.")
     try:
@@ -315,15 +306,108 @@ def _resolve_constraint_dofs_and_transform(
         ]
     except TypeError as exc:
         raise SolverBackendError(f"{label} fixed_dofs must be a sequence.") from exc
-    if not set(fixed_dofs).issubset({0, 1, 2}):
-        raise SolverBackendError(f"{label} fixed_dofs may only contain 0, 1, or 2.")
+    if not set(fixed_dofs).issubset({0, 1, 2, 3, 4, 5}):
+        raise SolverBackendError(f"{label} fixed_dofs may only contain 0..5.")
     if constraint.get("cartesian_axes") is not None:
         axes = np.asarray(constraint["cartesian_axes"], dtype=float)
         if axes.shape != (2, 3) or not np.allclose(axes @ axes.T, np.eye(2), rtol=0.0, atol=1e-8):
             raise SolverBackendError(f"{label} needs two orthonormal Cartesian directions.")
-        values = ", ".join(f"{value:.12g}" for value in axes.reshape(-1))
-        return fixed_dofs, [f"*TRANSFORM, NSET={set_name}, TYPE=R", values], True
-    return fixed_dofs, [], False
+        return fixed_dofs, ("R", axes.reshape(-1))
+    return fixed_dofs, None
+
+
+def node_local_basis_matrices(
+    transform_spec: tuple[str, np.ndarray],
+    coords: np.ndarray,
+) -> np.ndarray:
+    """Return ``(n, 3, 3)`` orthonormal local basis matrices ``Q`` (columns = e1, e2, e3)
+    matching CalculiX ``*TRANSFORM`` at ``coords`` (shape ``(n, 3)``).
+    """
+    pts = np.asarray(coords, dtype=float).reshape(-1, 3)
+    n = pts.shape[0]
+    kind, data = transform_spec
+    if kind == "R":
+        e1 = np.asarray(data[:3], dtype=float)
+        e1 = e1 / max(float(np.linalg.norm(e1)), 1e-30)
+        e2 = np.asarray(data[3:6], dtype=float)
+        e2 = e2 - float(np.dot(e2, e1)) * e1
+        e2 = e2 / max(float(np.linalg.norm(e2)), 1e-30)
+        e3 = np.cross(e1, e2)
+        e3 = e3 / max(float(np.linalg.norm(e3)), 1e-30)
+        q = np.column_stack((e1, e2, e3))
+        return np.broadcast_to(q[None, :, :], (n, 3, 3)).copy()
+    if kind == "C":
+        p1 = np.asarray(data[:3], dtype=float)
+        p2 = np.asarray(data[3:6], dtype=float)
+        ez = p2 - p1
+        ez = ez / max(float(np.linalg.norm(ez)), 1e-30)
+        rel = pts - p1[None, :]
+        radial = rel - (rel @ ez)[:, None] * ez[None, :]
+        rnorm = np.linalg.norm(radial, axis=1)
+        fallback_e1, _ = _orthonormal_basis_from_normal(ez)
+        fallback_r = np.cross(ez, fallback_e1)
+        fallback_r = fallback_r / max(float(np.linalg.norm(fallback_r)), 1e-30)
+        er = np.where(
+            rnorm[:, None] > 1e-12,
+            radial / np.maximum(rnorm[:, None], 1e-30),
+            fallback_r[None, :],
+        )
+        et = np.cross(ez[None, :], er)
+        et = et / np.maximum(np.linalg.norm(et, axis=1, keepdims=True), 1e-30)
+        ez_arr = np.broadcast_to(ez[None, :], (n, 3))
+        return np.stack((er, et, ez_arr), axis=2)
+    raise SolverBackendError(f"Unsupported *TRANSFORM type: {kind!r}.")
+
+
+def rotate_cloads_for_transforms(
+    cload_totals: dict[tuple[int, int], float],
+    node_transforms: dict[int, np.ndarray],
+) -> None:
+    """Convert global ``*CLOAD`` vectors on ``*TRANSFORM`` nodes into their local frames.
+
+    CalculiX interprets both ``*BOUNDARY`` and ``*CLOAD`` in the node's local
+    ``*TRANSFORM`` system whenever one is attached to that node.
+    """
+    if not node_transforms or not cload_totals:
+        return
+    affected = {nid for (nid, _dof) in cload_totals if nid in node_transforms}
+    for nid in affected:
+        q = node_transforms[nid]
+        # Translational DOFs 1, 2, 3
+        f_glob = np.array(
+            [cload_totals.pop((nid, d), 0.0) for d in (1, 2, 3)],
+            dtype=float,
+        )
+        if np.any(np.abs(f_glob) > 1e-16):
+            f_loc = q.T @ f_glob
+            for dof, val in enumerate(f_loc, start=1):
+                if abs(float(val)) > 1e-16:
+                    cload_totals[(nid, dof)] = float(val)
+        # Rotational DOFs 4, 5, 6 (if present on shells/beams/reference nodes)
+        m_glob = np.array(
+            [cload_totals.pop((nid, d), 0.0) for d in (4, 5, 6)],
+            dtype=float,
+        )
+        if np.any(np.abs(m_glob) > 1e-16):
+            m_loc = q.T @ m_glob
+            for dof, val in enumerate(m_loc, start=4):
+                if abs(float(val)) > 1e-16:
+                    cload_totals[(nid, dof)] = float(val)
+
+
+def _resolve_constraint_dofs_and_transform(
+    constraint: dict[str, Any],
+    geoms: list[Any],
+    set_name: str,
+    label: str,
+) -> tuple[list[int], list[str], bool]:
+    """Return ``(local_dofs_0based, transform_lines, uses_transform)``."""
+    fixed_dofs, spec = constraint_transform_spec(constraint, geoms, label)
+    if spec is None:
+        return fixed_dofs, [], False
+    kind, data = spec
+    values = ", ".join(f"{float(v):.12g}" for v in data)
+    return fixed_dofs, [f"*TRANSFORM, NSET={set_name}, TYPE={kind}", values], True
 
 
 def is_elastic_support(constraint: dict[str, Any]) -> bool:
@@ -812,13 +896,104 @@ def _equivalent_nodal_loads(
                 raise SolverBackendError(
                     f"Pressure load {idx} has no matched external mesh faces."
                 )
-            from .tet10_geometry import inward_face_quadrature
+            if getattr(mesh, "cell_blocks", None):
+                from .selection import external_solid_face_data
 
-            nodes, shape_values, vectors = inward_face_quadrature(
-                mesh, faces, points_override=deformed_coords
+                pts = (
+                    np.asarray(deformed_coords, dtype=float)
+                    if deformed_coords is not None
+                    else np.asarray(mesh.p, dtype=float).T
+                )
+                face_lookup = {
+                    (eid, fid): nodes
+                    for nodes, eid, fid in external_solid_face_data(mesh.cell_blocks)
+                }
+                # Compute inward normal via element centroid for consistent sign
+                elem_centroids: dict[int, np.ndarray] = {}
+                eid_cur = 1
+                for _ct, blk in mesh.cell_blocks:
+                    blk_arr = np.asarray(blk, dtype=int)
+                    for row in blk_arr:
+                        elem_centroids[eid_cur] = pts[row].mean(axis=0)
+                        eid_cur += 1
+                for eid, fid in faces:
+                    fnodes = face_lookup.get((eid, fid))
+                    if not fnodes or len(fnodes) < 3:
+                        continue
+                    fpts = pts[list(fnodes)]
+                    fc = fpts.mean(axis=0)
+                    ec = elem_centroids.get(eid, fc)
+                    tris = [(0, 1, 2)] if len(fnodes) == 3 else [(0, 1, 2), (0, 2, 3)]
+                    for a, b, c in tris:
+                        cross = np.cross(fpts[b] - fpts[a], fpts[c] - fpts[a])
+                        area_vec = 0.5 * cross
+                        if float(np.dot(area_vec, ec - fc)) < 0.0:
+                            area_vec = -area_vec
+                        f_tri = (pressure_val / 3.0) * area_vec
+                        total[fnodes[a]] += f_tri
+                        total[fnodes[b]] += f_tri
+                        total[fnodes[c]] += f_tri
+            else:
+                from .tet10_geometry import inward_face_quadrature
+
+                nodes, shape_values, vectors = inward_face_quadrature(
+                    mesh, faces, points_override=deformed_coords
+                )
+                local = np.einsum("eqd,qa->ead", vectors, shape_values) * pressure_val
+                np.add.at(total, nodes, local)
+        elif ltype in ("hydrostatic_pressure", "variable_pressure", "mapped_pressure"):
+            from .calculix_loads import (
+                evaluate_spatial_expression,
+                hydrostatic_face_pressures,
+                load_mapped_csv,
+                map_csv_field_to_points,
             )
-            local = np.einsum("eqd,qa->ead", vectors, shape_values) * pressure_val
-            np.add.at(total, nodes, local)
+
+            geoms = dict_geometries(load)
+            faces = tet_face_sets_for_geometries(mesh, geoms) if geoms else []
+            if not faces:
+                continue
+            centroids = _face_centroids_for_pairs(mesh, faces)
+            sign = float(load.get("sign", 1.0) or 1.0)
+            if ltype == "hydrostatic_pressure":
+                gvec = np.asarray(load.get("gravity_dir", (0.0, -1.0, 0.0)), dtype=float)
+                g_acc = float(load.get("gravity_accel", 9810.0))
+                p_vals = hydrostatic_face_pressures(
+                    centroids,
+                    fluid_density=float(load.get("fluid_density", 1e-9)),
+                    gravity_vector=tuple((gvec * g_acc).tolist()),
+                    free_surface_point=tuple(load.get("zero_level", (0.0, 0.0, 0.0))),
+                ) * sign
+            elif ltype == "variable_pressure":
+                p_vals = evaluate_spatial_expression(str(load.get("expression", "0.0")), centroids) * sign
+            else:
+                src_pts = load.get("source_points")
+                src_vals = load.get("source_values")
+                if src_pts is None or src_vals is None:
+                    src_pts, src_vals = load_mapped_csv(str(load.get("csv_path") or ""))
+                p_vals = map_csv_field_to_points(
+                    np.asarray(src_pts, dtype=float),
+                    np.asarray(src_vals, dtype=float),
+                    centroids,
+                    power=float(load.get("power", 2.0)),
+                ) * sign
+            if not getattr(mesh, "cell_blocks", None):
+                from .tet10_geometry import inward_face_quadrature
+
+                nodes, shape_values, vectors = inward_face_quadrature(
+                    mesh, faces, points_override=deformed_coords
+                )
+                local = np.einsum("eqd,qa->ead", vectors, shape_values) * p_vals[:, None, None]
+                np.add.at(total, nodes, local)
+        elif ltype == "body_force":
+            vec = np.asarray(load.get("vector") or [0.0, 0.0, 0.0], dtype=float).reshape(3)
+            if not getattr(mesh, "cell_blocks", None):
+                if points_cells is None:
+                    points_cells = mesh_to_tet10(mesh, []) if quadratic else mesh_to_tet4(mesh, [])
+                from .tet10_geometry import tet_nodal_volume_weights
+
+                nodal_vol = tet_nodal_volume_weights(*points_cells)
+                total += nodal_vol[:, None] * vec[None, :]
     return total
 
 
@@ -831,22 +1006,46 @@ def _check_mesh_connectivity(
     from scipy.sparse import csr_matrix
     from scipy.sparse.csgraph import connected_components
 
-    conn = tet10_connectivity(mesh)
-    if conn is None:
-        raw_t = getattr(mesh, "t", None)
-        if raw_t is None:
-            return
-        conn = np.asarray(raw_t, dtype=int)[:4]
-    else:
-        conn = np.asarray(conn, dtype=int)
-    if conn.ndim != 2 or conn.shape[0] < 4 or conn.shape[1] == 0:
-        return
     n_points = int(np.asarray(mesh.p).shape[1])
     if n_points == 0:
         return
-    k = conn.shape[0]
-    rows = np.tile(conn[0], k - 1)
-    cols = conn[1:].reshape(-1)
+
+    row_parts: list[np.ndarray] = []
+    col_parts: list[np.ndarray] = []
+    active_roots: list[np.ndarray] = []
+
+    cell_blocks = getattr(mesh, "cell_blocks", None)
+    if cell_blocks:
+        for _ctype, block_conn in cell_blocks:
+            arr = np.asarray(block_conn, dtype=int)
+            if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] < 2:
+                continue
+            k = arr.shape[1]
+            r = np.repeat(arr[:, 0], k - 1)
+            c = arr[:, 1:].reshape(-1)
+            row_parts.append(r)
+            col_parts.append(c)
+            active_roots.append(arr[:, 0])
+    else:
+        conn = tet10_connectivity(mesh)
+        if conn is None:
+            raw_t = getattr(mesh, "t", None)
+            if raw_t is None:
+                return
+            conn = np.asarray(raw_t, dtype=int)
+        else:
+            conn = np.asarray(conn, dtype=int)
+        if conn.ndim != 2 or conn.shape[0] < 3 or conn.shape[1] == 0:
+            return
+        k = conn.shape[0]
+        row_parts.append(np.tile(conn[0], k - 1))
+        col_parts.append(conn[1:].reshape(-1))
+        active_roots.append(conn[0])
+
+    if not row_parts:
+        return
+    rows = np.concatenate(row_parts)
+    cols = np.concatenate(col_parts)
     edge_rows = np.concatenate((rows, cols))
     edge_cols = np.concatenate((cols, rows))
     adj = csr_matrix(
@@ -854,7 +1053,7 @@ def _check_mesh_connectivity(
         shape=(n_points, n_points),
     )
     _n_comp, labels = connected_components(adj, directed=False)
-    body_labels = np.unique(labels[conn[0]])
+    body_labels = np.unique(labels[np.concatenate(active_roots)])
     if body_labels.size <= 1:
         return
     supported_0 = np.fromiter(
@@ -880,6 +1079,33 @@ def _el_file_outputs(analysis_type: str) -> str:
     return "S, E, PEEQ, ENER" if analysis_type == "Nonlinear (Plastic)" else "S, E, ENER"
 
 
+def _face_centroids_for_pairs(mesh: Any, faces: list[tuple[int, int]]) -> np.ndarray:
+    """Return ``(len(faces), 3)`` centroids for 1-based ``(elem_id, face_id)`` pairs."""
+    pts = np.asarray(mesh.p, dtype=float).T
+    cell_blocks = getattr(mesh, "cell_blocks", None)
+    if cell_blocks:
+        from .selection import external_solid_face_data
+
+        lookup = {
+            (eid, fid): nodes
+            for nodes, eid, fid in external_solid_face_data(cell_blocks)
+        }
+        out = np.zeros((len(faces), 3), dtype=float)
+        for i, pair in enumerate(faces):
+            fnodes = lookup.get(pair)
+            if fnodes:
+                out[i] = pts[list(fnodes)].mean(axis=0)
+        return out
+    from .selection import TET_FACE_CORNERS
+
+    _, cells = mesh_to_tet4(mesh, [])
+    out = np.zeros((len(faces), 3), dtype=float)
+    for i, (eid, fid) in enumerate(faces):
+        corners = cells[int(eid) - 1, TET_FACE_CORNERS[int(fid) - 1]]
+        out[i] = pts[corners].mean(axis=0)
+    return out
+
+
 def _build_sets_and_step(
     mesh: Any,
     constraints: list[dict],
@@ -894,15 +1120,48 @@ def _build_sets_and_step(
 
     boundary_lines: list[str] = []
     transformed_nodes: set[int] = set()
+    node_transforms: dict[int, np.ndarray] = {}
     constrained_nodes: set[int] = set()
     supported_nodes: set[int] = set()
-    n_points = int(np.asarray(mesh.p).shape[1])
+    mesh_coords = np.asarray(mesh.p, dtype=float).T
+    n_points = int(mesh_coords.shape[0])
     next_element = int(np.asarray(mesh.t).shape[1]) + 1
     next_node = n_points + 1
     spring_count = 0
     for idx, constraint in enumerate(constraints, start=1):
         geoms = dict_geometries(constraint)
         condition = str(constraint.get("condition", "") or "").strip()
+        stype_low = str(constraint.get("support_type") or constraint.get("type") or "").strip().lower()
+        if stype_low in ("compression-only", "compression_only"):
+            if not geoms:
+                raise SolverBackendError(f"Constraint {idx}: Compression-Only support needs CAD faces.")
+            node_ids = nodes_matching_geometries(mesh, geoms) + 1
+            if len(node_ids) == 0:
+                raise SolverBackendError(f"Constraint {idx} did not match any mesh nodes.")
+            from .calculix_elements import emit_gap_elements
+
+            normal = _planar_face_normal(geoms, f"Constraint {idx}")
+            # CalculiX GAPUNI (nodes: surf_n, back_n) closes under compression when n points
+            # OUTWARD from the solid body toward the backing bed (verified on CalculiX 2.23).
+            centroid_face = mesh_coords[node_ids - 1].mean(axis=0)
+            centroid_body = mesh_coords.mean(axis=0)
+            if float(np.dot(normal, centroid_face - centroid_body)) < 0.0:
+                normal = -normal
+            normals_arr = np.repeat(normal[None, :], len(node_ids), axis=0)
+            gap_lines, gap_bcs, next_element, next_node = emit_gap_elements(
+                node_ids.tolist(),
+                normals_arr,
+                elset=f"GAP_{idx}",
+                element_start=next_element,
+                node_start=next_node,
+                clearance=float(constraint.get("gap_clearance", 0.0) or 0.0),
+                spring_stiffness=float(constraint.get("gap_spring_stiffness", 1e7) or 1e7),
+            )
+            model_lines.extend(gap_lines)
+            boundary_lines.extend(gap_bcs)
+            spring_count += len(node_ids)
+            supported_nodes.update(int(n) for n in node_ids)
+            continue
         if is_elastic_support(constraint):
             if not geoms:
                 raise SolverBackendError(f"Constraint {idx}: Elastic Support needs CAD faces.")
@@ -910,11 +1169,37 @@ def _build_sets_and_step(
             if len(node_ids) == 0:
                 raise SolverBackendError(f"Constraint {idx} did not match any mesh nodes.")
             set_name = f"BC_{idx}"
-            springs = elastic_support_springs(mesh, node_ids, geoms, constraint, f"Constraint {idx}")
-            model_lines.extend(elastic_support_deck_lines(springs, set_name, idx, next_element))
-            next_element += int(springs["nodes0"].size)
-            spring_count += int(springs["nodes0"].size)
-            supported_nodes.update(int(n) + 1 for n in springs["nodes0"])
+            ky = float(constraint.get("foundation_stiffness_y", 0.0) or 0.0)
+            kz = float(constraint.get("foundation_stiffness_z", 0.0) or 0.0)
+            stiff_mode = str(constraint.get("stiffness_mode") or "Per Area")
+            if ky > 0.0 or kz > 0.0 or stiff_mode == "Total":
+                from .calculix_constraints import emit_three_axis_springs
+
+                kx = float(constraint.get("foundation_stiffness", 100.0))
+                w_map = (
+                    _consistent_surface_force_weights(mesh, node_ids, geoms)
+                    or _surface_area_weights_from_mesh_selection(geoms)
+                )
+                area_w = np.array([max(float(w_map.get(int(n) - 1, 0.0)), 0.0) for n in node_ids], dtype=float)
+                if float(area_w.sum()) <= 1e-16:
+                    area_w = None
+                s_lines, next_element = emit_three_axis_springs(
+                    node_ids,
+                    (kx, ky, kz),
+                    elset_prefix=f"ELAS_{idx}",
+                    element_start=next_element,
+                    area_weights=area_w,
+                    stiffness_per_area=(stiff_mode == "Per Area"),
+                )
+                model_lines.extend(s_lines)
+                spring_count += len(node_ids)
+                supported_nodes.update(int(n) for n in node_ids)
+            else:
+                springs = elastic_support_springs(mesh, node_ids, geoms, constraint, f"Constraint {idx}")
+                model_lines.extend(elastic_support_deck_lines(springs, set_name, idx, next_element))
+                next_element += int(springs["nodes0"].size)
+                spring_count += int(springs["nodes0"].size)
+                supported_nodes.update(int(n) + 1 for n in springs["nodes0"])
             continue
         if geoms:
             node_ids = nodes_matching_geometries(mesh, geoms) + 1
@@ -941,9 +1226,10 @@ def _build_sets_and_step(
         constrained_nodes.update(int(n) for n in node_ids)
         supported_nodes.update(int(n) for n in node_ids)
 
-        fixed_dofs, transform_lines, uses_transform = _resolve_constraint_dofs_and_transform(
-            constraint, geoms, set_name, f"Constraint {idx}"
+        fixed_dofs, transform_spec = constraint_transform_spec(
+            constraint, geoms, f"Constraint {idx}"
         )
+        uses_transform = transform_spec is not None
         if uses_transform:
             overlap = transformed_nodes.intersection(int(n) for n in node_ids)
             if overlap:
@@ -953,7 +1239,13 @@ def _build_sets_and_step(
                     "CalculiX allows only one local coordinate system (*TRANSFORM) per node."
                 )
             transformed_nodes.update(int(n) for n in node_ids)
-            model_lines.extend(transform_lines)
+            kind, data = transform_spec
+            values = ", ".join(f"{float(v):.12g}" for v in data)
+            model_lines.extend([f"*TRANSFORM, NSET={set_name}, TYPE={kind}", values])
+            nodes0 = np.asarray(node_ids, dtype=int) - 1
+            bases = node_local_basis_matrices(transform_spec, mesh_coords[nodes0])
+            for nid1, basis in zip(node_ids.tolist(), bases):
+                node_transforms[int(nid1)] = basis
 
         disp = constraint.get("displacement", None)
         displacement: np.ndarray | None = None
@@ -1138,9 +1430,73 @@ def _build_sets_and_step(
                 label=f"Pressure load {idx} magnitude",
             )
             dload_lines.append(f"{set_name}, P, {pressure:.12g}")
+        elif ltype in ("hydrostatic_pressure", "variable_pressure", "mapped_pressure"):
+            from .calculix_loads import (
+                emit_per_face_dload_pressures,
+                evaluate_spatial_expression,
+                hydrostatic_face_pressures,
+                load_mapped_csv,
+                map_csv_field_to_points,
+            )
+
+            geoms = dict_geometries(load)
+            if not geoms:
+                raise SolverBackendError(f"Load {idx} ({ltype}) has no selected face geometry.")
+            faces = tet_face_sets_for_geometries(mesh, geoms)
+            if not faces:
+                raise SolverBackendError(f"Load {idx} ({ltype}): no external faces matched.")
+            centroids = _face_centroids_for_pairs(mesh, faces)
+            sign = float(load.get("sign", 1.0) or 1.0)
+            if ltype == "hydrostatic_pressure":
+                gvec = np.asarray(load.get("gravity_dir", (0.0, -1.0, 0.0)), dtype=float)
+                g_acc = float(load.get("gravity_accel", 9810.0))
+                p_vals = hydrostatic_face_pressures(
+                    centroids,
+                    fluid_density=float(load.get("fluid_density", 1e-9)),
+                    gravity_vector=tuple((gvec * g_acc).tolist()),
+                    free_surface_point=tuple(load.get("zero_level", (0.0, 0.0, 0.0))),
+                ) * sign
+            elif ltype == "variable_pressure":
+                p_vals = evaluate_spatial_expression(str(load.get("expression", "0.0")), centroids) * sign
+            else:
+                src_pts = load.get("source_points")
+                src_vals = load.get("source_values")
+                if src_pts is None or src_vals is None:
+                    src_pts, src_vals = load_mapped_csv(str(load.get("csv_path") or ""))
+                p_vals = map_csv_field_to_points(
+                    np.asarray(src_pts, dtype=float),
+                    np.asarray(src_vals, dtype=float),
+                    centroids,
+                    power=float(load.get("power", 2.0)),
+                ) * sign
+            pf_lines = emit_per_face_dload_pressures(faces, p_vals)
+            # Strip *DLOAD header since we append to shared dload_lines
+            dload_lines.extend(pf_lines[1:])
+        elif ltype == "body_force":
+            vec = load.get("vector") or [0.0, 0.0, 0.0]
+            for label_c, val_c in zip(("BX", "BY", "BZ"), vec):
+                if abs(float(val_c)) > 1e-16:
+                    dload_lines.append(f"EALL, {label_c}, {float(val_c):.12g}")
+        elif ltype == "body_temperature":
+            temp_val = finite_float(load.get("temperature", 100.0), label=f"Body temperature {idx}")
+            ref_t = float(load.get("reference_temperature", 20.0))
+            geoms = dict_geometries(load)
+            if geoms:
+                tnodes = nodes_matching_geometries(mesh, geoms) + 1
+                tset = f"TLOAD_{idx}"
+                model_lines.append(f"*NSET, NSET={tset}")
+                model_lines.extend(id_lines(tnodes))
+            else:
+                tset = "NALL_T"
+                model_lines.append(f"*NSET, NSET={tset}, GENERATE")
+                model_lines.append(f"1, {n_points}, 1")
+            model_lines.extend(["*INITIAL CONDITIONS, TYPE=TEMPERATURE", f"{tset}, {ref_t:.12g}"])
+            step_lines.extend(["*TEMPERATURE", f"{tset}, {temp_val:.12g}"])
+            load["_applied_thermal"] = True
         else:
             warnings.append(f"Unsupported CalculiX load type: {ltype}")
 
+    rotate_cloads_for_transforms(cload_totals, node_transforms)
     cload_lines = _aggregate_cload_lines(cload_totals)
     if cload_lines:
         step_lines.append("*CLOAD")
@@ -1148,7 +1504,8 @@ def _build_sets_and_step(
     if dload_lines:
         step_lines.append("*DLOAD")
         step_lines.extend(dload_lines)
-    if not cload_lines and not dload_lines:
+    has_thermal = any(bool(ld.get("_applied_thermal")) for ld in loads)
+    if not cload_lines and not dload_lines and not has_thermal:
         driven = any(
             constraint.get("displacement") is not None
             and any(
@@ -1175,6 +1532,31 @@ def _build_sets_and_step(
     return model_lines, step_lines
 
 
+def _uses_advanced_material(material: dict[str, Any]) -> bool:
+    if str(material.get("elasticity_model") or "Isotropic") != "Isotropic":
+        return True
+    if str(material.get("plastic_hardening") or "Isotropic").upper() != "ISOTROPIC":
+        return True
+    return any(
+        bool(material.get(key))
+        for key in (
+            "elastic_table",
+            "plastic_table",
+            "flow_curve",
+            "hyperelastic_coeffs",
+            "thermal_expansion",
+            "expansion_table",
+            "thermal_conductivity",
+            "conductivity_table",
+            "specific_heat",
+            "specific_heat_table",
+            "damping_alpha",
+            "damping_beta",
+            "orientation",
+        )
+    )
+
+
 def _material_block(
     material: dict,
     *,
@@ -1182,21 +1564,23 @@ def _material_block(
     material_name: str = "MAT1",
     element_set: str = "EALL",
     include_solid_section: bool = True,
+    section_thickness: float | None = None,
 ) -> list[str]:
-    """Write the material model selected explicitly by the solver study.
+    """Write the material model selected explicitly by the solver study."""
+    if _uses_advanced_material(material):
+        from pylcss.cae.solver_backends.calculix_materials import emit_material_cards
 
-    Yield strength remains available as an allowable in a linear study.  When
-    ``include_plasticity`` is true, it emits a bilinear isotropic-hardening
-    ``*PLASTIC`` table versus **equivalent plastic strain** ``ε_p``:
+        lines = emit_material_cards(
+            material,
+            material_name=material_name,
+            element_set=element_set,
+            include_plasticity=include_plasticity,
+            include_solid_section=include_solid_section,
+            section_thickness=section_thickness,
+        )
+        lines.append("")
+        return lines
 
-        H = E · E_t / (E - E_t)
-        σ_y(0)   = yield_strength
-        σ_y(ε*)  = yield_strength + H · ε*    (ε* = 10.0)
-
-    When ``tangent_modulus == 0``, ideal plasticity (single row at ``ε_p = 0``)
-    is emitted.  When ``include_plasticity`` is false, only the elastic law is
-    written, irrespective of the allowable yield-strength value.
-    """
     validate_isotropic_material(material, require_yield=include_plasticity)
     e = positive_float(
         material.get("E", 210000.0),
@@ -1238,14 +1622,14 @@ def _material_block(
         lines.append("*PLASTIC, HARDENING=ISOTROPIC")
         lines.append(f"{sigma_y:.12g}, 0.0")
         if et > 0.0:
-            # CalculiX *PLASTIC takes yield stress vs equivalent plastic strain,
-            # so convert total-strain tangent modulus E_t to plastic modulus H.
             hardening_modulus = (e * et) / (e - et)
             eps_anchor = 10.0
             sigma_anchor = sigma_y + hardening_modulus * eps_anchor
             lines.append(f"{sigma_anchor:.12g}, {eps_anchor:.6g}")
     if include_solid_section:
         lines.append(f"*SOLID SECTION, ELSET={element_set}, MATERIAL={material_name}")
+        if section_thickness is not None and float(section_thickness) > 0.0:
+            lines.append(f"{float(section_thickness):.12g}")
     lines.append("")
     return lines
 
@@ -1254,54 +1638,99 @@ def _material_block(
 # compiled direct solver (PaStiX in the bundled Windows ccx_static.exe,
 # PARDISO in MKL-linked builds, SPOOLES on SPOOLES-only Linux/macOS builds).
 # Forcing SOLVER=SPOOLES exhausts memory (0xC0000005) on large C3D10 meshes.
+EQUATION_SOLVER_MAP = {
+    "Default": "",
+    "PaStiX": "PASTIX",
+    "Pardiso": "PARDISO",
+    "SPOOLES": "SPOOLES",
+    "Iterative Scaling": "ITERATIVE SCALING",
+    "Iterative Cholesky": "ITERATIVE CHOLESKY",
+}
+
+
+def format_equation_solver_param(solver_name: str | None) -> str:
+    """Return ``', SOLVER=...'`` suffix for CalculiX step procedures, or empty string."""
+    key = str(solver_name or "Default").strip()
+    mapped = EQUATION_SOLVER_MAP.get(key, key.upper() if key and key.upper() != "DEFAULT" else "")
+    return f", SOLVER={mapped}" if mapped else ""
+
+
+def emit_controls_cards(controls: dict[str, Any] | None) -> list[str]:
+    """Emit CalculiX ``*CONTROLS`` cards for time incrementation, field, contact, or line search."""
+    if not isinstance(controls, dict) or not controls:
+        return []
+    lines: list[str] = []
+    if controls.get("reset"):
+        lines.append("*CONTROLS, RESET")
+    ti = controls.get("time_incrementation")
+    if isinstance(ti, (list, tuple)) and ti:
+        lines.append("*CONTROLS, PARAMETERS=TIME INCREMENTATION")
+        vals = [("" if v is None else f"{v}") for v in ti]
+        lines.append(", ".join(vals[:8]))
+        if len(vals) > 8:
+            lines.append(", ".join(vals[8:16]))
+    fld = controls.get("field")
+    if isinstance(fld, (list, tuple)) and fld:
+        lines.append("*CONTROLS, PARAMETERS=FIELD")
+        vals = [("" if v is None else f"{v}") for v in fld]
+        lines.append(", ".join(vals[:8]))
+    cnt = controls.get("contact")
+    if isinstance(cnt, (list, tuple)) and cnt:
+        lines.append("*CONTROLS, PARAMETERS=CONTACT")
+        vals = [("" if v is None else f"{v}") for v in cnt]
+        lines.append(", ".join(vals[:8]))
+    ls = controls.get("line_search")
+    if isinstance(ls, (list, tuple)) and ls:
+        lines.append("*CONTROLS, PARAMETERS=LINE SEARCH")
+        vals = [("" if v is None else f"{v}") for v in ls]
+        lines.append(", ".join(vals[:5]))
+    return lines
+
+
 def _step_header(
     analysis_type: str,
     *,
     step_controls: dict[str, Any] | None = None,
     force_incremented: bool = False,
 ) -> list[str]:
-    """Return the *STEP / *STATIC header lines for the requested analysis.
-
-    ``analysis_type``:
-      - ``'Linear'``                 -> ``*STEP`` + single-increment ``*STATIC``
-        (or stepped without ``NLGEOM`` when ``force_incremented`` is set for contact)
-      - ``'Nonlinear (Geometric)'``  -> ``*STEP, NLGEOM`` + incremented ``*STATIC``
-      - ``'Nonlinear (Plastic)'``    -> same as Geometric (CalculiX auto-enables
-                                       NLGEOM when *PLASTIC is present, and writing
-                                       it explicitly keeps intent readable in the deck)
-    """
+    """Return the *STEP / *STATIC header lines for the requested analysis."""
     ctrl = step_controls if isinstance(step_controls, dict) else {}
+    solver_suffix = format_equation_solver_param(ctrl.get("equation_solver"))
+    controls_lines = emit_controls_cards(ctrl.get("controls"))
+    direct_suffix = ", DIRECT" if ctrl.get("direct") else ""
     if analysis_type == "Linear" and not force_incremented:
-        return ["*STEP", "*STATIC"]
+        return ["*STEP", f"*STATIC{solver_suffix}{direct_suffix}", *controls_lines]
     max_inc = integer(
         ctrl.get("max_increments", 200),
         label="Maximum increments",
         minimum=1,
         maximum=100_000,
     )
+    time_period = positive_float(ctrl.get("time_period", 1.0), label="Step time period")
     init_inc = positive_float(
-        ctrl.get("initial_increment", 0.1 if analysis_type != "Linear" else 0.25),
+        ctrl.get("initial_increment", 0.1 * time_period if analysis_type != "Linear" else 0.25 * time_period),
         label="Initial increment",
     )
     min_inc = positive_float(
-        ctrl.get("min_increment", 1e-5),
+        ctrl.get("min_increment", 1e-5 * time_period),
         label="Minimum increment",
     )
     max_step = positive_float(
-        ctrl.get("max_increment", 1.0),
+        ctrl.get("max_increment", time_period),
         label="Maximum increment",
     )
-    if init_inc > 1.0:
-        raise SolverBackendError("Initial increment must not exceed total step time (1.0).")
-    if min_inc > init_inc:
+    if init_inc > time_period + 1e-12:
+        raise SolverBackendError(f"Initial increment must not exceed total step time ({time_period:g}).")
+    if min_inc > init_inc + 1e-12:
         raise SolverBackendError("Minimum increment must not exceed initial increment.")
-    if max_step < init_inc or max_step > 1.0:
-        raise SolverBackendError("Maximum increment must be between initial increment and 1.0.")
+    if max_step < init_inc - 1e-12 or max_step > time_period + 1e-12:
+        raise SolverBackendError(f"Maximum increment must be between initial increment and {time_period:g}.")
     nlgeom = ", NLGEOM" if analysis_type != "Linear" else ""
     return [
         f"*STEP{nlgeom}, INC={max_inc}",
-        "*STATIC",
-        f"{init_inc:.12g}, 1.0, {min_inc:.12g}, {max_step:.12g}",
+        f"*STATIC{solver_suffix}{direct_suffix}",
+        f"{init_inc:.12g}, {time_period:.12g}, {min_inc:.12g}, {max_step:.12g}",
+        *controls_lines,
     ]
 
 
@@ -1314,22 +1743,40 @@ def _build_input_deck(
     analysis_type: str = "Linear",
     step_controls: dict[str, Any] | None = None,
 ) -> str:
-    """Create a CalculiX input deck.
+    """Create a CalculiX input deck (Tet4, Tet10, Tet10T, Hex8/20, Wedge6/15)."""
+    from pylcss.cae.solver_backends.calculix_elements import map_cell_type_to_calculix
 
-    ``analysis_type`` explicitly selects linear, geometric-nonlinear, or
-    plastic-nonlinear static behavior.  Merely defining a yield strength must
-    not change the constitutive model.
-    """
-    # A 10-row connectivity is a quadratic (C3D10) mesh — emit it verbatim;
-    # anything else is treated as linear C3D4 (mesh_to_tet4 downgrades higher
-    # orders to their corner nodes, preserving the prior behaviour).
-    quadratic = tet10_connectivity(mesh) is not None
-    if quadratic:
-        points, tets = mesh_to_tet10(mesh, warnings, check_jacobians=True)
-        elem_type = "C3D10"
+    cell_blocks = getattr(mesh, "cell_blocks", None)
+    if cell_blocks and not hasattr(mesh, "shell_thickness"):
+        points = np.asarray(mesh.p, dtype=float).T
+        elem_blocks: list[tuple[str, np.ndarray]] = []
+        reduced = bool(getattr(mesh, "reduced_integration", False))
+        incomp = bool(getattr(mesh, "incompatible_modes", False))
+        mod_tet = getattr(mesh, "calculix_element_type", "") == "C3D10T"
+        mspace = str(getattr(mesh, "model_space", "3D") or "3D")
+        for ctype, conn in cell_blocks:
+            ccx_type = (
+                ctype
+                if str(ctype).upper().startswith(("C3D", "CPS", "CPE", "CAX"))
+                else map_cell_type_to_calculix(
+                    ctype,
+                    model_space=mspace,
+                    reduced_integration=reduced,
+                    incompatible_modes=incomp,
+                    modified_tet=mod_tet,
+                )
+            )
+            elem_blocks.append((ccx_type, np.asarray(conn, dtype=int)))
     else:
-        points, tets = mesh_to_tet4(mesh, warnings)
-        elem_type = "C3D4"
+        quadratic = tet10_connectivity(mesh) is not None
+        if quadratic:
+            points, tets = mesh_to_tet10(mesh, warnings, check_jacobians=True)
+            elem_type = str(getattr(mesh, "calculix_element_type", "") or "C3D10")
+        else:
+            points, tets = mesh_to_tet4(mesh, warnings)
+            elem_type = "C3D4"
+        elem_blocks = [(elem_type, tets)]
+
     model_lines, step_lines = _build_sets_and_step(
         mesh,
         constraints,
@@ -1347,15 +1794,20 @@ def _build_input_deck(
     for idx, xyz in enumerate(points, start=1):
         lines.append(f"{idx}, {xyz[0]:.12g}, {xyz[1]:.12g}, {xyz[2]:.12g}")
 
-    lines.append(f"*ELEMENT, TYPE={elem_type}, ELSET=EALL")
-    for idx, conn in enumerate(tets, start=1):
-        node_ids = ", ".join(str(int(v) + 1) for v in conn)
-        lines.append(f"{idx}, {node_ids}")
+    from pylcss.cae.solver_backends.calculix_elements import format_element_card_lines
+
+    elem_id = 1
+    for etype, conn_arr in elem_blocks:
+        lines.append(f"*ELEMENT, TYPE={etype}, ELSET=EALL")
+        for conn in conn_arr:
+            lines.extend(format_element_card_lines(elem_id, [int(v) + 1 for v in conn]))
+            elem_id += 1
 
     lines.extend(
         _material_block(
             material,
             include_plasticity=analysis_type == "Nonlinear (Plastic)" and material.get("plastic", True),
+            section_thickness=getattr(mesh, "plane_stress_thickness", None),
         )
     )
     lines.extend(model_lines)

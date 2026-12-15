@@ -48,6 +48,13 @@ class MeshQualityReport(TypedDict):
     p05_quad_jacobian_ratio: NotRequired[float]
     min_quad_angle_deg: NotRequired[float]
     max_quad_angle_deg: NotRequired[float]
+    min_scaled_jacobian: NotRequired[float]
+    mean_scaled_jacobian: NotRequired[float]
+    max_skewness: NotRequired[float]
+    max_aspect_ratio: NotRequired[float]
+    element_scaled_jacobian: NotRequired[np.ndarray]
+    element_aspect_ratio: NotRequired[np.ndarray]
+    element_skewness: NotRequired[np.ndarray]
     worst_element_indices: NotRequired[list[int]]
 
 
@@ -74,14 +81,167 @@ def _empty_report(kind: str, nodes: int, elements: int) -> MeshQualityReport:
     }
 
 
+_HEX_CORNERS = (
+    (0, 1, 3, 4), (1, 2, 0, 5), (2, 3, 1, 6), (3, 0, 2, 7),
+    (4, 7, 5, 0), (5, 4, 6, 1), (6, 5, 7, 2), (7, 6, 4, 3),
+)
+_HEX_EDGES = (
+    (0, 1), (1, 2), (2, 3), (3, 0),
+    (4, 5), (5, 6), (6, 7), (7, 4),
+    (0, 4), (1, 5), (2, 6), (3, 7),
+)
+_WEDGE_CORNERS = (
+    (0, 1, 2, 3), (1, 2, 0, 4), (2, 0, 1, 5),
+    (3, 5, 4, 0), (4, 3, 5, 1), (5, 4, 3, 2),
+)
+_WEDGE_EDGES = (
+    (0, 1), (1, 2), (2, 0), (3, 4), (4, 5), (5, 3), (0, 3), (1, 4), (2, 5),
+)
+
+
+def _assess_cell_blocks_quality(
+    points: np.ndarray, cell_blocks: list[tuple[str, np.ndarray]]
+) -> MeshQualityReport:
+    """Assess Scaled Jacobian, aspect ratio, and skewness for multi-element meshes (Hex, Wedge, Tet, Line3)."""
+    pts = points[:3].T  # (N, 3)
+    n_nodes = pts.shape[0]
+    total_el = sum(len(c) for _, c in cell_blocks)
+    names = " + ".join(sorted({str(ct) for ct, _ in cell_blocks}))
+    if total_el == 0 or n_nodes == 0:
+        return _empty_report(names or "solid", n_nodes, total_el)
+
+    # Line / Line3 beams
+    if all(str(ct).lower().startswith(("line", "b3", "t3")) for ct, _ in cell_blocks):
+        lengths_all = []
+        for _, conn in cell_blocks:
+            arr = np.asarray(conn, dtype=int)
+            lengths_all.append(np.linalg.norm(pts[arr[:, 1]] - pts[arr[:, 0]], axis=1))
+        lengths = np.concatenate(lengths_all)
+        valid = np.isfinite(lengths) & (lengths > 0.0)
+        report = _empty_report("line", n_nodes, total_el)
+        if valid.all():
+            report.update(
+                valid_element_count=total_el, degenerate_element_count=0, solver_ready=True,
+                min_mean_ratio=1.0, p05_mean_ratio=1.0, mean_mean_ratio=1.0, max_edge_ratio=1.0,
+                min_scaled_jacobian=1.0, mean_scaled_jacobian=1.0, max_skewness=0.0, max_aspect_ratio=1.0,
+                assessment="Valid beam segments", worst_element_indices=[],
+            )
+        return report
+
+    sj_list: list[np.ndarray] = []
+    ar_list: list[np.ndarray] = []
+    sk_list: list[np.ndarray] = []
+
+    for ctype, conn in cell_blocks:
+        arr = np.asarray(conn, dtype=int)
+        cname = str(ctype).lower()
+        if cname.startswith(("hex", "c3d8", "c3d20")):
+            c_pts = pts[arr[:, :8]]
+            corner_sj = []
+            for o, a, b, c in _HEX_CORNERS:
+                v1 = c_pts[:, a] - c_pts[:, o]
+                v2 = c_pts[:, b] - c_pts[:, o]
+                v3 = c_pts[:, c] - c_pts[:, o]
+                denom = (
+                    np.linalg.norm(v1, axis=1)
+                    * np.linalg.norm(v2, axis=1)
+                    * np.linalg.norm(v3, axis=1)
+                )
+                det = np.einsum("ij,ij->i", v1, np.cross(v2, v3))
+                corner_sj.append(np.divide(det, denom, out=np.zeros_like(det), where=denom > 1e-30))
+            sj = np.min(np.stack(corner_sj, axis=1), axis=1)
+            el_edges = np.stack([np.linalg.norm(c_pts[:, j] - c_pts[:, i], axis=1) for i, j in _HEX_EDGES], axis=1)
+            ar = np.divide(el_edges.max(axis=1), el_edges.min(axis=1), out=np.full(len(arr), np.inf), where=el_edges.min(axis=1) > 1e-30)
+            sk = np.clip(1.0 - np.abs(sj), 0.0, 1.0)
+        elif cname.startswith(("wedge", "c3d6", "c3d15")):
+            c_pts = pts[arr[:, :6]]
+            corner_sj = []
+            for o, a, b, c in _WEDGE_CORNERS:
+                v1 = c_pts[:, a] - c_pts[:, o]
+                v2 = c_pts[:, b] - c_pts[:, o]
+                v3 = c_pts[:, c] - c_pts[:, o]
+                denom = np.linalg.norm(v1, axis=1) * np.linalg.norm(v2, axis=1) * np.linalg.norm(v3, axis=1)
+                det = np.einsum("ij,ij->i", v1, np.cross(v2, v3))
+                # Ideal equilateral wedge corner sin(60°) = sqrt(3)/2
+                corner_sj.append(np.divide(det, denom * (np.sqrt(3.0) / 2.0), out=np.zeros_like(det), where=denom > 1e-30))
+            sj = np.clip(np.min(np.stack(corner_sj, axis=1), axis=1), -1.0, 1.0)
+            el_edges = np.stack([np.linalg.norm(c_pts[:, j] - c_pts[:, i], axis=1) for i, j in _WEDGE_EDGES], axis=1)
+            # Degenerate pyramid-wedges have one zero-length collapsed apex edge; ignore zero edges for AR
+            pos_edges = np.where(el_edges > 1e-12, el_edges, np.nan)
+            ar = np.nanmax(pos_edges, axis=1) / np.maximum(np.nanmin(pos_edges, axis=1), 1e-30)
+            sk = np.clip(1.0 - np.abs(sj), 0.0, 1.0)
+        elif cname.startswith(("tetra", "c3d4", "c3d10")):
+            c_pts = pts[arr[:, :4]]
+            e_vecs = c_pts[:, _TET_EDGES[:, 1], :] - c_pts[:, _TET_EDGES[:, 0], :]
+            e_len = np.linalg.norm(e_vecs, axis=2)
+            ar = np.divide(e_len.max(axis=1), e_len.min(axis=1), out=np.full(len(arr), np.inf), where=e_len.min(axis=1) > 1e-30)
+            v1 = c_pts[:, 1] - c_pts[:, 0]
+            v2 = c_pts[:, 2] - c_pts[:, 0]
+            v3 = c_pts[:, 3] - c_pts[:, 0]
+            det = np.abs(np.einsum("ij,ij->i", v1, np.cross(v2, v3)))
+            denom = np.linalg.norm(v1, axis=1) * np.linalg.norm(v2, axis=1) * np.linalg.norm(v3, axis=1)
+            sj = np.clip(np.divide(det * np.sqrt(2.0), denom, out=np.zeros_like(det), where=denom > 1e-30), 0.0, 1.0)
+            sk = np.clip(1.0 - sj, 0.0, 1.0)
+        else:
+            sj = np.ones(len(arr), dtype=float)
+            ar = np.ones(len(arr), dtype=float)
+            sk = np.zeros(len(arr), dtype=float)
+        sj_list.append(sj)
+        ar_list.append(ar)
+        sk_list.append(sk)
+
+    all_sj = np.concatenate(sj_list)
+    all_ar = np.concatenate(ar_list)
+    all_sk = np.concatenate(sk_list)
+    valid = np.isfinite(all_sj) & np.isfinite(all_ar) & (all_sj > 1e-6)
+    n_valid = int(np.count_nonzero(valid))
+    degen = total_el - n_valid
+    min_sj = float(np.min(all_sj[valid])) if n_valid else 0.0
+    p05_sj = float(np.percentile(all_sj[valid], 5.0)) if n_valid else 0.0
+    mean_sj = float(np.mean(all_sj[valid])) if n_valid else 0.0
+    max_ar = float(np.max(all_ar[valid])) if n_valid else float("inf")
+    max_sk = float(np.max(all_sk[valid])) if n_valid else 1.0
+    solver_ready = degen == 0 and min_sj > 1e-6
+    assessment = (
+        "Acceptable structured/solid mesh"
+        if solver_ready and p05_sj >= 0.2
+        else ("Marginal element quality; inspect worst elements" if solver_ready else "Rejected: inverted or collapsed elements")
+    )
+    return {
+        "element_type": names,
+        "node_count": n_nodes,
+        "element_count": total_el,
+        "valid_element_count": n_valid,
+        "degenerate_element_count": degen,
+        "min_mean_ratio": min_sj,
+        "p05_mean_ratio": p05_sj,
+        "mean_mean_ratio": mean_sj,
+        "max_edge_ratio": max_ar,
+        "min_scaled_jacobian": min_sj,
+        "mean_scaled_jacobian": mean_sj,
+        "max_skewness": max_sk,
+        "max_aspect_ratio": max_ar,
+        "element_scaled_jacobian": all_sj,
+        "element_aspect_ratio": all_ar,
+        "element_skewness": all_sk,
+        "solver_ready": bool(solver_ready),
+        "assessment": assessment,
+        "worst_element_indices": np.argsort(np.where(valid, all_sj, -np.inf), kind="stable")[:8].tolist(),
+    }
+
+
 def assess_mesh_quality(mesh: MeshLike) -> MeshQualityReport:
-    """Assess corner shape and certify the isoparametric Jacobian of Tet10 cells."""
+    """Assess corner shape and certify the isoparametric Jacobian of solid/shell/beam cells."""
     points = np.asarray(getattr(mesh, "p", None), dtype=float)
     connectivity = np.asarray(getattr(mesh, "t", None), dtype=int)
     if points.ndim != 2 or connectivity.ndim != 2:
         raise ValueError("Mesh quality requires two-dimensional p and t arrays.")
     if points.shape[0] < 3:
         raise ValueError("Mesh quality requires three-dimensional node coordinates.")
+
+    cell_blocks = getattr(mesh, "cell_blocks", None)
+    if cell_blocks and not hasattr(mesh, "shell_thickness"):
+        return _assess_cell_blocks_quality(points, cell_blocks)
 
     nodes = int(points.shape[1])
     elements = int(connectivity.shape[1])
@@ -197,6 +357,13 @@ def assess_mesh_quality(mesh: MeshLike) -> MeshQualityReport:
         "p05_mean_ratio": p05,
         "mean_mean_ratio": mean,
         "max_edge_ratio": maximum_edge_ratio,
+        "min_scaled_jacobian": minimum,
+        "mean_scaled_jacobian": mean,
+        "max_skewness": float(np.max(1.0 - valid_quality)),
+        "max_aspect_ratio": maximum_edge_ratio,
+        "element_scaled_jacobian": np.clip(mean_ratio, 0.0, 1.0),
+        "element_aspect_ratio": edge_ratio,
+        "element_skewness": np.clip(1.0 - np.clip(mean_ratio, 0.0, 1.0), 0.0, 1.0),
         "solver_ready": bool(solver_ready),
         "assessment": assessment,
         "worst_element_indices": np.argsort(np.where(valid, mean_ratio, -np.inf), kind="stable")[:8].tolist(),

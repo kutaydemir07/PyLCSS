@@ -74,11 +74,41 @@ def _same_number(first: Any, second: Any) -> bool:
     return math.isclose(a, b, rel_tol=1e-12, abs_tol=1e-18)
 
 
-# FEA material law: linear elastic, or yield with a bilinear hardening slope.
-FEA_PLASTICITY_MODELS = ("Linear Elastic", "Bilinear Isotropic Hardening")
-# Basis of the FEA safety factor: yield for ductile metals; the tensile (and
-# compressive) strength for brittle materials such as cast iron or ceramics.
-FAILURE_CRITERIA = ("Von Mises (Ductile)", "Maximum Principal Stress (Brittle)", "Mohr-Coulomb (Brittle)")
+# FEA material law: linear elastic, bilinear, or multi-linear tabular hardening.
+FEA_PLASTICITY_MODELS = (
+    "Linear Elastic",
+    "Bilinear Isotropic Hardening",
+    "Tabular Plasticity",
+)
+FEA_ELASTICITY_MODELS = (
+    "Isotropic",
+    "Engineering Constants",
+    "Orthotropic",
+    "Lamina",
+    "Anisotropic",
+    "Hyperelastic",
+)
+FEA_HYPERELASTIC_MODELS = (
+    "Neo-Hookean",
+    "Mooney-Rivlin",
+    "Yeoh",
+    "Ogden",
+    "Arruda-Boyce",
+    "Polynomial",
+    "Reduced Polynomial",
+)
+FEA_HARDENING_LAWS = ("Isotropic", "Kinematic", "Combined")
+# Basis of the FEA safety factor: yield for ductile metals; tensile/compressive
+# strengths for brittle materials; ply criteria for orthotropic/composite laminates.
+FAILURE_CRITERIA = (
+    "Von Mises (Ductile)",
+    "Maximum Principal Stress (Brittle)",
+    "Mohr-Coulomb (Brittle)",
+    "Tsai-Wu (Composite)",
+    "Tsai-Hill (Composite)",
+    "Hashin (Composite)",
+    "Max Stress (Composite)",
+)
 
 
 class MaterialSettings(SettingsBlock):
@@ -89,17 +119,52 @@ class MaterialSettings(SettingsBlock):
 
     def declare(self) -> None:
         self.create_property("preset", "Steel (Structural)", widget_type="combo", items=MATERIAL_PRESETS)
+        self.create_property("elasticity_model", "Isotropic", widget_type="combo", items=FEA_ELASTICITY_MODELS)
         self.create_property("youngs_modulus", 210000.0, widget_type="float")
         self.create_property("poissons_ratio", 0.3, widget_type="float")
         self.create_property("density", 7.85e-9, widget_type="float")
-        # Yield is an allowable in a linear study. It becomes a bilinear
-        # hardening law with FEA plasticity on, and always in an impact study.
+        # Engineering Constants / Orthotropic / Lamina moduli
+        self.create_property("E1", 140000.0, widget_type="float")
+        self.create_property("E2", 10000.0, widget_type="float")
+        self.create_property("E3", 10000.0, widget_type="float")
+        self.create_property("nu12", 0.3, widget_type="float")
+        self.create_property("nu13", 0.3, widget_type="float")
+        self.create_property("nu23", 0.4, widget_type="float")
+        self.create_property("G12", 5000.0, widget_type="float")
+        self.create_property("G13", 5000.0, widget_type="float")
+        self.create_property("G23", 3500.0, widget_type="float")
+        # Optional temperature-dependent elastic table [(E, nu, T), ...]
+        self.create_property("elastic_table", [], widget_type="curve")
+        # Hyperelastic parameters
+        self.create_property("hyperelastic_model", "Neo-Hookean", widget_type="combo", items=FEA_HYPERELASTIC_MODELS)
+        self.create_property("hyperelastic_order", 1, widget_type="int")
+        self.create_property("hyperelastic_coeffs", "0.5, 0.02", widget_type="text")
+        # Yield & Plasticity
         self.create_property("yield_strength", 0.0, widget_type="float")
         self.create_property("tangent_modulus", 0.0, widget_type="float")
         self.create_property("plasticity", "Linear Elastic", widget_type="combo", items=FEA_PLASTICITY_MODELS)
+        self.create_property("plastic_hardening", "Isotropic", widget_type="combo", items=FEA_HARDENING_LAWS)
+        self.create_property("plastic_table", [], widget_type="curve")
+        # Thermal properties (mm-N-s-C-mW consistent: k in mW/(mm*K) or W/(m*K), cp in mJ/(tonne*K))
+        self.create_property("thermal_expansion", 0.0, widget_type="float")
+        self.create_property("expansion_zero_temp", 20.0, widget_type="float")
+        self.create_property("thermal_conductivity", 0.0, widget_type="float")
+        self.create_property("specific_heat", 0.0, widget_type="float")
+        # Rayleigh Damping
+        self.create_property("damping_alpha", 0.0, widget_type="float")
+        self.create_property("damping_beta", 0.0, widget_type="float")
+        # Material Orientation (linked to named CoordinateSystem or custom)
+        self.create_property("orientation_csys", "", widget_type="text")
+        # Failure criteria & strengths
         self.create_property("failure_criterion", FAILURE_CRITERIA[0], widget_type="combo", items=FAILURE_CRITERIA)
         self.create_property("tensile_strength", 0.0, widget_type="float")
         self.create_property("compressive_strength", 0.0, widget_type="float")
+        # Composite ply allowable strengths
+        self.create_property("comp_xt", 1500.0, widget_type="float")
+        self.create_property("comp_xc", 1200.0, widget_type="float")
+        self.create_property("comp_yt", 50.0, widget_type="float")
+        self.create_property("comp_yc", 200.0, widget_type="float")
+        self.create_property("comp_s12", 70.0, widget_type="float")
         add_impact_material_properties(self)
 
     def update(self, values: dict[str, Any]) -> list[str]:
@@ -162,6 +227,7 @@ class MaterialSettings(SettingsBlock):
 
     def structural_payload(self) -> dict[str, Any]:
         """Material dictionary for CalculiX and topology optimization."""
+        elast_model = str(self.get_property("elasticity_model") or "Isotropic").strip()
         E, nu, rho = self.elastic_constants()
         try:
             sigma_y = float(self.get_property("yield_strength") or 0.0)
@@ -172,16 +238,53 @@ class MaterialSettings(SettingsBlock):
             raise StudyError("Yield strength and tangent modulus cannot be negative.")
         if sigma_y > 0.0 and Et >= E:
             raise StudyError("Tangent modulus must be smaller than Young's modulus.")
-        plastic = str(self.get_property("plasticity") or "") == "Bilinear Isotropic Hardening"
-        if plastic and sigma_y <= 0.0:
+        plast_mode = str(self.get_property("plasticity") or "Linear Elastic")
+        plastic_table = list(self.get_property("plastic_table") or [])
+        plastic = plast_mode in {"Bilinear Isotropic Hardening", "Tabular Plasticity"}
+        if plast_mode == "Bilinear Isotropic Hardening" and sigma_y <= 0.0:
             raise StudyError("Bilinear isotropic hardening needs a yield strength greater than zero.")
-        payload = {"name": str(self.get_property("preset") or "Custom"), "E": E, "nu": nu, "rho": rho,
-                   "plastic": plastic}
+        if plast_mode == "Tabular Plasticity" and not plastic_table:
+            raise StudyError("Tabular plasticity needs at least one (stress, plastic strain) point.")
+        payload: dict[str, Any] = {
+            "name": str(self.get_property("preset") or "Custom"),
+            "elasticity_model": elast_model,
+            "E": E,
+            "nu": nu,
+            "rho": rho,
+            "plastic": plastic,
+            "plastic_hardening": str(self.get_property("plastic_hardening") or "Isotropic"),
+        }
+        if plast_mode == "Tabular Plasticity":
+            payload["plastic_table"] = plastic_table
         if sigma_y > 0.0:
             payload["yield_strength"] = sigma_y
             payload["tangent_modulus"] = Et
+        if elast_model in {"Engineering Constants", "Lamina"}:
+            for key in ("E1", "E2", "E3", "nu12", "nu13", "nu23", "G12", "G13", "G23"):
+                payload[key] = float(self.get_property(key))
+        elif elast_model == "Hyperelastic":
+            raw_c = self.get_property("hyperelastic_coeffs")
+            if isinstance(raw_c, str):
+                coeffs = [float(tok.strip()) for tok in raw_c.split(",") if tok.strip()]
+            else:
+                coeffs = [float(v) for v in (raw_c or ())]
+            payload["hyperelastic_model"] = str(self.get_property("hyperelastic_model") or "Neo-Hookean")
+            payload["hyperelastic_order"] = int(self.get_property("hyperelastic_order") or 1)
+            payload["hyperelastic_coeffs"] = coeffs
+        elastic_table = list(self.get_property("elastic_table") or [])
+        if elastic_table:
+            payload["elastic_table"] = elastic_table
+        for tkey in ("thermal_expansion", "thermal_conductivity", "specific_heat", "damping_alpha", "damping_beta"):
+            val = float(self.get_property(tkey) or 0.0)
+            if val != 0.0:
+                payload[tkey] = val
+        if payload.get("thermal_expansion"):
+            payload["expansion_zero_temp"] = float(self.get_property("expansion_zero_temp") or 20.0)
+        csys_name = str(self.get_property("orientation_csys") or "").strip()
+        if csys_name:
+            payload["orientation_csys"] = csys_name
         criterion = str(self.get_property("failure_criterion") or FAILURE_CRITERIA[0])
-        if criterion != FAILURE_CRITERIA[0]:
+        if criterion.endswith("(Brittle)"):
             try:
                 tensile = float(self.get_property("tensile_strength") or 0.0)
                 compressive = float(self.get_property("compressive_strength") or 0.0)
@@ -195,6 +298,15 @@ class MaterialSettings(SettingsBlock):
             payload["tensile_strength"] = tensile
             if compressive > 0.0:
                 payload["compressive_strength"] = compressive
+        elif criterion.endswith("(Composite)"):
+            payload["failure_criterion"] = criterion
+            payload["composite_strengths"] = {
+                "Xt": float(self.get_property("comp_xt") or 1500.0),
+                "Xc": float(self.get_property("comp_xc") or 1200.0),
+                "Yt": float(self.get_property("comp_yt") or 50.0),
+                "Yc": float(self.get_property("comp_yc") or 200.0),
+                "S12": float(self.get_property("comp_s12") or 70.0),
+            }
         return payload
 
     def impact_payload(self) -> dict[str, Any]:

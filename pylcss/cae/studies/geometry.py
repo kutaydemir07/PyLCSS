@@ -29,11 +29,12 @@ GEOMETRY_SOURCES = (
     "CadQuery Script",
     "CAD File",
     "Mesh File",
+    "FEA Mesh File",
     "Shell Mesh (NPZ)",
     "FreeCAD Part",
 )
 # Sources whose analysis representation is a mesh rather than a CAD solid.
-MESH_SOURCES = frozenset({"Mesh File", "Shell Mesh (NPZ)"})
+MESH_SOURCES = frozenset({"Mesh File", "FEA Mesh File", "Shell Mesh (NPZ)"})
 
 DEFAULT_CADQUERY_CODE = """# Names available: cq, math, np, params and every parameter below.
 # Assign the part to `result`.
@@ -185,6 +186,7 @@ def build_part_geometry(settings: GeometrySettings) -> Any:
         "CadQuery Script": _build_cadquery,
         "CAD File": _import_file,
         "Mesh File": _import_file,
+        "FEA Mesh File": _load_fea_mesh_file,
         "Shell Mesh (NPZ)": _load_npz_shell_mesh,
         "FreeCAD Part": _load_freecad_part,
     }
@@ -539,6 +541,19 @@ def _load_freecad_part(settings: GeometrySettings) -> Any:
             "FreeCAD did not confirm the updated aliases: " + ", ".join(mismatched)
         )
     return imported.shape
+
+
+def _load_fea_mesh_file(settings: GeometrySettings) -> Any:
+    """Import an FEA volume or shell mesh (.inp, .msh, .unv, .vtk, .vtu)."""
+    from pylcss.cae.solver_backends.calculix_mesh_import import import_fea_mesh
+
+    path = settings.resolved_path()
+    if path is None:
+        raise StudyError("FEA Mesh File: choose an .inp, .msh, .unv, or .vtk/.vtu mesh file.")
+    try:
+        return import_fea_mesh(path)
+    except Exception as exc:
+        raise StudyError(f"Could not import FEA mesh {path.name}: {exc}") from exc
 
 
 def sync_freecad_parameters(settings: GeometrySettings) -> dict[str, float]:

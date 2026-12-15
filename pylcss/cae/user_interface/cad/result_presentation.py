@@ -33,6 +33,8 @@ def run_status(data: dict[str, Any]) -> str:
     if data.get("generated_lattice") or data.get("study_kind") == "lattice_infill":
         return "Generated"
     status = str(data.get("external_status") or data.get("engine_status") or "").lower()
+    if status == "failed_with_results":
+        return "Partial results"
     if data.get("error") or any(word in status for word in ("fail", "error", "abort")):
         return "Failed"
     if "timeout" in status or "timed_out" in status:
@@ -386,6 +388,19 @@ def result_metric_sections(data: dict[str, Any]) -> list[tuple[str, list[tuple[s
         add(rows, "Peak von Mises stress", _peak(analysis, "stress", "peak_stress_nodal", "max_stress_gauss"), "MPa", "Peak nodal stress from the FEA solve.")
         add(rows, "Peak displacement", _peak(analysis, "displacement", "peak_displacement", vector=True), "mm", "Maximum displacement magnitude from the FEA solve.")
         add(rows, "Peak equivalent plastic strain", analysis.get("peak_plastic_strain"), meaning="Maximum nodal equivalent plastic strain (PEEQ) from a plastic solve.")
+        add(rows, "Minimum temperature", analysis.get("min_temperature"), "°C", "Minimum nodal temperature from thermal or thermo-mechanical solve.")
+        add(rows, "Maximum temperature", analysis.get("max_temperature"), "°C", "Maximum nodal temperature from thermal or thermo-mechanical solve.")
+        add(rows, "Peak heat flux", analysis.get("peak_heat_flux"), "mW/mm²", "Maximum nodal heat flux magnitude.")
+        add(rows, "Peak contact shear", _peak(analysis, "contact_shear_mpa"), "MPa", "Maximum tangential contact shear stress.")
+        add(rows, "Peak contact slip", _peak(analysis, "contact_slip_mm"), "mm", "Maximum tangential contact slip distance.")
+        add(rows, "Peak composite failure index", _peak(analysis, "composite_failure_index"), meaning="Maximum composite ply failure index (> 1 indicates ply failure).")
+        add(rows, "Peak wear depth", _peak(analysis, "wear_depth", "max_wear_depth"), "mm", "Maximum cumulative Archard slip wear depth.")
+        if analysis.get("buckling_factors"):
+            bf1 = analysis["buckling_factors"][0].get("factor")
+            add(rows, "Critical buckling factor (Mode 1)", bf1, meaning="Load multiplier at which linear elastic buckling occurs (< 1 indicates buckling under applied load).")
+        if analysis.get("complex_eigenvalues"):
+            ce1 = analysis["complex_eigenvalues"][0]
+            add(rows, "Complex mode 1 frequency", ce1.get("freq_hz_real"), "Hz", "Real part of the first complex eigenfrequency (with Coriolis / damping).")
         basis = str(analysis.get("safety_factor_basis") or "Von Mises (Ductile)")
         if basis.startswith("Maximum Principal"):
             add(rows, "Minimum safety factor", analysis.get("min_safety_factor"),
@@ -437,6 +452,21 @@ def result_metric_sections(data: dict[str, Any]) -> list[tuple[str, list[tuple[s
                 rows.append((str(reaction.get("name") or "Support"),
                              f"{format_number(float(reaction.get('resultant_n', 0.0)))} N", meaning))
             sections.append(("Support reactions", rows))
+        sec_forces = analysis.get("section_forces") or {}
+        if isinstance(sec_forces, dict) and sec_forces and not topology:
+            sf_rows = []
+            for sname, entries in sec_forces.items():
+                if not entries:
+                    continue
+                last = entries[-1]
+                f = last.get("force") or [0.0, 0.0, 0.0]
+                fmag = float(last.get("force_magnitude", np.linalg.norm(f)))
+                detail = f"Fx {format_number(f[0])}, Fy {format_number(f[1])}, Fz {format_number(f[2])} N"
+                if last.get("moment_magnitude") is not None:
+                    detail += f"; M {format_number(float(last['moment_magnitude']))} N·mm"
+                sf_rows.append((str(sname), f"{format_number(fmag)} N", detail))
+            if sf_rows:
+                sections.append(("Section forces (*SECTION PRINT)", sf_rows))
 
     return sections
 

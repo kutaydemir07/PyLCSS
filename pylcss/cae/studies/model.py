@@ -290,6 +290,105 @@ class Study:
         self.load_cases: list[LoadCase] = []
         self.solver: SettingsBlock = solver_settings_class(kind)()
         self.project_dir: str | None = None
+        # Advanced FEA model collections (fully serializable, optional for backward compat)
+        self.model_space: str = "3D"
+        self.unit_system: str = "mm-t-s-MPa-N"
+        self.coordinate_systems: list[dict[str, Any]] = []
+        self.reference_points: list[dict[str, Any]] = []
+        self.amplitudes: list[dict[str, Any]] = []
+        self.constraints: list[dict[str, Any]] = []
+        self.steps: list[dict[str, Any]] = []
+        self.initial_temperature: float | None = None
+        self.initial_velocities: list[dict[str, Any]] = []
+        self.keyword_edits: list[dict[str, Any]] = []
+        self.section_prints: list[dict[str, Any]] = []
+        self.history_outputs: list[dict[str, Any]] = []
+        self.derived_fields: list[dict[str, Any]] = []
+        self.derived_histories: list[dict[str, Any]] = []
+
+    def add_coordinate_system(
+        self,
+        name: str,
+        *,
+        kind: str = "Cartesian",
+        origin: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        p1: tuple[float, float, float] = (1.0, 0.0, 0.0),
+        p2: tuple[float, float, float] = (0.0, 1.0, 0.0),
+    ) -> dict[str, Any]:
+        unique = self.unique_name(name, (c["name"] for c in self.coordinate_systems))
+        entry = {
+            "name": unique,
+            "kind": str(kind),
+            "origin": [float(v) for v in origin],
+            "p1": [float(v) for v in p1],
+            "p2": [float(v) for v in p2],
+        }
+        self.coordinate_systems.append(entry)
+        return entry
+
+    def add_reference_point(
+        self,
+        name: str,
+        coords: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    ) -> dict[str, Any]:
+        unique = self.unique_name(name, (r["name"] for r in self.reference_points))
+        entry = {"name": unique, "coords": [float(v) for v in coords]}
+        self.reference_points.append(entry)
+        return entry
+
+    def add_amplitude(
+        self,
+        name: str,
+        points: list[tuple[float, float]],
+        *,
+        time_type: str = "STEP TIME",
+    ) -> dict[str, Any]:
+        unique = self.unique_name(name, (a["name"] for a in self.amplitudes))
+        entry = {
+            "name": unique,
+            "time_type": str(time_type),
+            "points": [[float(t), float(v)] for t, v in points],
+        }
+        self.amplitudes.append(entry)
+        return entry
+
+    def add_constraint(self, constraint: dict[str, Any]) -> dict[str, Any]:
+        base = str(constraint.get("name") or constraint.get("type") or "Constraint")
+        unique = self.unique_name(base, (c.get("name", "") for c in self.constraints))
+        entry = {**constraint, "name": unique}
+        self.constraints.append(entry)
+        return entry
+
+    def add_step(self, step: dict[str, Any]) -> dict[str, Any]:
+        base = str(step.get("name") or step.get("step_type") or "Step")
+        unique = self.unique_name(base, (s.get("name", "") for s in self.steps))
+        entry = {**step, "name": unique}
+        self.steps.append(entry)
+        return entry
+
+    def add_support(self, name: str = "", support_type: str = "Fixed") -> SupportSettings:
+        """Create, append, and return a ``SupportSettings`` of *support_type*."""
+        sup = SupportSettings(name or support_type, {"support_type": support_type})
+        if not name:
+            sup.set_name(self.unique_name(sup.default_name(support_type), (s.name() for s in self.supports)))
+        else:
+            sup.set_name(self.unique_name(name, (s.name() for s in self.supports)))
+        if self.parts:
+            sup.selection.set_property("part", self.parts[0].name)
+        self.supports.append(sup)
+        return sup
+
+    def add_load(self, name: str = "", load_type: str = "Force") -> LoadSettings:
+        """Create, append, and return a ``LoadSettings`` of *load_type*."""
+        ld = LoadSettings(name or load_type, {"load_type": load_type})
+        if not name:
+            ld.set_name(self.unique_name(ld.default_name(load_type), (l.name() for l in self.loads)))
+        else:
+            ld.set_name(self.unique_name(name, (l.name() for l in self.loads)))
+        if self.parts:
+            ld.selection.set_property("part", self.parts[0].name)
+        self.loads.append(ld)
+        return ld
 
     # -- what this study type uses ----------------------------------------
     @property
@@ -305,11 +404,12 @@ class Study:
         return self.kind != "lattice"
 
     def fea_is_nonlinear(self) -> bool:
-        """A static FEA with large deflection or a plastic part material."""
+        """A static FEA with large deflection, hyperelasticity, or plastic material."""
         if self.kind not in {"fea", "shape_opt", "size_opt"} or getattr(self.solver, "is_modal", False):
             return False
         return bool(self.solver.get_property("large_deflection")) or any(
-            part.material.get_property("plasticity") == "Bilinear Isotropic Hardening"
+            part.material.get_property("plasticity") in {"Bilinear Isotropic Hardening", "Tabular Plasticity"}
+            or part.material.get_property("elasticity_model") == "Hyperelastic"
             for part in self.parts
         )
 
@@ -761,27 +861,27 @@ class Study:
         if sectional:
             from .settings import require_number
 
+            is_beam_like = mesh_type in {"Beam", "Beam2", "Truss"}
+            is_shell_like = mesh_type in {"Shell", "Shell2"}
             if len(self.parts) > 1:
                 issues.append("Mesh: shell and beam FEA use one part per study.")
-            if modal or self.fea_is_nonlinear():
-                issues.append("Solver: shell and beam elements require linear Static Structural analysis.")
             for part in self.parts:
                 try:
-                    if mesh_type == "Beam":
-                        part.beam_section.rectangular_section()
+                    if is_beam_like:
+                        part.beam_section.section_payload(truss=(mesh_type == "Truss"))
                     else:
                         require_number(part.section.get_property("shell_thickness"), "Shell thickness", minimum=0.0)
                 except StudyError as exc:
                     issues.append(f"{part.name}: {exc}")
-            if mesh_type == "Beam" and self.mesh_controls:
-                issues.append("Mesh: remove local face sizing controls for a beam mesh.")
+            if is_beam_like and self.mesh_controls:
+                issues.append("Mesh: remove local face sizing controls for a beam/truss mesh.")
             for support in active_supports:
-                if (support.type_name() not in {"Fixed", "Pinned", "Displacement"}
+                if (support.type_name() not in {"Fixed", "Pinned", "Displacement", "Symmetry X", "Symmetry Y", "Symmetry Z"}
                         or support.get_property("vector_frame") == "Rotated Cartesian"):
-                    issues.append(f"{support.name()}: use Fixed, Pinned or global Displacement for shells and beams.")
+                    issues.append(f"{support.name()}: use Fixed, Pinned, Symmetry or global Displacement for shells and beams.")
             allowed = {"Force", "Gravity", "Moment"}
-            if mesh_type == "Shell":
-                allowed.add("Pressure")
+            if is_shell_like:
+                allowed.update({"Pressure", "Shell Edge Load"})
             for load in active_loads:
                 if load.load_type not in allowed:
                     issues.append(f"{load.name()}: this load is unavailable for {mesh_type.lower()} elements.")
@@ -790,14 +890,16 @@ class Study:
         if self.kind in {"fea", "topopt", "shape_opt", "size_opt"}:
             for part in self.parts:
                 if part.geometry.is_mesh_source() and not (
-                    sectional and mesh_type == "Shell" and part.geometry.source == "Shell Mesh (NPZ)"
+                    (sectional and mesh_type == "Shell" and part.geometry.source == "Shell Mesh (NPZ)")
+                    or (self.kind == "fea" and part.geometry.source == "FEA Mesh File")
                 ):
                     issues.append(
                         f"{part.name}: {self.title} requires solid CAD geometry (use Box, Cylinder, "
                         "CadQuery Script, CAD File or FreeCAD Part)."
                     )
-        if modal and len(self.parts) > 1:
-            issues.append("Modal analysis runs on one part.")
+        analysis_type = str(self.solver.get_property("analysis_type") or "Static Structural") if self.kind == "fea" else ""
+        modal_like = modal or analysis_type == "Complex Frequency"
+        thermal_only = analysis_type == "Heat Transfer"
         prestressed = modal and bool(self.solver.get_property("prestressed_modal"))
         if prestressed:
             if not active_supports:
@@ -814,11 +916,26 @@ class Study:
                 issues.append("Solver: frequencies of the search range cannot be negative.")
             elif high > 0.0 and high <= low:
                 issues.append("Solver: the upper frequency must be above the lower frequency.")
-        # Free-free modal analysis is valid with no supports (6 rigid-body modes).
-        if self.uses_supports and not active_supports and self.kind != "crash" and not modal:
+        # Free-free modal / complex frequency / pure heat transfer with convection/radiation can run without mechanical supports.
+        if self.uses_supports and not active_supports and self.kind != "crash" and not modal_like and not thermal_only and not self.steps:
             issues.append("Add a support.")
         has_nonzero_disp = self._has_nonzero_prescribed_displacement()
-        if self.uses_loads and not active_loads and not modal and not has_nonzero_disp:
+        has_thermal_bc = any(s.type_name() == "Fixed Temperature" for s in active_supports)
+        has_submodel_bc = any(s.type_name() == "Submodel" for s in active_supports)
+        has_init_vel = bool(getattr(self, "initial_velocities", None))
+        if (
+            self.uses_loads
+            and not active_loads
+            and not modal_like
+            and not has_nonzero_disp
+            and not (
+                has_thermal_bc
+                and analysis_type in {"Heat Transfer", "Coupled Thermo-Mechanical", "Uncoupled Thermo-Mechanical"}
+            )
+            and not has_submodel_bc
+            and not (analysis_type == "Dynamic" and has_init_vel)
+            and not self.steps
+        ):
             if self.kind == "topopt":
                 if case_load_names is None:
                     issues.append("Add a load.")
@@ -887,12 +1004,6 @@ class Study:
                                     f"(currently {entity})."
                                 )
             if len(self.parts) > 1:
-                for part in self.parts:
-                    if str(part.material.get_property("failure_criterion") or "").endswith("(Brittle)"):
-                        issues.append(f"{part.name}: brittle safety factors work in single-part studies.")
-                for sup in active_supports:
-                    if sup.get_property("support_type") == "Elastic Support":
-                        issues.append(f"{sup.name()}: Elastic Support works in single-part studies.")
                 for load in active_loads:
                     if load.load_type == "Moment" and load.get_property("moment_behavior") == "Rigid":
                         issues.append(f"{load.name()}: a rigid moment works in single-part studies.")
@@ -1271,6 +1382,28 @@ class Study:
                     entry["weight"] = float(case.weight)
                 encoded_cases.append(entry)
             data["load_cases"] = encoded_cases
+        if self.model_space and self.model_space != "3D":
+            data["model_space"] = self.model_space
+        if self.unit_system and self.unit_system != "mm-t-s-MPa-N":
+            data["unit_system"] = self.unit_system
+        for attr in (
+            "coordinate_systems",
+            "reference_points",
+            "amplitudes",
+            "constraints",
+            "steps",
+            "initial_velocities",
+            "keyword_edits",
+            "section_prints",
+            "history_outputs",
+            "derived_fields",
+            "derived_histories",
+        ):
+            val = getattr(self, attr, None)
+            if val:
+                data[attr] = list(val)
+        if self.initial_temperature is not None:
+            data["initial_temperature"] = float(self.initial_temperature)
         return data
 
     @classmethod
@@ -1321,6 +1454,26 @@ class Study:
             )
         study.load_cases = loaded_cases
         study.solver.update(data.get("solver") or {})
+        study.model_space = str(data.get("model_space") or "3D")
+        study.unit_system = str(data.get("unit_system") or "mm-t-s-MPa-N")
+        for attr in (
+            "coordinate_systems",
+            "reference_points",
+            "amplitudes",
+            "constraints",
+            "steps",
+            "initial_velocities",
+            "keyword_edits",
+            "section_prints",
+            "history_outputs",
+            "derived_fields",
+            "derived_histories",
+        ):
+            raw = data.get(attr)
+            if isinstance(raw, list):
+                setattr(study, attr, [dict(item) if isinstance(item, dict) else item for item in raw])
+        if data.get("initial_temperature") is not None:
+            study.initial_temperature = float(data["initial_temperature"])
         study.set_project_dir(project_dir)
         return study
 

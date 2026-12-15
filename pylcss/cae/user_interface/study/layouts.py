@@ -15,6 +15,7 @@ from .forms import Field, Section
 
 CAD_FILE_FILTER = "CAD Files (*.step *.stp *.iges *.igs *.brep *.brp);;All Files (*)"
 MESH_FILE_FILTER = "Mesh Files (*.stl *.obj *.3mf *.ply);;All Files (*)"
+FEA_MESH_FILE_FILTER = "FEA Meshes (*.inp *.msh *.unv *.vtk *.vtu);;All Files (*)"
 NPZ_FILE_FILTER = "Shell Mesh (*.npz);;All Files (*)"
 FREECAD_FILE_FILTER = "FreeCAD Documents (*.FCStd *.fcstd);;All Files (*)"
 EXECUTABLE_FILTER = "Programs (*.exe);;All Files (*)"
@@ -39,12 +40,14 @@ def geometry_layout(study: Study | None = None) -> list:
     source_options: dict = {}
     if study is not None and study.kind in {"fea", "topopt", "shape_opt", "size_opt"}:
         family = study.mesh.get_property("mesh_type")
-        allowed = {"Plate Surface", "Shell Mesh (NPZ)"} if study.kind == "fea" and family == "Shell" else set()
-        if study.kind == "fea" and family == "Beam":
+        allowed = {"Plate Surface", "Shell Mesh (NPZ)"} if study.kind == "fea" and family in {"Shell", "Shell2"} else set()
+        if study.kind == "fea" and family in {"Beam", "Beam2", "Truss"}:
             allowed = {"Beam Centerline", "CAD File", "CadQuery Script", "FreeCAD Part"}
         else:
             allowed.update(item for item in GEOMETRY_SOURCES
                            if item not in MESH_SOURCES and item not in {"Plate Surface", "Beam Centerline"})
+        if study.kind == "fea":
+            allowed.add("FEA Mesh File")
         source_options = {
             "items": [item for item in GEOMETRY_SOURCES if item in allowed]
         }
@@ -72,6 +75,7 @@ def geometry_layout(study: Study | None = None) -> list:
             tooltip="0-based solid body index inside a multi-body CAD file (-1 imports every solid together).",
         ),
         Field("filepath", "Mesh file", source("source", "Mesh File"), file_filter=MESH_FILE_FILTER),
+        Field("filepath", "FEA mesh file", source("source", "FEA Mesh File"), file_filter=FEA_MESH_FILE_FILTER),
         Field("filepath", "Shell mesh", source("source", "Shell Mesh (NPZ)"), file_filter=NPZ_FILE_FILTER),
         Field("filepath", "FreeCAD file", source("source", "FreeCAD Part"), file_filter=FREECAD_FILE_FILTER),
         Field("parameters", "Parameters", source("source", "CadQuery Script", "FreeCAD Part"),
@@ -144,12 +148,28 @@ def material_layout(study: Study) -> list:
         ))
     if study.kind in {"fea", "shape_opt", "size_opt"}:
         brittle = lambda block: str(block.get_property("failure_criterion") or "").endswith("(Brittle)")  # noqa: E731
+        comp_fail = lambda block: str(block.get_property("failure_criterion") or "").endswith("(Composite)")  # noqa: E731
+        is_ortho = lambda block: str(block.get_property("elasticity_model") or "Isotropic") in {"Engineering Constants", "Orthotropic", "Lamina"}  # noqa: E731
+        is_hyper = lambda block: str(block.get_property("elasticity_model") or "Isotropic") == "Hyperelastic"  # noqa: E731
+        is_tab_plast = lambda block: str(block.get_property("plasticity") or "") == "Tabular Plasticity"  # noqa: E731
+        fields.insert(1, Field("elasticity_model", "Elasticity model",
+                               tooltip="Isotropic, orthotropic/lamina engineering constants, or hyperelastic strain energy potential."))
+        fields.extend([
+            Section("Orthotropic / Lamina Moduli", [
+                Field("E1", "E1 (MPa)", minimum=0.0), Field("E2", "E2 (MPa)", minimum=0.0), Field("E3", "E3 (MPa)", minimum=0.0),
+                Field("nu12", "ν12"), Field("nu13", "ν13"), Field("nu23", "ν23"),
+                Field("G12", "G12 (MPa)", minimum=0.0), Field("G13", "G13 (MPa)", minimum=0.0), Field("G23", "G23 (MPa)", minimum=0.0),
+                Field("orientation_csys", "Orientation CSYS"),
+            ], visible=is_ortho),
+            Section("Hyperelastic Law", [
+                Field("hyperelastic_model", "Potential"),
+                Field("hyperelastic_order", "Order N", minimum=1, maximum=6),
+                Field("hyperelastic_coeffs", "Coefficients (comma-separated)"),
+            ], visible=is_hyper),
+        ])
         fields.append(Field(
             "failure_criterion", "Safety factor basis",
-            tooltip="Von Mises compares the equivalent stress with the yield strength, for ductile "
-                    "metals. Maximum Principal Stress compares the largest tensile stress with the "
-                    "tensile strength; Mohr-Coulomb also counts compression against the "
-                    "compressive strength. Use the brittle ones for cast iron, glass or ceramics.",
+            tooltip="Von Mises (ductile), Maximum Principal / Mohr-Coulomb (brittle), or Tsai-Wu / Tsai-Hill / Hashin / Max Stress (composite).",
         ))
         fields.append(Field("tensile_strength", "Tensile strength (MPa)", brittle, minimum=0.0,
                             special_zero="Not set",
@@ -158,11 +178,36 @@ def material_layout(study: Study) -> list:
                             lambda block: str(block.get_property("failure_criterion") or "").startswith("Mohr"),
                             minimum=0.0, special_zero="Not set",
                             tooltip="Ultimate compressive strength, entered as a positive number."))
+        fields.append(Section("Composite Ply Strengths", [
+            Field("comp_xt", "Xt (MPa)", minimum=0.0), Field("comp_xc", "Xc (MPa)", minimum=0.0),
+            Field("comp_yt", "Yt (MPa)", minimum=0.0), Field("comp_yc", "Yc (MPa)", minimum=0.0),
+            Field("comp_s12", "S12 (MPa)", minimum=0.0),
+        ], visible=comp_fail))
         fields.append(Field(
             "plasticity", "Plasticity",
-            tooltip="Bilinear Isotropic Hardening yields at the yield strength and hardens with "
-                    "the tangent modulus; the static analysis then solves in increments.",
+            tooltip="Linear Elastic, Bilinear Isotropic Hardening, or multi-linear Tabular Plasticity.",
         ))
+        fields.append(Field(
+            "plastic_hardening", "Hardening rule",
+            lambda block: str(block.get_property("plasticity") or "Linear Elastic") != "Linear Elastic",
+            tooltip="Isotropic, Kinematic, or Combined hardening law.",
+        ))
+        fields.append(Field(
+            "plastic_table", "Plastic stress-strain table", is_tab_plast,
+            options={"span": True, "editor": lambda block, commit: CurveTable(
+                block, "plastic_table", commit,
+                headers=("True stress (MPa)", "Plastic strain"),
+                empty_text="Enter (yield stress, plastic strain) pairs starting at 0 plastic strain.",
+            )},
+        ))
+        fields.append(Section("Thermal & Damping", [
+            Field("thermal_expansion", "Thermal expansion α (1/°C)"),
+            Field("expansion_zero_temp", "Reference temp T0 (°C)"),
+            Field("thermal_conductivity", "Thermal conductivity k (mW/mm·K)", minimum=0.0),
+            Field("specific_heat", "Specific heat cp (mJ/t·K)", minimum=0.0),
+            Field("damping_alpha", "Rayleigh damping α (1/s)", minimum=0.0),
+            Field("damping_beta", "Rayleigh damping β (s)", minimum=0.0),
+        ], collapsed=True))
     if crash:
         fields.append(Field(
             "hardening_law", "Hardening",
@@ -251,26 +296,35 @@ def material_layout(study: Study) -> list:
 def mesh_layout(study: Study) -> list:
     items = ["Shell", "Tet"] if study.kind == "crash" else ["Tet10", "Tet"]
     if study.kind == "fea":
-        items.extend(["Shell", "Beam"])
-    volume = _is("mesh_type", "Tet10", "Tet")
-    face_mesh = _not("mesh_type", "Beam")
+        items = ["Tet10", "Tet10T", "Tet", "Hex", "Hex20", "Shell", "Shell2", "Beam", "Beam2", "Truss"]
+    volume = _is("mesh_type", "Tet10", "Tet10T", "Tet", "Hex", "Hex20")
+    hex_mesh = _is("mesh_type", "Hex", "Hex20")
+    shell_mesh = _is("mesh_type", "Shell", "Shell2")
+    face_mesh = _not("mesh_type", "Beam", "Beam2", "Truss")
     return [
         Field("mesh_type", "Element type", options={"items": items, "labels": {
-            "Tet": "Linear tetrahedron (Tet4)", "Tet10": "Quadratic tetrahedron (Tet10)",
-            "Shell": "Shell", "Beam": "Beam (B31)",
+            "Tet": "Linear tetrahedron (Tet4 / C3D4)",
+            "Tet10": "Quadratic tetrahedron (Tet10 / C3D10)",
+            "Tet10T": "Modified quadratic tetrahedron (C3D10T)",
+            "Hex": "Linear hexahedron (Hex8 / C3D8)",
+            "Hex20": "Quadratic hexahedron (Hex20 / C3D20)",
+            "Shell": "Linear shell (S3 / S4)",
+            "Shell2": "Quadratic shell (S6 / S8)",
+            "Beam": "Linear beam (B31)",
+            "Beam2": "Quadratic beam (B32)",
+            "Truss": "Truss (T3D2 / T3D3)",
         }}, tooltip=("Shell meshes a surface model as it is, a thin solid at its midsurface, or "
                      "uses an imported NPZ midsurface. Tet4 uses one-point tetrahedra with "
                      "averaged nodal pressure." if study.kind == "crash"
-                     else "Shell uses a reference surface and thickness. Beam uses centerline geometry "
-                          "and a cross-section. Define the section under Part.")),
-        *([Field("shell_elements", "Shell elements", _is("mesh_type", "Shell"), options={
+                     else "Solid (Tet4/Tet10/C3D10T/Hex8/Hex20), Shell (S3/S4/S6/S8), or Beam/Truss elements.")),
+        *([Field("shell_elements", "Shell elements", shell_mesh, options={
             "labels": {"Quad-dominant": "Quad-dominant (recommended)",
                        "Triangles": "Triangles only"},
         }, tooltip=("Quad-dominant meshes give four-node shells (QEPH, with hourglass control) and "
                    "triangles only where the surface needs them. Four-node shells fold more "
                    "softly and accurately than three-node shells; keep triangles below about 5 %."
-                   if study.kind == "crash" else "Quadrilateral regions use S4. Triangles use S3.")),
-            Field("shell_surface", "Solid parts", _is("mesh_type", "Shell"), options={
+                   if study.kind == "crash" else "Quadrilateral regions use S4/S8. Triangles use S3/S6.")),
+            Field("shell_surface", "Solid parts", shell_mesh, options={
                 "labels": {"Automatic": "Automatic (midsurface if thin)",
                            "Midsurface": "Midsurface",
                            "Outer skin": "Outer skin (hollow shell)"},
@@ -305,6 +359,13 @@ def mesh_layout(study: Study) -> list:
                            "HXT": "HXT (parallel Delaunay)"},
             }, tooltip="Gmsh 3-D algorithm. Delaunay is robust; Frontal often gives better shaped "
                        "elements; HXT is a fast parallel Delaunay for large parts."),
+            *([
+                Field("reduced_integration", "Reduced integration (R)", lambda b: hex_mesh(b) or shell_mesh(b)),
+                Field("incompatible_modes", "Incompatible modes (C3D8I)", _is("mesh_type", "Hex")),
+                Field("optimize_high_order", "Optimize high-order nodes", _is("mesh_type", "Tet10", "Tet10T", "Hex20", "Shell2")),
+                Field("compound_parts", "Conformal compound mesh", volume),
+                Field("sweep_layers", "Sweep layers (transfinite)", hex_mesh, minimum=0, special_zero="Auto"),
+            ] if study.kind == "fea" else []),
         ], collapsed=True),
     ]
 
@@ -315,15 +376,31 @@ def shell_section_layout(*, for_crash=True) -> list:
               tooltip="Shell thickness. Zero takes the wall thickness measured when a thin "
                       "solid is meshed at its midsurface."),
         *([Field("shell_nip", "Through-thickness points", minimum=1, maximum=10,
-                 tooltip="Integration points through the thickness (NIP).")] if for_crash else []),
+                 tooltip="Integration points through the thickness (NIP).")] if for_crash else [
+            Field("shell_offset", "Reference offset (-0.5..+0.5)"),
+            Field("reduced_integration", "Reduced integration (S4R/S8R)"),
+            Field("membrane", "Membrane only (M3D*)"),
+        ]),
     ]
 
 
 def beam_section_layout() -> list:
+    prof = _is
     return [
-        Field("width", "Width (mm)", minimum=0.0),
-        Field("height", "Height (mm)", minimum=0.0),
+        Field("profile", "Cross-section profile"),
+        Field("width", "Width (mm)", prof("profile", "Rect", "Box", "I-Beam", "L-Section", "T-Section"), minimum=0.0),
+        Field("height", "Height (mm)", prof("profile", "Rect", "Box", "I-Beam", "L-Section", "T-Section"), minimum=0.0),
+        Field("radius", "Outer radius (mm)", prof("profile", "Circ", "Pipe"), minimum=0.0),
+        Field("wall_thickness", "Wall thickness (mm)", prof("profile", "Pipe", "Box", "L-Section"), minimum=0.0),
+        Field("web_thickness", "Web thickness (mm)", prof("profile", "I-Beam", "T-Section"), minimum=0.0),
+        Field("flange_thickness", "Flange thickness (mm)", prof("profile", "I-Beam", "T-Section"), minimum=0.0),
+        Field("area", "Area (mm²)", prof("profile", "General"), minimum=0.0),
+        Field("i11", "I11 (mm⁴)", prof("profile", "General"), minimum=0.0),
+        Field("i12", "I12 (mm⁴)", prof("profile", "General")),
+        Field("i22", "I22 (mm⁴)", prof("profile", "General"), minimum=0.0),
+        Field("j", "Torsional J (mm⁴)", prof("profile", "General"), minimum=0.0),
         Field("orientation", "Width direction", tooltip="Global reference axis projected onto the cross-section."),
+        Field("reduced_integration", "Reduced integration (B31R/B32R)"),
     ]
 
 # -- conditions -----------------------------------------------------------------
@@ -337,9 +414,9 @@ def support_layout(study: Study) -> list:
         TOPOPT_SUPPORT_TYPES,
     )
 
-    sectioned = study.kind == "fea" and study.mesh.get_property("mesh_type") in {"Shell", "Beam"}
+    sectioned = study.kind == "fea" and study.mesh.get_property("mesh_type") in {"Shell", "Shell2", "Beam", "Beam2", "Truss"}
     if sectioned:
-        items, labels = ["Fixed", "Pinned", "Displacement"], CRASH_SUPPORT_LABELS
+        items, labels = ["Fixed", "Pinned", "Displacement", "Symmetry X", "Symmetry Y", "Symmetry Z", "Fixed Temperature"], CRASH_SUPPORT_LABELS
     elif study.kind == "crash":
         items, labels = list(CRASH_SUPPORT_TYPES), CRASH_SUPPORT_LABELS
     else:
@@ -347,6 +424,10 @@ def support_layout(study: Study) -> list:
         labels = SUPPORT_LABELS
     displacement = _is("support_type", "Displacement")
     cylindrical = _is("support_type", "Cylindrical")
+    elastic = _is("support_type", "Elastic Support")
+    comp_only = _is("support_type", "Compression-Only")
+    fixed_temp = _is("support_type", "Fixed Temperature")
+    submodel = _is("support_type", "Submodel")
     fields: list = [Field("support_type", "Type",
                           options={"items": items, "labels": labels})]
     if study.kind in {"fea", "shape_opt", "size_opt"} and not sectioned:
@@ -356,20 +437,34 @@ def support_layout(study: Study) -> list:
             ("tangential", "Tangential", "Hold the face against turning about the cylinder axis."),
         ):
             fields.append(Field(f"cylindrical_{name}_fixed", f"{label} fixed", cylindrical, tooltip=tip))
-        fields.append(Field(
-            "foundation_stiffness", "Foundation stiffness (N/mm³)", _is("support_type", "Elastic Support"),
-            minimum=0.0,
-            tooltip="Force per unit area per mm of normal movement, as a bed of springs under the "
-                    "faces (a Winkler foundation). It acts normal to flat faces, or radially on "
-                    "coaxial cylindrical faces; the faces slide freely along themselves.",
-        ))
+        fields.extend([
+            Field("foundation_stiffness", "Foundation stiffness Kx / Kn (N/mm³)", elastic, minimum=0.0),
+            Field("foundation_stiffness_y", "Stiffness Ky (0=normal only)", elastic, minimum=0.0, special_zero="Off"),
+            Field("foundation_stiffness_z", "Stiffness Kz (0=normal only)", elastic, minimum=0.0, special_zero="Off"),
+            Field("stiffness_mode", "Stiffness basis", elastic),
+            Field("gap_spring_stiffness", "Gap stiffness (N/mm)", comp_only, minimum=0.0),
+            Field("gap_clearance", "Initial clearance (mm)", comp_only, minimum=0.0),
+            Field("temperature_c", "Fixed temperature (°C)", fixed_temp),
+            Field("submodel_global_frd", "Global FRD file", submodel),
+            Field("submodel_step", "Global step number", submodel, minimum=1),
+        ])
+    elif study.kind == "fea":
+        fields.append(Field("temperature_c", "Fixed temperature (°C)", fixed_temp))
     for axis in "xyz":
-        fields.append(Field(f"displacement_{axis}_enabled", f"Prescribe {axis.upper()}", displacement))
+        fields.append(Field(f"displacement_{axis}_enabled", f"Prescribe U{axis}", displacement))
         fields.append(Field(
             f"displacement_{axis}", f"Displacement {axis.upper()} (mm)",
             lambda block, a=axis: str(block.get_property("support_type")) == "Displacement"
             and bool(block.get_property(f"displacement_{a}_enabled")),
         ))
+    if sectioned:
+        for axis in "xyz":
+            fields.append(Field(f"rotation_{axis}_enabled", f"Prescribe R{axis}", displacement))
+            fields.append(Field(
+                f"rotation_{axis}", f"Rotation {axis.upper()} (rad)",
+                lambda block, a=axis: str(block.get_property("support_type")) == "Displacement"
+                and bool(block.get_property(f"rotation_{a}_enabled")),
+            ))
     if study.kind in {"fea", "shape_opt", "size_opt"}:
         frame_options = {"items": ["Global"]} if sectioned else {}
         fields.extend([
@@ -378,6 +473,11 @@ def support_layout(study: Study) -> list:
                      lambda block: displacement(block) and block.get_property("vector_frame") == "Rotated Cartesian",
                      tooltip="Apply rotations about fixed global axes in X, Y, Z order.")
               for axis in "xyz"),
+            Section("Amplitude & Step", [
+                Field("csys_name", "Coordinate system"),
+                Field("amplitude_name", "Amplitude name"),
+                Field("step_name", "Target step"),
+            ], collapsed=True),
         ])
     return fields
 
@@ -460,6 +560,12 @@ def load_layout(study: Study) -> list:
               options={"items": ["-Z", "+Z", "-Y", "+Y", "-X", "+X"]}),
     ]
     if fea:
+        hydro = _is("load_type", "Hydrostatic Pressure")
+        var_p = _is("load_type", "Variable Pressure")
+        map_p = _is("load_type", "Mapped Pressure")
+        edge_l = _is("load_type", "Shell Edge Load")
+        body_f = _is("load_type", "Body Force")
+        bolt_p = _is("load_type", "Bolt Pre-Tension")
         fields += [
             Field("rotational_speed_rpm", "Speed (rpm)", rotation, minimum=0.0,
                   tooltip="Rotational speed of the part about the axis. The part's mass turns it "
@@ -468,6 +574,31 @@ def load_layout(study: Study) -> list:
             *(Field(f"rotation_origin_{axis}", f"Axis point {axis.upper()} (mm)", rotation,
                     tooltip="A point on the axis of rotation.")
               for axis in "xyz"),
+            Field("fluid_density", "Fluid density (t/mm³)", hydro, minimum=0.0),
+            Field("hydrostatic_direction", "Gravity direction", hydro),
+            *(Field(f"zero_level_{axis}", f"Free surface {axis.upper()} (mm)", hydro) for axis in "xyz"),
+            Field("pressure_expression", "Pressure p(x,y,z) (MPa)", var_p),
+            Field("mapped_csv_path", "Mapped CSV file (x,y,z,p)", map_p),
+            Field("mapped_power", "IDW interpolation power", map_p, minimum=0.5),
+            *(Field(f"edge_load_{axis}", f"Edge traction {axis.upper()} (N/mm)", edge_l) for axis in "xyz"),
+            *(Field(f"body_force_{axis}", f"Body force {axis.upper()} (N/mm³)", body_f) for axis in "xyz"),
+            Field("pretension_force", "Pre-tension force (N)", bolt_p, minimum=0.0),
+            *(Field(f"pretension_axis_{axis}", f"Bolt axis {axis.upper()}", bolt_p) for axis in "xyz"),
+            Field("pretension_lock_step", "Lock on step #", bolt_p, minimum=2),
+            Field("temperature_c", "Body temperature (°C)", _is("load_type", "Body Temperature")),
+            Field("heat_flux_w_mm2", "Surface heat flux (mW/mm²)", _is("load_type", "Heat Flux")),
+            Field("heat_power_w", "Total heat power (mW)", _is("load_type", "Concentrated Heat Flux")),
+            Field("heat_generation_w_mm3", "Body heat generation (mW/mm³)", _is("load_type", "Body Heat Generation")),
+            Field("film_coefficient", "Film coefficient h (mW/mm²·K)", _is("load_type", "Convection"), minimum=0.0),
+            Field("sink_temperature_c", "Sink temperature (°C)", _is("load_type", "Convection")),
+            Field("emissivity", "Emissivity ε", _is("load_type", "Radiation"), minimum=0.0, maximum=1.0),
+            Field("ambient_temperature_c", "Ambient temperature (°C)", _is("load_type", "Radiation")),
+            Section("Amplitude, Step & Harmonic", [
+                Field("amplitude_name", "Amplitude name"),
+                Field("csys_name", "Coordinate system"),
+                Field("step_name", "Target step"),
+                Field("phase_deg", "Harmonic phase (°)"),
+            ], collapsed=True),
         ]
     return fields
 
@@ -523,6 +654,14 @@ def impact_layout() -> list:
 
 def fea_solver_layout(study: Study) -> list:
     modal = _is("analysis_type", "Modal")
+    modes_based = _is("analysis_type", "Modal", "Linear Buckling", "Modal Dynamic", "Steady-State Dynamics", "Complex Frequency")
+    thermal_type = _is("analysis_type", "Heat Transfer", "Coupled Thermo-Mechanical", "Uncoupled Thermo-Mechanical")
+    dyn_type = _is("analysis_type", "Dynamic")
+    modal_dyn = _is("analysis_type", "Modal Dynamic", "Steady-State Dynamics")
+    ssd = _is("analysis_type", "Steady-State Dynamics")
+    comp_freq = _is("analysis_type", "Complex Frequency")
+    submod = _is("analysis_type", "Submodel")
+    wear = _is("analysis_type", "Slip Wear")
 
     def pair_types(block) -> set[str]:
         return {
@@ -537,38 +676,62 @@ def fea_solver_layout(study: Study) -> list:
         } or bool(pair_types(block) & {"Frictionless", "Frictional"})
 
     def uses_increments(block):
+        atype = str(block.get_property("analysis_type") or "Static Structural")
+        if atype in {"Dynamic", "Modal Dynamic", "Heat Transfer", "Coupled Thermo-Mechanical", "Uncoupled Thermo-Mechanical", "Multi-Step"}:
+            return True
         return not modal(block) and (study.fea_is_nonlinear() or (len(study.parts) > 1 and contact(block)))
 
     def manual_increments(block):
         return uses_increments(block) and block.get_property("step_controls") == "Manual"
-    # What the result shows (field, mode, deformation scale) is chosen on the
-    # Results page and the viewer toolbar, next to the result itself.
+
     fields: list = [
         Field("analysis_type", "Analysis type"),
-        Field("large_deflection", "Large deflection", lambda block: not modal(block),
+        Field("large_deflection", "Large deflection (NLGEOM)", lambda block: not modal(block),
               tooltip="Include geometric nonlinearity (NLGEOM). CalculiX also includes it "
-                      "whenever a part material is plastic."),
-        Field("num_modes", "Number of modes", modal, minimum=1, maximum=200,
-              tooltip="How many natural frequencies and mode shapes to extract, lowest first."),
-        Field("min_frequency_hz", "Range minimum (Hz)", modal, minimum=0.0, special_zero="None",
-              tooltip="Report only modes at or above this frequency. The solver still extracts the "
-                      "lowest modes, so the number of modes must reach into the range."),
-        Field("max_frequency_hz", "Range maximum (Hz)", modal, minimum=0.0, special_zero="None",
-              tooltip="Report only modes at or below this frequency."),
+                      "whenever a part material is plastic or hyperelastic."),
+        Field("steady_state", "Steady state", thermal_type,
+              tooltip="Uncheck for transient time-stepping thermal / thermo-mechanical analysis."),
+        Field("num_modes", "Number of modes", modes_based, minimum=1, maximum=200,
+              tooltip="Number of eigenmodes / buckling modes to extract."),
+        Field("min_frequency_hz", "Range minimum (Hz)", modal, minimum=0.0, special_zero="None"),
+        Field("max_frequency_hz", "Range maximum (Hz)", modal, minimum=0.0, special_zero="None"),
         Field("prestressed_modal", "Prestressed", modal,
-              tooltip="Find the modes of the part as the loads of the first load case stress it, "
-                      "with stress stiffening (tension raises frequencies, compression lowers them)."),
+              tooltip="Find modes about the statically prestressed state."),
+        Field("dynamic_explicit", "Explicit central difference", dyn_type),
+        Field("dynamic_alpha", "HHT-alpha damping", lambda b: dyn_type(b) and not bool(b.get_property("dynamic_explicit"))),
+        Field("modal_damping_ratio", "Modal damping ratio ζ", modal_dyn, minimum=0.0, maximum=1.0),
+        Field("rayleigh_alpha", "Rayleigh α (1/s)", modal_dyn, minimum=0.0),
+        Field("rayleigh_beta", "Rayleigh β (s)", modal_dyn, minimum=0.0),
+        Field("ssd_min_freq_hz", "Harmonic min freq (Hz)", ssd, minimum=0.0),
+        Field("ssd_max_freq_hz", "Harmonic max freq (Hz)", ssd, minimum=0.0),
+        Field("ssd_data_points", "Harmonic sweep points", ssd, minimum=2, maximum=500),
+        Field("ssd_bias", "Frequency clustering bias", ssd, minimum=1.0),
+        Field("coriolis", "Coriolis gyroscopic forces", comp_freq),
+        Field("submodel_global_frd", "Global FRD path", submod),
+        Field("submodel_step", "Global FRD step", submod, minimum=1),
+        Field("slip_wear_cycles", "Wear cycles", wear, minimum=1, maximum=500),
+        Field("slip_wear_coeff", "Archard wear coeff k", wear, minimum=0.0),
+        Field("slip_wear_hardness", "Surface hardness H", wear, minimum=0.0),
+        Field("slip_wear_scale", "Wear depth scale", wear, minimum=0.0),
     ]
-    fields.append(Section("Load Increments", [
-        Field("step_controls", "Increments",
-              tooltip="Program Controlled uses the default CalculiX increment controls; "
-                      "Manual sets them here."),
-        Field("initial_increment", "Initial increment", manual_increments, minimum=0.0, maximum=1.0),
-        Field("min_increment", "Minimum increment", manual_increments, minimum=0.0, maximum=1.0),
-        Field("max_increment", "Maximum increment", manual_increments, minimum=0.0, maximum=1.0),
+    fields.append(Section("Time & Load Increments", [
+        Field("step_controls", "Increments"),
+        Field("time_period", "Step time period (s)", uses_increments, minimum=0.0),
+        Field("direct_increment", "Fixed (DIRECT) stepping", uses_increments),
+        Field("initial_increment", "Initial increment", manual_increments, minimum=0.0),
+        Field("min_increment", "Minimum increment", manual_increments, minimum=0.0),
+        Field("max_increment", "Maximum increment", manual_increments, minimum=0.0),
         Field("max_increments", "Maximum number of increments", manual_increments, minimum=1),
     ], visible=uses_increments))
-    fields.append(Section("CalculiX", [
+    fields.append(Section("CalculiX Solver & Controls", [
+        Field("equation_solver", "Equation solver"),
+        Field("output_format", "FRD output format"),
+        Field("allow_partial_results", "Load partial results on non-convergence"),
+        Field("controls_reset", "*CONTROLS, RESET"),
+        Field("controls_time_inc", "*CONTROLS TIME INCREMENTATION"),
+        Field("controls_field", "*CONTROLS FIELD"),
+        Field("controls_contact", "*CONTROLS CONTACT"),
+        Field("controls_line_search", "*CONTROLS LINE SEARCH"),
         Field("external_work_dir", "Working folder"),
         Field("external_timeout_s", "Timeout (s)", minimum=1.0),
     ], collapsed=True))
@@ -710,6 +873,14 @@ def connections_layout(study: Study) -> list:
               minimum=0.0),
         Field("contact_stiffness", "Contact stiffness (N/mm³)", contact, minimum=0.0,
               special_zero="Automatic"),
+        Section("Advanced Contact Settings", [
+            Field("contact_formulation", "Formulation", contact),
+            Field("contact_surface_behavior", "Pressure-overclosure law", contact),
+            Field("contact_small_sliding", "Small sliding", contact),
+            Field("contact_adjust", "Initial gap adjust (mm)", contact, minimum=0.0, special_zero="Off"),
+            Field("contact_gap_conductance", "Thermal gap conductance", contact, minimum=0.0, special_zero="Off"),
+            Field("self_contact", "Self-contact", contact),
+        ], visible=contact, collapsed=True),
         Field("contact_pairs", "Pair overrides",
               options={"span": True, "editor": lambda block, commit: ContactPairTable(
                   block, [part.name for part in study.parts], commit,

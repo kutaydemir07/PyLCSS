@@ -26,7 +26,7 @@ SUPPORT_DOFS = {
     "Constrained YZ": [1, 2],
     "Constrained XZ": [0, 2],
 }
-LOCAL_FRAME_SUPPORT_TYPES = ("Roller / Frictionless", "Cylindrical", "Elastic Support")
+LOCAL_FRAME_SUPPORT_TYPES = ("Roller / Frictionless", "Cylindrical", "Elastic Support", "Compression-Only")
 # FEA prescribes any axis combination through Displacement; TopOpt and crash
 # have no local-frame or prescribed-motion supports.
 FEA_SUPPORT_TYPES = (
@@ -35,9 +35,12 @@ FEA_SUPPORT_TYPES = (
     "Roller / Frictionless",
     "Cylindrical",
     "Elastic Support",
+    "Compression-Only",
     "Symmetry X",
     "Symmetry Y",
     "Symmetry Z",
+    "Fixed Temperature",
+    "Submodel",
 )
 TOPOPT_SUPPORT_TYPES = tuple(SUPPORT_DOFS)
 # Crash shells also carry rotations: Fixed clamps them, Pinned leaves them free.
@@ -53,6 +56,9 @@ SUPPORT_LABELS = {
     "Constrained XY": "Constrained XY (Ux = Uy = 0)",
     "Constrained YZ": "Constrained YZ (Uy = Uz = 0)",
     "Constrained XZ": "Constrained XZ (Ux = Uz = 0)",
+    "Compression-Only": "Compression-Only Support (Gap)",
+    "Fixed Temperature": "Fixed Temperature (DOF 11)",
+    "Submodel": "Submodel Boundary",
 }
 CRASH_SUPPORT_LABELS = {
     **SUPPORT_LABELS,
@@ -62,7 +68,7 @@ CRASH_SUPPORT_LABELS = {
     "Symmetry Y": "Symmetry Y (Uy = 0, Rx = Rz = 0)",
     "Symmetry Z": "Symmetry Z (Uz = 0, Rx = Ry = 0)",
 }
-# Name a new support gets for its type, as Ansys names its objects.
+# Name a new support gets for its type.
 SUPPORT_DEFAULT_NAMES = {
     "Fixed": "Fixed Support",
     "Pinned": "Pinned Support",
@@ -70,11 +76,49 @@ SUPPORT_DEFAULT_NAMES = {
     "Roller / Frictionless": "Frictionless Support",
     "Cylindrical": "Cylindrical Support",
     "Elastic Support": "Elastic Support",
+    "Compression-Only": "Compression-Only Support",
+    "Fixed Temperature": "Fixed Temperature",
+    "Submodel": "Submodel Boundary",
 }
-LOAD_TYPES = ("Force", "Pressure", "Moment", "Bearing Load", "Gravity", "Rotational Velocity")
-FACE_ONLY_LOAD_TYPES = frozenset({"Pressure", "Bearing Load", "Moment"})
+LOAD_TYPES = (
+    "Force",
+    "Pressure",
+    "Hydrostatic Pressure",
+    "Variable Pressure",
+    "Mapped Pressure",
+    "Shell Edge Load",
+    "Moment",
+    "Bearing Load",
+    "Gravity",
+    "Rotational Velocity",
+    "Body Force",
+    "Bolt Pre-Tension",
+    "Body Temperature",
+    "Heat Flux",
+    "Concentrated Heat Flux",
+    "Body Heat Generation",
+    "Convection",
+    "Radiation",
+)
+FACE_ONLY_LOAD_TYPES = frozenset({
+    "Pressure",
+    "Hydrostatic Pressure",
+    "Variable Pressure",
+    "Mapped Pressure",
+    "Bearing Load",
+    "Moment",
+    "Heat Flux",
+    "Convection",
+    "Radiation",
+})
 # Body loads act on the whole part and need no selection.
-BODY_LOAD_TYPES = frozenset({"Gravity", "Rotational Velocity"})
+BODY_LOAD_TYPES = frozenset({
+    "Gravity",
+    "Rotational Velocity",
+    "Body Force",
+    "Body Temperature",
+    "Body Heat Generation",
+})
 GRAVITY_DIRECTIONS = ("-Y", "-Z", "-X", "+Y", "+Z", "+X")
 AXIS_DIRECTIONS = {"+X": (1.0, 0.0, 0.0), "-X": (-1.0, 0.0, 0.0), "+Y": (0.0, 1.0, 0.0),
                    "-Y": (0.0, -1.0, 0.0), "+Z": (0.0, 0.0, 1.0), "-Z": (0.0, 0.0, -1.0)}
@@ -212,10 +256,29 @@ class SupportSettings(ConditionSettings):
         self.create_property("cylindrical_tangential_fixed", False, widget_type="bool")
         # Elastic support: normal stiffness per unit area (N/mm³), a Winkler foundation.
         self.create_property("foundation_stiffness", 100.0, widget_type="float")
+        self.create_property("foundation_stiffness_y", 0.0, widget_type="float")
+        self.create_property("foundation_stiffness_z", 0.0, widget_type="float")
+        self.create_property("stiffness_mode", "Per Area", widget_type="combo", items=["Per Area", "Total"])
+        # Compression-only support (GAPUNI)
+        self.create_property("gap_spring_stiffness", 1.0e7, widget_type="float")
+        self.create_property("gap_clearance", 0.0, widget_type="float")
+        # Fixed temperature support (DOF 11)
+        self.create_property("temperature_c", 20.0, widget_type="float")
+        # Submodel boundary (*BOUNDARY, SUBMODEL)
+        self.create_property("submodel_global_frd", "", widget_type="string")
+        self.create_property("submodel_step", 1, widget_type="int")
+        # Coordinate system, amplitude, and step scoping
+        self.create_property("csys_name", "", widget_type="string")
+        self.create_property("amplitude_name", "", widget_type="string")
+        self.create_property("step_name", "", widget_type="string")
         for axis in "xyz":
             self.create_property(f"displacement_{axis}", 0.0, widget_type="float")
         for axis in "xyz":
             self.create_property(f"displacement_{axis}_enabled", True, widget_type="bool")
+        for axis in "xyz":
+            self.create_property(f"rotation_{axis}", 0.0, widget_type="float")
+        for axis in "xyz":
+            self.create_property(f"rotation_{axis}_enabled", False, widget_type="bool")
         _declare_vector_frame(self)
 
     def type_name(self) -> str:
@@ -240,20 +303,29 @@ class SupportSettings(ConditionSettings):
             if not dofs:
                 raise StudyError(f"{self.name()}: fix at least one of radial, tangential or axial.")
             return dofs, None
-        if support_type == "Elastic Support":
+        if support_type in ("Elastic Support", "Compression-Only", "Fixed Temperature", "Submodel"):
             return [], None
         if support_type != "Displacement":
             raise StudyError(f"Unknown support type {support_type!r}.")
         dofs = [i for i, axis in enumerate("xyz") if self.get_property(f"displacement_{axis}_enabled")]
-        if not dofs:
-            raise StudyError(f"{self.name()}: enable at least one displacement axis.")
+        rot_dofs = [3 + i for i, axis in enumerate("xyz") if self.get_property(f"rotation_{axis}_enabled")]
+        all_dofs = dofs + rot_dofs
+        if not all_dofs:
+            raise StudyError(f"{self.name()}: enable at least one displacement or rotation axis.")
         displacement = [0.0, 0.0, 0.0]
         for index in dofs:
             axis = "xyz"[index]
             displacement[index] = require_number(
                 self.get_property(f"displacement_{axis}"), f"Displacement {axis.upper()}"
             )
-        return dofs, displacement
+        if rot_dofs:
+            displacement.extend([0.0, 0.0, 0.0])
+            for index in rot_dofs:
+                axis = "xyz"[index - 3]
+                displacement[index] = require_number(
+                    self.get_property(f"rotation_{axis}"), f"Rotation {axis.upper()}"
+                )
+        return all_dofs, displacement
 
     def payload(self, selection_payload: Any, mesh: Any = None) -> dict[str, Any]:
         """Constraint dictionary shared by CalculiX, OpenCourant and TopOpt."""
@@ -271,10 +343,40 @@ class SupportSettings(ConditionSettings):
             "cylindrical_axial_fixed": bool(self.get_property("cylindrical_axial_fixed")),
             "cylindrical_tangential_fixed": bool(self.get_property("cylindrical_tangential_fixed")),
         }
+        csys_name = str(self.get_property("csys_name") or "").strip()
+        amp_name = str(self.get_property("amplitude_name") or "").strip()
+        step_name = str(self.get_property("step_name") or "").strip()
+        if csys_name:
+            record["csys_name"] = csys_name
+        if amp_name:
+            record["amplitude_name"] = amp_name
+        if step_name:
+            record["step_name"] = step_name
         if support_type == "Elastic Support":
             record["foundation_stiffness"] = require_number(
                 self.get_property("foundation_stiffness"), "Foundation stiffness", positive=True
             )
+            ky = float(self.get_property("foundation_stiffness_y") or 0.0)
+            kz = float(self.get_property("foundation_stiffness_z") or 0.0)
+            if ky > 0.0:
+                record["foundation_stiffness_y"] = ky
+            if kz > 0.0:
+                record["foundation_stiffness_z"] = kz
+            record["stiffness_mode"] = str(self.get_property("stiffness_mode") or "Per Area")
+        elif support_type == "Compression-Only":
+            record["gap_spring_stiffness"] = require_number(
+                self.get_property("gap_spring_stiffness"), "Gap spring stiffness", positive=True
+            )
+            record["gap_clearance"] = require_number(
+                self.get_property("gap_clearance"), "Gap clearance", minimum=0.0
+            )
+        elif support_type == "Fixed Temperature":
+            record["temperature"] = require_number(
+                self.get_property("temperature_c"), "Fixed temperature"
+            )
+        elif support_type == "Submodel":
+            record["submodel_global_frd"] = str(self.get_property("submodel_global_frd") or "").strip()
+            record["submodel_step"] = int(self.get_property("submodel_step") or 1)
         if support_type == "Displacement" and self.get_property("vector_frame") == "Rotated Cartesian":
             record["cartesian_axes"] = _vector_rotation(self).T[:2].tolist()
         if support_type in LOCAL_FRAME_SUPPORT_TYPES:
@@ -334,8 +436,45 @@ class LoadSettings(ConditionSettings):
         _declare_vector_frame(self)
         self.create_property("pressure", 1.0, widget_type="float")
         self.create_property("direction", "Inward", widget_type="combo", items=["Inward", "Outward"])
+        # Hydrostatic pressure: p(x) = rho_fluid * g * max(0, (x - p0) . d_hat)
+        self.create_property("fluid_density", 1.0e-9, widget_type="float")
+        self.create_property("hydrostatic_direction", "-Y", widget_type="combo", items=GRAVITY_DIRECTIONS)
+        for axis in "xyz":
+            self.create_property(f"zero_level_{axis}", 0.0, widget_type="float")
+        # Variable pressure expression p(x, y, z)
+        self.create_property("pressure_expression", "1.0", widget_type="string")
+        # CSV mapped field pressure
+        self.create_property("mapped_csv_path", "", widget_type="string")
+        self.create_property("mapped_power", 2.0, widget_type="float")
+        # Shell edge load (N/mm along edge)
+        for axis in "xyz":
+            self.create_property(f"edge_load_{axis}", 0.0, widget_type="float")
+        # Body force (N/mm³)
+        for axis in "xyz":
+            self.create_property(f"body_force_{axis}", 0.0, widget_type="float")
+        # Bolt Pre-Tension (*PRE-TENSION SECTION)
+        self.create_property("pretension_force", 1000.0, widget_type="float")
+        self.create_property("pretension_axis_x", 0.0, widget_type="float")
+        self.create_property("pretension_axis_y", 0.0, widget_type="float")
+        self.create_property("pretension_axis_z", 1.0, widget_type="float")
+        self.create_property("pretension_lock_step", 2, widget_type="int")
+        # Thermal loads
+        self.create_property("temperature_c", 100.0, widget_type="float")
+        self.create_property("heat_flux_w_mm2", 0.01, widget_type="float")
+        self.create_property("heat_power_w", 10.0, widget_type="float")
+        self.create_property("heat_generation_w_mm3", 0.001, widget_type="float")
+        self.create_property("film_coefficient", 1.0e-5, widget_type="float")
+        self.create_property("sink_temperature_c", 20.0, widget_type="float")
+        self.create_property("emissivity", 0.8, widget_type="float")
+        self.create_property("ambient_temperature_c", 20.0, widget_type="float")
+        # Gravity
         self.create_property("gravity_accel", 9810.0, widget_type="float")
         self.create_property("gravity_direction", "-Y", widget_type="combo", items=GRAVITY_DIRECTIONS)
+        # Amplitude, CSYS, Step, and Harmonic Phase linkage
+        self.create_property("amplitude_name", "", widget_type="string")
+        self.create_property("csys_name", "", widget_type="string")
+        self.create_property("step_name", "", widget_type="string")
+        self.create_property("phase_deg", 0.0, widget_type="float")
 
     @property
     def load_type(self) -> str:
@@ -412,7 +551,20 @@ class LoadSettings(ConditionSettings):
 
     def payload(self, selection_payload: Any, mesh: Any = None, *, section_moment: bool = False) -> dict[str, Any]:
         load_type = self.load_type
-        base = {"name": self.name(), "mesh": mesh, "weight": 1.0}
+        base: dict[str, Any] = {"name": self.name(), "mesh": mesh, "weight": 1.0}
+        amp_name = str(self.get_property("amplitude_name") or "").strip()
+        csys_name = str(self.get_property("csys_name") or "").strip()
+        step_name = str(self.get_property("step_name") or "").strip()
+        phase_deg = float(self.get_property("phase_deg") or 0.0)
+        if amp_name:
+            base["amplitude_name"] = amp_name
+        if csys_name:
+            base["csys_name"] = csys_name
+        if step_name:
+            base["step_name"] = step_name
+        if abs(phase_deg) > 1e-12:
+            base["phase_deg"] = phase_deg
+
         if load_type == "Gravity":
             accel = require_number(self.get_property("gravity_accel"), "Gravity acceleration", positive=True)
             direction = str(self.get_property("gravity_direction") or "-Y")
@@ -422,6 +574,19 @@ class LoadSettings(ConditionSettings):
             rotation = self.rotation_payload()
             return {**base, "type": "rotational_velocity", **rotation,
                     "viz": {"load_type": "Rotational Velocity", **rotation}}
+        if load_type == "Body Force":
+            vec = [require_number(self.get_property(f"body_force_{a}"), f"Body force {a.upper()}") for a in "xyz"]
+            return {**base, "type": "body_force", "vector": vec,
+                    "viz": {"load_type": "Body Force", "vector": vec}}
+        if load_type == "Body Temperature":
+            temp = require_number(self.get_property("temperature_c"), "Body temperature")
+            faces = _geometries(selection_payload) if selection_payload is not None else []
+            return {**base, "type": "body_temperature", "temperature": temp,
+                    "geometries": faces, "viz": {"load_type": "Body Temperature", "temperature": temp}}
+        if load_type == "Body Heat Generation":
+            qgen = require_number(self.get_property("heat_generation_w_mm3"), "Heat generation")
+            return {**base, "type": "heat_generation", "magnitude": qgen,
+                    "viz": {"load_type": "Body Heat Generation", "magnitude": qgen}}
         if load_type == "Pressure":
             if str(self.selection.get_property("entity_type") or "Face").title() != "Face":
                 raise StudyError(
@@ -436,6 +601,109 @@ class LoadSettings(ConditionSettings):
             return {**base, "type": "pressure", "geometries": faces, "geometry": faces[0],
                     "pressure": pressure * sign,
                     "viz": {"load_type": "Pressure", "bbox": _bbox(faces[0]), "color": "#ff00ff"}}
+        if load_type == "Hydrostatic Pressure":
+            faces = _geometries(selection_payload)
+            if not faces:
+                raise StudyError(f"{self.name()}: the selection is empty.")
+            rho_f = require_number(self.get_property("fluid_density"), "Fluid density", positive=True)
+            g_acc = require_number(self.get_property("gravity_accel"), "Gravity acceleration", positive=True)
+            hdir = str(self.get_property("hydrostatic_direction") or "-Y")
+            zero_pt = [require_number(self.get_property(f"zero_level_{a}"), f"Zero level {a.upper()}") for a in "xyz"]
+            sign = 1.0 if self.get_property("direction") == "Inward" else -1.0
+            return {
+                **base, "type": "hydrostatic_pressure", "geometries": faces, "geometry": faces[0],
+                "fluid_density": rho_f, "gravity_accel": g_acc, "direction": hdir,
+                "gravity_dir": list(AXIS_DIRECTIONS.get(hdir, (0.0, -1.0, 0.0))),
+                "zero_level": zero_pt, "sign": sign,
+                "viz": {"load_type": "Hydrostatic Pressure", "bbox": _bbox(faces[0]), "color": "#00B0FF"},
+            }
+        if load_type == "Variable Pressure":
+            faces = _geometries(selection_payload)
+            if not faces:
+                raise StudyError(f"{self.name()}: the selection is empty.")
+            expr = str(self.get_property("pressure_expression") or "").strip()
+            if not expr:
+                raise StudyError(f"{self.name()}: enter a spatial pressure expression p(x, y, z).")
+            sign = 1.0 if self.get_property("direction") == "Inward" else -1.0
+            return {
+                **base, "type": "variable_pressure", "geometries": faces, "geometry": faces[0],
+                "expression": expr, "sign": sign,
+                "viz": {"load_type": "Variable Pressure", "bbox": _bbox(faces[0]), "color": "#E040FB"},
+            }
+        if load_type == "Mapped Pressure":
+            faces = _geometries(selection_payload)
+            if not faces:
+                raise StudyError(f"{self.name()}: the selection is empty.")
+            csv_path = str(self.get_property("mapped_csv_path") or "").strip()
+            power = require_number(self.get_property("mapped_power"), "IDW power", positive=True)
+            sign = 1.0 if self.get_property("direction") == "Inward" else -1.0
+            return {
+                **base, "type": "mapped_pressure", "geometries": faces, "geometry": faces[0],
+                "csv_path": csv_path, "power": power, "sign": sign,
+                "viz": {"load_type": "Mapped Pressure", "bbox": _bbox(faces[0]), "color": "#AA00FF"},
+            }
+        if load_type == "Shell Edge Load":
+            vec = [require_number(self.get_property(f"edge_load_{a}"), f"Edge load {a.upper()}") for a in "xyz"]
+            ents = _geometries(selection_payload)
+            if not ents and not self.selection.is_condition():
+                raise StudyError(f"{self.name()}: the selection is empty.")
+            rec = {**base, "type": "shell_edge_load", "vector": vec, "geometries": ents}
+            if self.selection.is_condition():
+                rec["condition"] = str(self.selection.get_property("condition") or "")
+            return rec
+        if load_type == "Bolt Pre-Tension":
+            force_val = require_number(self.get_property("pretension_force"), "Pre-tension force", positive=True)
+            axis = [
+                require_number(self.get_property(f"pretension_axis_{a}"), f"Pre-tension axis {a.upper()}")
+                for a in "xyz"
+            ]
+            if float(np.linalg.norm(axis)) <= 1e-12:
+                raise StudyError(f"{self.name()}: enter a non-zero bolt pre-tension axis.")
+            faces = _geometries(selection_payload)
+            if not faces and not self.selection.is_condition():
+                raise StudyError(f"{self.name()}: select the bolt shank cross-section or surface.")
+            rec = {
+                **base, "type": "bolt_pretension", "force": force_val, "axis": axis,
+                "lock_step": int(self.get_property("pretension_lock_step") or 2),
+                "geometries": faces,
+            }
+            if self.selection.is_condition():
+                rec["condition"] = str(self.selection.get_property("condition") or "")
+            return rec
+        if load_type in ("Heat Flux", "Convection", "Radiation", "Concentrated Heat Flux"):
+            faces = _geometries(selection_payload) if not self.selection.is_condition() else []
+            if not faces and not self.selection.is_condition():
+                raise StudyError(f"{self.name()}: the selection is empty.")
+            rec: dict[str, Any] = {
+                **base,
+                "geometries": faces,
+                "selection_entity_type": str(self.selection.get_property("entity_type") or "Face"),
+            }
+            if self.selection.is_condition():
+                rec["condition"] = str(self.selection.get_property("condition") or "")
+            if load_type == "Heat Flux":
+                rec.update(
+                    type="heat_flux",
+                    magnitude=require_number(self.get_property("heat_flux_w_mm2"), "Heat flux"),
+                )
+            elif load_type == "Concentrated Heat Flux":
+                rec.update(
+                    type="concentrated_heat_flux",
+                    magnitude=require_number(self.get_property("heat_power_w"), "Heat power"),
+                )
+            elif load_type == "Convection":
+                rec.update(
+                    type="convection",
+                    film_coefficient=require_number(self.get_property("film_coefficient"), "Film coefficient", positive=True),
+                    sink_temperature=require_number(self.get_property("sink_temperature_c"), "Sink temperature"),
+                )
+            else:
+                rec.update(
+                    type="radiation",
+                    emissivity=require_number(self.get_property("emissivity"), "Emissivity", positive=True),
+                    ambient_temperature=require_number(self.get_property("ambient_temperature_c"), "Ambient temperature"),
+                )
+            return rec
         if load_type == "Moment":
             entity = str(self.selection.get_property("entity_type") or "Face").title()
             if not section_moment and not self.selection.is_condition() and entity != "Face":

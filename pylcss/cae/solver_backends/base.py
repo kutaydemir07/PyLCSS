@@ -44,6 +44,8 @@ class ExternalRunConfig:
     timeout_s: float = 3600.0
     job_name: str = "pylcss_case"
     cancel_callback: Callable[[], bool] | None = None
+    progress_callback: Callable[[str], None] | None = None
+    allow_partial_results: bool = False
 
     def validated_timeout(self) -> float:
         """Return a finite, positive timeout suitable for subprocess APIs."""

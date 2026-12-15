@@ -130,7 +130,7 @@ def resolve_calculix_executable(override: str | None = None) -> str | None:
 
 
 def check_calculix_deck(path: Path, *, executable=None, timeout_s=120.0, cancel_callback=None):
-    """Run CalculiX's geometry and equation setup check on a copy of the input deck."""
+    """Run CalculiX's geometry and equation setup check across every step of the deck."""
     executable = resolve_calculix_executable(executable)
     if executable is None:
         raise SolverBackendError("CalculiX executable not found. Set it in Tools > Solver Programs.")
@@ -138,21 +138,34 @@ def check_calculix_deck(path: Path, *, executable=None, timeout_s=120.0, cancel_
     deck = []
     keyword = ""
     in_step = False
-    skipped = {"EL FILE", "NODE FILE", "CONTACT FILE", "EL PRINT", "NODE PRINT", "CONTACT PRINT"}
+    step_count = 0
+    skipped_outputs = {
+        "EL FILE", "NODE FILE", "CONTACT FILE",
+        "EL PRINT", "NODE PRINT", "CONTACT PRINT", "SECTION PRINT",
+        "NODE OUTPUT", "ELEMENT OUTPUT",
+    }
+    procedure_keywords = {
+        "STATIC", "FREQUENCY", "BUCKLE", "HEAT TRANSFER",
+        "COUPLED TEMPERATURE-DISPLACEMENT", "UNCOUPLED TEMPERATURE-DISPLACEMENT",
+        "DYNAMIC", "MODAL DYNAMIC", "STEADY STATE DYNAMICS", "COMPLEX FREQUENCY",
+    }
     for line in source:
         if line.startswith("*") and not line.startswith("**"):
             keyword = line[1:].split(",", 1)[0].strip().upper()
             if keyword == "STEP":
                 in_step = True
+                step_count += 1
                 deck.extend(("*STEP", "*NO ANALYSIS"))
                 continue
-        if keyword == "END STEP":
-            deck.append("*END STEP")
-            break
-        if in_step and keyword in skipped | {"STEP", "STATIC", "FREQUENCY"}:
+            if keyword == "END STEP":
+                in_step = False
+                deck.append("*END STEP")
+                keyword = ""
+                continue
+        if in_step and keyword in (skipped_outputs | procedure_keywords | {"STEP"}):
             continue
         deck.append(line)
-    if not in_step:
+    if step_count == 0:
         raise SolverBackendError(f"{path.name}: the input has no analysis step.")
 
     check_name = path.stem + "_check"
@@ -166,27 +179,39 @@ def check_calculix_deck(path: Path, *, executable=None, timeout_s=120.0, cancel_
     passed = proc.returncode == 0 and not re.search(r"^\s*\*ERROR\b", log, re.MULTILINE | re.IGNORECASE)
     if warnings:
         log += f"\n{len(warnings):,} secondary nodes were left untied."
-    return {"passed": passed and not warnings, "log": tail(log, 8000)}
+    return {"passed": passed and not warnings, "log": tail(log, 8000), "steps_checked": step_count}
 
 
 def _step_convergence_metadata(
-    work_dir: Path, job_name: str, warnings: list[str]
+    work_dir: Path, job_name: str, warnings: list[str], *, failed_returncode: int = 0
 ) -> dict[str, Any]:
     """Read ``.sta`` and ``.cvg`` solver status and verify full step completion."""
     sta_rows = parse_calculix_sta(work_dir / f"{job_name}.sta")
     cvg_rows = parse_calculix_cvg(work_dir / f"{job_name}.cvg")
     converged_rows = [r for r in sta_rows if r.get("converged")]
-    step_time = converged_rows[-1]["step_time"] if converged_rows else None
-    converged = True
+    if converged_rows:
+        step_time: float | None = converged_rows[-1]["step_time"]
+    elif sta_rows:
+        step_time = 0.0
+    else:
+        step_time = None
+    converged = failed_returncode == 0
     if step_time is not None and step_time < 1.0 - 1e-4:
         converged = False
         warnings.append(
             f"CalculiX stopped at step time {step_time:.4g} of 1.0 "
             "(incomplete load increment). Inspect Solver Log and adjust step controls."
         )
+    elif failed_returncode != 0:
+        converged = False
+        warnings.append(
+            f"CalculiX exited with code {failed_returncode}; partial results from the "
+            "last written increment were loaded for inspection."
+        )
     return {
         "converged": converged,
-        "step_time_reached": step_time if step_time is not None else 1.0,
+        "failed_with_results": bool(failed_returncode != 0),
+        "step_time_reached": step_time if step_time is not None else (0.0 if failed_returncode else 1.0),
         "step_summary": sta_rows,
         "convergence_history": cvg_rows,
     }
@@ -216,10 +241,12 @@ def run_calculix_static(
         raise SolverBackendError(
             f"Unsupported CalculiX analysis type: {analysis_type!r}."
         )
-    validate_isotropic_material(
-        material,
-        require_yield=analysis_type == "Nonlinear (Plastic)" and material.get("plastic", True),
-    )
+    from .calculix_deck import _uses_advanced_material
+    if not _uses_advanced_material(material):
+        validate_isotropic_material(
+            material,
+            require_yield=analysis_type == "Nonlinear (Plastic)" and material.get("plastic", True),
+        )
     constraints = record_list(constraints, label="Constraints")
     loads = record_list(loads, label="Loads")
     effective_analysis_type = analysis_type
@@ -227,9 +254,15 @@ def run_calculix_static(
     if beam_section is not None or hasattr(mesh, "shell_thickness"):
         from .calculix_sections import make_section_deck, section_result
 
-        if analysis_type != "Linear":
-            raise SolverBackendError("Shell and beam elements require linear static analysis.")
-        section = make_section_deck(mesh, material, constraints, loads, beam_section)
+        section = make_section_deck(
+            mesh,
+            material,
+            constraints,
+            loads,
+            beam_section,
+            analysis_type=analysis_type,
+            step_controls=step_controls,
+        )
 
     job_name = config.validated_job_name(default="pylcss_calculix")
     timeout_s = config.validated_timeout() if config.run_solver else config.timeout_s
@@ -277,15 +310,21 @@ def run_calculix_static(
                 timeout_s=timeout_s,
                 extra_path_dirs=(exe_dir,),
                 extra_env=thread_env,
+                stdout_file=(work_dir / f"{job_name}.log") if config.progress_callback else None,
                 cancel_callback=config.cancel_callback,
+                on_cycle=config.progress_callback,
             )
             solver_elapsed_s = time.perf_counter() - started
             raw_stdout = proc.stdout or ""
             solver_log = tail(raw_stdout)
-            if proc.returncode != 0:
-                # CCX writes its own diagnostics to .sta / .dat even when stdout
-                # is empty (which it always is when the .exe fails to load due
-                # to a missing DLL).  Capture those for the user.
+            frd_path = work_dir / f"{job_name}.frd"
+            partial_recovery = (
+                proc.returncode != 0
+                and bool(config.allow_partial_results)
+                and frd_path.is_file()
+                and frd_path.stat().st_size > 0
+            )
+            if proc.returncode != 0 and not partial_recovery:
                 aux = _collect_calculix_failure_context(
                     work_dir, job_name, proc.returncode, executable
                 )
@@ -296,8 +335,7 @@ def run_calculix_static(
                     + aux
                 )
             _warn_on_static_pivots(raw_stdout, warnings)
-            status = "completed"
-            frd_path = work_dir / f"{job_name}.frd"
+            status = "failed_with_results" if partial_recovery else "completed"
             if not frd_path.is_file():
                 raise SolverBackendError(
                     f"CalculiX run completed but {frd_path.name} was not produced. "
@@ -320,9 +358,20 @@ def run_calculix_static(
                     if rho > 0.0 and "volume" in result_payload:
                         result_payload["mass"] = float(result_payload["volume"] * rho)
                     result_payload.update(
-                        _step_convergence_metadata(work_dir, job_name, warnings)
+                        _step_convergence_metadata(
+                            work_dir, job_name, warnings,
+                            failed_returncode=proc.returncode if partial_recovery else 0,
+                        )
                     )
                 except Exception as exc:
+                    if partial_recovery:
+                        aux = _collect_calculix_failure_context(
+                            work_dir, job_name, proc.returncode, executable
+                        )
+                        raise SolverBackendError(
+                            "CalculiX failed and partial FRD could not be loaded:\n"
+                            + (solver_log or "(stdout was empty)\n") + "\n" + aux
+                        ) from exc
                     raise SolverBackendError(
                         f"CalculiX FRD ingest failed: {exc}"
                     ) from exc
@@ -431,12 +480,21 @@ def run_calculix_assembly(
             timeout_s=timeout_s,
             extra_path_dirs=(exe_dir,),
             extra_env=thread_env,
+            stdout_file=(work_dir / f"{job_name}.log") if config.progress_callback else None,
             cancel_callback=config.cancel_callback,
+            on_cycle=config.progress_callback,
         )
         solver_elapsed_s = time.perf_counter() - started
         raw_stdout = proc.stdout or ""
         solver_log = tail(raw_stdout)
-        if proc.returncode != 0:
+        frd_path = work_dir / f"{job_name}.frd"
+        partial_recovery = (
+            proc.returncode != 0
+            and bool(config.allow_partial_results)
+            and frd_path.is_file()
+            and frd_path.stat().st_size > 0
+        )
+        if proc.returncode != 0 and not partial_recovery:
             context = _collect_calculix_failure_context(
                 work_dir,
                 job_name,
@@ -456,8 +514,7 @@ def run_calculix_assembly(
                 f"CalculiX left {len(missed_nodes):,} secondary nodes untied. "
                 "Check the selected interfaces and mesh before using local stresses."
             )
-        status = "completed"
-        frd_path = work_dir / f"{job_name}.frd"
+        status = "failed_with_results" if partial_recovery else "completed"
         if not frd_path.is_file():
             raise SolverBackendError(
                 f"CalculiX run completed but {frd_path.name} was not produced. "
@@ -477,7 +534,10 @@ def run_calculix_assembly(
                 assembly_result_summary(result_payload, prepared)
             )
             result_payload.update(
-                _step_convergence_metadata(work_dir, job_name, warnings)
+                _step_convergence_metadata(
+                    work_dir, job_name, warnings,
+                    failed_returncode=proc.returncode if partial_recovery else 0,
+                )
             )
             result_payload["tie_diagnostics"] = {
                 "missed_node_count": len(missed_nodes),
