@@ -100,7 +100,7 @@ _WEDGE_EDGES = (
 
 
 def _assess_cell_blocks_quality(
-    points: np.ndarray, cell_blocks: list[tuple[str, np.ndarray]]
+    points: np.ndarray, cell_blocks: list[tuple[str, np.ndarray]], mesh: MeshLike | None = None
 ) -> MeshQualityReport:
     """Assess Scaled Jacobian, aspect ratio, and skewness for multi-element meshes (Hex, Wedge, Tet, Line3)."""
     pts = points[:3].T  # (N, 3)
@@ -207,7 +207,7 @@ def _assess_cell_blocks_quality(
         if solver_ready and p05_sj >= 0.2
         else ("Marginal element quality; inspect worst elements" if solver_ready else "Rejected: inverted or collapsed elements")
     )
-    return {
+    report: MeshQualityReport = {
         "element_type": names,
         "node_count": n_nodes,
         "element_count": total_el,
@@ -221,13 +221,20 @@ def _assess_cell_blocks_quality(
         "mean_scaled_jacobian": mean_sj,
         "max_skewness": max_sk,
         "max_aspect_ratio": max_ar,
-        "element_scaled_jacobian": all_sj,
-        "element_aspect_ratio": all_ar,
-        "element_skewness": all_sk,
         "solver_ready": bool(solver_ready),
         "assessment": assessment,
         "worst_element_indices": np.argsort(np.where(valid, all_sj, -np.inf), kind="stable")[:8].tolist(),
     }
+    if mesh is not None:
+        try:
+            setattr(mesh, "element_quality_fields", {
+                "scaled_jacobian": all_sj,
+                "aspect_ratio": all_ar,
+                "skewness": all_sk,
+            })
+        except Exception:
+            pass
+    return report
 
 
 def assess_mesh_quality(mesh: MeshLike) -> MeshQualityReport:
@@ -241,7 +248,7 @@ def assess_mesh_quality(mesh: MeshLike) -> MeshQualityReport:
 
     cell_blocks = getattr(mesh, "cell_blocks", None)
     if cell_blocks and not hasattr(mesh, "shell_thickness"):
-        return _assess_cell_blocks_quality(points, cell_blocks)
+        return _assess_cell_blocks_quality(points, cell_blocks, mesh=mesh)
 
     nodes = int(points.shape[1])
     elements = int(connectivity.shape[1])
@@ -361,13 +368,18 @@ def assess_mesh_quality(mesh: MeshLike) -> MeshQualityReport:
         "mean_scaled_jacobian": mean,
         "max_skewness": float(np.max(1.0 - valid_quality)),
         "max_aspect_ratio": maximum_edge_ratio,
-        "element_scaled_jacobian": np.clip(mean_ratio, 0.0, 1.0),
-        "element_aspect_ratio": edge_ratio,
-        "element_skewness": np.clip(1.0 - np.clip(mean_ratio, 0.0, 1.0), 0.0, 1.0),
         "solver_ready": bool(solver_ready),
         "assessment": assessment,
         "worst_element_indices": np.argsort(np.where(valid, mean_ratio, -np.inf), kind="stable")[:8].tolist(),
     }
+    try:
+        setattr(mesh, "element_quality_fields", {
+            "scaled_jacobian": np.clip(mean_ratio, 0.0, 1.0),
+            "aspect_ratio": edge_ratio,
+            "skewness": np.clip(1.0 - np.clip(mean_ratio, 0.0, 1.0), 0.0, 1.0),
+        })
+    except Exception:
+        pass
     if kind == "triangle":
         report.update(_shell_element_metrics(mesh, points, elements))
         if report.get("min_quad_jacobian_ratio", 1.0) <= 0.0:

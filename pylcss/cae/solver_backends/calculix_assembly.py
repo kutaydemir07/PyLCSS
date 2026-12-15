@@ -460,11 +460,12 @@ def _build_connections(
                  tabular_points, round(gap_conductance, 10), round(stick_slope, 6))
         if key_i not in interactions:
             idx_i = len(interactions) + 1
-            name = (
-                "PYLCSS_CONTACT"
-                if idx_i == 1 and mu == 0.0 and beh == "LINEAR"
-                else f"PYLCSS_INT_{idx_i}"
-            )
+            if mu > 0.0:
+                name = f"PYLCSS_FRICTION_{idx_i}"
+            elif idx_i == 1 and beh == "LINEAR":
+                name = "PYLCSS_CONTACT"
+            else:
+                name = f"PYLCSS_INT_{idx_i}"
             interactions[key_i] = name
             interaction_lines.append(f"*SURFACE INTERACTION, NAME={name}")
             if beh == "HARD":
