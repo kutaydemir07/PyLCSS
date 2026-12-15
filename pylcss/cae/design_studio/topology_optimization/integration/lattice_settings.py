@@ -48,6 +48,14 @@ def infill_structure_options(node, mode, voxel_size, cell_physical):
         skin = thickness / voxel_size
     else:
         raise ValueError("Skin mode must be None, Automatic, or Manual.")
+    def _opt(name: str, default: Any) -> Any:
+        val = node.get_property(name)
+        return default if val is None else val
+
+    cell_y_mm = float(_opt("infill_cell_size_y_mm", 0.0) or 0.0)
+    cell_z_mm = float(_opt("infill_cell_size_z_mm", 0.0) or 0.0)
+    cell_end_mm = float(_opt("infill_cell_size_end_mm", 0.0) or 0.0)
+
     return ManufacturingStructureOptions(
         mode=str(mode),
         cell_size_voxels=cell,
@@ -58,6 +66,38 @@ def infill_structure_options(node, mode, voxel_size, cell_physical):
             node.get_property("lattice_target_relative_density") or 0.0
         ),
         repair_connections=as_bool(node.get_property("repair_lattice_connections")),
+        coordinate_system=str(_opt("infill_coordinate_system", "Cartesian")),
+        cell_size_y_voxels=cell_y_mm / voxel_size if cell_y_mm > 0.0 else 0.0,
+        cell_size_z_voxels=cell_z_mm / voxel_size if cell_z_mm > 0.0 else 0.0,
+        rotation_x_deg=float(_opt("infill_rotation_x_deg", 0.0)),
+        rotation_y_deg=float(_opt("infill_rotation_y_deg", 0.0)),
+        rotation_z_deg=float(_opt("infill_rotation_z_deg", 0.0)),
+        phase_offset_x=float(_opt("infill_phase_offset_x", 0.0)),
+        phase_offset_y=float(_opt("infill_phase_offset_y", 0.0)),
+        phase_offset_z=float(_opt("infill_phase_offset_z", 0.0)),
+        cylindrical_axis=str(_opt("infill_cylindrical_axis", "Z")),
+        cylindrical_circumferential_cells=int(_opt("infill_cylindrical_circumferential_cells", 12)),
+        extrusion_axis=str(_opt("infill_extrusion_axis", "Z")),
+        grading_mode=str(_opt("infill_grading_mode", "Uniform")),
+        grading_min_density=float(_opt("infill_grading_min_density", 0.15)),
+        grading_max_density=float(_opt("infill_grading_max_density", 0.55)),
+        grading_formula=str(_opt("infill_grading_formula", "")),
+        grading_attractors=str(_opt("infill_grading_attractors", "")),
+        grading_field_path=str(_opt("infill_grading_field_path", "")),
+        grading_field_invert=as_bool(_opt("infill_grading_field_invert", False)),
+        cell_size_grading_mode=str(_opt("infill_cell_size_grading_mode", "Uniform")),
+        cell_size_end_voxels=cell_end_mm / voxel_size if cell_end_mm > 0.0 else 0.0,
+        hybrid_second_family=str(_opt("infill_hybrid_second_family", "")),
+        hybrid_blend_axis=str(_opt("infill_hybrid_blend_axis", "Z")),
+        hybrid_transition_width=float(_opt("infill_hybrid_transition_width", 0.15)),
+        smooth_blend_radius_mm=float(_opt("infill_smooth_blend_radius_mm", 0.0)),
+        normalize_tpms_thickness=as_bool(_opt("infill_normalize_tpms_thickness", False)),
+        spinodoid_theta_x=float(_opt("infill_spinodoid_theta_x", 90.0)),
+        spinodoid_theta_y=float(_opt("infill_spinodoid_theta_y", 90.0)),
+        spinodoid_theta_z=float(_opt("infill_spinodoid_theta_z", 90.0)),
+        voronoi_seed_count=int(_opt("infill_voronoi_seed_count", 0)),
+        build_direction=str(_opt("infill_build_direction", "+Z")),
+        overhang_limit_deg=float(_opt("infill_overhang_limit_deg", 45.0)),
     )
 
 

@@ -202,6 +202,11 @@ def _node_constrained_axes(
     return {int(nid): selected[idx] for idx, nid in enumerate(nodes0.tolist())}
 
 
+def _is_compression_only(constraint: dict) -> bool:
+    kind = str(constraint.get("support_type") or constraint.get("type") or "").strip().lower()
+    return kind in ("compression-only", "compression_only")
+
+
 def compute_support_reactions(
     coords: np.ndarray,
     nodal_force: np.ndarray,
@@ -425,6 +430,15 @@ def _ingest_frd_into_result(
     if frd_node_ids.size > n_points:
         # Slice away auxiliary solver nodes (e.g., GAPUNI backing nodes, rigid-body ref/rot nodes)
         parsed = dict(parsed)
+        # Gap backing nodes carry the reactions of compression-only supports.
+        aux_nodes = parsed.get("nodes")
+        aux_force = parsed.get("nodal_force")
+        if (
+            isinstance(aux_nodes, np.ndarray) and aux_nodes.shape[0] == frd_node_ids.size
+            and isinstance(aux_force, np.ndarray) and aux_force.shape[0] == frd_node_ids.size
+        ):
+            parsed["aux_nodes"] = aux_nodes[n_points:]
+            parsed["aux_nodal_force"] = aux_force[n_points:]
         parsed["node_ids"] = frd_node_ids[:n_points]
         for key in (
             "nodes", "displacement", "stress", "von_mises", "strain", "equiv_strain",
@@ -469,56 +483,30 @@ def _ingest_frd_into_result(
     return result
 
 
-def static_result_from_fields(
+def support_reaction_summary(
     mesh: Any,
-    parsed: dict,
-    visualization_mode: str,
-    warnings: list[str],
+    constraints: list[dict] | None,
+    loads: list[dict] | None,
+    material: dict | None,
     *,
-    deformation_scale: Any = "Auto",
-    analysis_type: str = "Linear",
-    constraints: list[dict] | None = None,
-    loads: list[dict] | None = None,
-    material: dict | None = None,
-) -> dict:
-    """Convert CalculiX nodal fields into the viewer's result dictionary."""
+    disp_xyz: np.ndarray,
+    nodal_force: np.ndarray,
+    nonlinear: bool,
+    warnings: list[str],
+    aux_nodes: np.ndarray | None = None,
+    aux_force: np.ndarray | None = None,
+    frd_coords: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Reaction of every support of one mesh, from CalculiX nodal forces.
+
+    Rigid supports react at their constrained DOFs (internal force less the
+    external load there), elastic supports through their springs and
+    compression-only supports at the backing nodes of their gaps
+    (*aux_nodes*, *aux_force*: the FRD nodes after the mesh nodes).
+    """
     n_points = int(np.asarray(mesh.p).shape[1])
-    disp_xyz_frd = np.asarray(parsed["displacement"], dtype=float)
-    vm_frd = np.asarray(parsed["von_mises"], dtype=float)
-    stress_tensor_frd = np.asarray(parsed.get("stress", np.zeros((0, 6))), dtype=float)
-    strain_tensor_frd = np.asarray(parsed.get("strain", np.zeros((0, 6))), dtype=float)
-    equiv_strain_frd = np.asarray(parsed.get("equiv_strain", np.zeros(0)), dtype=float)
-    stress_err_frd = np.asarray(parsed.get("stress_error_pct", np.zeros(0)), dtype=float)
-    ener_frd = np.asarray(parsed.get("ener", np.zeros(0)), dtype=float)
-    peeq_frd = np.asarray(parsed.get("peeq", np.zeros(0)), dtype=float)
-    force_frd = np.asarray(parsed.get("nodal_force", np.zeros((0, 3))), dtype=float)
-    for field_name, values in (
-        ("node coordinates", parsed["nodes"]),
-        ("displacement", disp_xyz_frd),
-        ("stress", stress_tensor_frd),
-        ("von Mises stress", vm_frd),
-        ("strain", strain_tensor_frd),
-        ("equivalent strain", equiv_strain_frd),
-        ("stress error estimate", stress_err_frd),
-        ("strain-energy density", ener_frd),
-        ("equivalent plastic strain", peeq_frd),
-        ("nodal force", force_frd),
-    ):
-        if not np.all(np.isfinite(np.asarray(values, dtype=float))):
-            raise ValueError(f"CalculiX FRD contains non-finite {field_name} values.")
-    disp_xyz = disp_xyz_frd
-    vm = vm_frd
-    stress_tensor = stress_tensor_frd
-    strain_tensor = strain_tensor_frd if strain_tensor_frd.size else None
-    equiv_strain = equiv_strain_frd if equiv_strain_frd.size else None
-    stress_error_pct = stress_err_frd if stress_err_frd.size else None
-    ener_nodal = ener_frd
-    peeq_nodal = peeq_frd if peeq_frd.size else None
-    nodal_force = force_frd
-
     coords = np.asarray(mesh.p, dtype=float).T
-    eq_coords = (coords + disp_xyz) if analysis_type != "Linear" else coords
-
+    eq_coords = (coords + disp_xyz) if nonlinear else coords
     from pylcss.cae.solver_backends.calculix_deck import (
         constraint_transform_spec,
         elastic_support_reaction,
@@ -529,7 +517,7 @@ def static_result_from_fields(
 
     support_masks: list[tuple[Any, ...]] = []
     for idx_c, constraint in enumerate(constraints or [], start=1):
-        if is_elastic_support(constraint):
+        if is_elastic_support(constraint) or _is_compression_only(constraint):
             continue
         geoms = dict_geometries(constraint)
         condition = str(constraint.get("condition", "") or "").strip()
@@ -560,17 +548,12 @@ def static_result_from_fields(
                 if dofs.size:
                     mask[np.ix_(selected_arr, dofs)] = True
         else:
-            stype_low = str(constraint.get("support_type") or constraint.get("type") or "").strip().lower()
-            if stype_low in ("compression-only", "compression_only"):
-                if selected_arr.size:
-                    mask[selected_arr, :] = True
-            else:
-                dofs = np.asarray(
-                    [int(d) for d in constraint.get("fixed_dofs", [0, 1, 2]) if 0 <= int(d) <= 2],
-                    dtype=int,
-                )
-                if selected_arr.size and dofs.size:
-                    mask[np.ix_(selected_arr, dofs)] = True
+            dofs = np.asarray(
+                [int(d) for d in constraint.get("fixed_dofs", [0, 1, 2]) if 0 <= int(d) <= 2],
+                dtype=int,
+            )
+            if selected_arr.size and dofs.size:
+                mask[np.ix_(selected_arr, dofs)] = True
         sname = str(constraint.get("name") or f"Support {idx_c}")
         stype = str(constraint.get("support_type") or constraint.get("type") or "Fixed")
         if local_frame is not None:
@@ -588,7 +571,7 @@ def static_result_from_fields(
             mesh,
             loads,
             material,
-            deformed_coords=eq_coords if analysis_type != "Linear" else None,
+            deformed_coords=eq_coords if nonlinear else None,
         )
     support_reactions, reaction_force, reaction_moment, constrained_dofs = (
         compute_support_reactions(
@@ -650,6 +633,132 @@ def static_result_from_fields(
             "resultant_moment_centroid_nmm": float(np.linalg.norm(m_centroid)),
             "shared_dofs": False,
         })
+
+    # Compression-only supports react through their gap elements; the fixed
+    # backing node of each gap sits on its surface node and carries the force.
+    for idx_c, constraint in enumerate(constraints or [], start=1):
+        if not _is_compression_only(constraint):
+            continue
+        name = str(constraint.get("name") or f"Support {idx_c}")
+        geoms = dict_geometries(constraint)
+        support_nodes = np.asarray(nodes_matching_geometries(mesh, geoms) if geoms else [], dtype=int)
+        gap_aux_nodes = np.asarray(aux_nodes if aux_nodes is not None else np.zeros((0, 3)), dtype=float).reshape(-1, 3)
+        gap_aux_force = np.asarray(aux_force if aux_force is not None else np.zeros((0, 3)), dtype=float).reshape(-1, 3)
+        if support_nodes.size == 0 or gap_aux_nodes.shape[0] == 0 or gap_aux_force.shape != gap_aux_nodes.shape:
+            warnings.append(f"{name}: the reaction of the compression-only support is not available.")
+            continue
+        from scipy.spatial import cKDTree
+
+        # Compare against the FRD's own (rounded) coordinates of the mesh nodes,
+        # which carry the same rounding as those of the backing nodes.
+        frd_coords = np.asarray(frd_coords if frd_coords is not None else coords, dtype=float).reshape(-1, 3)[:n_points]
+        span = float(np.ptp(frd_coords, axis=0).max()) if frd_coords.size else 1.0
+        distance, nearest = cKDTree(gap_aux_nodes).query(frd_coords[support_nodes])
+        hit = distance <= 1e-6 * max(span, 1.0)
+        if not np.any(hit):
+            warnings.append(f"{name}: the reaction of the compression-only support is not available.")
+            continue
+        gap_forces = np.zeros((n_points, 3), dtype=float)
+        gap_forces[support_nodes[hit]] = gap_aux_force[nearest[hit]]
+        gap_nodes = support_nodes[hit]
+        f_vec = gap_forces.sum(axis=0)
+        m_vec = np.cross(eq_coords, gap_forces).sum(axis=0)
+        centroid = eq_coords[gap_nodes].mean(axis=0)
+        m_centroid = m_vec - np.cross(centroid, f_vec)
+        reaction_force = reaction_force + f_vec
+        reaction_moment = reaction_moment + m_vec
+        support_reactions.append({
+            "name": name,
+            "support_type": "Compression-Only",
+            "node_count": int(gap_nodes.size),
+            "fx": float(f_vec[0]), "fy": float(f_vec[1]), "fz": float(f_vec[2]),
+            "resultant_n": float(np.linalg.norm(f_vec)),
+            "mx": float(m_vec[0]), "my": float(m_vec[1]), "mz": float(m_vec[2]),
+            "resultant_moment_nmm": float(np.linalg.norm(m_vec)),
+            "centroid": [float(v) for v in centroid],
+            "mx_centroid": float(m_centroid[0]),
+            "my_centroid": float(m_centroid[1]),
+            "mz_centroid": float(m_centroid[2]),
+            "resultant_moment_centroid_nmm": float(np.linalg.norm(m_centroid)),
+            "shared_dofs": False,
+        })
+
+    return {
+        "support_reactions": support_reactions,
+        "reaction_force": reaction_force,
+        "reaction_moment": reaction_moment,
+        "constrained_dofs": constrained_dofs,
+        "constrained_node_ids": constrained_node_ids,
+        "external_nodal_force": external_nodal_force,
+        "eq_coords": eq_coords,
+    }
+
+
+def static_result_from_fields(
+    mesh: Any,
+    parsed: dict,
+    visualization_mode: str,
+    warnings: list[str],
+    *,
+    deformation_scale: Any = "Auto",
+    analysis_type: str = "Linear",
+    constraints: list[dict] | None = None,
+    loads: list[dict] | None = None,
+    material: dict | None = None,
+) -> dict:
+    """Convert CalculiX nodal fields into the viewer's result dictionary."""
+    n_points = int(np.asarray(mesh.p).shape[1])
+    disp_xyz_frd = np.asarray(parsed["displacement"], dtype=float)
+    vm_frd = np.asarray(parsed["von_mises"], dtype=float)
+    stress_tensor_frd = np.asarray(parsed.get("stress", np.zeros((0, 6))), dtype=float)
+    strain_tensor_frd = np.asarray(parsed.get("strain", np.zeros((0, 6))), dtype=float)
+    equiv_strain_frd = np.asarray(parsed.get("equiv_strain", np.zeros(0)), dtype=float)
+    stress_err_frd = np.asarray(parsed.get("stress_error_pct", np.zeros(0)), dtype=float)
+    ener_frd = np.asarray(parsed.get("ener", np.zeros(0)), dtype=float)
+    peeq_frd = np.asarray(parsed.get("peeq", np.zeros(0)), dtype=float)
+    force_frd = np.asarray(parsed.get("nodal_force", np.zeros((0, 3))), dtype=float)
+    for field_name, values in (
+        ("node coordinates", parsed["nodes"]),
+        ("displacement", disp_xyz_frd),
+        ("stress", stress_tensor_frd),
+        ("von Mises stress", vm_frd),
+        ("strain", strain_tensor_frd),
+        ("equivalent strain", equiv_strain_frd),
+        ("stress error estimate", stress_err_frd),
+        ("strain-energy density", ener_frd),
+        ("equivalent plastic strain", peeq_frd),
+        ("nodal force", force_frd),
+    ):
+        if not np.all(np.isfinite(np.asarray(values, dtype=float))):
+            raise ValueError(f"CalculiX FRD contains non-finite {field_name} values.")
+    disp_xyz = disp_xyz_frd
+    vm = vm_frd
+    stress_tensor = stress_tensor_frd
+    strain_tensor = strain_tensor_frd if strain_tensor_frd.size else None
+    equiv_strain = equiv_strain_frd if equiv_strain_frd.size else None
+    stress_error_pct = stress_err_frd if stress_err_frd.size else None
+    if stress_error_pct is not None and not np.any(stress_error_pct) and np.any(vm_frd):
+        # CalculiX writes zeros where it makes no estimate (linear
+        # tetrahedra); a zero error would read as a converged mesh.
+        stress_error_pct = None
+    ener_nodal = ener_frd
+    peeq_nodal = peeq_frd if peeq_frd.size else None
+    nodal_force = force_frd
+
+    coords = np.asarray(mesh.p, dtype=float).T
+    reactions = support_reaction_summary(
+        mesh, constraints, loads, material,
+        disp_xyz=disp_xyz, nodal_force=nodal_force,
+        nonlinear=analysis_type != "Linear", warnings=warnings,
+        aux_nodes=parsed.get("aux_nodes"), aux_force=parsed.get("aux_nodal_force"),
+        frd_coords=parsed.get("nodes"),
+    )
+    eq_coords = reactions["eq_coords"]
+    support_reactions = reactions["support_reactions"]
+    reaction_force = reactions["reaction_force"]
+    reaction_moment = reactions["reaction_moment"]
+    constrained_node_ids = reactions["constrained_node_ids"]
+    external_nodal_force = reactions["external_nodal_force"]
 
     # Viewer expects flat (3*N,) reshaping to (3, N) with order='F'.
     flat_disp: np.ndarray = np.zeros(3 * n_points, dtype=float)

@@ -70,6 +70,12 @@ def activate_result_increment(result: dict[str, Any], increment_index: int) -> d
     if "contact_fields" in snap and isinstance(snap["contact_fields"], dict):
         for k, v in snap["contact_fields"].items():
             out[k] = _slice(v)
+    if "support_reactions" in snap:
+        # Reactions of this increment; its force balance only where it ends a step.
+        for key in ("support_reactions", "reaction_force", "reaction_moment", "applied_force", "equilibrium_error_pct"):
+            out[key] = snap.get(key)
+        error = snap.get("equilibrium_error_pct")
+        out["equilibrium_balanced"] = None if error is None else bool(error < 1.0)
     out["active_increment"] = idx
     out["active_step"] = int(snap.get("step", 1))
     out["active_time"] = float(snap.get("time", 0.0))

@@ -89,6 +89,64 @@ class LatticeInfillSettings(LatticeDefinitionMixin, DensityStudySettings):
             widget_type="combo",
             items=list(BUILD_VOXEL_BUDGET),
         )
+        # Spatial transforms & coordinate systems
+        self.create_property(
+            "infill_coordinate_system",
+            "Cartesian",
+            widget_type="combo",
+            items=["Cartesian", "Cylindrical", "Spherical"],
+        )
+        self.create_property("infill_cell_size_y_mm", 0.0, widget_type="float")
+        self.create_property("infill_cell_size_z_mm", 0.0, widget_type="float")
+        self.create_property("infill_rotation_x_deg", 0.0, widget_type="float")
+        self.create_property("infill_rotation_y_deg", 0.0, widget_type="float")
+        self.create_property("infill_rotation_z_deg", 0.0, widget_type="float")
+        self.create_property("infill_phase_offset_x", 0.0, widget_type="float")
+        self.create_property("infill_phase_offset_y", 0.0, widget_type="float")
+        self.create_property("infill_phase_offset_z", 0.0, widget_type="float")
+        self.create_property("infill_cylindrical_axis", "Z", widget_type="combo", items=["X", "Y", "Z"])
+        self.create_property("infill_cylindrical_circumferential_cells", 12, widget_type="int")
+        self.create_property("infill_extrusion_axis", "Z", widget_type="combo", items=["X", "Y", "Z"])
+        # Functional grading & hybrid multi-morphology blending
+        from ..geometry.lattice_fields import GRADING_MODES
+
+        self.create_property(
+            "infill_grading_mode",
+            "Uniform",
+            widget_type="combo",
+            items=list(GRADING_MODES),
+        )
+        self.create_property("infill_grading_min_density", 0.15, widget_type="float")
+        self.create_property("infill_grading_max_density", 0.55, widget_type="float")
+        self.create_property("infill_grading_formula", "", widget_type="str")
+        self.create_property("infill_grading_attractors", "", widget_type="str")
+        self.create_property("infill_grading_field_path", "", widget_type="str")
+        self.create_property("infill_grading_field_invert", False, widget_type="bool")
+        self.create_property(
+            "infill_cell_size_grading_mode",
+            "Uniform",
+            widget_type="combo",
+            items=["Uniform", "Linear X", "Linear Y", "Linear Z", "Radial"],
+        )
+        self.create_property("infill_cell_size_end_mm", 0.0, widget_type="float")
+        self.create_property("infill_hybrid_second_family", "", widget_type="str")
+        self.create_property(
+            "infill_hybrid_blend_axis",
+            "Z",
+            widget_type="combo",
+            items=["X", "Y", "Z", "Radial", "Surface"],
+        )
+        self.create_property("infill_hybrid_transition_width", 0.15, widget_type="float")
+        self.create_property("infill_smooth_blend_radius_mm", 0.0, widget_type="float")
+        self.create_property("infill_normalize_tpms_thickness", False, widget_type="bool")
+        # Spinodoid / Voronoi parameters
+        self.create_property("infill_spinodoid_theta_x", 90.0, widget_type="float")
+        self.create_property("infill_spinodoid_theta_y", 90.0, widget_type="float")
+        self.create_property("infill_spinodoid_theta_z", 90.0, widget_type="float")
+        self.create_property("infill_voronoi_seed_count", 0, widget_type="int")
+        # AM printability parameters
+        self.create_property("infill_build_direction", "+Z", widget_type="combo", items=["+Z", "+X", "+Y", "-Z", "-X", "-Y"])
+        self.create_property("infill_overhang_limit_deg", 45.0, widget_type="float")
 
     # â”€â”€ settings â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
@@ -148,11 +206,6 @@ class LatticeInfillSettings(LatticeDefinitionMixin, DensityStudySettings):
         if family is None:
             raise ValueError("Choose a supported lattice family.")
         family_floor = float(family.minimum_cell_voxels)
-        constant = (
-            WALL_PITCH_CONSTANT_STRUT
-            if family is not None and family.is_strut
-            else WALL_PITCH_CONSTANT_SURFACE
-        )
         try:
             density = float(self.get_property("lattice_target_relative_density") or 0.0)
         except (TypeError, ValueError) as exc:
@@ -161,7 +214,32 @@ class LatticeInfillSettings(LatticeDefinitionMixin, DensityStudySettings):
             raise ValueError(
                 "Infill relative density must be greater than 0 and at most 1."
             )
-        wall_floor = MINIMUM_BUILD_WALL_VOXELS / (constant * density)
+        grading = str(self.get_property("infill_grading_mode") or "Uniform").strip()
+        if grading != "Uniform":
+            # A graded infill builds its thinnest walls at the low end of the
+            # range; those are the ones the grid has to resolve.
+            try:
+                low = min(
+                    float(self.get_property("infill_grading_min_density") or 0.0),
+                    float(self.get_property("infill_grading_max_density") or 0.0),
+                )
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Graded density limits must be numeric.") from exc
+            if not math.isfinite(low) or not 0.0 < low < 1.0:
+                raise ValueError("Graded density limits must be between 0 and 100%.")
+            density = low
+        if family.is_spinodoid:
+            # The member a spinodoid is built to is its mean solid chord
+            # (``spinodoid_floor_density``), not a sheet wall.
+            from ..geometry.lattice_conformal import spinodoid_mean_chord
+
+            wall_fraction = spinodoid_mean_chord(density)
+        elif family.is_strut or family.is_voronoi:
+            # A Voronoi foam is a strut network: size it with the strut law.
+            wall_fraction = WALL_PITCH_CONSTANT_STRUT * density
+        else:
+            wall_fraction = WALL_PITCH_CONSTANT_SURFACE * density
+        wall_floor = MINIMUM_BUILD_WALL_VOXELS / wall_fraction
         return max(family_floor, wall_floor)
 
     def resolve_build_plan(

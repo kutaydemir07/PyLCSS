@@ -12,6 +12,7 @@ subset of the full registry retained for saved-project compatibility.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Callable
 
 import numpy as np
@@ -22,8 +23,11 @@ __all__ = [
     "PUBLIC_FAMILY_KEYS",
     "PUBLIC_FAMILIES",
     "PUBLIC_LATTICE_FAMILY_NAMES",
+    "ALL_INFILL_FAMILY_KEYS",
+    "ALL_INFILL_FAMILY_NAMES",
     "STRUT_FAMILIES",
     "TPMS_FAMILIES",
+    "PRISMATIC_FAMILIES",
     "HOMOGENIZED_FAMILIES",
     "MAXIMUM_MEMBER_RADIUS",
     "RASTER_ALLOWANCE_AXIAL",
@@ -125,6 +129,20 @@ def _split_p(x, y, z):
     )
 
 
+def _frd(x, y, z):
+    """Schoen F-RD minimal surface Fourier approximation."""
+    return 4.0 * np.cos(x) * np.cos(y) * np.cos(z) - (
+        np.cos(2.0 * x) * np.cos(2.0 * y)
+        + np.cos(2.0 * y) * np.cos(2.0 * z)
+        + np.cos(2.0 * z) * np.cos(2.0 * x)
+    )
+
+
+def _double_gyroid(x, y, z):
+    """Twin offset Gyroid sheets forming a high-surface-area double-wall network."""
+    return np.abs(_gyroid(x, y, z)) - 0.65
+
+
 _SURFACES: dict[str, Callable[..., np.ndarray]] = {
     "gyroid": _gyroid,
     "diamond": _diamond,
@@ -134,6 +152,8 @@ _SURFACES: dict[str, Callable[..., np.ndarray]] = {
     "fischer_koch": _fischer_koch_s,
     "lidinoid": _lidinoid,
     "split_p": _split_p,
+    "frd": _frd,
+    "double_gyroid": _double_gyroid,
 }
 
 
@@ -244,14 +264,178 @@ def _diamond_truss_edges() -> list[tuple[tuple, tuple]]:
     return edges
 
 
+def _fcc_edges() -> list[tuple[tuple, tuple]]:
+    """Face-centred cubic strut graph: corner-to-face-centre diagonals on all 6 faces."""
+    edges: list[tuple[tuple, tuple]] = []
+    for axis in range(3):
+        other = [i for i in range(3) if i != axis]
+        for face_val in (0.0, 1.0):
+            fc = [0.5, 0.5, 0.5]
+            fc[axis] = face_val
+            fc_t = tuple(fc)
+            for u in (0.0, 1.0):
+                for v in (0.0, 1.0):
+                    c = [0.0, 0.0, 0.0]
+                    c[axis] = face_val
+                    c[other[0]] = u
+                    c[other[1]] = v
+                    edges.append((tuple(c), fc_t))
+    return edges
+
+
+def _kelvin_edges() -> list[tuple[tuple, tuple]]:
+    """Periodic truncated octahedron (Kelvin / tetrakaidecahedron) open-cell foam."""
+    verts: list[tuple[float, float, float]] = []
+    for ax_boundary in range(3):
+        rem = [i for i in range(3) if i != ax_boundary]
+        for bval in (0.0, 1.0):
+            for ax_quarter, ax_half in ((rem[0], rem[1]), (rem[1], rem[0])):
+                for qval in (0.25, 0.75):
+                    pt = [0.5, 0.5, 0.5]
+                    pt[ax_boundary] = bval
+                    pt[ax_quarter] = qval
+                    pt[ax_half] = 0.5
+                    verts.append(tuple(pt))
+    arr = np.asarray(verts, dtype=float)
+    target_len = math.sqrt(2.0) / 4.0
+    edges: list[tuple[tuple, tuple]] = []
+    for i in range(len(arr)):
+        for j in range(i + 1, len(arr)):
+            if abs(float(np.linalg.norm(arr[j] - arr[i])) - target_len) < 1e-6:
+                edges.append((verts[i], verts[j]))
+    return edges
+
+
+def _auxetic_edges() -> list[tuple[tuple, tuple]]:
+    """3-D cubic re-entrant bow-tie auxetic unit cell (negative Poisson's ratio)."""
+    d = 0.26  # inward recess from each face centre
+    c = 0.14  # outer bow-tie wing coordinate
+    hi = 1.0 - c
+    edges: list[tuple[tuple, tuple]] = []
+    # Connecting stems from the 6 periodic face centres to the 6 recessed hinges
+    stems = [
+        ((0.0, 0.5, 0.5), (d, 0.5, 0.5)),
+        ((1.0, 0.5, 0.5), (1.0 - d, 0.5, 0.5)),
+        ((0.5, 0.0, 0.5), (0.5, d, 0.5)),
+        ((0.5, 1.0, 0.5), (0.5, 1.0 - d, 0.5)),
+        ((0.5, 0.5, 0.0), (0.5, 0.5, d)),
+        ((0.5, 0.5, 1.0), (0.5, 0.5, 1.0 - d)),
+    ]
+    edges.extend(stems)
+    # Three orthogonal re-entrant bow-tie frames in the XY, YZ, and XZ midplanes
+    # XY midplane (z = 0.5)
+    for sx, rx in ((c, d), (hi, 1.0 - d)):
+        for sy, ry in ((c, d), (hi, 1.0 - d)):
+            wing = (sx, sy, 0.5)
+            edges.append((wing, (rx, 0.5, 0.5)))
+            edges.append((wing, (0.5, ry, 0.5)))
+    # YZ midplane (x = 0.5)
+    for sy, ry in ((c, d), (hi, 1.0 - d)):
+        for sz, rz in ((c, d), (hi, 1.0 - d)):
+            wing = (0.5, sy, sz)
+            edges.append((wing, (0.5, ry, 0.5)))
+            edges.append((wing, (0.5, 0.5, rz)))
+    # XZ midplane (y = 0.5)
+    for sx, rx in ((c, d), (hi, 1.0 - d)):
+        for sz, rz in ((c, d), (hi, 1.0 - d)):
+            wing = (sx, 0.5, sz)
+            edges.append((wing, (rx, 0.5, 0.5)))
+            edges.append((wing, (0.5, 0.5, rz)))
+    return edges
+
+
+def _fluorite_edges() -> list[tuple[tuple, tuple]]:
+    """Fluorite (CaF2) cubic strut cell: 8 tetrahedral sites bonded to FCC sites."""
+    fcc = np.asarray(
+        [
+            (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0),
+            (1.0, 1.0, 0.0), (1.0, 0.0, 1.0), (0.0, 1.0, 1.0), (1.0, 1.0, 1.0),
+            (0.5, 0.5, 0.0), (0.5, 0.5, 1.0), (0.5, 0.0, 0.5), (0.5, 1.0, 0.5),
+            (0.0, 0.5, 0.5), (1.0, 0.5, 0.5),
+        ],
+        dtype=float,
+    )
+    bond_len = math.sqrt(3.0) / 4.0
+    edges: list[tuple[tuple, tuple]] = []
+    for x in (0.25, 0.75):
+        for y in (0.25, 0.75):
+            for z in (0.25, 0.75):
+                site = np.asarray((x, y, z), dtype=float)
+                dists = np.linalg.norm(fcc - site, axis=1)
+                for idx in np.nonzero(np.abs(dists - bond_len) < 1e-6)[0]:
+                    edges.append(((x, y, z), tuple(float(v) for v in fcc[idx])))
+    return edges
+
+
+def _kagome_edges() -> list[tuple[tuple, tuple]]:
+    """3-D cubic Kagome (Pyrochlore) corner-sharing tetrahedral strut network."""
+    diamond_bonds = _diamond_truss_edges()
+    mids = np.asarray(
+        [tuple((a[k] + b[k]) * 0.5 for k in range(3)) for a, b in diamond_bonds],
+        dtype=float,
+    )
+    # Deduplicate midpoints in [0, 1]^3
+    uniq: list[np.ndarray] = []
+    seen_pts: set[tuple[int, int, int]] = set()
+    for pt in mids:
+        wrapped = np.mod(pt, 1.0)
+        key = tuple(int(round(float(v) * 1_000_000)) for v in wrapped)
+        if key not in seen_pts:
+            seen_pts.add(key)
+            uniq.append(wrapped)
+    base = np.asarray(uniq, dtype=float)
+    offsets = np.asarray(
+        [(i, j, k) for i in (-1.0, 0.0, 1.0) for j in (-1.0, 0.0, 1.0) for k in (-1.0, 0.0, 1.0)],
+        dtype=float,
+    )
+    candidates = (base[None, :, :] + offsets[:, None, :]).reshape(-1, 3)
+    spacing = math.sqrt(2.0) / 4.0
+    edges: list[tuple[tuple, tuple]] = []
+    seen_edges: set[tuple[int, ...]] = set()
+    for site in base:
+        dists = np.linalg.norm(candidates - site, axis=1)
+        for idx in np.nonzero(np.abs(dists - spacing) < 1e-6)[0]:
+            nb = candidates[idx]
+            ends = sorted(
+                tuple(int(round(float(v) * 1_000_000)) for v in p) for p in (site, nb)
+            )
+            ekey = tuple(ends[0]) + tuple(ends[1])
+            if ekey not in seen_edges:
+                seen_edges.add(ekey)
+                edges.append((tuple(float(v) for v in site), tuple(float(v) for v in nb)))
+    return edges
+
+
+def _star_edges() -> list[tuple[tuple, tuple]]:
+    """Cubic star cell: cube frame + BCC diagonals + central octahedron."""
+    face_centers = [
+        (0.0, 0.5, 0.5), (1.0, 0.5, 0.5),
+        (0.5, 0.0, 0.5), (0.5, 1.0, 0.5),
+        (0.5, 0.5, 0.0), (0.5, 0.5, 1.0),
+    ]
+    center = (0.5, 0.5, 0.5)
+    octa: list[tuple[tuple, tuple]] = [(center, fc) for fc in face_centers]
+    for i, a in enumerate(face_centers):
+        for b in face_centers[i + 1 :]:
+            if abs(float(np.linalg.norm(np.asarray(b) - np.asarray(a))) - math.sqrt(0.5)) < 1e-6:
+                octa.append((a, b))
+    return _cube_edges() + _bcc_edges() + octa
+
+
 def _strut_edge_table() -> dict[str, np.ndarray]:
     table = {
         "cubic": _cube_edges(),
         "bcc": _bcc_edges(),
         "bccz": _bcc_edges() + _z_pillars(),
+        "fcc": _fcc_edges(),
         "octet": _octet_edges(),
         "fccz": _octet_edges() + _z_pillars(),
         "diamond_truss": _diamond_truss_edges(),
+        "kelvin": _kelvin_edges(),
+        "auxetic": _auxetic_edges(),
+        "fluorite": _fluorite_edges(),
+        "kagome": _kagome_edges(),
+        "star": _star_edges(),
     }
     return {
         key: np.asarray(edges, dtype=float).reshape((-1, 2, 3))
@@ -301,6 +485,22 @@ class LatticeFamily:
     @property
     def is_strut(self) -> bool:
         return self.kind == "strut"
+
+    @property
+    def is_prismatic(self) -> bool:
+        return self.kind == "prismatic"
+
+    @property
+    def is_spinodoid(self) -> bool:
+        return self.kind == "spinodoid"
+
+    @property
+    def is_voronoi(self) -> bool:
+        return self.kind == "voronoi"
+
+    @property
+    def is_aperiodic(self) -> bool:
+        return self.kind in {"spinodoid", "voronoi"}
 
     @property
     def implicit(self) -> Callable[..., np.ndarray] | None:
@@ -469,6 +669,32 @@ _FAMILY_LIST: tuple[LatticeFamily, ...] = (
             "from mid density that it keeps the continuum surrogate."
         ),
     ),
+    _tpms(
+        "frd",
+        "Schoen F-RD Lattice",
+        "frd",
+        "sheet",
+        homogenized=True,
+        maxwell="stretch",
+        minimum_cell_voxels=20.0,
+        notes=(
+            "Fm-3m Schoen F-RD sheet surface. High surface-area-to-volume ratio "
+            "and strong cubic stiffness suited to compact heat exchangers."
+        ),
+    ),
+    _tpms(
+        "double_gyroid",
+        "Double Gyroid Lattice",
+        "double_gyroid",
+        "sheet",
+        homogenized=False,
+        maxwell="stretch",
+        minimum_cell_voxels=24.0,
+        notes=(
+            "Twin offset gyroid walls dividing the cell into three distinct "
+            "intertwined fluid/structural channels."
+        ),
+    ),
     # ── skeletal (solid-network) TPMS ─────────────────────────────────────────
     #
     # Only the surfaces whose two labyrinths are congruent are offered here.
@@ -519,6 +745,31 @@ _FAMILY_LIST: tuple[LatticeFamily, ...] = (
         notes=(
             "Solid-network Schoen I-WP: the stiffest of the three skeletal "
             "networks, and strongly cubic-anisotropic."
+        ),
+    ),
+    _tpms(
+        "primitive_skeletal",
+        "Primitive Network (Skeletal)",
+        "primitive",
+        "skeletal",
+        homogenized=False,
+        maxwell="bending",
+        minimum_cell_voxels=10.0,
+        notes=(
+            "One-sided Schwarz P network. Best used above ~25% relative density "
+            "where necks remain generously open and connected."
+        ),
+    ),
+    _tpms(
+        "fischer_koch_skeletal",
+        "Fischer-Koch S Network (Skeletal)",
+        "fischer_koch",
+        "skeletal",
+        homogenized=False,
+        maxwell="bending",
+        minimum_cell_voxels=14.0,
+        notes=(
+            "Solid-network Fischer-Koch S bicontinuous skeleton."
         ),
     ),
     # ── strut lattices ────────────────────────────────────────────────────────
@@ -599,6 +850,73 @@ _FAMILY_LIST: tuple[LatticeFamily, ...] = (
             "where permeability matters more than stiffness."
         ),
     ),
+    _strut(
+        "fcc",
+        "FCC Lattice",
+        maxwell="stretch",
+        connectivity=12,
+        minimum_cell_voxels=12,
+        notes=(
+            "Face-centred cubic face-diagonal strut cell (24 face diagonals per "
+            "cell, without the interior octahedron of the octet truss)."
+        ),
+    ),
+    _strut(
+        "kelvin",
+        "Kelvin Foam Lattice",
+        maxwell="bending",
+        connectivity=4,
+        minimum_cell_voxels=14,
+        notes=(
+            "Truncated octahedron (tetrakaidecahedron) open-cell foam matching "
+            "Plateau's minimal-surface-area soap-film geometry; ideal for energy "
+            "absorption and isotropic foam modelling."
+        ),
+    ),
+    _strut(
+        "auxetic",
+        "Auxetic Re-Entrant Lattice",
+        maxwell="bending",
+        connectivity=6,
+        minimum_cell_voxels=16,
+        notes=(
+            "3-D cubic re-entrant bow-tie auxetic metamaterial exhibiting "
+            "negative Poisson's ratio under axial compression/tension."
+        ),
+    ),
+    _strut(
+        "fluorite",
+        "Fluorite Lattice",
+        maxwell="mixed",
+        connectivity=8,
+        minimum_cell_voxels=14,
+        notes=(
+            "CaF2 fluorite cubic tetrahedral network offering high energy "
+            "absorption with cubic elastic symmetry."
+        ),
+    ),
+    _strut(
+        "kagome",
+        "3D Kagome Lattice",
+        maxwell="stretch",
+        connectivity=6,
+        minimum_cell_voxels=16,
+        notes=(
+            "Corner-sharing regular tetrahedral (pyrochlore) truss with high "
+            "stretch-dominated stiffness and superior buckling resistance."
+        ),
+    ),
+    _strut(
+        "star",
+        "Star Truss Lattice",
+        maxwell="stretch",
+        connectivity=14,
+        minimum_cell_voxels=16,
+        notes=(
+            "Composite cubic + BCC + internal octahedron cell providing near-"
+            "isotropic high structural stiffness."
+        ),
+    ),
     # ── prismatic ─────────────────────────────────────────────────────────────
     LatticeFamily(
         key="honeycomb",
@@ -607,10 +925,75 @@ _FAMILY_LIST: tuple[LatticeFamily, ...] = (
         base="honeycomb",
         homogenized=False,
         maxwell="stretch",
+        minimum_cell_voxels=8.0,
         notes=(
-            "Extruded hexagonal prisms along Z. Its periodic cell is not a cube "
-            "and its tensor is strongly orthotropic, so three constants cannot "
-            "describe it and it keeps the continuum surrogate."
+            "Extruded regular hexagonal prisms. Strongly orthotropic with high "
+            "out-of-plane compressive stiffness."
+        ),
+    ),
+    LatticeFamily(
+        key="auxetic_honeycomb",
+        display_name="Auxetic Honeycomb Lattice",
+        kind="prismatic",
+        base="auxetic_honeycomb",
+        homogenized=False,
+        maxwell="bending",
+        minimum_cell_voxels=14.0,
+        notes=(
+            "Extruded 2-D re-entrant bow-tie honeycomb with negative in-plane "
+            "Poisson's ratio."
+        ),
+    ),
+    LatticeFamily(
+        key="triangular_honeycomb",
+        display_name="Triangular Isogrid Lattice",
+        kind="prismatic",
+        base="triangular_honeycomb",
+        homogenized=False,
+        maxwell="stretch",
+        minimum_cell_voxels=10.0,
+        notes=(
+            "Extruded equilateral-triangle isogrid walls with stretch-dominated "
+            "in-plane isotropic stiffness."
+        ),
+    ),
+    LatticeFamily(
+        key="square_grid",
+        display_name="Square Grid Lattice",
+        kind="prismatic",
+        base="square_grid",
+        homogenized=False,
+        maxwell="stretch",
+        minimum_cell_voxels=8.0,
+        notes=(
+            "Orthogonal extruded square-cell grid walls."
+        ),
+    ),
+    # ── stochastic / aperiodic ────────────────────────────────────────────────
+    LatticeFamily(
+        key="spinodoid",
+        display_name="Spinodoid Metamaterial",
+        kind="spinodoid",
+        base="spinodoid",
+        homogenized=False,
+        maxwell="stretch",
+        minimum_cell_voxels=10.0,
+        notes=(
+            "Anisotropic bicontinuous Gaussian random-field spinodal surface "
+            "controlled by wave number and directional cone angles."
+        ),
+    ),
+    LatticeFamily(
+        key="voronoi",
+        display_name="3D Voronoi Foam Lattice",
+        kind="voronoi",
+        base="voronoi",
+        homogenized=False,
+        maxwell="bending",
+        minimum_cell_voxels=12.0,
+        notes=(
+            "Stochastic / density-graded 3-D Voronoi strut foam mimicking "
+            "trabecular bone and natural cellular solids."
         ),
     ),
 )
@@ -618,12 +1001,6 @@ _FAMILY_LIST: tuple[LatticeFamily, ...] = (
 
 FAMILIES: dict[str, LatticeFamily] = {family.key: family for family in _FAMILY_LIST}
 
-# The complete registry remains available so projects authored with earlier
-# PyLCSS releases still deserialize and rebuild exactly as saved. New studies
-# deliberately offer a much smaller catalogue: these five cells cover the
-# common structural, flow and prismatic use cases, have comparatively
-# mature geometry paths here, and avoid presenting experimental variants as
-# equivalent production choices.
 PUBLIC_FAMILY_KEYS: tuple[str, ...] = (
     "gyroid",
     "primitive",
@@ -638,11 +1015,19 @@ PUBLIC_LATTICE_FAMILY_NAMES: tuple[str, ...] = tuple(
     PUBLIC_FAMILIES[key].display_name for key in PUBLIC_FAMILY_KEYS
 )
 
+ALL_INFILL_FAMILY_KEYS: tuple[str, ...] = tuple(family.key for family in _FAMILY_LIST)
+ALL_INFILL_FAMILY_NAMES: tuple[str, ...] = tuple(
+    family.display_name for family in _FAMILY_LIST
+)
+
 TPMS_FAMILIES: tuple[str, ...] = tuple(
     key for key, family in FAMILIES.items() if family.is_tpms
 )
 STRUT_FAMILIES: tuple[str, ...] = tuple(
     key for key, family in FAMILIES.items() if family.is_strut
+)
+PRISMATIC_FAMILIES: tuple[str, ...] = tuple(
+    key for key, family in FAMILIES.items() if family.is_prismatic
 )
 HOMOGENIZED_FAMILIES: tuple[str, ...] = tuple(
     key for key, family in FAMILIES.items() if family.homogenized
@@ -663,18 +1048,47 @@ _ALIASES: dict[str, str] = {
     "schoen i wp": "iwp",
     "i wp": "iwp",
     "iwp": "iwp",
+    "schoen frd": "frd",
+    "schoen f rd": "frd",
+    "f rd": "frd",
+    "frd": "frd",
+    "double gyroid": "double_gyroid",
     "fischer koch": "fischer_koch",
     "fischer koch s": "fischer_koch",
     "split p": "split_p",
     "octet truss": "octet",
     "bcc z": "bccz",
     "fcc z": "fccz",
-    "fcc": "octet",
+    "fcc": "fcc",
     "diamond truss": "diamond_truss",
+    "kelvin": "kelvin",
+    "kelvin foam": "kelvin",
+    "tetrakaidecahedron": "kelvin",
+    "auxetic": "auxetic",
+    "re entrant": "auxetic",
+    "reentrant": "auxetic",
+    "fluorite": "fluorite",
+    "kagome": "kagome",
+    "3d kagome": "kagome",
+    "pyrochlore": "kagome",
+    "star": "star",
+    "star truss": "star",
+    "auxetic honeycomb": "auxetic_honeycomb",
+    "triangular honeycomb": "triangular_honeycomb",
+    "triangular isogrid": "triangular_honeycomb",
+    "isogrid": "triangular_honeycomb",
+    "square grid": "square_grid",
+    "spinodoid": "spinodoid",
+    "spinodal": "spinodoid",
+    "voronoi": "voronoi",
+    "3d voronoi": "voronoi",
+    "voronoi foam": "voronoi",
     "gyroid network": "gyroid_skeletal",
     "diamond network": "diamond_skeletal",
     "i wp network": "iwp_skeletal",
     "iwp network": "iwp_skeletal",
+    "primitive network": "primitive_skeletal",
+    "fischer koch network": "fischer_koch_skeletal",
 }
 
 

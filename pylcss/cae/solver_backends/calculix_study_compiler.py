@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -39,6 +40,7 @@ from pylcss.cae.solver_backends.calculix_deck import (
     load_vector,
     node_local_basis_matrices,
     rotate_cloads_for_transforms,
+    surface_node_normals,
 )
 from pylcss.cae.solver_backends.calculix_elements import (
     emit_gap_elements,
@@ -87,6 +89,253 @@ ADVANCED_ANALYSIS_TYPES = frozenset({
     "Slip Wear",
     "Multi-Step",
 })
+
+
+# Step types in which a compression-only gap support must be nonlinear.
+GAP_NONLINEAR_STEP_TYPES = frozenset({
+    "Static", "Dynamic", "Coupled Thermo-Mechanical", "Uncoupled Thermo-Mechanical", "Submodel", "Slip Wear",
+})
+
+
+def parse_step_targets(raw: Any) -> tuple[str, ...]:
+    """Step names a support or load is limited to; empty means every step.
+
+    ``"Step-2"`` or ``"Step-1, Step-3"`` (comma or semicolon separated).
+    """
+    if raw is None:
+        return ()
+    if isinstance(raw, (list, tuple)):
+        parts = [str(item) for item in raw]
+    else:
+        parts = str(raw).replace(";", ",").split(",")
+    names: list[str] = []
+    for part in parts:
+        name = part.strip()
+        if name and name.casefold() not in {n.casefold() for n in names}:
+            names.append(name)
+    return tuple(names)
+
+
+@dataclass
+class StepFragment:
+    """The step-level cards of one support or load.
+
+    A fragment is written in every step it is active in. From the second step
+    on each step resets the previous boundary conditions and loads with
+    ``OP=NEW`` and writes the active fragments again, so a fragment limited to
+    some steps is removed from the others, as in PrePoMax.
+    """
+
+    label: str
+    targets: tuple[str, ...] = ()
+    boundary_lines: list[str] = field(default_factory=list)
+    boundary_blocks: list[list[str]] = field(default_factory=list)
+    cload_totals: dict[tuple[int, int], float] = field(default_factory=dict)
+    cload_blocks: list[list[str]] = field(default_factory=list)
+    dload_lines: list[str] = field(default_factory=list)
+    dload_blocks: list[list[str]] = field(default_factory=list)
+    thermal_blocks: list[list[str]] = field(default_factory=list)
+    submodel_bcs: list[dict[str, Any]] = field(default_factory=list)
+
+    def active_in(self, step_name: str) -> bool:
+        return not self.targets or step_name.casefold() in {t.casefold() for t in self.targets}
+
+
+def assemble_step_fragments(
+    fragments: list[StepFragment],
+    node_transforms: dict[int, np.ndarray],
+) -> dict[str, Any]:
+    """Merge fragments into the card lists of one ``AnalysisStepSpec``.
+
+    Concentrated loads of several fragments on one node and DOF are summed
+    into one ``*CLOAD`` line, as CalculiX replaces rather than adds them.
+    """
+    cload_totals: dict[tuple[int, int], float] = {}
+    merged: dict[str, Any] = {
+        "boundary_lines": [],
+        "boundary_blocks": [],
+        "cload_blocks": [],
+        "dload_lines": [],
+        "dload_blocks": [],
+        "thermal_blocks": [],
+        "submodel_bcs": [],
+    }
+    for frag in fragments:
+        merged["boundary_lines"].extend(frag.boundary_lines)
+        merged["boundary_blocks"].extend(frag.boundary_blocks)
+        merged["cload_blocks"].extend(frag.cload_blocks)
+        merged["dload_lines"].extend(frag.dload_lines)
+        merged["dload_blocks"].extend(frag.dload_blocks)
+        merged["thermal_blocks"].extend(frag.thermal_blocks)
+        merged["submodel_bcs"].extend(frag.submodel_bcs)
+        for key, value in frag.cload_totals.items():
+            cload_totals[key] = cload_totals.get(key, 0.0) + float(value)
+    rotate_cloads_for_transforms(cload_totals, node_transforms)
+    merged["cload_lines"] = [
+        f"{nid}, {dof}, {val:.12g}"
+        for (nid, dof), val in sorted(cload_totals.items())
+        if abs(val) > 1e-15
+    ]
+    return merged
+
+
+def thermal_reset_keywords(fragments: list[StepFragment]) -> list[str]:
+    """Thermal load keywords used by any fragment, for the ``OP=NEW`` resets."""
+    keywords: list[str] = []
+    for frag in fragments:
+        for block in frag.thermal_blocks:
+            if not block:
+                continue
+            keyword = str(block[0]).split(",")[0].strip().upper()
+            if keyword.startswith("*") and keyword not in keywords:
+                keywords.append(keyword)
+    return keywords
+
+
+# Steps whose nodal forces are in static balance, so a support reaction
+# and the equilibrium of loads and reactions mean something.
+REACTION_STEP_TYPES = frozenset({
+    "Static", "Coupled Thermo-Mechanical", "Uncoupled Thermo-Mechanical", "Submodel",
+})
+
+
+def attach_step_reactions(
+    res: dict[str, Any],
+    *,
+    steps: list[Any],
+    components: list[dict[str, Any]],
+    part_kinds: list[str],
+    node_offsets: list[int],
+    n_mesh_nodes: int,
+    materials: list[dict[str, Any]],
+    supports: list[dict[str, Any]],
+    support_parts: list[int],
+    support_fragments: list[StepFragment],
+    loads: list[dict[str, Any]],
+    load_parts: list[int],
+    load_fragments: list[StepFragment],
+) -> None:
+    """Support reactions and force balance of every static increment.
+
+    Each increment of a static step gets the reactions of the supports
+    active in its step, from its own nodal forces and the loads of that
+    step; the result shows those of its last such increment. Parts meshed
+    with shells or beams are left out.
+    """
+    from pylcss.cae.solver_backends.calculix_results import support_reaction_summary
+
+    increments = res.get("increments") or []
+    all_nodes = res.get("nodes")
+    if not increments or not isinstance(all_nodes, np.ndarray) or all_nodes.shape[0] < n_mesh_nodes:
+        return
+    aux_nodes = all_nodes[n_mesh_nodes:]
+    skipped = [str(comp.get("name") or f"Part {i + 1}") for i, comp in enumerate(components) if part_kinds[i] != "solid"]
+    # The FRD numbers its datasets, not the analysis steps; the converged
+    # increments of the status file give the step of each total time.
+    converged = [
+        (float(row["total_time"]), int(row["step"]), float(row.get("step_time") or 0.0))
+        for row in res.get("step_summary") or []
+        if row.get("converged") and row.get("total_time") is not None and row.get("step") is not None
+    ]
+
+    def step_of(snap: dict[str, Any]) -> tuple[int, bool] | None:
+        """Analysis step of a snapshot, and whether it ends that step."""
+        if not converged:
+            if len(increments) != len(steps):
+                return None
+            return int(snap.get("step", 1)), True
+        time_value = float(snap.get("time", 0.0))
+        gap, step_no, step_time = min(
+            (abs(total - time_value), number, local) for total, number, local in converged
+        )
+        if gap > 1e-4 * max(1.0, abs(time_value)) or not 1 <= step_no <= len(steps):
+            return None
+        period = float(steps[step_no - 1].time_period or 1.0)
+        return step_no, abs(step_time - period) <= 1e-4 * max(1.0, period)
+
+    last: dict[str, Any] | None = None
+    for snap in increments:
+        located = step_of(snap)
+        if located is None:
+            continue
+        step_no, step_end = located
+        snap["analysis_step"] = step_no
+        step = steps[step_no - 1]
+        force = snap.get("nodal_force")
+        disp = snap.get("displacement")
+        if step.step_type not in REACTION_STEP_TYPES or force is None or disp is None:
+            continue
+        force = np.asarray(force, dtype=float)
+        disp = np.asarray(disp, dtype=float)
+        if force.shape[0] < n_mesh_nodes or disp.shape[0] < n_mesh_nodes:
+            continue
+        rows: list[dict[str, Any]] = []
+        reaction = np.zeros(3)
+        moment = np.zeros(3)
+        applied = np.zeros(3)
+        load_size = 0.0
+        notes: list[str] = []
+        ramped = any(
+            str(ld.get("amplitude_name") or "").strip()
+            for ld, frag in zip(loads, load_fragments) if frag.active_in(step.name)
+        )
+        for pidx, comp in enumerate(components):
+            mesh = comp["mesh"]
+            n_part = int(np.asarray(mesh.p).shape[1])
+            if part_kinds[pidx] != "solid" or (pidx + 1 < len(node_offsets) and node_offsets[pidx + 1] - node_offsets[pidx] != n_part):
+                continue
+            part_supports = [
+                sup for sup, part, frag in zip(supports, support_parts, support_fragments)
+                if part == pidx and frag.active_in(step.name)
+            ]
+            if not part_supports:
+                continue
+            part_loads = [
+                ld for ld, part, frag in zip(loads, load_parts, load_fragments)
+                if part == pidx and frag.active_in(step.name)
+            ]
+            span = slice(node_offsets[pidx], node_offsets[pidx] + n_part)
+            summary = support_reaction_summary(
+                mesh, part_supports, part_loads, materials[pidx],
+                disp_xyz=disp[span], nodal_force=force[span],
+                nonlinear=bool(step.nlgeom), warnings=notes,
+                aux_nodes=aux_nodes, aux_force=force[n_mesh_nodes:],
+                frd_coords=all_nodes[span],
+            )
+            rows.extend(summary["support_reactions"])
+            reaction += summary["reaction_force"]
+            moment += summary["reaction_moment"]
+            external = summary["external_nodal_force"]
+            if external is not None and np.size(external):
+                applied += external.sum(axis=0)
+                load_size += float(np.linalg.norm(external, axis=1).sum())
+        if not rows:
+            continue
+        snap.update(support_reactions=rows, reaction_force=reaction, reaction_moment=moment)
+        # The loads of a step ramp over it (or follow an amplitude), so the
+        # balance with the full loads holds only at its end, without amplitudes.
+        if step_end and not ramped:
+            reference = max(float(np.linalg.norm(applied)), float(np.linalg.norm(reaction)), load_size, 1e-12)
+            snap.update(
+                applied_force=applied,
+                equilibrium_error_pct=float(np.linalg.norm(applied + reaction) / reference * 100.0)
+                if reference > 1e-9 else 0.0,
+            )
+        last = snap
+        for note in notes:
+            if note not in res.setdefault("warnings", []):
+                res["warnings"].append(note)
+    if last is None:
+        return
+    for key in ("support_reactions", "reaction_force", "reaction_moment", "applied_force", "equilibrium_error_pct"):
+        if key in last:
+            res[key] = last[key]
+    if "equilibrium_error_pct" in last:
+        res["equilibrium_balanced"] = bool(last["equilibrium_error_pct"] < 1.0)
+    if skipped:
+        res.setdefault("warnings", []).append(
+            f"Support reactions leave out the shell or beam parts {', '.join(skipped)}."
+        )
 
 
 def study_requires_multistep_compiler(study: Any, components: list[dict[str, Any]], loads: list[dict[str, Any]], supports: list[dict[str, Any]]) -> bool:
@@ -521,10 +770,11 @@ def compile_and_run_calculix_study(
         elif ctype == "Linear Equation":
             extra_model_lines.extend(emit_linear_equations(cst.get("equations") or []))
 
-    # 5. Compile Supports & Loads into Step-ready blocks (grouped by optional step_name)
-    base_bc_lines: list[str] = []
-    base_bc_blocks: list[list[str]] = []
-    submodel_bcs: list[dict[str, Any]] = []
+    # 5. Compile Supports & Loads into one StepFragment each, written in the
+    # steps its optional step_name (Target step) names, or in every step.
+    fragments: list[StepFragment] = []
+    support_parts: list[int] = []  # part of each support, for its reaction
+    load_parts: list[int] = []
     transformed_nodes: set[int] = set()
     node_transforms: dict[int, np.ndarray] = {}
 
@@ -535,10 +785,14 @@ def compile_and_run_calculix_study(
         stype_low = str(sup.get("support_type") or sup.get("type") or "").strip().lower()
         amp = str(sup.get("amplitude_name") or "").strip() or None
         set_name = f"BC_{idx}"
+        sup_label = str(sup.get("name") or f"Support {idx}")
+        frag = StepFragment(sup_label, parse_step_targets(sup.get("step_name")))
+        fragments.append(frag)
+        support_parts.append(pidx)
 
         if stype_low in ("fixed temperature", "fixed_temperature"):
             node_sets[set_name] = nids
-            base_bc_blocks.append(emit_temperature_bc(set_name, float(sup.get("temperature", 20.0)), amplitude=amp))
+            frag.boundary_blocks.append(emit_temperature_bc(set_name, float(sup.get("temperature", 20.0)), amplitude=amp))
             continue
         if stype_low == "submodel":
             node_sets[set_name] = nids
@@ -546,25 +800,48 @@ def compile_and_run_calculix_study(
             gstep = int(sup.get("submodel_step") or settings.get_property("submodel_step") or 1)
             if gfrd:
                 submodel_specs.append({"type": "NODE", "global_frd": gfrd, "nset": set_name})
-            submodel_bcs.append({"nset": set_name, "global_step": gstep, "dof_start": 1, "dof_end": 3})
+            frag.submodel_bcs.append({"nset": set_name, "global_step": gstep, "dof_start": 1, "dof_end": 3})
             continue
+        if frag.targets and (stype_low in ("compression-only", "compression_only") or is_elastic_support(sup)):
+            raise SolverBackendError(
+                f"{sup_label}: a {sup.get('support_type') or 'spring'} support is made of gap or spring "
+                "elements, which act in every step. Clear its Target step."
+            )
         if stype_low in ("compression-only", "compression_only"):
-            normal = _planar_face_normal(geoms, f"Support {idx}")
-            local_pts = np.asarray(mesh.p, dtype=float).T
+            # Each node is held against moving along its own outward surface
+            # normal, so a curved face (a bore, a dome) is supported as well
+            # as a flat one.
             local_nids = nids - node_offsets[pidx]
-            if float(np.dot(normal, local_pts[local_nids - 1].mean(axis=0) - local_pts.mean(axis=0))) < 0.0:
-                normal = -normal
+            normals_by_node = surface_node_normals(mesh, local_nids, geoms)
+            if normals_by_node:
+                keep = np.array([int(n) - 1 in normals_by_node for n in local_nids], dtype=bool)
+                if not np.all(keep):
+                    warnings.append(
+                        f"{sup_label}: {int((~keep).sum())} selected node(s) lie on no selected "
+                        "boundary face and get no compression-only gap."
+                    )
+                gap_nids = nids[keep]
+                gap_normals = np.array([normals_by_node[int(n) - 1] for n in local_nids[keep]])
+            else:
+                # Shell or node selection without boundary facets: one plane normal.
+                normal = _planar_face_normal(geoms, sup_label, support="Compression-only")
+                local_pts = np.asarray(mesh.p, dtype=float).T
+                if float(np.dot(normal, local_pts[local_nids - 1].mean(axis=0) - local_pts.mean(axis=0))) < 0.0:
+                    normal = -normal
+                gap_nids = nids
+                gap_normals = np.repeat(normal[None, :], len(nids), axis=0)
             gap_lines, gap_bcs, next_elem, next_node = emit_gap_elements(
-                nids.tolist(),
-                np.repeat(normal[None, :], len(nids), axis=0),
+                gap_nids.tolist(),
+                gap_normals,
                 elset=f"GAP_{idx}",
                 element_start=next_elem,
                 node_start=next_node,
                 clearance=float(sup.get("gap_clearance", 0.0) or 0.0),
                 spring_stiffness=float(sup.get("gap_spring_stiffness", 1e7) or 1e7),
+                coords=np.asarray(mesh.p, dtype=float).T[np.asarray(gap_nids - node_offsets[pidx], dtype=int) - 1],
             )
             extra_model_lines.extend(gap_lines)
-            base_bc_lines.extend(gap_bcs)
+            frag.boundary_lines.extend(gap_bcs)
             continue
         if is_elastic_support(sup):
             local_nids = nids - node_offsets[pidx]
@@ -602,16 +879,11 @@ def compile_and_run_calculix_study(
             val = 0.0 if disp is None else float(disp[dof])
             bc_entries.append(f"{set_name}, {dof + 1}, {dof + 1}, {val:.12g}")
         if amp:
-            base_bc_blocks.append([f"*BOUNDARY, AMPLITUDE={amp}", *bc_entries])
+            frag.boundary_blocks.append([f"*BOUNDARY, AMPLITUDE={amp}", *bc_entries])
         else:
-            base_bc_lines.extend(bc_entries)
+            frag.boundary_lines.extend(bc_entries)
 
     # Compile Loads
-    cload_totals: dict[tuple[int, int], float] = {}
-    cload_blocks: list[list[str]] = []
-    dload_lines: list[str] = []
-    dload_blocks: list[list[str]] = []
-    thermal_blocks: list[list[str]] = []
     pretension_defs: list[dict[str, Any]] = []
 
     for idx, ld in enumerate(loads, start=1):
@@ -622,6 +894,16 @@ def compile_and_run_calculix_study(
         mesh = components[pidx]["mesh"]
         noff = node_offsets[pidx]
         elset = part_elsets[pidx]
+        load_label = str(ld.get("name") or f"Load {idx}")
+        frag = StepFragment(load_label, parse_step_targets(ld.get("step_name")))
+        fragments.append(frag)
+        load_parts.append(pidx)
+        # The loads below write into the fragment of this load.
+        cload_totals = frag.cload_totals
+        cload_blocks = frag.cload_blocks
+        dload_lines = frag.dload_lines
+        dload_blocks = frag.dload_blocks
+        thermal_blocks = frag.thermal_blocks
 
         if ltype == "force":
             _, nids = _resolve_nodes_global(ld, components, node_offsets, warnings, label=f"Load {idx}")
@@ -717,6 +999,11 @@ def compile_and_run_calculix_study(
                     p_vals = map_csv_field_to_points(src_pts, src_vals, centroids, power=float(ld.get("power", 2.0))) * sign
                 dload_blocks.append(emit_per_face_dload_pressures(faces_g, p_vals, amplitude=amp))
         elif ltype == "bolt_pretension":
+            if frag.targets:
+                raise SolverBackendError(
+                    f"{load_label}: a bolt pre-tension acts from the first step and is locked "
+                    "from its lock step. Clear its Target step and set the lock step instead."
+                )
             _, faces = _resolve_faces_global(ld, components, elem_offsets)
             sname = f"PRET_{idx}"
             surfaces[sname] = faces
@@ -770,12 +1057,17 @@ def compile_and_run_calculix_study(
                     )
                 )
 
-    rotate_cloads_for_transforms(cload_totals, node_transforms)
-    cload_lines = [
-        f"{nid}, {dof}, {val:.12g}"
-        for (nid, dof), val in sorted(cload_totals.items())
-        if abs(val) > 1e-15
-    ]
+    # Every support and load, for an analysis of one step (and the first
+    # step of a script-defined sequence that carries no step names).
+    all_cards = assemble_step_fragments(fragments, node_transforms)
+    base_bc_lines = all_cards["boundary_lines"]
+    base_bc_blocks = all_cards["boundary_blocks"]
+    submodel_bcs = all_cards["submodel_bcs"]
+    cload_lines = all_cards["cload_lines"]
+    cload_blocks = all_cards["cload_blocks"]
+    dload_lines = all_cards["dload_lines"]
+    dload_blocks = all_cards["dload_blocks"]
+    thermal_blocks = all_cards["thermal_blocks"]
 
     # Section prints & history outputs from Study
     sec_prints: list[dict[str, Any]] = []
@@ -791,22 +1083,57 @@ def compile_and_run_calculix_study(
     contact_prints = [h for h in (getattr(study, "history_outputs", ()) or ()) if h.get("kind") == "contact"]
 
     # 6. Build AnalysisStepSpec list
+    # A GAPUNI gap opens and closes only in a nonlinear step; in a linear
+    # one CalculiX keeps it closed, so it would also pull.
+    has_gap = any(
+        str(sup.get("support_type") or sup.get("type") or "").strip().lower() in ("compression-only", "compression_only")
+        for sup in supports
+    )
     steps: list[AnalysisStepSpec] = []
-    raw_steps = getattr(study, "steps", None) or []
+    raw_steps = list(getattr(study, "steps", None) or []) if analysis_type == "Multi-Step" else []
+    if analysis_type == "Multi-Step" and not raw_steps:
+        raise SolverBackendError(
+            "The Multi-Step analysis has no steps. Add them under Solver > Steps."
+        )
     if raw_steps:
+        step_names = [str(sdef.get("name") or f"Step-{i}") for i, sdef in enumerate(raw_steps, start=1)]
+        seen: set[str] = set()
+        for name in step_names:
+            if name.casefold() in seen:
+                raise SolverBackendError(f"Two steps are named {name!r}; give every step its own name.")
+            seen.add(name.casefold())
+        for frag in fragments:
+            unknown = [t for t in frag.targets if t.casefold() not in seen]
+            if unknown:
+                raise SolverBackendError(
+                    f"{frag.label}: Target step {', '.join(repr(t) for t in unknown)} is not a step of "
+                    f"this analysis. The steps are {', '.join(step_names)}."
+                )
+        reset_keywords = thermal_reset_keywords(fragments)
         for s_idx, sdef in enumerate(raw_steps, start=1):
+            step_name = step_names[s_idx - 1]
+            cards = assemble_step_fragments(
+                [frag for frag in fragments if frag.active_in(step_name)], node_transforms
+            )
+            # A pre-tension pulls with its force until its lock step and is
+            # locked at its length from then on.
             pt_actions = []
             for ptd in pretension_defs:
-                if s_idx == 1:
+                if s_idx < ptd["lock_step"]:
                     pt_actions.append({"node_id": ptd["node_id"], "mode": "Force", "value": ptd["force"], "amplitude": ptd["amplitude"]})
-                elif s_idx >= ptd["lock_step"]:
+                else:
                     pt_actions.append({"node_id": ptd["node_id"], "lock_fixed": True})
+            step_type = str(sdef.get("step_type") or "Static")
+            # A frequency or buckling step after the first one is taken about
+            # the state the steps before it left.
+            perturbation = bool(sdef.get("perturbation", s_idx > 1 and step_type in {"Modal", "Buckling"}))
             steps.append(
                 AnalysisStepSpec(
-                    name=str(sdef.get("name") or f"Step-{s_idx}"),
-                    step_type=str(sdef.get("step_type") or "Static"),
-                    nlgeom=bool(sdef.get("nlgeom", settings.get_property("large_deflection"))),
-                    perturbation=bool(sdef.get("perturbation", False)),
+                    name=step_name,
+                    step_type=step_type,
+                    nlgeom=bool(sdef.get("nlgeom", settings.get_property("large_deflection")))
+                    or (has_gap and step_type in GAP_NONLINEAR_STEP_TYPES),
+                    perturbation=perturbation,
                     steady_state=bool(sdef.get("steady_state", settings.get_property("steady_state"))),
                     time_period=float(sdef.get("time_period", settings.get_property("time_period") or 1.0)),
                     initial_inc=float(sdef.get("initial_inc", settings.get_property("initial_increment") or 0.1)),
@@ -821,17 +1148,20 @@ def compile_and_run_calculix_study(
                     alpha=float(sdef.get("alpha", settings.get_property("dynamic_alpha") or -0.05)),
                     equation_solver=str(sdef.get("equation_solver") or eq_solver),
                     controls=sdef.get("controls") or ctrl_dict,
-                    op_mode=str(sdef.get("op_mode") or "MOD"),
+                    # From the second step on the previous cards are reset
+                    # and the active ones written again (PrePoMax does the same).
+                    op_mode=str(sdef.get("op_mode") or ("MOD" if s_idx == 1 else "NEW")),
+                    reset_keywords=reset_keywords,
                     model_changes=list(sdef.get("model_changes") or []),
-                    boundary_lines=list(sdef.get("boundary_lines") or (base_bc_lines if s_idx == 1 else [])),
-                    boundary_blocks=list(sdef.get("boundary_blocks") or (base_bc_blocks if s_idx == 1 else [])),
-                    cload_lines=list(sdef.get("cload_lines") or (cload_lines if s_idx == 1 else [])),
-                    cload_blocks=list(sdef.get("cload_blocks") or (cload_blocks if s_idx == 1 else [])),
-                    dload_lines=list(sdef.get("dload_lines") or (dload_lines if s_idx == 1 else [])),
-                    dload_blocks=list(sdef.get("dload_blocks") or (dload_blocks if s_idx == 1 else [])),
-                    thermal_blocks=list(sdef.get("thermal_blocks") or (thermal_blocks if s_idx == 1 else [])),
+                    boundary_lines=list(sdef.get("boundary_lines") or cards["boundary_lines"]),
+                    boundary_blocks=list(sdef.get("boundary_blocks") or cards["boundary_blocks"]),
+                    cload_lines=list(sdef.get("cload_lines") or cards["cload_lines"]),
+                    cload_blocks=list(sdef.get("cload_blocks") or cards["cload_blocks"]),
+                    dload_lines=list(sdef.get("dload_lines") or cards["dload_lines"]),
+                    dload_blocks=list(sdef.get("dload_blocks") or cards["dload_blocks"]),
+                    thermal_blocks=list(sdef.get("thermal_blocks") or cards["thermal_blocks"]),
                     pretension_actions=pt_actions,
-                    submodel_bcs=submodel_bcs if s_idx == 1 else [],
+                    submodel_bcs=cards["submodel_bcs"],
                     binary_output=binary_out,
                     section_prints=sec_prints,
                     node_prints=node_prints,
@@ -840,6 +1170,12 @@ def compile_and_run_calculix_study(
                 )
             )
     else:
+        targeted = [frag.label for frag in fragments if frag.targets]
+        if targeted:
+            warnings.append(
+                f"Target step ignored for {', '.join(targeted)}: a {analysis_type} analysis has one "
+                "step, and every support and load acts in it. Choose Multi-Step to stage them."
+            )
         step_map = {
             "Static Structural": "Static",
             "Modal": "Modal",
@@ -904,7 +1240,9 @@ def compile_and_run_calculix_study(
                 AnalysisStepSpec(
                     name=analysis_type.replace(" ", "_"),
                     step_type=stype,
-                    nlgeom=bool(settings.get_property("large_deflection")) or has_contact or any(bool(m.get("plastic")) for m in materials_spec),
+                    nlgeom=bool(settings.get_property("large_deflection")) or has_contact
+                    or (has_gap and stype in GAP_NONLINEAR_STEP_TYPES)
+                    or any(bool(m.get("plastic")) for m in materials_spec),
                     steady_state=bool(settings.get_property("steady_state")),
                     time_period=float(settings.get_property("time_period") or 1.0),
                     initial_inc=float(settings.get_property("initial_increment") or 0.1),
@@ -1036,6 +1374,25 @@ def compile_and_run_calculix_study(
             res[key] = val[:n_total_nodes]
     if isinstance(res.get("displacement_xyz"), np.ndarray) and res["displacement_xyz"].size:
         res["displacement"] = res["displacement_xyz"].ravel()
+
+    # Outside a Multi-Step analysis every support and load acts in its one step.
+    staged = analysis_type == "Multi-Step"
+    step_fragments = fragments if staged else [StepFragment(frag.label) for frag in fragments]
+    attach_step_reactions(
+        res,
+        steps=steps,
+        components=components,
+        part_kinds=part_section_kinds,
+        node_offsets=node_offsets,
+        n_mesh_nodes=n_total_nodes,
+        materials=materials_spec,
+        supports=supports,
+        support_parts=support_parts,
+        support_fragments=step_fragments[: len(supports)],
+        loads=loads,
+        load_parts=load_parts,
+        load_fragments=step_fragments[len(supports):],
+    )
 
     # Format modal / buckling mode shapes for viewer compatibility
     if analysis_type in {"Modal", "Linear Buckling"} and res.get("increments"):

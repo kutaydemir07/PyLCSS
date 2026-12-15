@@ -18,6 +18,7 @@ THERMAL_AND_EXTRA_FIELDS = (
     ("Reaction Heat Flux", "reaction_heat_flux", "mW"),
     ("Composite Failure Index", "composite_failure_index", ""),
     ("Wear Depth", "wear_depth", "mm"),
+    ("Stress Error Estimate", "stress_error_pct", "%"),
 )
 
 DISPLACEMENT_COMPONENT_FIELDS = ("Displacement X", "Displacement Y", "Displacement Z")

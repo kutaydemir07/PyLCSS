@@ -378,8 +378,13 @@ def emit_gap_elements(
     node_start: int,
     clearance: float = 0.0,
     spring_stiffness: float = 1e8,
+    coords: np.ndarray | None = None,
 ) -> tuple[list[str], list[str], int, int]:
     """Emit CalculiX ``GAPUNI`` compression-only support elements + fixed backing nodes.
+
+    The gap direction and clearance come from the ``*GAP`` card, so a backing
+    node may sit anywhere; given *coords* (one row per surface node) it sits
+    on its surface node, which lets the results find the reaction there.
 
     Returns ``(model_lines, boundary_lines, next_element, next_node)``.
     """
@@ -393,10 +398,13 @@ def emit_gap_elements(
     back_nodes_lines: list[str] = []
     back_nids: list[int] = []
 
-    for nid, nrm in zip(node_ids_1based, np.asarray(normals, dtype=float)):
+    places = (
+        np.zeros((len(node_ids_1based), 3)) if coords is None else np.asarray(coords, dtype=float).reshape(-1, 3)
+    )
+    for nid, nrm, xyz in zip(node_ids_1based, np.asarray(normals, dtype=float), places):
         nvec = nrm / max(float(np.linalg.norm(nrm)), 1e-30)
         key = (round(float(nvec[0]), 5), round(float(nvec[1]), 5), round(float(nvec[2]), 5))
-        back_nodes_lines.append(f"{nid_back}, 0.0, 0.0, 0.0")
+        back_nodes_lines.append(f"{nid_back}, {xyz[0]:.12g}, {xyz[1]:.12g}, {xyz[2]:.12g}")
         back_nids.append(nid_back)
         groups.setdefault(key, []).append((int(nid), nid_back))
         nid_back += 1

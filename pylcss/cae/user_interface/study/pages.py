@@ -48,6 +48,23 @@ def _hint(text: str) -> QtWidgets.QLabel:
     return label
 
 
+class _TopAlignedLayout(QtWidgets.QVBoxLayout):
+    """A top-aligned column whose size hint counts wrapped text at its width.
+
+    A top-aligned layout is placed in a rectangle of its size hint, and Qt
+    takes the height-for-width of wrapped labels only when it is smaller than
+    that hint. A status line that wraps onto more lines then squeezes the
+    rows above it, moving the controls under the pointer.
+    """
+
+    def sizeHint(self) -> QtCore.QSize:  # noqa: N802 - Qt API
+        size = super().sizeHint()
+        width = self.geometry().width()
+        if width > 0 and self.hasHeightForWidth():
+            size.setHeight(max(size.height(), self.heightForWidth(width)))
+        return size
+
+
 class Page(QtWidgets.QWidget):
     """Base of an editor page: a title and a vertical stack of widgets."""
 
@@ -56,7 +73,7 @@ class Page(QtWidgets.QWidget):
         self.workbench = workbench
         # Keep the page at its natural height; a taller viewport must not spread the rows apart.
         self.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Maximum)
-        self.body = QtWidgets.QVBoxLayout(self)
+        self.body = _TopAlignedLayout(self)
         self.body.setContentsMargins(10, 8, 10, 10)
         self.body.setSpacing(8)
         self.body.setAlignment(QtCore.Qt.AlignTop)
@@ -1880,6 +1897,8 @@ class ResultsPage(Page):
                 rows.append(("Peak displacement", metric_value(payload["peak_displacement"], "mm")))
             if payload.get("peak_plastic_strain") is not None:
                 rows.append(("Peak equivalent plastic strain", metric_value(payload["peak_plastic_strain"])))
+            if payload.get("peak_stress_error_pct") is not None:
+                rows.append(("Peak stress error estimate", metric_value(payload["peak_stress_error_pct"], "%")))
             min_fos = payload.get("minimum_yield_safety_factor", payload.get("min_safety_factor"))
             if min_fos is not None:
                 rows.append(("Minimum yield safety factor", metric_value(min_fos)))

@@ -292,13 +292,13 @@ def _emit_thermal_cards(material: dict[str, Any]) -> list[str]:
         lines.append(f"*EXPANSION{type_kw}{zero_suffix}")
         for row in exp_table:
             lines.append(_fmt_row([float(v) for v in row]))
-    elif alpha is not None and float(alpha) != 0.0:
-        if isinstance(alpha, (list, tuple)):
-            lines.append(f"*EXPANSION, TYPE=ORTHO{zero_suffix}")
-            lines.append(_fmt_row([float(v) for v in alpha[:3]]))
-        else:
-            lines.append(f"*EXPANSION{zero_suffix}")
-            lines.append(f"{float(alpha):.12g}")
+    elif isinstance(alpha, (list, tuple)) and any(float(v) != 0.0 for v in alpha):
+        # alpha1, alpha2, alpha3 along the material directions
+        lines.append(f"*EXPANSION, TYPE=ORTHO{zero_suffix}")
+        lines.append(_fmt_row([float(v) for v in alpha[:3]]))
+    elif alpha is not None and not isinstance(alpha, (list, tuple)) and float(alpha) != 0.0:
+        lines.append(f"*EXPANSION{zero_suffix}")
+        lines.append(f"{float(alpha):.12g}")
 
     # Thermal conductivity (*CONDUCTIVITY)
     cond_table = material.get("conductivity_table")
@@ -352,9 +352,16 @@ def emit_material_cards(
     lines.append(f"*MATERIAL, NAME={material_name}")
     lines.extend(_emit_elastic_cards(material))
 
-    # Density
+    # Density, constant or as rows of (density, temperature)
     rho = material.get("rho", material.get("density", 7.85e-9))
-    if rho is not None and float(rho) > 0.0:
+    rho_table = material.get("density_table")
+    if rho_table:
+        lines.append("*DENSITY")
+        for row in rho_table:
+            vals = [float(v) for v in row]
+            positive_float(vals[0], label="Density")
+            lines.append(_fmt_row(vals[:2]))
+    elif rho is not None and float(rho) > 0.0:
         lines.extend(["*DENSITY", f"{float(rho):.12g}"])
 
     # Plasticity (skip when hyperelastic)

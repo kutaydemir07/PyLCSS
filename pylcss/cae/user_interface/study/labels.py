@@ -217,6 +217,45 @@ PROPERTY_TOOLTIPS = {'topology_minimum_solid_size_mm': 'Length scale for the den
                               'to inspect the internal cells.',
  'infill_build_quality': 'Controls the grid budgets and surface sampling. Higher settings can use '
                           'more time and memory.',
+ 'infill_coordinate_system': 'Cartesian tiles straight cells. Cylindrical and Spherical wrap the cells '
+                             'around an axis or the body centre so they follow round parts.',
+ 'infill_cell_size_y_mm': 'Cell size along Y for stretched cells. 0 uses the main cell size.',
+ 'infill_cell_size_z_mm': 'Cell size along Z for stretched cells. 0 uses the main cell size.',
+ 'infill_cylindrical_circumferential_cells': 'Whole number of cells around the circumference, so the '
+                                             'pattern closes without a seam.',
+ 'infill_extrusion_axis': 'Axis the 2-D honeycomb, isogrid or square walls are extruded along.',
+ 'infill_grading_mode': 'Vary the density through the part. Linear and Radial ramp it, Surface Distance '
+                        'makes the skin region dense, Attractor reinforces around points, Formula uses '
+                        'an expression and Field File maps a point cloud such as an exported stress field.',
+ 'infill_grading_min_density': 'Lowest relative density of the graded infill.',
+ 'infill_grading_max_density': 'Highest relative density of the graded infill.',
+ 'infill_grading_formula': 'Density as an expression of x, y, z (mm), xn, yn, zn (0 to 1 across the part), '
+                           'r (distance from the centre) and d (depth below the surface). Clipped to 2–98%.',
+ 'infill_grading_attractors': 'Points to reinforce, as x, y, z, radius in mm, separated by semicolons. '
+                              'The density rises to the maximum at each point and falls off over its radius.',
+ 'infill_grading_field_path': 'Text or CSV file with x, y, z, value per row (the first four numeric '
+                              'columns, in model mm), or an N×4 .npy array. Values are scaled between '
+                              'the 5th and 98th percentiles onto the density range.',
+ 'infill_grading_field_invert': 'Map high field values to low density instead of high density.',
+ 'infill_cell_size_grading_mode': 'Change the cell size continuously along a cell axis, from the cell size '
+                                  'to the end cell size. With a rotation the axis is the rotated cell '
+                                  'axis; in cylindrical coordinates only Radial or the cylinder axis apply.',
+ 'infill_cell_size_end_mm': 'Cell size at the far end of the cell-size grading.',
+ 'infill_hybrid_second_family': 'Blend into a second surface cell of the same kind across the part.',
+ 'infill_hybrid_blend_axis': 'Direction of the blend from the first cell to the second.',
+ 'infill_hybrid_transition_width': 'Width of the blend zone as a fraction of the part.',
+ 'infill_smooth_blend_radius_mm': 'Rounds the joints between cells, outer shell and kept solids. '
+                                  'Adds a little material; the delivered density is measured afterwards.',
+ 'infill_normalize_tpms_thickness': 'Keep the surface-cell wall thickness even across the cell instead of '
+                                    'thinning at saddles and necks.',
+ 'infill_spinodoid_theta_x': 'Cone angle around X. 0 removes waves along X; 90 with all three gives an '
+                             'isotropic foam, one small angle gives plates, two give columns.',
+ 'infill_spinodoid_theta_y': 'Cone angle around Y. See Cone angle X.',
+ 'infill_spinodoid_theta_z': 'Cone angle around Z. See Cone angle X.',
+ 'infill_voronoi_seed_count': 'Number of foam cells. 0 sets it from the cell size (one cell per cell-size cube).',
+ 'infill_build_direction': 'Print direction used for the overhang check.',
+ 'infill_overhang_limit_deg': 'Down-facing surfaces flatter than this angle from the build plate count '
+                              'as unsupported overhang.',
  'repair_lattice_connections': 'Try to join disconnected fragments within the source body. '
                                 'Repair adds material outside the periodic cell pattern.',
  'lattice_skin_thickness_mm': 'Solid skin over the lattice, in model units. 0 adds no skin.',

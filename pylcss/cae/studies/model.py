@@ -297,7 +297,7 @@ class Study:
         self.reference_points: list[dict[str, Any]] = []
         self.amplitudes: list[dict[str, Any]] = []
         self.constraints: list[dict[str, Any]] = []
-        self.steps: list[dict[str, Any]] = []
+        self._steps: list[dict[str, Any]] = []
         self.initial_temperature: float | None = None
         self.initial_velocities: list[dict[str, Any]] = []
         self.keyword_edits: list[dict[str, Any]] = []
@@ -359,11 +359,43 @@ class Study:
         self.constraints.append(entry)
         return entry
 
+    def _steps_backed_by_solver(self) -> bool:
+        solver = getattr(self, "solver", None)
+        return solver is not None and solver.has_property("analysis_steps")
+
+    @property
+    def steps(self) -> list[dict[str, Any]]:
+        """Steps of a Multi-Step analysis, in solve order.
+
+        An FEA study keeps them in the solver's ``analysis_steps`` setting,
+        which the Steps table of the solver page edits, so a script and the
+        page see one list.
+        """
+        if self._steps_backed_by_solver():
+            value = self.solver.get_property("analysis_steps")
+            if not isinstance(value, list):
+                value = []
+                self.solver.set_property("analysis_steps", value, push_undo=False)
+            return value
+        return self._steps
+
+    @steps.setter
+    def steps(self, value: list[dict[str, Any]] | None) -> None:
+        entries = [dict(item) for item in (value or []) if isinstance(item, dict)]
+        if self._steps_backed_by_solver():
+            self.solver.set_property("analysis_steps", entries, push_undo=False)
+            # Steps exist only in a Multi-Step analysis.
+            if entries and self.solver.has_property("analysis_type"):
+                self.solver.set_property("analysis_type", "Multi-Step", push_undo=False)
+        else:
+            self._steps = entries
+
     def add_step(self, step: dict[str, Any]) -> dict[str, Any]:
+        """Append a step and make the analysis a Multi-Step one."""
         base = str(step.get("name") or step.get("step_type") or "Step")
         unique = self.unique_name(base, (s.get("name", "") for s in self.steps))
         entry = {**step, "name": unique}
-        self.steps.append(entry)
+        self.steps = [*self.steps, entry]
         return entry
 
     def add_support(self, name: str = "", support_type: str = "Fixed") -> SupportSettings:
@@ -836,11 +868,55 @@ class Study:
                     issues.append(f"{label}: the {text} must be "
                                   f"{'greater than zero' if positive else 'zero or more'}.")
 
+    def _multi_step_issues(self, supports: list[Any], loads: list[Any]) -> list[str]:
+        """Steps of a Multi-Step analysis and the Target steps that name them."""
+        from math import isfinite as _math_isfinite
+
+        from pylcss.cae.solver_backends.calculix_study_compiler import parse_step_targets
+
+        steps = self.steps
+        if not steps:
+            return ["Solver: a Multi-Step analysis needs at least one step (Solver > Steps)."]
+        issues: list[str] = []
+        names: list[str] = []
+        for index, step in enumerate(steps, start=1):
+            name = str(step.get("name") or "").strip()
+            if not name:
+                issues.append(f"Solver: step {index} has no name.")
+            elif name.casefold() in {n.casefold() for n in names}:
+                issues.append(f"Solver: two steps are named {name!r}.")
+            names.append(name)
+            try:
+                period = float(step.get("time_period", 1.0))
+            except (TypeError, ValueError):
+                period = float("nan")
+            if not _math_isfinite(period) or period <= 0.0:
+                issues.append(f"Solver: the time period of step {name or index} must be greater than zero.")
+        known = {n.casefold() for n in names}
+        for item in [*supports, *loads]:
+            if not item.has_property("step_name"):
+                continue
+            unknown = [t for t in parse_step_targets(item.get_property("step_name")) if t.casefold() not in known]
+            if unknown:
+                issues.append(
+                    f"{item.name()}: Target step {', '.join(repr(t) for t in unknown)} is not a step "
+                    f"of the analysis ({', '.join(names)})."
+                )
+        return issues
+
     def issues(self) -> list[str]:
         """Missing inputs that keep the study from running."""
         import math as _math
 
         issues = []
+        if str(self.unit_system or "mm-t-s-MPa-N") != "mm-t-s-MPa-N":
+            # No input is converted: a value entered in another system would
+            # be solved as if it were in mm, t, s, MPa and N.
+            issues.append(
+                f"Unit system {self.unit_system!r} is not supported: every value is read in "
+                "mm, t, s, MPa and N. Enter the values in these units and set the unit system "
+                "to 'mm-t-s-MPa-N'."
+            )
         active_supports = self.enabled_supports()
         active_loads = self.enabled_loads()
         case_load_names = self.topology_case_load_names()
@@ -916,8 +992,11 @@ class Study:
                 issues.append("Solver: frequencies of the search range cannot be negative.")
             elif high > 0.0 and high <= low:
                 issues.append("Solver: the upper frequency must be above the lower frequency.")
+        multi_step = analysis_type == "Multi-Step" and bool(self.steps)
+        if analysis_type == "Multi-Step":
+            issues.extend(self._multi_step_issues(active_supports, active_loads))
         # Free-free modal / complex frequency / pure heat transfer with convection/radiation can run without mechanical supports.
-        if self.uses_supports and not active_supports and self.kind != "crash" and not modal_like and not thermal_only and not self.steps:
+        if self.uses_supports and not active_supports and self.kind != "crash" and not modal_like and not thermal_only and not multi_step:
             issues.append("Add a support.")
         has_nonzero_disp = self._has_nonzero_prescribed_displacement()
         has_thermal_bc = any(s.type_name() == "Fixed Temperature" for s in active_supports)
@@ -934,7 +1013,7 @@ class Study:
             )
             and not has_submodel_bc
             and not (analysis_type == "Dynamic" and has_init_vel)
-            and not self.steps
+            and not multi_step
         ):
             if self.kind == "topopt":
                 if case_load_names is None:
@@ -1399,6 +1478,8 @@ class Study:
             "derived_fields",
             "derived_histories",
         ):
+            if attr == "steps" and self._steps_backed_by_solver():
+                continue  # saved with the solver settings as analysis_steps
             val = getattr(self, attr, None)
             if val:
                 data[attr] = list(val)

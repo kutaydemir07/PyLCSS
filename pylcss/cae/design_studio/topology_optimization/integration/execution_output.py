@@ -948,9 +948,15 @@ def _apply_lattice_infill_reporting(
     achieved = sizing.get("mesh_relative_density", sizing.get("achieved_relative_density"))
     if achieved is not None:
         output["final_vol_frac"] = achieved
-    output["target_vol_frac"] = (
-        float(structure_options.target_relative_density or 0.0) or None
+    # A graded infill has no single target: the density field it was asked
+    # for is reported by its mean over the part, not by the uniform setting.
+    grading = sizing.get("grading") or None
+    requested_density = (
+        float(grading["mean_requested_density"])
+        if grading
+        else float(structure_options.target_relative_density or 0.0)
     )
+    output["target_vol_frac"] = requested_density or None
 
     # The delivered body count. The mesh has already had sub-resolution
     # contouring specks removed, so this is the number of bodies a slicer will
@@ -961,9 +967,9 @@ def _apply_lattice_infill_reporting(
 
     output["lattice_infill"] = {
         "pattern": structure_options.display_name,
-        "requested_relative_density": float(
-            structure_options.target_relative_density or 0.0
-        ),
+        "requested_relative_density": requested_density,
+        "grading": grading or {},
+        "stochastic_cell": sizing.get("stochastic_cell") or {},
         "achieved_relative_density": achieved,
         "cell_size_mode": str(
             node.get_property("infill_cell_size_mode") or "Automatic"
@@ -1003,6 +1009,8 @@ def _apply_lattice_infill_reporting(
         ),
         "cell_size": float(getattr(node, "_resolved_infill_cell_size", 0.0) or 0.0)
         or None,
+        "diagnostics": (recovered.get("lattice_diagnostics") if isinstance(recovered, dict) else None) or {},
+        "dual_channels": (recovered.get("dual_channel_report") if isinstance(recovered, dict) else None) or {},
     }
 
 

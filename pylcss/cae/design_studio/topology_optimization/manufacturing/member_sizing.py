@@ -76,9 +76,12 @@ def _sample_envelope(
     envelope: np.ndarray,
     points: np.ndarray,
 ) -> np.ndarray:
+    pts = np.asarray(points, dtype=float)
+    in_bounds = np.all((pts >= -1e-9) & (pts <= 1.0 + 1e-9), axis=1)
     shape = np.asarray(envelope.shape, dtype=int)
-    indices = np.rint(np.clip(points, 0.0, 1.0) * (shape - 1)).astype(int)
-    return np.asarray(envelope[tuple(indices.T)], dtype=bool)
+    indices = np.rint(np.clip(pts, 0.0, 1.0) * (shape - 1)).astype(int)
+    sampled = np.asarray(envelope[tuple(indices.T)], dtype=bool)
+    return sampled & in_bounds
 
 
 def _clip_network_to_envelope(

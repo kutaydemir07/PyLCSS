@@ -2,7 +2,7 @@
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE.
 """Cell-family and density properties for direct geometric infill."""
 
-from ..manufacturing.lattice_families import PUBLIC_LATTICE_FAMILY_NAMES
+from ..manufacturing.lattice_families import ALL_INFILL_FAMILY_NAMES
 
 DEFAULT_LATTICE_FAMILY = "Gyroid Lattice"
 
@@ -14,7 +14,7 @@ class LatticeDefinitionMixin:
             "structure_mode",
             DEFAULT_LATTICE_FAMILY,
             widget_type="combo",
-            items=list(PUBLIC_LATTICE_FAMILY_NAMES),
+            items=list(ALL_INFILL_FAMILY_NAMES),
         )
         self.create_property(
             "lattice_target_relative_density", 0.25, widget_type="float"

@@ -6,8 +6,11 @@
 from __future__ import annotations
 
 from pylcss.cae.studies.geometry import GEOMETRY_SOURCES, MESH_SOURCES
+from pylcss.cae.studies.materials import ANISO_STIFFNESS_KEYS, ORTHO_STIFFNESS_KEYS, temperature_table
+from pylcss.cae.studies.settings import StudyError
 from pylcss.cae.studies.model import Study
 
+from .analysis_steps import AnalysisStepTable
 from .contact_pairs import ContactPairTable
 from .curve_table import CurveTable
 from .spot_welds import SpotWeldTable
@@ -31,6 +34,22 @@ def _not(name: str, *values: str):
 
 def _on(name: str):
     return lambda block: bool(block.get_property(name))
+
+
+_TARGET_STEP_TIP = (
+    "Steps of the Multi-Step analysis this acts in, such as Step-2 or Step-1, Step-3. "
+    "Empty: every step. In a step it does not name it is removed."
+)
+
+
+def _multi_step(study: Study):
+    """Visible only while the study's analysis is a Multi-Step one."""
+    def visible(_block) -> bool:
+        solver = getattr(study, "solver", None)
+        return solver is not None and solver.has_property("analysis_type") and (
+            str(solver.get_property("analysis_type")) == "Multi-Step"
+        )
+    return visible
 
 
 # -- geometry -----------------------------------------------------------------
@@ -123,6 +142,30 @@ def _bilinear_law(study: Study, block) -> bool:
     return study.kind in {"fea", "shape_opt", "size_opt"} and block.get_property("plasticity") == "Bilinear Isotropic Hardening"
 
 
+def _temperature_table_field(key: str, label: str, unit: str, positive: bool, visible=None) -> Field:
+    """A (temperature, value) table that replaces a constant material value."""
+    def check(rows) -> str | None:
+        try:
+            table = temperature_table(rows, label, positive=positive)
+        except StudyError as exc:
+            return str(exc)
+        if key == "poissons_ratio_table" and any(not -1.0 < value < 0.5 for value, _temp in table):
+            return "Every Poisson's ratio must lie between -1 and 0.5."
+        return None
+
+    return Field(
+        key, f"{label} vs temperature", visible,
+        tooltip=f"Rows of temperature and {label.lower()}; when set they replace the constant "
+                "value. CalculiX interpolates linearly and keeps the end values outside the table.",
+        options={"span": True, "editor": lambda block, commit: CurveTable(
+            block, key, commit,
+            headers=("Temperature (°C)", f"{label} ({unit})"),
+            check=check,
+            empty_text="Empty: the constant value applies at every temperature.",
+        )},
+    )
+
+
 def material_layout(study: Study) -> list:
     from pylcss.cae.studies.crash_materials import IMPACT_MATERIAL_PRESETS
     from pylcss.cae.studies.fem_helpers import MATERIAL_DATABASE
@@ -149,18 +192,33 @@ def material_layout(study: Study) -> list:
     if study.kind in {"fea", "shape_opt", "size_opt"}:
         brittle = lambda block: str(block.get_property("failure_criterion") or "").endswith("(Brittle)")  # noqa: E731
         comp_fail = lambda block: str(block.get_property("failure_criterion") or "").endswith("(Composite)")  # noqa: E731
-        is_ortho = lambda block: str(block.get_property("elasticity_model") or "Isotropic") in {"Engineering Constants", "Orthotropic", "Lamina"}  # noqa: E731
-        is_hyper = lambda block: str(block.get_property("elasticity_model") or "Isotropic") == "Hyperelastic"  # noqa: E731
+        elastic = lambda block: str(block.get_property("elasticity_model") or "Isotropic")  # noqa: E731
+        is_eng = lambda block: elastic(block) in {"Engineering Constants", "Lamina"}  # noqa: E731
+        is_3d_eng = lambda block: elastic(block) == "Engineering Constants"  # noqa: E731
+        directional = lambda block: elastic(block) in {"Engineering Constants", "Lamina", "Orthotropic", "Anisotropic"}  # noqa: E731
+        is_hyper = lambda block: elastic(block) == "Hyperelastic"  # noqa: E731
         is_tab_plast = lambda block: str(block.get_property("plasticity") or "") == "Tabular Plasticity"  # noqa: E731
         fields.insert(1, Field("elasticity_model", "Elasticity model",
                                tooltip="Isotropic, orthotropic/lamina engineering constants, or hyperelastic strain energy potential."))
         fields.extend([
-            Section("Orthotropic / Lamina Moduli", [
-                Field("E1", "E1 (MPa)", minimum=0.0), Field("E2", "E2 (MPa)", minimum=0.0), Field("E3", "E3 (MPa)", minimum=0.0),
-                Field("nu12", "ν12"), Field("nu13", "ν13"), Field("nu23", "ν23"),
+            Section("Engineering Constants", [
+                Field("E1", "E1 (MPa)", minimum=0.0), Field("E2", "E2 (MPa)", minimum=0.0),
+                Field("E3", "E3 (MPa)", is_3d_eng, minimum=0.0),
+                Field("nu12", "ν12"), Field("nu13", "ν13", is_3d_eng), Field("nu23", "ν23"),
                 Field("G12", "G12 (MPa)", minimum=0.0), Field("G13", "G13 (MPa)", minimum=0.0), Field("G23", "G23 (MPa)", minimum=0.0),
-                Field("orientation_csys", "Orientation CSYS"),
-            ], visible=is_ortho),
+            ], visible=is_eng),
+            Section("Orthotropic Stiffness D_ijkl (MPa)", [
+                Field(key, key, minimum=0.0 if key[1] == key[2] and key[3] == key[4] else None)
+                for key in ORTHO_STIFFNESS_KEYS
+            ], visible=lambda block: elastic(block) == "Orthotropic"),
+            Field("aniso_constants", "Stiffness D_ijkl (MPa)",
+                  lambda block: elastic(block) == "Anisotropic",
+                  tooltip="The 21 entries of *ELASTIC, TYPE=ANISO, comma separated, in this order: "
+                          + ", ".join(ANISO_STIFFNESS_KEYS)
+                          + ". Strains in the order 11, 22, 33, 12, 13, 23; shear entries act on "
+                            "engineering shear strain."),
+            Field("orientation_csys", "Orientation CSYS", directional,
+                  tooltip="Coordinate system of the material directions 1, 2, 3; empty: the global axes."),
             Section("Hyperelastic Law", [
                 Field("hyperelastic_model", "Potential"),
                 Field("hyperelastic_order", "Order N", minimum=1, maximum=6),
@@ -200,13 +258,35 @@ def material_layout(study: Study) -> list:
                 empty_text="Enter (yield stress, plastic strain) pairs starting at 0 plastic strain.",
             )},
         ))
+        uniform_thermal = lambda block: not (directional(block) and bool(block.get_property("directional_thermal")))  # noqa: E731
+        directional_thermal = lambda block: directional(block) and bool(block.get_property("directional_thermal"))  # noqa: E731
         fields.append(Section("Thermal & Damping", [
-            Field("thermal_expansion", "Thermal expansion α (1/°C)"),
+            Field("directional_thermal", "Directional expansion and conductivity", directional,
+                  tooltip="Give expansion and conductivity along the material axes 1, 2, 3 of the "
+                          "orientation CSYS (CalculiX TYPE=ORTHO)."),
+            Field("thermal_expansion", "Thermal expansion α (1/°C)", uniform_thermal),
+            *[Field(f"thermal_expansion_{axis}", f"Thermal expansion α{axis} (1/°C)", directional_thermal)
+              for axis in "123"],
             Field("expansion_zero_temp", "Reference temp T0 (°C)"),
-            Field("thermal_conductivity", "Thermal conductivity k (mW/mm·K)", minimum=0.0),
+            Field("thermal_conductivity", "Thermal conductivity k (mW/mm·K)", uniform_thermal, minimum=0.0),
+            *[Field(f"thermal_conductivity_{axis}", f"Thermal conductivity k{axis} (mW/mm·K)", directional_thermal,
+                    minimum=0.0) for axis in "123"],
             Field("specific_heat", "Specific heat cp (mJ/t·K)", minimum=0.0),
             Field("damping_alpha", "Rayleigh damping α (1/s)", minimum=0.0),
             Field("damping_beta", "Rayleigh damping β (s)", minimum=0.0),
+        ], collapsed=True))
+        fields.append(Section("Temperature Dependence", [
+            _temperature_table_field(key, label, unit, positive, visible)
+            for key, label, unit, positive, visible in (
+                ("youngs_modulus_table", "Young's modulus", "MPa", True,
+                 lambda block: elastic(block) == "Isotropic"),
+                ("poissons_ratio_table", "Poisson's ratio", "-", False,
+                 lambda block: elastic(block) == "Isotropic"),
+                ("expansion_table", "Thermal expansion α", "1/°C", False, None),
+                ("conductivity_table", "Thermal conductivity k", "mW/mm·K", True, None),
+                ("specific_heat_table", "Specific heat cp", "mJ/t·K", True, None),
+                ("density_table", "Density", "kg/m³", True, None),
+            )
         ], collapsed=True))
     if crash:
         fields.append(Field(
@@ -476,7 +556,7 @@ def support_layout(study: Study) -> list:
             Section("Amplitude & Step", [
                 Field("csys_name", "Coordinate system"),
                 Field("amplitude_name", "Amplitude name"),
-                Field("step_name", "Target step"),
+                Field("step_name", "Target step", _multi_step(study), tooltip=_TARGET_STEP_TIP),
             ], collapsed=True),
         ])
     return fields
@@ -596,7 +676,7 @@ def load_layout(study: Study) -> list:
             Section("Amplitude, Step & Harmonic", [
                 Field("amplitude_name", "Amplitude name"),
                 Field("csys_name", "Coordinate system"),
-                Field("step_name", "Target step"),
+                Field("step_name", "Target step", _multi_step(study), tooltip=_TARGET_STEP_TIP),
                 Field("phase_deg", "Harmonic phase (°)"),
             ], collapsed=True),
         ]
@@ -714,6 +794,12 @@ def fea_solver_layout(study: Study) -> list:
         Field("slip_wear_hardness", "Surface hardness H", wear, minimum=0.0),
         Field("slip_wear_scale", "Wear depth scale", wear, minimum=0.0),
     ]
+    fields.append(Section("Steps", [
+        Field("analysis_steps", "Steps",
+              tooltip="Steps solved in order. A support or load acts in the steps its Target "
+                      "step names, or in every step when it names none.",
+              options={"span": True, "editor": lambda block, commit: AnalysisStepTable(block, commit)}),
+    ], visible=_is("analysis_type", "Multi-Step")))
     fields.append(Section("Time & Load Increments", [
         Field("step_controls", "Increments"),
         Field("time_period", "Step time period (s)", uses_increments, minimum=0.0),

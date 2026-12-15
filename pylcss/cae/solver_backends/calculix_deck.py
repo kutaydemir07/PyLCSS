@@ -113,6 +113,58 @@ def _consistent_surface_force_weights(mesh, node_ids, geometries=None):
     return {int(node): float(values[node]) for node in np.flatnonzero(values)}
 
 
+def surface_node_normals(mesh, node_ids, geometries=None) -> dict[int, np.ndarray]:
+    """Outward unit normal at each selected node of a solid's boundary.
+
+    Every boundary facet whose nodes are all selected adds its area vector,
+    turned away from its element, to its corner (and midside) nodes; the sum
+    at a node is the area-weighted normal there. This follows a curved face,
+    where one plane normal would not. Keys are 0-based node indices.
+    """
+    if not callable(getattr(mesh, "boundary_facets", None)):
+        return {}
+    facets = np.asarray(mesh.boundary_facets(), dtype=int)
+    from .selection import cad_facets_matching_geometries
+
+    owned = cad_facets_matching_geometries(mesh, geometries)
+    if owned is not None:
+        facets = np.intersect1d(facets, owned)
+    if facets.size == 0:
+        return {}
+    points = np.asarray(mesh.p, dtype=float)
+    selected = np.zeros(points.shape[1], dtype=bool)
+    selected[np.asarray(node_ids, dtype=int) - 1] = True
+    corners = np.asarray(mesh.facets, dtype=int)[:, facets]
+    mask = np.all(selected[corners], axis=0)
+    mids = None
+    if tet10_connectivity(mesh) is not None:
+        try:
+            mids = np.asarray(mesh.dofs.edge_dofs[0, mesh.f2e[:, facets]], dtype=int)
+        except (AttributeError, IndexError):
+            mids = None
+        if mids is not None:
+            mask &= np.all(selected[mids], axis=0)
+    if not np.any(mask):
+        return {}
+    facets, corners = facets[mask], corners[:, mask]
+    xyz = points.T[corners.T]  # (facets, corners, 3)
+    if corners.shape[0] == 3:
+        area = 0.5 * np.cross(xyz[:, 1] - xyz[:, 0], xyz[:, 2] - xyz[:, 0])
+    else:  # a quadrilateral: half the cross product of its diagonals
+        area = 0.5 * np.cross(xyz[:, 2] - xyz[:, 0], xyz[:, 3] - xyz[:, 1])
+    elements = np.asarray(mesh.f2t, dtype=int)[0, facets]
+    n_corner = {3: 4, 4: 8}.get(corners.shape[0], np.asarray(mesh.t).shape[0])
+    cells = np.asarray(mesh.t, dtype=int)[:n_corner, elements]
+    away = xyz.mean(axis=1) - points.T[cells.T].mean(axis=1)
+    area[np.einsum("ij,ij->i", area, away) < 0.0] *= -1.0
+    nodes = np.vstack((corners, mids[:, mask])) if mids is not None else corners
+    sums = np.zeros((points.shape[1], 3))
+    for row in nodes:
+        np.add.at(sums, row, area)
+    lengths = np.linalg.norm(sums, axis=1)
+    return {int(node): sums[node] / lengths[node] for node in np.flatnonzero(lengths > 1e-30)}
+
+
 _GRAVITY_DIR_MAP: dict[str, tuple[float, float, float]] = {
     "-X": (-1.0, 0.0, 0.0),
     "+X": (1.0, 0.0, 0.0),
@@ -136,7 +188,7 @@ def _orthonormal_basis_from_normal(normal: np.ndarray) -> tuple[np.ndarray, np.n
     return e1, e2
 
 
-def _planar_face_normal(geoms: list[Any], label: str) -> np.ndarray:
+def _planar_face_normal(geoms: list[Any], label: str, support: str = "Roller / Frictionless") -> np.ndarray:
     """Return shared unit normal of planar CAD face(s)."""
     from OCP.BRepAdaptor import BRepAdaptor_Surface
     from OCP.GeomAbs import GeomAbs_Plane
@@ -146,14 +198,16 @@ def _planar_face_normal(geoms: list[Any], label: str) -> np.ndarray:
         wrapped = getattr(geom, "wrapped", None)
         if wrapped is None or getattr(geom, "ShapeType", lambda: None)() != "Face":
             raise SolverBackendError(
-                f"{label}: Roller / Frictionless support requires planar CAD face selection(s)."
+                f"{label}: {support} support requires planar CAD face selection(s)."
             )
         surf = BRepAdaptor_Surface(wrapped)
         if surf.GetType() != GeomAbs_Plane:
-            raise SolverBackendError(
-                f"{label}: Roller / Frictionless support requires planar faces. "
+            hint = (
                 "Use Cylindrical support for cylindrical bores or pins."
+                if support.startswith("Roller")
+                else "On a solid mesh it follows curved faces; on a shell mesh select flat faces."
             )
+            raise SolverBackendError(f"{label}: {support} support requires planar faces here. {hint}")
         d = surf.Plane().Axis().Direction()
         vec = np.array([float(d.X()), float(d.Y()), float(d.Z())], dtype=float)
         vec /= max(float(np.linalg.norm(vec)), 1e-30)
@@ -1076,7 +1130,9 @@ def _check_mesh_connectivity(
 
 
 def _el_file_outputs(analysis_type: str) -> str:
-    return "S, E, PEEQ, ENER" if analysis_type == "Nonlinear (Plastic)" else "S, E, ENER"
+    # ERR: CalculiX's estimate of the stress discretisation error in percent,
+    # the basis of a mesh-convergence check.
+    return "S, E, PEEQ, ENER, ERR" if analysis_type == "Nonlinear (Plastic)" else "S, E, ENER, ERR"
 
 
 def _face_centroids_for_pairs(mesh: Any, faces: list[tuple[int, int]]) -> np.ndarray:
@@ -1140,14 +1196,20 @@ def _build_sets_and_step(
                 raise SolverBackendError(f"Constraint {idx} did not match any mesh nodes.")
             from .calculix_elements import emit_gap_elements
 
-            normal = _planar_face_normal(geoms, f"Constraint {idx}")
             # CalculiX GAPUNI (nodes: surf_n, back_n) closes under compression when n points
             # OUTWARD from the solid body toward the backing bed (verified on CalculiX 2.23).
-            centroid_face = mesh_coords[node_ids - 1].mean(axis=0)
-            centroid_body = mesh_coords.mean(axis=0)
-            if float(np.dot(normal, centroid_face - centroid_body)) < 0.0:
-                normal = -normal
-            normals_arr = np.repeat(normal[None, :], len(node_ids), axis=0)
+            # Each node takes its own outward normal, so curved faces work too.
+            normals_by_node = surface_node_normals(mesh, node_ids, geoms)
+            if normals_by_node:
+                node_ids = np.array([n for n in node_ids if int(n) - 1 in normals_by_node], dtype=int)
+                normals_arr = np.array([normals_by_node[int(n) - 1] for n in node_ids])
+            else:
+                normal = _planar_face_normal(geoms, f"Constraint {idx}", support="Compression-only")
+                centroid_face = mesh_coords[node_ids - 1].mean(axis=0)
+                centroid_body = mesh_coords.mean(axis=0)
+                if float(np.dot(normal, centroid_face - centroid_body)) < 0.0:
+                    normal = -normal
+                normals_arr = np.repeat(normal[None, :], len(node_ids), axis=0)
             gap_lines, gap_bcs, next_element, next_node = emit_gap_elements(
                 node_ids.tolist(),
                 normals_arr,
@@ -1156,6 +1218,7 @@ def _build_sets_and_step(
                 node_start=next_node,
                 clearance=float(constraint.get("gap_clearance", 0.0) or 0.0),
                 spring_stiffness=float(constraint.get("gap_spring_stiffness", 1e7) or 1e7),
+                coords=mesh_coords[np.asarray(node_ids, dtype=int) - 1],
             )
             model_lines.extend(gap_lines)
             boundary_lines.extend(gap_bcs)
@@ -1550,6 +1613,7 @@ def _uses_advanced_material(material: dict[str, Any]) -> bool:
             "conductivity_table",
             "specific_heat",
             "specific_heat_table",
+            "density_table",
             "damping_alpha",
             "damping_beta",
             "orientation",

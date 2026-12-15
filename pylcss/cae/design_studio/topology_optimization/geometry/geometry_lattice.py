@@ -273,13 +273,20 @@ def _residual_preserved_mask(saved, shapes, boxes, cylinders, bounds, tolerance)
     return retained if np.any(retained) else None
 
 
-def _strut_distance(unit, mode, shape):
+def _strut_distance(unit, mode, shape, scale=(1.0, 1.0, 1.0)):
+    """Distance to the nearest strut centreline in units of the X pitch.
+
+    ``scale`` is the cell's ``(Lx, Ly, Lz) / Lx``. Measuring in the stretched
+    cell keeps strut sections round when the cell is not cubic.
+    """
+    scale = tuple(float(value) for value in scale)
     result = np.full(shape, np.inf, dtype=np.float32)
     for start, end in families._tiled_edges(mode):
-        vector = end - start
-        projection = sum((unit[axis] - start[axis]) * vector[axis] for axis in range(3)) / np.dot(vector, vector)
+        vector = (end - start) * np.asarray(scale)
+        offset = tuple((unit[axis] - start[axis]) * scale[axis] for axis in range(3))
+        projection = sum(offset[axis] * vector[axis] for axis in range(3)) / np.dot(vector, vector)
         projection = np.clip(projection, 0.0, 1.0)
-        distance = sum(((unit[axis] - start[axis]) - projection * vector[axis]) ** 2 for axis in range(3))
+        distance = sum((offset[axis] - projection * vector[axis]) ** 2 for axis in range(3))
         np.minimum(result, distance, out=result)
     return np.sqrt(result)
 
@@ -296,6 +303,31 @@ def _radius_for_density(mode, density):
         _STRUT_RADIUS_CURVES[mode] = fractions, np.quantile(distances, fractions)
     fractions, radii = _STRUT_RADIUS_CURVES[mode]
     return np.interp(np.clip(density, .001, .95), fractions, radii).astype(np.float32)
+
+
+_NORMALIZED_TPMS_LUT: dict[str, np.ndarray] = {}
+
+
+def _normalized_tpms_half_thickness(mode, relative):
+    """Half wall thickness, in pitch units, of a gradient-normalized sheet at ``relative``.
+
+    Read from the sorted ``|f / |grad f||`` of one periodic cell, evaluated
+    with the same normalization the build uses, so it holds at any density
+    rather than only in the thin-wall limit ``t = rho * pitch / area``.
+    """
+    from .lattice_fields import gradient_normalized_tpms_sdf
+
+    table = _NORMALIZED_TPMS_LUT.get(mode)
+    if table is None:
+        samples, pad = 64, 2
+        field = families.tpms_implicit_field((samples + 2 * pad,) * 3, mode, float(samples),
+                                             origin=(-pad, -pad, -pad))
+        normalized = gradient_normalized_tpms_sdf(field, (1.0 / samples,) * 3)
+        table = np.sort(np.abs(normalized[pad:-pad, pad:-pad, pad:-pad]).ravel().astype(float))
+        _NORMALIZED_TPMS_LUT[mode] = table
+    requested = np.clip(np.asarray(relative, dtype=float), 0.0, 1.0)
+    indices = np.clip(np.ceil(requested * table.size).astype(int) - 1, 0, table.size - 1)
+    return table[indices]
 
 
 def _tpms_member_band(options, pitch, thickness, relative):
@@ -337,11 +369,13 @@ def _built_member(options, pitch, thickness, level_shift, contour_level):
             "value": equivalent,
             "description": "Fitted cell material volume divided by its midsurface area. Local thickness varies.",
         }
+    if family.is_spinodoid or family.is_voronoi:
+        return {}
     return {"label": "Wall thickness", "value": max(thickness + 2. * shift, thickness - 2. * contour_level)}
 
 
 def lattice_unit_cell_section(family, relative_density, samples=48):
-    """Return a central section of the selected periodic pattern for setup."""
+    """Return a central section of the selected periodic or stochastic pattern for setup."""
     options = ManufacturingStructureOptions(mode=family, target_relative_density=relative_density)
     if options.family is None:
         raise ValueError("Choose a supported lattice family.")
@@ -349,14 +383,74 @@ def lattice_unit_cell_section(family, relative_density, samples=48):
         return np.ones((samples, samples), dtype=bool)
     axis = (np.arange(samples) + .5) / samples
     level = _lattice_level((axis, axis, np.array([.5])), np.zeros(3), 1.,
-                           1. / 24., options, float(relative_density), None, np.ones(3))
+                           1. / 24., options, float(relative_density), None, np.ones(3),
+                           upper=np.ones(3))
     return level[:, :, 0] > 0.
 
 
-def _lattice_level(axes, lower, pitch, thickness, options, relative, member_plan, analysis_cell):
+def _lattice_level(
+    axes,
+    lower,
+    pitch,
+    thickness,
+    options,
+    relative,
+    member_plan,
+    analysis_cell,
+    *,
+    upper=None,
+    envelope_sdf=None,
+    spacing=None,
+    return_raw_tpms: bool = False,
+    report=None,
+):
+    """Positive-inside level field of the selected cell family.
+
+    ``relative`` of ``None`` asks for the member floor alone: the thinnest
+    wall or strut the family may be built with (``thickness``). The uniform
+    density fit relies on that meaning to keep low targets from erasing members.
+    """
+    from .lattice_fields import (
+        build_cell_coordinates,
+        gradient_normalized_tpms_sdf,
+        prismatic_level_field,
+        sigmoid_blend_weight,
+    )
+
     shape = tuple(len(axis) for axis in axes)
-    coordinates = tuple(((axis - lower[dimension]) / pitch).reshape(
-        tuple(len(axis) if index == dimension else 1 for index in range(3))) for dimension, axis in enumerate(axes))
+    cell_scale = float(np.mean(analysis_cell))
+    px = float(pitch)
+    py = float(options.cell_size_y_voxels) * cell_scale if float(getattr(options, "cell_size_y_voxels", 0.0) or 0.0) > 0.0 else px
+    pz = float(options.cell_size_z_voxels) * cell_scale if float(getattr(options, "cell_size_z_voxels", 0.0) or 0.0) > 0.0 else px
+    if upper is None:
+        upper = np.array([float(axes[i][-1]) if len(axes[i]) else float(lower[i]) + px for i in range(3)], dtype=float)
+    cell_end_mm = (
+        float(options.cell_size_end_voxels) * cell_scale
+        if float(getattr(options, "cell_size_end_voxels", 0.0) or 0.0) > 0.0
+        else 0.0
+    )
+
+    coordinates = build_cell_coordinates(
+        axes,
+        np.asarray(lower, dtype=float),
+        np.asarray(upper, dtype=float),
+        (px, py, pz),
+        coordinate_system=getattr(options, "coordinate_system", "Cartesian"),
+        rotation_deg=(
+            float(getattr(options, "rotation_x_deg", 0.0)),
+            float(getattr(options, "rotation_y_deg", 0.0)),
+            float(getattr(options, "rotation_z_deg", 0.0)),
+        ),
+        phase_offset=(
+            float(getattr(options, "phase_offset_x", 0.0)),
+            float(getattr(options, "phase_offset_y", 0.0)),
+            float(getattr(options, "phase_offset_z", 0.0)),
+        ),
+        cylindrical_axis=getattr(options, "cylindrical_axis", "Z"),
+        cylindrical_circumferential_cells=int(getattr(options, "cylindrical_circumferential_cells", 12)),
+        cell_size_grading_mode=getattr(options, "cell_size_grading_mode", "Uniform"),
+        cell_size_end_mm=cell_end_mm,
+    )
     family = options.family
     if member_plan is not None and family is not None and family.is_strut:
         nodes = lower + np.asarray(member_plan.nodes_fractional) * (analysis_cell * np.asarray(member_plan.grid_shape))
@@ -370,34 +464,109 @@ def _lattice_level(axes, lower, pitch, thickness, options, relative, member_plan
                                  / max(float(np.dot(vector, vector)), 1e-30), 0., 1.)
             distance = np.sqrt(sum(((points[index] - start[index]) - projection * vector[index]) ** 2 for index in range(3)))
             np.maximum(result, radius * float(np.mean(analysis_cell)) - distance, out=result)
-        return result
+        return (result, None, None) if return_raw_tpms else result
+
     if family is not None and family.is_tpms:
         phase = tuple(coordinate * (2.0 * np.pi) for coordinate in coordinates)
-        implicit = np.broadcast_to(family.implicit(*phase), shape)
+        implicit = np.broadcast_to(family.implicit(*phase), shape).astype(np.float32, copy=False)
+        # Optional multi-morphology hybrid S-blending with a second TPMS surface
+        sec_name = str(getattr(options, "hybrid_second_family", "") or "").strip()
+        if sec_name and sec_name.lower() != "none":
+            sec_fam = families.family_for(sec_name)
+            if sec_fam is None or not sec_fam.is_tpms or sec_fam.implicit is None:
+                raise ValueError(f"The hybrid blend cell {sec_name!r} is not a TPMS family.")
+            if sec_fam.wall_mode != family.wall_mode:
+                raise ValueError("A hybrid blend needs two sheet or two skeletal TPMS cells, not one of each.")
+            imp_b = np.broadcast_to(sec_fam.implicit(*phase), shape).astype(np.float32, copy=False)
+            # Normalize both implicit amplitudes so the S-blend has balanced wall thickness
+            std_a = max(float(np.std(implicit)), 1e-6)
+            std_b = max(float(np.std(imp_b)), 1e-6)
+            w_blend = sigmoid_blend_weight(
+                axes,
+                np.asarray(lower, dtype=float),
+                np.asarray(upper, dtype=float),
+                axis=getattr(options, "hybrid_blend_axis", "Z"),
+                transition_width=float(getattr(options, "hybrid_transition_width", 0.15)),
+                envelope_sdf=envelope_sdf,
+            )
+            implicit = ((1.0 - w_blend) * implicit + w_blend * (imp_b * (std_a / std_b))).astype(np.float32)
+
+        if bool(getattr(options, "normalize_tpms_thickness", False)) and family.wall_mode == "sheet" and spacing is not None:
+            sdf_mid = gradient_normalized_tpms_sdf(implicit, spacing)
+            half_t = np.float32(0.5 * thickness)
+            if relative is not None:
+                calibrated = _normalized_tpms_half_thickness(options.mode, relative) * float(pitch)
+                half_t = np.maximum(half_t, np.asarray(calibrated, dtype=np.float32))
+            level_out = (half_t - np.abs(sdf_mid)).astype(np.float32)
+            return (level_out, sdf_mid, half_t) if return_raw_tpms else level_out
+
         band = _tpms_member_band(options, pitch, thickness, relative)
         level = band - (implicit if family.wall_mode == "skeletal" else np.abs(implicit))
-        return (level * (pitch / (2.0 * np.pi))).astype(np.float32)
+        level_out = (level * (pitch / (2.0 * np.pi))).astype(np.float32)
+        return (level_out, implicit, band) if return_raw_tpms else level_out
+
     if family is not None and family.is_strut:
         unit = tuple(np.mod(coordinate, 1.0) for coordinate in coordinates)
-        distance = _strut_distance(unit, options.mode, shape)
+        cartesian = str(getattr(options, "coordinate_system", "Cartesian") or "Cartesian") == "Cartesian"
+        stretch = (1.0, py / px, pz / px) if cartesian else (1.0, 1.0, 1.0)
+        distance = _strut_distance(unit, options.mode, shape, stretch)
         radius = thickness / (2.0 * pitch)
         if relative is not None:
             radius = np.maximum(radius, _radius_for_density(options.mode, relative) * options.member_scale)
-        return ((radius - distance) * pitch).astype(np.float32)
-    # Hexagonal prism walls: the minimum distance to the boundaries of the
-    # nearest hexagon, in a triangular tiling, is continuous at cell edges.
-    x, y, _ = coordinates
-    best = np.full((shape[0], shape[1], 1), np.inf, dtype=np.float32)
-    period = np.sqrt(3.)
-    for row_offset in (-1, 0, 1):
-        row = np.rint(y / 1.5) + row_offset
-        col = np.rint(x / period - .5 * np.mod(row, 2.))
-        dx = np.abs(x - period * (col + .5 * np.mod(row, 2.)))
-        dy = np.abs(y - 1.5 * row)
-        # Negative inside an individual hexagonal prism.
-        border = np.maximum(dx, dx / 2. + dy * np.sqrt(3.) / 2.) - np.sqrt(3.) / 2.
-        np.minimum(best, np.abs(border), out=best)
-    return np.broadcast_to(thickness / 2. - best * pitch, shape).astype(np.float32).copy()
+        level_out = ((radius - distance) * pitch).astype(np.float32)
+        return (level_out, None, None) if return_raw_tpms else level_out
+
+    if family is not None and family.is_spinodoid:
+        from .lattice_conformal import spinodoid_level_field
+
+        level_out = spinodoid_level_field(
+            axes,
+            np.asarray(lower, dtype=float),
+            pitch,
+            relative,
+            thickness=thickness,
+            theta_deg=(
+                float(getattr(options, "spinodoid_theta_x", 90.0)),
+                float(getattr(options, "spinodoid_theta_y", 90.0)),
+                float(getattr(options, "spinodoid_theta_z", 90.0)),
+            ),
+            seed=int(getattr(options, "spinodoid_seed", 42)),
+        )
+        return (level_out, None, None) if return_raw_tpms else level_out
+
+    if family is not None and family.is_voronoi:
+        from .lattice_conformal import voronoi_level_field
+
+        level_out = voronoi_level_field(
+            axes,
+            np.asarray(lower, dtype=float),
+            np.asarray(upper, dtype=float),
+            pitch,
+            thickness,
+            relative,
+            seed_count=int(getattr(options, "voronoi_seed_count", 0)),
+            random_seed=int(getattr(options, "voronoi_seed", 42)),
+            fillet_radius=float(getattr(options, "smooth_blend_radius_mm", 0.0)),
+            envelope_sdf=envelope_sdf,
+            report=report,
+        )
+        return (level_out, None, None) if return_raw_tpms else level_out
+
+    # Unified 2-D extruded prismatic families (Hexagonal Honeycomb, Auxetic
+    # Honeycomb, Triangular Isogrid, Square Grid) with consistent pitch & density.
+    base_key = family.base if family is not None else "honeycomb"
+    level_out = prismatic_level_field(
+        base_key,
+        coordinates[0],
+        coordinates[1],
+        coordinates[2],
+        shape,
+        pitch,
+        thickness,
+        relative,
+        extrusion_axis=getattr(options, "extrusion_axis", "Z"),
+    )
+    return (level_out, None, None) if return_raw_tpms else level_out
 
 
 def _double_precision_contour(field, spacing, origin, level):
@@ -643,18 +812,73 @@ def recover_geometry_lattice(density, bounds, cutoff, options: ManufacturingStru
     if original_boundary is not None:
         np.minimum(envelope, original_boundary, out=envelope)
     stage("Generating lattice cells")
+    from .lattice_fields import (
+        evaluate_density_grading_field,
+        load_point_field,
+        parse_attractors,
+        smooth_max,
+    )
+
     relative = None
+    grading_mode = str(getattr(options, "grading_mode", "Uniform") or "Uniform").strip()
+    is_graded_infill = not options.variable_density and grading_mode != "Uniform"
+    grading_report = None
     if options.variable_density:
         relative = np.clip(_sample_analysis(density, axes, lower, cell),
                            options.minimum_relative_density, options.maximum_relative_density)
+    elif is_graded_infill:
+        field_points = field_values = None
+        if grading_mode in {"Field File", "FEA Field"}:
+            field_points, field_values = load_point_field(getattr(options, "grading_field_path", ""))
+        attractors = (parse_attractors(getattr(options, "grading_attractors", ""))
+                      if grading_mode == "Attractor" else None)
+        relative = evaluate_density_grading_field(
+            axes,
+            lower,
+            upper,
+            mode=grading_mode,
+            min_density=float(getattr(options, "grading_min_density", 0.15)),
+            max_density=float(getattr(options, "grading_max_density", 0.55)),
+            envelope_sdf=envelope,
+            formula=str(getattr(options, "grading_formula", "") or ""),
+            attractors=attractors,
+            fea_points=field_points,
+            fea_values=field_values,
+            field_invert=bool(getattr(options, "grading_field_invert", False)),
+        )
+        inside = envelope > 0
+        requested = np.asarray(relative, dtype=float)[inside] if np.any(inside) else np.asarray(relative, dtype=float)
+        grading_report = {
+            "mode": grading_mode,
+            "minimum_density": float(getattr(options, "grading_min_density", 0.15)),
+            "maximum_density": float(getattr(options, "grading_max_density", 0.55)),
+            "mean_requested_density": float(np.mean(requested)),
+            "field_points": None if field_points is None else int(len(field_points)),
+            "basis": "Local cell sizing from each family's calibration; no global density fit",
+        }
     elif options.target_relative_density > 0:
         relative = np.full(dims, options.target_relative_density, dtype=np.float32)
-    lattice = _lattice_level(axes, lower, pitch, thickness, options, relative, member_plan, cell)
+    use_vol_diag = int(np.prod(dims)) <= 4_000_000
+    family_report: dict[str, Any] = {}
+    lattice, raw_tpms_field, raw_tpms_band = _lattice_level(
+        axes, lower, pitch, thickness, options, relative, member_plan, cell,
+        upper=upper, envelope_sdf=envelope, spacing=spacing, return_raw_tpms=use_vol_diag,
+        report=family_report,
+    ) if use_vol_diag else (
+        _lattice_level(
+            axes, lower, pitch, thickness, options, relative, member_plan, cell,
+            upper=upper, envelope_sdf=envelope, spacing=spacing, return_raw_tpms=False,
+            report=family_report,
+        ),
+        None,
+        None,
+    )
     if adaptation is not None:
         stage("Refining cells near boundaries and loads")
         from .lattice_adaptation import blend_boundary_lattice_fields
         refined = _lattice_level(axes, lower, adaptation["refined_pitch_mm"], thickness,
-                                 options, relative, None, cell)
+                                 options, relative, None, cell,
+                                 upper=upper, envelope_sdf=envelope, spacing=spacing)
         if stress_refinement is None:
             lattice, adaptation = blend_boundary_lattice_fields(lattice, refined, envelope,
                 nominal_pitch=pitch, minimum_member=thickness, family=family)
@@ -678,7 +902,7 @@ def recover_geometry_lattice(density, bounds, cutoff, options: ManufacturingStru
     envelope_count = int(np.count_nonzero(envelope > 0))
     skin_thickness = options.skin_thickness_voxels * float(np.mean(cell))
     fixed_count = 0
-    if options.target_relative_density > 0 and member_plan is None:
+    if options.target_relative_density > 0 and member_plan is None and not is_graded_infill:
         # Fit a continuous offset of the cell level set against the actual
         # clipped geometry, excluding material prescribed by non-design and
         # skin constraints. One quantile replaces repeated raster builds.
@@ -700,17 +924,31 @@ def recover_geometry_lattice(density, bounds, cutoff, options: ManufacturingStru
             # Member minimum diameter is a physical constraint. Increasing
             # occupancy is possible; decreasing it must not erase that floor.
             if level_shift < 0:
-                floor_level = _lattice_level(axes, lower, pitch, thickness, options, None, None, cell)
+                floor_level = _lattice_level(
+                    axes, lower, pitch, thickness, options, None, None, cell,
+                    upper=upper, envelope_sdf=envelope, spacing=spacing,
+                )
                 lattice += level_shift
                 np.maximum(lattice, floor_level, out=lattice)
             else:
                 lattice += level_shift
+    if family_report.get("voronoi_strut_diameter_mm") is not None:
+        # The fitted offset moves every strut surface outward by level_shift.
+        family_report["voronoi_strut_diameter_mm"] = max(
+            0.0, float(family_report["voronoi_strut_diameter_mm"]) + 2.0 * level_shift)
     # Only prescribed non-design geometry becomes fully solid. In particular,
     # density == 1 is a cell-sizing request, not an extra protected region.
+    fillet_r = max(0.0, float(getattr(options, "smooth_blend_radius_mm", 0.0) or 0.0))
     if skin_thickness > 0:
         skin = skin_thickness - envelope
-        np.maximum(lattice, skin, out=lattice)
-    np.maximum(lattice, solid_level, out=lattice)
+        if fillet_r > 0.0:
+            lattice = smooth_max(lattice, skin, fillet_r).astype(np.float32)
+        else:
+            np.maximum(lattice, skin, out=lattice)
+    if fillet_r > 0.0 and np.any(np.isfinite(solid_level)):
+        lattice = smooth_max(lattice, solid_level, fillet_r).astype(np.float32)
+    else:
+        np.maximum(lattice, solid_level, out=lattice)
     np.minimum(lattice, -void_level, out=lattice)
     np.minimum(lattice, envelope, out=lattice)
 
@@ -809,7 +1047,8 @@ def recover_geometry_lattice(density, bounds, cutoff, options: ManufacturingStru
               if member_plan is None and adaptation is None else {},
               "member_thickness_voxels": options.member_thickness_voxels,
               "member_thickness_model_units": thickness, "member_scale": options.member_scale,
-              "cell_level_offset_model_units": level_shift}
+              "cell_level_offset_model_units": level_shift,
+              "grading": grading_report, "stochastic_cell": family_report or None}
     report = {"method": "Continuous cell level sets intersected with CAD/STL signed distances",
               "contour": contour_report,
               "envelope_basis": "CAD/STL triangle boundary", "analysis_occupancy_used_for_boundary": False,
@@ -825,7 +1064,38 @@ def recover_geometry_lattice(density, bounds, cutoff, options: ManufacturingStru
               "reference_volume_method": "Sampled continuous CAD/STL CSG domain",
                "source_envelope_mesh_volume": source_volume,
               "contour_tie_offset_model_units": contour_level}
+    from .lattice_diagnostics import analyze_lattice_diagnostics, analyze_tpms_dual_channels
+
+    use_vol_diag = int(np.prod(dims)) <= 4_000_000
+    lattice_diagnostics = analyze_lattice_diagnostics(
+        mesh.vertices,
+        mesh.faces,
+        solid_volume=volume,
+        envelope_volume=envelope_volume,
+        build_direction=getattr(options, "build_direction", "+Z"),
+        overhang_limit_deg=float(getattr(options, "overhang_limit_deg", 45.0)),
+        occupancy_field=occupied if use_vol_diag else None,
+        envelope_mask=(envelope > 0) if use_vol_diag else None,
+        spacing=spacing if use_vol_diag else None,
+    )
+    dual_channel_report: dict[str, Any] = {}
+    if (
+        family is not None
+        and family.is_tpms
+        and family.wall_mode == "sheet"
+        and raw_tpms_field is not None
+        and raw_tpms_band is not None
+        and use_vol_diag
+    ):
+        eff_band = raw_tpms_band + (
+            level_shift if bool(getattr(options, "normalize_tpms_thickness", False))
+            else level_shift * (2.0 * np.pi / max(pitch, 1e-9))
+        )
+        dual_channel_report = analyze_tpms_dual_channels(raw_tpms_field, envelope, eff_band, spacing)
+
     result = {"vertices": np.asarray(mesh.vertices), "faces": np.asarray(mesh.faces, dtype=np.int64),
+              "lattice_diagnostics": lattice_diagnostics,
+              "dual_channel_report": dual_channel_report,
               "source_lattice_geometry": {"vertices": np.asarray(envelope_mesh.vertices),
                                           "faces": np.asarray(envelope_mesh.faces, dtype=np.int64)},
               "preserved_lattice_geometry": {

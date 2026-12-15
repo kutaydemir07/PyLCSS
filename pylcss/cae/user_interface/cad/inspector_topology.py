@@ -922,7 +922,7 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
             widget.setSingleStep(step)
             widget.setSuffix(suffix)
             widget.setKeyboardTracking(False)
-            widget.setValue(scale * float(node.get_property(prop)))
+            widget.setValue(scale * float(node.get_property(prop) or 0.0))
             widget.valueChanged.connect(lambda value: update(prop, value / scale))
             widget.setToolTip(self._PROPERTY_TOOLTIPS.get(prop, ""))
             return widget
@@ -937,13 +937,24 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
             widget.setToolTip(self._PROPERTY_TOOLTIPS.get(prop, ""))
             return widget
 
+        from pylcss.cae.design_studio.topology_optimization.manufacturing.lattice_families import (
+            ALL_INFILL_FAMILY_NAMES,
+            TPMS_FAMILIES,
+            FAMILIES,
+        )
+
         unit_cell = QtWidgets.QGroupBox("Unit Cell and Shell")
         form = QtWidgets.QFormLayout(unit_cell)
-        form.addRow("Unit cell", combo("structure_mode", [(name, name) for name in PUBLIC_LATTICE_FAMILY_NAMES]))
+        form.addRow("Unit cell", combo("structure_mode", [(name, name) for name in ALL_INFILL_FAMILY_NAMES], rebuild=True))
         form.addRow("Unit-cell section", preview)
-        form.addRow("Target relative density", number(
+        target_widget = number(
             "lattice_target_relative_density", .01, 100., 2, 5., "%", scale=100.,
-        ))
+        )
+        if str(node.get_property("infill_grading_mode") or "Uniform") != "Uniform":
+            # Graded infill takes its density from the grading range below.
+            target_widget.setEnabled(False)
+            target_widget.setToolTip("Density grading is on: Min and Max density set the density.")
+        form.addRow("Target relative density", target_widget)
         manual = str(node.get_property("infill_cell_size_mode")).strip().lower() == "manual"
         form.addRow("Sizing", combo(
             "infill_cell_size_mode", [("Automatic", "Automatic"), ("Manual", "Manual")], rebuild=True,
@@ -959,8 +970,100 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
         ))
         if node.get_property("infill_skin_mode") == "Manual":
             form.addRow("Shell thickness", number("infill_skin_thickness_mm", 0., 10000., 3, .1, " mm"))
+        form.addRow("Junction fillet radius", number("infill_smooth_blend_radius_mm", 0., 100., 2, .2, " mm"))
         form.addRow(plan)
         self.props_layout.addWidget(unit_cell)
+
+        cur_fam = family_for(node.get_property("structure_mode"))
+        csys_group = QtWidgets.QGroupBox("Coordinate System & Orientation")
+        csys_form = QtWidgets.QFormLayout(csys_group)
+        csys_mode = str(node.get_property("infill_coordinate_system") or "Cartesian")
+        csys_form.addRow("Coordinate system", combo(
+            "infill_coordinate_system", [("Cartesian", "Cartesian"), ("Cylindrical", "Cylindrical"), ("Spherical", "Spherical")], rebuild=True,
+        ))
+        if csys_mode in {"Cylindrical", "Spherical"}:
+            if csys_mode == "Cylindrical":
+                csys_form.addRow("Cylindrical axis", combo("infill_cylindrical_axis", [("Z", "Z"), ("X", "X"), ("Y", "Y")]))
+            csys_form.addRow("Circumferential cells", number("infill_cylindrical_circumferential_cells", 3., 200., 0, 1., ""))
+        else:
+            csys_form.addRow("Cell size Y (0=iso)", number("infill_cell_size_y_mm", 0., 10000., 2, 1., " mm"))
+            csys_form.addRow("Cell size Z (0=iso)", number("infill_cell_size_z_mm", 0., 10000., 2, 1., " mm"))
+        csys_form.addRow("Rotation X", number("infill_rotation_x_deg", -180., 180., 1, 15., " °"))
+        csys_form.addRow("Rotation Y", number("infill_rotation_y_deg", -180., 180., 1, 15., " °"))
+        csys_form.addRow("Rotation Z", number("infill_rotation_z_deg", -180., 180., 1, 15., " °"))
+        if cur_fam is not None and cur_fam.is_prismatic:
+            csys_form.addRow("Extrusion axis", combo("infill_extrusion_axis", [("Z", "Z"), ("X", "X"), ("Y", "Y")]))
+        self.props_layout.addWidget(csys_group)
+
+        grading_group = QtWidgets.QGroupBox("Functional Grading & Blending")
+        grading_form = QtWidgets.QFormLayout(grading_group)
+        g_mode = str(node.get_property("infill_grading_mode") or "Uniform")
+        from pylcss.cae.design_studio.topology_optimization.geometry.lattice_fields import GRADING_MODES
+
+        grading_form.addRow("Density grading", combo(
+            "infill_grading_mode", [(m, m) for m in GRADING_MODES], rebuild=True,
+        ))
+        if g_mode != "Uniform":
+            grading_form.addRow("Min density", number("infill_grading_min_density", 2., 98., 1, 5., " %", scale=100.))
+            grading_form.addRow("Max density", number("infill_grading_max_density", 2., 98., 1, 5., " %", scale=100.))
+
+        def text_edit(prop, placeholder):
+            widget = QtWidgets.QLineEdit(str(node.get_property(prop) or ""))
+            widget.setPlaceholderText(placeholder)
+            widget.editingFinished.connect(lambda: update(prop, widget.text().strip()))
+            widget.setToolTip(self._PROPERTY_TOOLTIPS.get(prop, ""))
+            return widget
+
+        if g_mode == "Formula":
+            grading_form.addRow("Density formula", text_edit("infill_grading_formula", "0.15 + 0.40 * zn"))
+        if g_mode == "Attractor":
+            grading_form.addRow("Attractors", text_edit("infill_grading_attractors", "x, y, z, radius; x, y, z, radius"))
+        if g_mode == "Field File":
+            path_edit = text_edit("infill_grading_field_path", "CSV/TXT with x, y, z, value")
+            browse = QtWidgets.QPushButton("Browse…")
+
+            def choose_field_file():
+                path, _ = QtWidgets.QFileDialog.getOpenFileName(
+                    self, "Density field point cloud", path_edit.text(),
+                    "Point clouds (*.csv *.txt *.xyz *.dat *.npy);;All files (*)",
+                )
+                if path:
+                    path_edit.setText(path)
+                    update("infill_grading_field_path", path)
+
+            browse.clicked.connect(choose_field_file)
+            row = QtWidgets.QHBoxLayout()
+            row.addWidget(path_edit, 1)
+            row.addWidget(browse)
+            grading_form.addRow("Field file", row)
+            grading_form.addRow(checkbox("infill_grading_field_invert", "High values give low density"))
+        cg_mode = str(node.get_property("infill_cell_size_grading_mode") or "Uniform")
+        grading_form.addRow("Cell-size grading", combo(
+            "infill_cell_size_grading_mode",
+            [(m, m) for m in ("Uniform", "Linear X", "Linear Y", "Linear Z", "Radial")],
+            rebuild=True,
+        ))
+        if cg_mode != "Uniform":
+            grading_form.addRow("End cell size", number("infill_cell_size_end_mm", 0., 10000., 2, 1., " mm"))
+        if cur_fam is not None and cur_fam.is_tpms:
+            tpms_opts = [("", "None")] + [
+                (FAMILIES[k].display_name, FAMILIES[k].display_name) for k in TPMS_FAMILIES
+                if FAMILIES[k].wall_mode == cur_fam.wall_mode and k != cur_fam.key
+            ]
+            grading_form.addRow("Hybrid blend cell", combo("infill_hybrid_second_family", tpms_opts, rebuild=True))
+            if str(node.get_property("infill_hybrid_second_family") or "").strip():
+                grading_form.addRow("Hybrid blend axis", combo("infill_hybrid_blend_axis", [(a, a) for a in ("Z", "X", "Y", "Radial", "Surface")]))
+                grading_form.addRow("Transition width", number("infill_hybrid_transition_width", .02, 1., 2, .05, ""))
+            grading_form.addRow(checkbox("infill_normalize_tpms_thickness", "Uniform wall thickness (gradient SDF)", needs_refresh=False))
+        if cur_fam is not None and cur_fam.is_spinodoid:
+            grading_form.addRow("Cone angle X", number("infill_spinodoid_theta_x", 0., 90., 1, 5., " °"))
+            grading_form.addRow("Cone angle Y", number("infill_spinodoid_theta_y", 0., 90., 1, 5., " °"))
+            grading_form.addRow("Cone angle Z", number("infill_spinodoid_theta_z", 0., 90., 1, 5., " °"))
+        if cur_fam is not None and cur_fam.is_voronoi:
+            from pylcss.cae.design_studio.topology_optimization.geometry.lattice_conformal import MAXIMUM_VORONOI_SEEDS
+            grading_form.addRow("Voronoi cell count (0=auto)", number(
+                "infill_voronoi_seed_count", 0., float(MAXIMUM_VORONOI_SEEDS), 0, 10., ""))
+        self.props_layout.addWidget(grading_group)
 
         advanced = QtWidgets.QGroupBox("Advanced")
         advanced_form = QtWidgets.QFormLayout(advanced)
@@ -974,6 +1077,8 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
         if manual:
             advanced_form.addRow(checkbox("infill_allow_pitch_coarsening", "Allow larger cells"))
         advanced_form.addRow(checkbox("repair_lattice_connections", "Join trimmed fragments", needs_refresh=False))
+        advanced_form.addRow("Build direction", combo("infill_build_direction", [(d, d) for d in ("+Z", "+X", "+Y", "-Z", "-X", "-Y")]))
+        advanced_form.addRow("Overhang limit", number("infill_overhang_limit_deg", 10., 80., 1, 5., " °"))
         self.props_layout.addWidget(advanced)
         refresh()
 

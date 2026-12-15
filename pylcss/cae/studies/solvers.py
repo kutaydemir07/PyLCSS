@@ -150,6 +150,11 @@ class FEASolverSettings(SettingsBlock):
         # [{"parts": [a, b], "type": "Bonded" | "Frictionless" | "Frictional"
         # | "None", "friction": mu}]. Other touching pairs use assembly_connection.
         self.create_property("contact_pairs", [], widget_type="contact_pairs")
+        # Steps of a Multi-Step analysis, solved in order:
+        # [{"name": "Step-1", "step_type": "Static", "time_period": 1.0,
+        #   "nlgeom": False, "steady_state": True}]. A support or load acts in
+        # the steps its Target step names, or in every step when it names none.
+        self.create_property("analysis_steps", [], widget_type="analysis_steps")
         self.create_property("external_work_dir", "", widget_type="folder")
         self.create_property("external_timeout_s", 3600.0, widget_type="float")
 

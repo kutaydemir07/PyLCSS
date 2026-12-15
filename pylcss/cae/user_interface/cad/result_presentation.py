@@ -279,8 +279,16 @@ def lattice_infill_metrics(data: dict[str, Any]) -> list[tuple[str, str, str]]:
     add("Unit cell", infill.get("pattern"))
     target = infill.get("requested_relative_density")
     achieved = sizing.get("mesh_relative_density", infill.get("achieved_relative_density"))
-    add("Target relative density", target, "%",
-        "Target solid volume divided by source body volume, including any shell.", 100)
+    grading = _mapping(infill.get("grading") or sizing.get("grading"))
+    if grading:
+        add("Density grading", grading.get("mode"), "",
+            f"Graded from {100 * float(grading.get('minimum_density', 0)):.0f}% to "
+            f"{100 * float(grading.get('maximum_density', 0)):.0f}%; each region is sized locally.")
+        add("Mean requested density", target, "%",
+            "Mean of the requested density field over the source body.", 100)
+    else:
+        add("Target relative density", target, "%",
+            "Target solid volume divided by source body volume, including any shell.", 100)
     add("Achieved relative density", achieved, "%",
         "Material volume of the generated mesh divided by source envelope volume.", 100)
     if achieved is not None and target is not None and abs(achieved - target) > .01:
@@ -295,12 +303,43 @@ def lattice_infill_metrics(data: dict[str, Any]) -> list[tuple[str, str, str]]:
     if member:
         add(member.get("label", "Member size"), member.get("value"), "mm",
             member.get("description", "Dimension of the fitted periodic cell away from clipped ends."))
+    stochastic = _mapping(infill.get("stochastic_cell") or sizing.get("stochastic_cell"))
+    if stochastic.get("voronoi_cells"):
+        add("Voronoi cells", stochastic.get("voronoi_cells"), "",
+            f"Seed {stochastic.get('voronoi_random_seed', '')}, after centroidal relaxation.")
+        add("Mean Voronoi cell size", stochastic.get("voronoi_mean_cell_size_mm"), "mm",
+            "Cube root of the mean cell volume.")
+        add("Voronoi strut diameter", stochastic.get("voronoi_strut_diameter_mm"), "mm",
+            "Mean strut diameter, calibrated on this foam and its density fit.")
     if infill.get("skin_thickness"):
         add("Outer shell thickness", infill["skin_thickness"], "mm")
     add("Connected bodies", surface.get("positive_outer_shell_count", infill.get("connected_bodies")))
     add("Enclosed cavities", surface.get("negative_cavity_shell_count", infill.get("enclosed_cavities")))
     if infill.get("watertight", surface.get("is_watertight")) is not None:
         add("Watertight mesh", "Yes" if infill.get("watertight", surface.get("is_watertight")) else "No")
+    diag = _mapping(infill.get("diagnostics") or recovered.get("lattice_diagnostics"))
+    if diag:
+        add("Surface area", diag.get("surface_area_mm2"), "mm²", "Total wetted/external surface area of the lattice.")
+        add("Specific surface area", diag.get("specific_surface_area_inv_mm"), "mm²/mm³", "Surface area divided by envelope volume.")
+        add("Porosity", diag.get("porosity"), "%", "Void volume fraction (1 - relative density).", 100)
+        if diag.get("hydraulic_diameter_mm"):
+            add("Hydraulic diameter", diag.get("hydraulic_diameter_mm"), "mm", "4 × void volume / surface area.")
+        if diag.get("overhang_fraction") is not None:
+            add("Unsupported overhang", diag.get("overhang_fraction"), "%",
+                f"Downward-facing area steeper than {diag.get('overhang_limit_deg', 45):.0f}° from horizontal.", 100)
+        if diag.get("min_wall_thickness_mm") is not None:
+            add("Min wall thickness (2nd pct)", diag.get("min_wall_thickness_mm"), "mm",
+                "Volumetric 3-D medial-axis wall thickness measurement.")
+        if diag.get("min_pore_diameter_mm") is not None:
+            add("Min pore diameter (2nd pct)", diag.get("min_pore_diameter_mm"), "mm",
+                "Volumetric 3-D medial-axis open pore size measurement.")
+        if diag.get("powder_drainable") is not None:
+            add("Powder drainable", "Yes" if diag.get("powder_drainable") else f"No ({diag.get('trapped_void_count', 0)} trapped pockets)",
+                "", "6-neighbour void escape check to the exterior boundary.")
+    dual = _mapping(infill.get("dual_channels") or recovered.get("dual_channel_report"))
+    if dual:
+        add("Dual TPMS channels", "Separated (zero leak)" if dual.get("channels_separated") else f"Leakage ({dual.get('leakage_contact_voxels', 0)} voxels)",
+            "", "Sheet TPMS fluid domain separation check for heat-exchanger suitability.")
     return rows
 
 
@@ -388,6 +427,7 @@ def result_metric_sections(data: dict[str, Any]) -> list[tuple[str, list[tuple[s
         add(rows, "Peak von Mises stress", _peak(analysis, "stress", "peak_stress_nodal", "max_stress_gauss"), "MPa", "Peak nodal stress from the FEA solve.")
         add(rows, "Peak displacement", _peak(analysis, "displacement", "peak_displacement", vector=True), "mm", "Maximum displacement magnitude from the FEA solve.")
         add(rows, "Peak equivalent plastic strain", analysis.get("peak_plastic_strain"), meaning="Maximum nodal equivalent plastic strain (PEEQ) from a plastic solve.")
+        add(rows, "Peak stress error estimate", analysis.get("peak_stress_error_pct"), "%", "CalculiX's estimate of the stress discretisation error (ERR); where it is high, refine the mesh. See the Stress Error Estimate field.")
         add(rows, "Minimum temperature", analysis.get("min_temperature"), "°C", "Minimum nodal temperature from thermal or thermo-mechanical solve.")
         add(rows, "Maximum temperature", analysis.get("max_temperature"), "°C", "Maximum nodal temperature from thermal or thermo-mechanical solve.")
         add(rows, "Peak heat flux", analysis.get("peak_heat_flux"), "mW/mm²", "Maximum nodal heat flux magnitude.")

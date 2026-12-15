@@ -23,9 +23,10 @@ class LatticeAdaptationError(ValueError):
 def plan_lattice_adaptation(nominal_pitch, minimum_member, family, *, boundary_band=None, overlap=None):
     """Plan one aligned half-period boundary layer without changing dimensions.
 
-    ``pitch`` denotes the cubic period for TPMS/strut cells and hexagon side
-    length for Honeycomb. A TPMS floor must also fit below the evaluator's80%
-    wall-derived occupancy cap; checking member<pitch alone is insufficient.
+    ``pitch`` denotes the cubic period for TPMS/strut cells and the
+    across-corners width (twice the side) for Honeycomb. A TPMS floor must also
+    fit below the evaluator's 80% wall-derived occupancy cap; checking
+    member < pitch alone is insufficient.
     """
     family = family_for(family) if isinstance(family, str) else family
     if family is None:
@@ -45,12 +46,14 @@ def plan_lattice_adaptation(nominal_pitch, minimum_member, family, *, boundary_b
         minimum_pitch = max(minimum_member, area_factor * minimum_member / .8)
         feasible = refined_pitch > minimum_member and refined_pitch >= minimum_pitch * (1. - 1e-12)
         constraint = "TPMS wall-derived occupancy must remain at or below 80%"
-    elif family.kind == "prismatic" and family.base == "honeycomb":
-        # Opposite flats are sqrt(3)*side apart; inward wall halves must not
-        # consume that opening. This is geometry, not a sampling allowance.
-        minimum_pitch = minimum_member / np.sqrt(3.)
+    elif family.is_prismatic:
+        # The wall must not close the cell opening (hexagon: across-flats
+        # width sqrt(3)/2 of the across-corners pitch). Geometry, not a
+        # sampling allowance.
+        from .lattice_fields import prismatic_opening_width
+        minimum_pitch = minimum_member / prismatic_opening_width(family.base)
         feasible = refined_pitch > minimum_pitch
-        constraint = "Honeycomb wall thickness must be less than its across-flats cell width"
+        constraint = "Prismatic wall thickness must be less than the cell opening"
     else:
         minimum_pitch = minimum_member
         feasible = refined_pitch > minimum_pitch

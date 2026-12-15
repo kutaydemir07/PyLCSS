@@ -26,12 +26,14 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "BeamLattice",
     "beam_lattice_from_member_plan",
+    "beam_lattice_from_sdf",
     "beam_lattice_from_structure",
     "beam_lattice_solid",
     "beam_lattice_triangles",
     "lattice_cad_strategy",
     "topopt_export_formats",
     "write_beam_lattice_3mf",
+    "write_hybrid_3mf",
 ]
 
 
@@ -251,6 +253,12 @@ def beam_lattice_from_structure(
         int(max(1, math.ceil(extent / cell_size))) for extent in shape
     )
     nodes_fractional, members = families.strut_network(options.mode, cell_counts)
+    # Preserve the exact requested physical pitch instead of compressing
+    # ``cell_counts * cell_size`` into ``shape`` when extent is not a multiple.
+    pitch_scale = (np.asarray(cell_counts, dtype=float) * cell_size) / np.maximum(
+        np.asarray(shape, dtype=float), 1.0
+    )
+    nodes_fractional = nodes_fractional * pitch_scale[None, :]
     nodes_fractional, members = _clip_network_to_envelope(
         envelope, nodes_fractional, members
     )
@@ -317,6 +325,260 @@ def beam_lattice_from_structure(
             else "uniform member thickness"
         ),
     )
+
+
+def beam_lattice_from_sdf(
+    family_key: str,
+    bounds: tuple[np.ndarray, np.ndarray],
+    pitch: float | tuple[float, float, float],
+    sdf_fn: Any,
+    *,
+    radius: float | Any = 0.5,
+    rotation_deg: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    phase_offset: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    prune_dangling: bool = False,
+    min_length_ratio: float = 0.10,
+    unit: str = "millimeter",
+) -> BeamLattice:
+    """Build an exact physical-space beam lattice clipped to a continuous SDF.
+
+    ``sdf_fn(points)`` takes an ``(N, 3)`` array of model-space points and
+    returns signed distances where **positive means inside** the solid domain.
+    Beams straddling the boundary ``sdf == 0`` are trimmed by bisection so
+    their endpoints sit cleanly on the CAD/STL boundary without pitch distortion.
+    ``radius`` may be a scalar or a callable ``radius(points) -> (N,)``.
+    """
+    from scipy.spatial import cKDTree
+    from ..manufacturing import lattice_families as families
+
+    fam = families.family_for(family_key)
+    if fam is None or not fam.is_strut:
+        raise ValueError(f"beam_lattice_from_sdf requires a strut family, got {family_key!r}.")
+
+    lo = np.asarray(bounds[0], dtype=float)[:3]
+    hi = np.asarray(bounds[1], dtype=float)[:3]
+    span = hi - lo
+    if np.isscalar(pitch):
+        pitch_vec = np.full(3, float(pitch), dtype=float)
+    else:
+        pitch_vec = np.asarray(pitch, dtype=float)[:3]
+    if np.any(pitch_vec <= 0.0):
+        raise ValueError("Lattice pitch must be positive along all axes.")
+
+    # Rotation matrix (intrinsic XYZ Euler angles)
+    rx, ry, rz = (math.radians(float(a)) for a in rotation_deg)
+    cx, sx = math.cos(rx), math.sin(rx)
+    cy, sy = math.cos(ry), math.sin(ry)
+    cz, sz = math.cos(rz), math.sin(rz)
+    rot_x = np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]], dtype=float)
+    rot_y = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]], dtype=float)
+    rot_z = np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]], dtype=float)
+    rot = rot_z @ rot_y @ rot_x
+    center = 0.5 * (lo + hi)
+
+    # Bounding box in rotated cell frame so tilted grids cover the whole body
+    corners = np.array(
+        [[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])],
+        dtype=float,
+    )
+    local_corners = (corners - center) @ rot
+    l_min = local_corners.min(axis=0)
+    l_max = local_corners.max(axis=0)
+    offset_vec = np.asarray(phase_offset, dtype=float)[:3] * pitch_vec
+    start_idx = np.floor((l_min - offset_vec) / pitch_vec).astype(int) - 1
+    end_idx = np.ceil((l_max - offset_vec) / pitch_vec).astype(int) + 1
+    counts = np.maximum(1, end_idx - start_idx)
+
+    frac_nodes, raw_members = families.strut_network(fam.key, tuple(int(c) for c in counts))
+    local_nodes = (frac_nodes * counts[None, :] + start_idx[None, :]) * pitch_vec[None, :] + offset_vec[None, :]
+    world_nodes = local_nodes @ rot.T + center[None, :]
+
+    # Sample endpoints + midpoints and bisect straddling beams onto sdf == 0
+    s_nodes = np.asarray(sdf_fn(world_nodes), dtype=float).reshape(-1)
+    a_idx = raw_members[:, 0]
+    b_idx = raw_members[:, 1]
+    sa = s_nodes[a_idx]
+    sb = s_nodes[b_idx]
+    mid_pts = 0.5 * (world_nodes[a_idx] + world_nodes[b_idx])
+    sm = np.asarray(sdf_fn(mid_pts), dtype=float).reshape(-1)
+
+    keep_cand = (sa > 0.0) | (sb > 0.0) | (sm > 0.0)
+    if not np.any(keep_cand):
+        raise ValueError("No strut member intersects the closed envelope.")
+
+    cand_members = raw_members[keep_cand]
+    min_len = float(min_length_ratio) * float(np.min(pitch_vec))
+
+    out_nodes: list[np.ndarray] = list(world_nodes)
+    out_beams: list[tuple[int, int]] = []
+
+    def _bisect_boundary(p_in: np.ndarray, p_out: np.ndarray) -> np.ndarray:
+        lo_p, hi_p = p_in.copy(), p_out.copy()
+        for _ in range(14):
+            mid_p = 0.5 * (lo_p + hi_p)
+            if float(sdf_fn(mid_p[None, :])[0]) >= 0.0:
+                lo_p = mid_p
+            else:
+                hi_p = mid_p
+        return 0.5 * (lo_p + hi_p)
+
+    for ia, ib in cand_members:
+        va, vb = float(s_nodes[ia]), float(s_nodes[ib])
+        pa, pb = world_nodes[ia], world_nodes[ib]
+        if va >= 0.0 and vb >= 0.0:
+            if float(np.linalg.norm(pb - pa)) >= min_len:
+                out_beams.append((int(ia), int(ib)))
+        elif va >= 0.0 and vb < 0.0:
+            pb_clip = _bisect_boundary(pa, pb)
+            if float(np.linalg.norm(pb_clip - pa)) >= min_len:
+                new_b = len(out_nodes)
+                out_nodes.append(pb_clip)
+                out_beams.append((int(ia), new_b))
+        elif vb >= 0.0 and va < 0.0:
+            pa_clip = _bisect_boundary(pb, pa)
+            if float(np.linalg.norm(pb - pa_clip)) >= min_len:
+                new_a = len(out_nodes)
+                out_nodes.append(pa_clip)
+                out_beams.append((new_a, int(ib)))
+        else:
+            pm = 0.5 * (pa + pb)
+            if float(sdf_fn(pm[None, :])[0]) > 0.0:
+                pa_clip = _bisect_boundary(pm, pa)
+                pb_clip = _bisect_boundary(pm, pb)
+                if float(np.linalg.norm(pb_clip - pa_clip)) >= min_len:
+                    na = len(out_nodes)
+                    out_nodes.append(pa_clip)
+                    nb = len(out_nodes)
+                    out_nodes.append(pb_clip)
+                    out_beams.append((na, nb))
+
+    if not out_beams:
+        raise ValueError("All strut members were trimmed below minimum length.")
+
+    nodes_arr = np.asarray(out_nodes, dtype=float)
+    beams_arr = np.asarray(out_beams, dtype=np.int64)
+
+    # Weld coincident clipped boundary nodes
+    weld_tol = max(1e-5 * float(np.min(pitch_vec)), 1e-6)
+    tree = cKDTree(nodes_arr)
+    pairs = tree.query_pairs(weld_tol)
+    if pairs:
+        parent = np.arange(len(nodes_arr))
+
+        def _find(u: int) -> int:
+            while parent[u] != u:
+                parent[u] = parent[parent[u]]
+                u = parent[u]
+            return u
+
+        for u, v in pairs:
+            ru, rv = _find(u), _find(v)
+            if ru != rv:
+                parent[ru] = rv
+        roots = np.array([_find(u) for u in range(len(nodes_arr))], dtype=np.int64)
+        uniq, inv = np.unique(roots, return_inverse=True)
+        merged = np.zeros((len(uniq), 3), dtype=float)
+        counts_m = np.bincount(inv)
+        for ax in range(3):
+            merged[:, ax] = np.bincount(inv, weights=nodes_arr[:, ax]) / counts_m
+        beams_arr = inv[beams_arr]
+        beams_arr = beams_arr[beams_arr[:, 0] != beams_arr[:, 1]]
+        beams_arr = np.unique(np.sort(beams_arr, axis=1), axis=0)
+        nodes_arr = merged
+
+    # Optional pruning of degree-1 interior dangling stubs
+    if prune_dangling and len(beams_arr):
+        for _ in range(6):
+            deg = np.bincount(beams_arr.ravel(), minlength=len(nodes_arr))
+            keep_e = (deg[beams_arr[:, 0]] >= 2) & (deg[beams_arr[:, 1]] >= 2)
+            if keep_e.all() or not keep_e.any():
+                break
+            beams_arr = beams_arr[keep_e]
+
+    # Compact unused nodes
+    used = np.unique(beams_arr)
+    remap = np.full(len(nodes_arr), -1, dtype=np.int64)
+    remap[used] = np.arange(len(used), dtype=np.int64)
+    nodes_arr = nodes_arr[used]
+    beams_arr = remap[beams_arr]
+
+    if callable(radius):
+        r_nodes = np.maximum(np.asarray(radius(nodes_arr), dtype=float).reshape(-1), 1e-6)
+        radii = r_nodes[beams_arr]
+    else:
+        r_val = max(float(radius), 1e-6)
+        radii = np.full((len(beams_arr), 2), r_val, dtype=float)
+
+    return BeamLattice(
+        nodes=nodes_arr,
+        beams=beams_arr,
+        radii=radii,
+        unit=unit,
+        family=fam.key,
+        source="exact SDF-clipped physical strut lattice",
+    )
+
+
+def write_hybrid_3mf(
+    path: str | Path,
+    *,
+    lattice: BeamLattice | None = None,
+    surface_mesh: tuple[np.ndarray, np.ndarray] | None = None,
+    unit: str = "millimeter",
+) -> Path:
+    """Write a 3MF package combining an optional triangle shell and/or a beam lattice."""
+    if lattice is None and surface_mesh is None:
+        raise ValueError("Provide at least a BeamLattice or a triangle surface_mesh for 3MF export.")
+    if surface_mesh is None and lattice is not None:
+        return write_beam_lattice_3mf(path, lattice)
+
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    has_beam = lattice is not None and len(lattice.beams) > 0
+    ns_ext = f' xmlns:b="{_BEAM_NS}" requiredextensions="b"' if has_beam else ""
+
+    def _chunks() -> Iterable[str]:
+        yield (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            f'<model unit="{unit}" xml:lang="en-US" xmlns="{_CORE_NS}"{ns_ext}>'
+            "<resources>"
+        )
+        build_ids: list[int] = []
+        if surface_mesh is not None:
+            verts, faces = (np.asarray(surface_mesh[0], dtype=float), np.asarray(surface_mesh[1], dtype=np.int64))
+            build_ids.append(1)
+            yield '<object id="1" type="model"><mesh><vertices>'
+            for pt in verts:
+                yield f'<vertex x="{pt[0]:.6g}" y="{pt[1]:.6g}" z="{pt[2]:.6g}"/>'
+            yield "</vertices><triangles>"
+            for f in faces:
+                yield f'<triangle v1="{int(f[0])}" v2="{int(f[1])}" v3="{int(f[2])}"/>'
+            yield "</triangles></mesh></object>"
+        if has_beam and lattice is not None:
+            obj_id = 2 if surface_mesh is not None else 1
+            build_ids.append(obj_id)
+            default_r = float(np.median(lattice.radii))
+            min_len = max(float(lattice.lengths.min()) * (1.0 - 1e-6), 1e-9)
+            yield f'<object id="{obj_id}" type="model"><mesh><vertices>'
+            for pt in lattice.nodes:
+                yield f'<vertex x="{pt[0]:.6g}" y="{pt[1]:.6g}" z="{pt[2]:.6g}"/>'
+            yield "</vertices><triangles/>"
+            yield f'<b:beamlattice radius="{default_r:.6g}" minlength="{min_len:.6g}" cap="sphere"><b:beams>'
+            for (s, e), (r1, r2) in zip(lattice.beams, lattice.radii):
+                yield f'<b:beam v1="{int(s)}" v2="{int(e)}" r1="{float(r1):.6g}" r2="{float(r2):.6g}"/>'
+            yield "</b:beams></b:beamlattice></mesh></object>"
+        yield "</resources><build>"
+        for oid in build_ids:
+            yield f'<item objectid="{oid}"/>'
+        yield "</build></model>"
+
+    with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as pkg:
+        pkg.writestr("[Content_Types].xml", _CONTENT_TYPES)
+        pkg.writestr("_rels/.rels", _RELATIONSHIPS)
+        with pkg.open(_MODEL_PART, "w") as stream:
+            for chunk in _chunks():
+                stream.write(chunk.encode("utf-8"))
+    return target
 
 
 def lattice_cad_strategy(options: Any) -> str:

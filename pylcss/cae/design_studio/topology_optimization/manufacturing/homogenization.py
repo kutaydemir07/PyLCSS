@@ -32,7 +32,14 @@ import scipy.sparse.linalg as spla
 
 __all__ = [
     "CubicElasticity",
+    "OrthotropicElasticity",
+    "ThermalConductivityResult",
+    "directional_youngs_modulus",
+    "extract_orthotropic_constants",
     "homogenize_cell",
+    "homogenize_cell_orthotropic",
+    "homogenize_thermal_conductivity",
+    "hex8_conductivity_matrix",
     "hex8_stiffness_matrix",
     "isotropic_elasticity_matrix",
 ]
@@ -111,6 +118,45 @@ class CubicElasticity:
             cubic[index, index] = self.c11
             cubic[3 + index, 3 + index] = self.c44
         return float(np.linalg.norm(tensor - cubic) / norm)
+
+    def engineering_constants(self) -> "OrthotropicElasticity":
+        """Extract full orthotropic engineering constants (Ex, Ey, Ez, G, nu) from the 6x6 tensor."""
+        return extract_orthotropic_constants(self.tensor, self.relative_density)
+
+
+@dataclass(frozen=True)
+class OrthotropicElasticity:
+    """General orthotropic / anisotropic effective engineering moduli from a 6x6 Voigt tensor."""
+
+    relative_density: float
+    ex: float
+    ey: float
+    ez: float
+    gxy: float
+    gyz: float
+    gzx: float
+    nu_xy: float
+    nu_yz: float
+    nu_zx: float
+    universal_anisotropy: float
+    tensor: np.ndarray = field(default_factory=lambda: np.zeros((6, 6), dtype=float))
+    compliance: np.ndarray = field(default_factory=lambda: np.zeros((6, 6), dtype=float))
+
+    def youngs_modulus_along(self, directions: np.ndarray) -> np.ndarray:
+        """Evaluate effective uniaxial Young's modulus along one or more 3-D direction vectors."""
+        return directional_youngs_modulus(self.tensor, directions)
+
+
+@dataclass(frozen=True)
+class ThermalConductivityResult:
+    """Effective 3x3 thermal conductivity tensor from periodic heat-conduction homogenization."""
+
+    relative_density: float
+    kxx: float
+    kyy: float
+    kzz: float
+    k_isotropic: float
+    tensor: np.ndarray = field(default_factory=lambda: np.zeros((3, 3), dtype=float))
 
 
 def isotropic_elasticity_matrix(young: float, poisson: float) -> np.ndarray:
@@ -371,4 +417,202 @@ def _cubic_constants(
         young_isotropic=float(young),
         poisson_isotropic=float(poisson),
         tensor=np.asarray(tensor, dtype=float),
+    )
+
+
+def extract_orthotropic_constants(
+    tensor: np.ndarray,
+    relative_density: float,
+) -> OrthotropicElasticity:
+    """Invert a 6x6 homogenized elasticity tensor to extract 9 orthotropic engineering constants.
+
+    Also computes the Ranganathan-Ostoja-Starzewski universal elastic
+    anisotropy index ``A^U = 5*(G_V/G_R) + (K_V/K_R) - 6`` (0 for isotropic).
+    """
+    c = 0.5 * (np.asarray(tensor, dtype=float) + np.asarray(tensor, dtype=float).T)
+    try:
+        s = np.linalg.inv(c)
+    except np.linalg.LinAlgError:
+        s = np.linalg.pinv(c)
+
+    def _inv(val: float) -> float:
+        return float(1.0 / val) if val > 1e-30 else 0.0
+
+    ex, ey, ez = _inv(s[0, 0]), _inv(s[1, 1]), _inv(s[2, 2])
+    gxy, gyz, gzx = _inv(s[3, 3]), _inv(s[4, 4]), _inv(s[5, 5])
+    nu_xy = float(-s[0, 1] * ex) if ex > 0.0 else 0.0
+    nu_yz = float(-s[1, 2] * ey) if ey > 0.0 else 0.0
+    nu_zx = float(-s[2, 0] * ez) if ez > 0.0 else 0.0
+
+    # Voigt and Reuss bulk & shear averages for universal anisotropy index A^U
+    kv = float(
+        (c[0, 0] + c[1, 1] + c[2, 2] + 2.0 * (c[0, 1] + c[1, 2] + c[2, 0])) / 9.0
+    )
+    gv = float(
+        (
+            (c[0, 0] + c[1, 1] + c[2, 2])
+            - (c[0, 1] + c[1, 2] + c[2, 0])
+            + 3.0 * (c[3, 3] + c[4, 4] + c[5, 5])
+        )
+        / 15.0
+    )
+    s_bulk = float(s[0, 0] + s[1, 1] + s[2, 2] + 2.0 * (s[0, 1] + s[1, 2] + s[2, 0]))
+    s_shear = float(
+        4.0 * (s[0, 0] + s[1, 1] + s[2, 2])
+        - 4.0 * (s[0, 1] + s[1, 2] + s[2, 0])
+        + 3.0 * (s[3, 3] + s[4, 4] + s[5, 5])
+    )
+    kr = 1.0 / s_bulk if s_bulk > 1e-30 else kv
+    gr = 15.0 / s_shear if s_shear > 1e-30 else gv
+    a_u = max(0.0, 5.0 * (gv / max(gr, 1e-30)) + (kv / max(kr, 1e-30)) - 6.0)
+
+    return OrthotropicElasticity(
+        relative_density=float(relative_density),
+        ex=ex,
+        ey=ey,
+        ez=ez,
+        gxy=gxy,
+        gyz=gyz,
+        gzx=gzx,
+        nu_xy=nu_xy,
+        nu_yz=nu_yz,
+        nu_zx=nu_zx,
+        universal_anisotropy=float(a_u),
+        tensor=c,
+        compliance=s,
+    )
+
+
+def directional_youngs_modulus(
+    tensor: np.ndarray,
+    directions: np.ndarray,
+) -> np.ndarray:
+    """Compute uniaxial Young's modulus ``E(n) = 1 / (q(n)^T S q(n))`` along unit vectors ``n``."""
+    c = 0.5 * (np.asarray(tensor, dtype=float) + np.asarray(tensor, dtype=float).T)
+    try:
+        s = np.linalg.inv(c)
+    except np.linalg.LinAlgError:
+        s = np.linalg.pinv(c)
+    d = np.asarray(directions, dtype=float)
+    single = d.ndim == 1
+    d = d.reshape((-1, 3))
+    norms = np.maximum(np.linalg.norm(d, axis=1, keepdims=True), 1e-30)
+    n = d / norms
+    # Voigt stress vector q for uniaxial stress along n (consistent with [xx, yy, zz, xy, yz, xz])
+    q = np.column_stack(
+        [
+            n[:, 0] ** 2,
+            n[:, 1] ** 2,
+            n[:, 2] ** 2,
+            n[:, 0] * n[:, 1],
+            n[:, 1] * n[:, 2],
+            n[:, 0] * n[:, 2],
+        ]
+    )
+    denom = np.einsum("ij,jk,ik->i", q, s, q)
+    moduli = np.where(denom > 1e-30, 1.0 / np.maximum(denom, 1e-30), 0.0)
+    return float(moduli[0]) if single else moduli
+
+
+def homogenize_cell_orthotropic(
+    occupancy: np.ndarray,
+    *,
+    young: float = 1.0,
+    poisson: float = 0.3,
+    void_ratio: float = VOID_STIFFNESS_RATIO,
+) -> OrthotropicElasticity:
+    """Homogenize any periodic cell (cubic, orthotropic, prismatic, spinodoid) into 9 engineering constants."""
+    cubic = homogenize_cell(occupancy, young=young, poisson=poisson, void_ratio=void_ratio)
+    return extract_orthotropic_constants(cubic.tensor, cubic.relative_density)
+
+
+def hex8_conductivity_matrix(
+    conductivity: float = 1.0,
+    size: float = 1.0,
+) -> np.ndarray:
+    """Return the 8x8 steady-state thermal conductivity matrix of a cubic hex8 element."""
+    jacobian = 0.5 * float(size)
+    det_jacobian = jacobian**3
+    k_mat = np.zeros((8, 8), dtype=float)
+    for xi in _GAUSS_POINTS:
+        for eta in _GAUSS_POINTS:
+            for zeta in _GAUSS_POINTS:
+                grads = _shape_derivatives(xi, eta, zeta) / jacobian  # (8, 3)
+                k_mat += float(conductivity) * (grads @ grads.T) * det_jacobian
+    return k_mat
+
+
+def homogenize_thermal_conductivity(
+    occupancy: np.ndarray,
+    *,
+    conductivity: float = 1.0,
+    void_ratio: float = VOID_STIFFNESS_RATIO,
+) -> ThermalConductivityResult:
+    """Compute the effective 3x3 thermal conductivity tensor of one periodic voxel cell.
+
+    Solves the three periodic unit-temperature-gradient steady-state conduction
+    problems ``K chi_m = f_m`` (1 DOF per node) and evaluates:
+    ``k^H_ab = (1/|V|) * sum_e scale_e * (T0_a - chi_a)_e^T k_e (T0_b - chi_b)_e``.
+    """
+    field = np.clip(np.asarray(occupancy, dtype=float), 0.0, 1.0)
+    if field.ndim != 3:
+        raise ValueError("Thermal homogenization requires a 3-D occupancy array.")
+    shape = tuple(int(n) for n in field.shape)
+    if min(shape) < 2:
+        raise ValueError("Thermal homogenization requires at least 2 voxels per axis.")
+
+    size = 1.0 / float(max(shape))
+    k_elem = hex8_conductivity_matrix(float(conductivity), size)
+    conn = _periodic_node_ids(shape)
+    n_nodes = int(np.prod(shape))
+    scale = np.maximum(field.ravel(order="F"), float(void_ratio))
+
+    rows = np.repeat(conn, 8, axis=1).ravel()
+    cols = np.tile(conn, (1, 8)).ravel()
+    vals = (scale[:, None] * k_elem.ravel()[None, :]).ravel()
+
+    penalty = float(np.abs(k_elem).max()) * 1e3
+    rows = np.concatenate([rows, np.array([0], dtype=np.int64)])
+    cols = np.concatenate([cols, np.array([0], dtype=np.int64)])
+    vals = np.concatenate([vals, np.array([penalty], dtype=float)])
+    k_global = sps.coo_matrix((vals, (rows, cols)), shape=(n_nodes, n_nodes)).tocsc()
+
+    # Macroscopic linear temperature fields T0_m = x_m at element corners
+    nx, ny, nz = shape
+    ii, jj, kk = np.meshgrid(np.arange(nx), np.arange(ny), np.arange(nz), indexing="ij")
+    base = np.column_stack([ii.ravel(order="F"), jj.ravel(order="F"), kk.ravel(order="F")]).astype(float)
+    corner_coords = (base[:, None, :] + _HEX_CORNERS[None, :, :].astype(float)) * float(size)  # (nel, 8, 3)
+
+    forces = np.zeros((n_nodes, 3), dtype=float)
+    flat_conn = conn.ravel()
+    for axis in range(3):
+        t0 = corner_coords[:, :, axis]  # (nel, 8)
+        ef = scale[:, None] * (t0 @ k_elem.T)
+        forces[:, axis] = np.bincount(flat_conn, weights=ef.ravel(), minlength=n_nodes)
+
+    inv_diag = 1.0 / np.maximum(k_global.diagonal(), 1e-30)
+    precond = spla.LinearOperator((n_nodes, n_nodes), matvec=lambda v: v * inv_diag)
+    chi = np.zeros((n_nodes, 3), dtype=float)
+    for axis in range(3):
+        sol, info = spla.cg(k_global, forces[:, axis], rtol=1e-10, maxiter=15_000, M=precond)
+        if info != 0:
+            raise RuntimeError(f"Thermal homogenization failed to converge along axis {axis} (info={info}).")
+        chi[:, axis] = sol
+
+    volume = float(np.prod(np.asarray(shape, dtype=float) * size))
+    k_eff = np.zeros((3, 3), dtype=float)
+    diffs = [corner_coords[:, :, axis] - chi[:, axis][conn] for axis in range(3)]
+    for a in range(3):
+        weighted = (diffs[a] @ k_elem) * scale[:, None]
+        for b in range(a, 3):
+            val = float(np.einsum("ij,ij->", weighted, diffs[b])) / volume
+            k_eff[a, b] = k_eff[b, a] = val
+
+    return ThermalConductivityResult(
+        relative_density=float(field.mean()),
+        kxx=float(k_eff[0, 0]),
+        kyy=float(k_eff[1, 1]),
+        kzz=float(k_eff[2, 2]),
+        k_isotropic=float(np.trace(k_eff) / 3.0),
+        tensor=k_eff,
     )

@@ -49,6 +49,48 @@ class ManufacturingStructureOptions:
     member_scale: float = 1.0
     # Off-pattern ligaments are a geometry change that requires explicit intent.
     repair_connections: bool = False
+    # Spatial coordinate system, anisotropic pitch, orientation, and phase offset.
+    coordinate_system: str = "Cartesian"
+    cell_size_y_voxels: float = 0.0
+    cell_size_z_voxels: float = 0.0
+    rotation_x_deg: float = 0.0
+    rotation_y_deg: float = 0.0
+    rotation_z_deg: float = 0.0
+    phase_offset_x: float = 0.0
+    phase_offset_y: float = 0.0
+    phase_offset_z: float = 0.0
+    cylindrical_axis: str = "Z"
+    cylindrical_circumferential_cells: int = 12
+    extrusion_axis: str = "Z"
+    # Field-driven relative density grading and continuous cell-size grading.
+    grading_mode: str = "Uniform"
+    grading_min_density: float = 0.15
+    grading_max_density: float = 0.55
+    grading_formula: str = ""
+    # "x, y, z, radius; ..." in model units, for Attractor grading.
+    grading_attractors: str = ""
+    # Point cloud (x, y, z, value) for Field File grading; invert maps high values to low density.
+    grading_field_path: str = ""
+    grading_field_invert: bool = False
+    cell_size_grading_mode: str = "Uniform"
+    cell_size_end_voxels: float = 0.0
+    # Multi-morphology hybrid TPMS blending.
+    hybrid_second_family: str = ""
+    hybrid_blend_axis: str = "Z"
+    hybrid_transition_width: float = 0.15
+    # SDF smooth fillet blending & gradient-normalized uniform TPMS thickness.
+    smooth_blend_radius_mm: float = 0.0
+    normalize_tpms_thickness: bool = False
+    # Aperiodic Spinodoid / 3-D Voronoi controls.
+    spinodoid_theta_x: float = 90.0
+    spinodoid_theta_y: float = 90.0
+    spinodoid_theta_z: float = 90.0
+    spinodoid_seed: int = 42
+    voronoi_seed_count: int = 0
+    voronoi_seed: int = 42
+    # Additive manufacturing build direction and overhang limit.
+    build_direction: str = "+Z"
+    overhang_limit_deg: float = 45.0
 
     def __post_init__(self) -> None:
         mode = _resolve_mode(self.mode)

@@ -117,6 +117,9 @@ class AnalysisStepSpec:
     rayleigh_beta: float = 0.0
     equation_solver: str = "Default"
     op_mode: str = "MOD"  # "MOD" or "NEW"
+    # Thermal load keywords (*DFLUX, *FILM, ...) that an OP=NEW step resets
+    # besides *BOUNDARY, *CLOAD and *DLOAD.
+    reset_keywords: list[str] = field(default_factory=list)
     controls: dict[str, Any] = field(default_factory=dict)
     # Boundary conditions & loads specific to this step
     boundary_lines: list[str] = field(default_factory=list)
@@ -222,7 +225,7 @@ def _default_outputs_for_step(step: AnalysisStepSpec) -> tuple[list[str], list[s
         )
     return (
         step.node_outputs or ["U", "RF"],
-        step.element_outputs or ["S", "E", "ENER"],
+        step.element_outputs or (["S", "E", "ENER", "ERR"] if stype == "Static" else ["S", "E", "ENER"]),
         step.contact_outputs,
     )
 
@@ -339,7 +342,15 @@ def emit_step_block(step: AnalysisStepSpec, *, output_3d: bool = False) -> list[
         elset = str(mc["elset"])
         lines.extend([f"*MODEL CHANGE, TYPE=ELEMENT, {action}", elset])
 
-    op_kw = ", OP=NEW" if str(step.op_mode or "MOD").strip().upper() == "NEW" else ""
+    # OP=NEW: header-only cards first remove every boundary condition and load
+    # of the steps before; CalculiX applies OP only on the first card of a
+    # keyword in a step, so the cards below add the ones this step keeps.
+    if str(step.op_mode or "MOD").strip().upper() == "NEW":
+        lines.extend(["*BOUNDARY, OP=NEW", "*CLOAD, OP=NEW", "*DLOAD, OP=NEW"])
+        for keyword in step.reset_keywords:
+            if keyword not in {"*BOUNDARY", "*CLOAD", "*DLOAD"}:
+                lines.append(f"{keyword}, OP=NEW")
+    op_kw = ""
 
     # Boundary conditions
     if step.boundary_lines:

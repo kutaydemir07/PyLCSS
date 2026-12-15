@@ -207,8 +207,9 @@ def fit_lattice_dimensions(
         # wall/occupancy floor, making every attempted refinement impossible.
         # Enlarge the automatic interior pitch; never thin a stated member.
         # Both scales must also be resolved within the chosen sampling budget.
-        if family.kind == "prismatic" and family.base == "honeycomb":
-            open_pitch = member / np.sqrt(3.)
+        if family.is_prismatic:
+            from ..geometry.lattice_fields import prismatic_opening_width
+            open_pitch = member / prismatic_opening_width(family.base)
         else:
             open_pitch = member_pitch
         boundary_resolution_floor = float(family.minimum_cell_voxels) * budget_edge
