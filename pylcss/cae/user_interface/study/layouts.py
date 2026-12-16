@@ -6,7 +6,12 @@
 from __future__ import annotations
 
 from pylcss.cae.studies.geometry import GEOMETRY_SOURCES, MESH_SOURCES
-from pylcss.cae.studies.materials import ANISO_STIFFNESS_KEYS, ORTHO_STIFFNESS_KEYS, temperature_table
+from pylcss.cae.studies.materials import (
+    ANISO_STIFFNESS_KEYS,
+    ORTHO_STIFFNESS_KEYS,
+    directional_temperature_table,
+    temperature_table,
+)
 from pylcss.cae.studies.settings import StudyError
 from pylcss.cae.studies.model import Study
 
@@ -166,6 +171,31 @@ def _temperature_table_field(key: str, label: str, unit: str, positive: bool, vi
     )
 
 
+def _directional_table_field(key: str, label: str, symbol: str, unit: str, positive: bool, visible) -> Field:
+    """A (temperature, value 1, value 2, value 3) table along the material axes."""
+    def check(rows) -> str | None:
+        try:
+            directional_temperature_table(rows, label, positive=positive)
+        except StudyError as exc:
+            return str(exc)
+        return None
+
+    series = tuple(f"{symbol}{axis}" for axis in "123")
+    return Field(
+        key, f"{label} vs temperature", visible,
+        tooltip=f"Rows of temperature and {label.lower()} along the material axes 1, 2 and 3; "
+                "when set they replace the constant values. CalculiX interpolates linearly "
+                "and keeps the end values outside the table.",
+        options={"span": True, "editor": lambda block, commit: CurveTable(
+            block, key, commit,
+            headers=("Temperature (°C)", *(f"{name} ({unit})" for name in series)),
+            series=series,
+            check=check,
+            empty_text="Empty: the constant values apply at every temperature.",
+        )},
+    )
+
+
 def material_layout(study: Study) -> list:
     from pylcss.cae.studies.crash_materials import IMPACT_MATERIAL_PRESETS
     from pylcss.cae.studies.fem_helpers import MATERIAL_DATABASE
@@ -282,11 +312,20 @@ def material_layout(study: Study) -> list:
                  lambda block: elastic(block) == "Isotropic"),
                 ("poissons_ratio_table", "Poisson's ratio", "-", False,
                  lambda block: elastic(block) == "Isotropic"),
-                ("expansion_table", "Thermal expansion α", "1/°C", False, None),
-                ("conductivity_table", "Thermal conductivity k", "mW/mm·K", True, None),
+                # A single-value table stays visible while it holds rows, so a
+                # directional material can clear it.
+                ("expansion_table", "Thermal expansion α", "1/°C", False,
+                 lambda block: uniform_thermal(block) or bool(block.get_property("expansion_table"))),
+                ("conductivity_table", "Thermal conductivity k", "mW/mm·K", True,
+                 lambda block: uniform_thermal(block) or bool(block.get_property("conductivity_table"))),
                 ("specific_heat_table", "Specific heat cp", "mJ/t·K", True, None),
                 ("density_table", "Density", "kg/m³", True, None),
             )
+        ] + [
+            _directional_table_field("expansion_ortho_table", "Directional thermal expansion", "α", "1/°C",
+                                     False, directional_thermal),
+            _directional_table_field("conductivity_ortho_table", "Directional thermal conductivity", "k",
+                                     "mW/mm·K", True, directional_thermal),
         ], collapsed=True))
     if crash:
         fields.append(Field(
@@ -800,6 +839,14 @@ def fea_solver_layout(study: Study) -> list:
                       "step names, or in every step when it names none.",
               options={"span": True, "editor": lambda block, commit: AnalysisStepTable(block, commit)}),
     ], visible=_is("analysis_type", "Multi-Step")))
+    temperature_set = lambda block: bool(block.get_property("initial_temperature_enabled"))  # noqa: E731
+    fields.append(Section("Initial Conditions", [
+        Field("initial_temperature_enabled", "Initial temperature",
+              tooltip="Start every node at this temperature. Temperature-dependent material "
+                      "data are read at it, and thermal strain is measured from it; a Body "
+                      "Temperature load then changes it."),
+        Field("initial_temperature_c", "Temperature (°C)", temperature_set, minimum=-273.0),
+    ], collapsed=True))
     fields.append(Section("Time & Load Increments", [
         Field("step_controls", "Increments"),
         Field("time_period", "Step time period (s)", uses_increments, minimum=0.0),

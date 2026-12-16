@@ -65,6 +65,7 @@ from pylcss.cae.solver_backends.calculix_loads import (
     emit_radiation,
     emit_temperature_bc,
 )
+from pylcss.cae.solver_backends.calculix_locale_fix import calculix_launch_path
 from pylcss.cae.solver_backends.calculix_runtime import calculix_thread_environment
 from pylcss.cae.solver_backends.execution import make_work_dir, run_process, tail
 from pylcss.cae.solver_backends.frd_reader import read_frd
@@ -650,7 +651,7 @@ def run_calculix_multistep(
     )
     started = time.perf_counter()
     proc = run_process(
-        [executable, job_name],
+        [calculix_launch_path(executable), job_name],
         cwd=work_dir,
         timeout_s=timeout_s,
         extra_path_dirs=(exe_dir,),

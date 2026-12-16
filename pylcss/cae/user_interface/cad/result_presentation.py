@@ -294,6 +294,15 @@ def lattice_infill_metrics(data: dict[str, Any]) -> list[tuple[str, str, str]]:
     if achieved is not None and target is not None and abs(achieved - target) > .01:
         add("Density difference", f"{100 * (achieved - target):+.1f} percentage points")
     add("Cell size", infill.get("cell_size"), "mm")
+    cell_grading = _mapping(infill.get("cell_size_grading") or sizing.get("cell_size_grading"))
+    if cell_grading:
+        add("Cell-size grading", cell_grading.get("mode"), "",
+            f"From {float(cell_grading.get('smallest_cell_mm', 0)):.3g} to "
+            f"{float(cell_grading.get('largest_cell_mm', 0)):.3g} mm, by least-squares cell coordinates.")
+        add("Cell-size error (RMS)", cell_grading.get("cell_size_error_rms"), "%",
+            "A cell size that varies across a cell axis cannot be met exactly. RMS over the part's box of "
+            "the relative difference between the built and the requested cell shape; "
+            f"95th percentile {100 * float(cell_grading.get('cell_size_error_p95', 0)):.1f}%.", 100)
     if infill.get("pitch_coarsened"):
         add("Requested cell size", infill.get("requested_cell_size"), "mm")
     add("Solid material volume", recovered.get("volume", infill.get("solid_volume")), "mm³",
@@ -311,6 +320,41 @@ def lattice_infill_metrics(data: dict[str, Any]) -> list[tuple[str, str, str]]:
             "Cube root of the mean cell volume.")
         add("Voronoi strut diameter", stochastic.get("voronoi_strut_diameter_mm"), "mm",
             "Mean strut diameter, calibrated on this foam and its density fit.")
+    if stochastic.get("mesh_lattice_struts"):
+        add("Lattice mesh", stochastic.get("mesh_lattice_source"))
+        add("Mesh lattice struts", stochastic.get("mesh_lattice_struts"), "",
+            f"{stochastic.get('mesh_lattice_nodes', 0):,} nodes.")
+        add("Mean strut length", stochastic.get("mesh_lattice_mean_strut_length_mm"), "mm")
+        add("Mesh lattice strut diameter", stochastic.get("mesh_lattice_strut_diameter_mm"), "mm",
+            "Mean strut diameter, calibrated on this network and its density fit.")
+    remesh = _mapping(infill.get("surface_remesh"))
+    if remesh:
+        if remesh.get("applied"):
+            add("Surface remesh", f"{int(remesh.get('source_faces', 0)):,} → {int(remesh.get('faces', 0)):,} triangles", "",
+                f"Triangles with an angle under 15°: {100 * float(remesh.get('source_sliver_share', 0)):.1f} % → "
+                f"{100 * float(remesh.get('sliver_share', 0)):.2f} %; volume {100 * float(remesh.get('volume_change', 0)):+.3f} %.")
+        else:
+            add("Surface remesh", "Not applied", "", str(remesh.get("reason") or ""))
+    stiffness = _mapping(infill.get("effective_stiffness"))
+    if stiffness.get("unavailable"):
+        add("Effective stiffness", "Not available", "", str(stiffness["unavailable"]))
+    elif stiffness:
+        basis = (f"Fraction of the solid's Young's modulus; {stiffness.get('cell', 'cell')}, "
+                 f"{'x'.join(str(n) for n in stiffness.get('voxels', []))} voxels, solid Poisson ratio "
+                 f"{stiffness.get('solid_poisson', 0.3):g}, lattice axes.")
+        if stiffness.get("stochastic_sample"):
+            basis += (" One periodic sample of a random structure: differences between directions"
+                      " beyond the cone angles are sampling scatter.")
+        if stiffness.get("note"):
+            basis += " " + str(stiffness["note"])
+        add("Effective E₁ / E₂ / E₃",
+            " / ".join(f"{float(stiffness.get(k, 0.0)):.4f}" for k in ("ex_relative", "ey_relative", "ez_relative"))
+            + " × Eₛ", "", basis)
+        add("Effective G₁₂ / G₂₃ / G₃₁",
+            " / ".join(f"{float(stiffness.get(k, 0.0)):.4f}" for k in ("gxy_relative", "gyz_relative", "gzx_relative"))
+            + " × Eₛ", "", basis)
+        add("Isotropic (Hill) modulus", f"{float(stiffness.get('young_isotropic_relative', 0.0)):.4f} × Eₛ", "",
+            f"Universal anisotropy index {float(stiffness.get('universal_anisotropy', 0.0)):.2f} (0 = isotropic).")
     if infill.get("skin_thickness"):
         add("Outer shell thickness", infill["skin_thickness"], "mm")
     add("Connected bodies", surface.get("positive_outer_shell_count", infill.get("connected_bodies")))

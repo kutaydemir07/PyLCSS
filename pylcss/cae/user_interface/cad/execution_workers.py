@@ -1175,6 +1175,22 @@ class TopOptMeshExportWorker(QtCore.QThread):
             "non_design_preservation": preservation,
         }
 
+    def _export_inp(self, temporary: str) -> dict[str, object]:
+        from pylcss.cae.design_studio.topology_optimization.geometry.lattice_infill_fea import write_infill_inp
+
+        details = write_infill_inp(self.topology_result, temporary)
+        details["path"] = self.path
+        return details
+
+    def _export_faceted_step(self, temporary: str) -> dict[str, object]:
+        from pylcss.cae.design_studio.topology_optimization.geometry.lattice_infill_fea import (
+            write_infill_faceted_step,
+        )
+
+        details = write_infill_faceted_step(self.topology_result, temporary)
+        details["path"] = self.path
+        return details
+
     def _export_3mf(self, temporary: str) -> dict[str, object]:
         from pylcss.cae.design_studio.topology_optimization.geometry.cad_reconstruction import (
             build_topopt_beam_lattice,
@@ -1366,6 +1382,10 @@ def _external_write_cad_mesh(options, temporary):
         details = exporter._export_stl(temporary)
     elif exporter.export_format == "3mf":
         details = exporter._export_3mf(temporary)
+    elif exporter.export_format == "inp":
+        details = exporter._export_inp(temporary)
+    elif exporter.export_format == "fstep":
+        details = exporter._export_faceted_step(temporary)
     else:
         raise ValueError(f"Unsupported topology export: {exporter.export_format}.")
     details["worker_pid"] = os.getpid()

@@ -965,11 +965,29 @@ def _apply_lattice_infill_reporting(
     if bodies is not None:
         output["manufacturing"]["meaningful_component_count"] = int(bodies)
 
+    stiffness: dict[str, Any] = {}
+    from pylcss.input_values import as_bool
+
+    if as_bool(node.get_property("infill_effective_stiffness")):
+        # Homogenized at the density the mesh delivers; for a graded infill
+        # that is its mean, so the cell stands for the average region only.
+        density = achieved if achieved is not None else requested_density
+        try:
+            from ..geometry.lattice_stiffness import effective_stiffness
+
+            stiffness = effective_stiffness(structure_options, float(density or 0.0))
+            if grading:
+                stiffness["note"] = "Graded infill: the cell at the mean density, not each region."
+        except (ValueError, RuntimeError) as exc:
+            stiffness = {"unavailable": str(exc)}
     output["lattice_infill"] = {
+        "effective_stiffness": stiffness,
+        "surface_remesh": recovered.get("surface_remesh") if isinstance(recovered, dict) else None,
         "pattern": structure_options.display_name,
         "requested_relative_density": requested_density,
         "grading": grading or {},
         "stochastic_cell": sizing.get("stochastic_cell") or {},
+        "cell_size_grading": sizing.get("cell_size_grading") or {},
         "achieved_relative_density": achieved,
         "cell_size_mode": str(
             node.get_property("infill_cell_size_mode") or "Automatic"

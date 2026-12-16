@@ -293,6 +293,57 @@ def _macroscopic_displacements(
     return fields
 
 
+#: Largest periodic system solved directly: a 32^3 cell has 98,304 DOF.
+DIRECT_SOLVE_MAX_DOFS = 100_000
+
+
+def _solve_periodic_cases(stiffness, forces: np.ndarray) -> np.ndarray:
+    """Solve the unit-strain load cases at once.
+
+    Up to about a 32^3 cell a direct sparse solve (PARDISO, when installed)
+    is 1.6-2.4x faster than Jacobi-preconditioned CG, whose convergence the
+    near-void voxels slow down; measured on a 20 % gyroid sheet: 9 s against
+    15 s at 24^3, 29 s against 70 s at 32^3. At 40^3 the periodic fill-in
+    makes it 3x slower, so larger cells keep CG. A direct solution whose
+    residual is not small also falls back to CG.
+    """
+    try:
+        import pypardiso
+    except ImportError:
+        pypardiso = None
+    if pypardiso is not None and stiffness.shape[0] <= DIRECT_SOLVE_MAX_DOFS:
+        try:
+            solution = np.asarray(pypardiso.spsolve(stiffness.tocsr(), np.asfortranarray(forces)), dtype=float)
+            solution = solution.reshape(forces.shape)
+            residual = np.linalg.norm(stiffness @ solution - forces) / max(np.linalg.norm(forces), 1e-300)
+            if np.isfinite(residual) and residual < 1e-6:
+                return solution
+        except Exception:  # fall back to the iterative solver
+            pass
+    inverse_diagonal = 1.0 / stiffness.diagonal()
+    n_dofs = stiffness.shape[0]
+    preconditioner = spla.LinearOperator(
+        (n_dofs, n_dofs),
+        matvec=lambda vector: vector * inverse_diagonal,
+    )
+    fluctuation = np.zeros(forces.shape, dtype=float)
+    for case in range(forces.shape[1]):
+        solution, info = spla.cg(
+            stiffness,
+            forces[:, case],
+            rtol=1e-10,
+            maxiter=20_000,
+            M=preconditioner,
+        )
+        if info != 0:
+            raise RuntimeError(
+                f"Unit-cell homogenization did not converge (case {case}, "
+                f"info={info}). The cell may be disconnected at this density."
+            )
+        fluctuation[:, case] = solution
+    return fluctuation
+
+
 def homogenize_cell(
     occupancy: np.ndarray,
     *,
@@ -351,27 +402,7 @@ def homogenize_cell(
             flat_dofs, weights=element_forces.ravel(), minlength=n_dofs
         )
 
-    # Jacobi-preconditioned CG avoids fill-in from periodic sparse LU.
-    inverse_diagonal = 1.0 / stiffness.diagonal()
-    preconditioner = spla.LinearOperator(
-        (n_dofs, n_dofs),
-        matvec=lambda vector: vector * inverse_diagonal,
-    )
-    fluctuation = np.zeros((n_dofs, 6), dtype=float)
-    for case in range(6):
-        solution, info = spla.cg(
-            stiffness,
-            forces[:, case],
-            rtol=1e-10,
-            maxiter=20_000,
-            M=preconditioner,
-        )
-        if info != 0:
-            raise RuntimeError(
-                f"Unit-cell homogenization did not converge (case {case}, "
-                f"info={info}). The cell may be disconnected at this density."
-            )
-        fluctuation[:, case] = solution
+    fluctuation = _solve_periodic_cases(stiffness, forces)
 
     volume = float(np.prod(np.asarray(shape, dtype=float) * size))
     tensor = np.zeros((6, 6), dtype=float)

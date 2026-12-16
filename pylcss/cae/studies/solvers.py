@@ -10,7 +10,7 @@ import math
 from pathlib import Path
 from typing import Any, Callable
 
-from .settings import SettingsBlock, StudyError
+from .settings import SettingsBlock, StudyError, require_number
 
 logger = logging.getLogger(__name__)
 
@@ -155,6 +155,11 @@ class FEASolverSettings(SettingsBlock):
         #   "nlgeom": False, "steady_state": True}]. A support or load acts in
         # the steps its Target step names, or in every step when it names none.
         self.create_property("analysis_steps", [], widget_type="analysis_steps")
+        # Temperature of the whole model before the first step. It sets where
+        # temperature-dependent material data are read and where thermal
+        # strain starts; Body Temperature loads then change it.
+        self.create_property("initial_temperature_enabled", False, widget_type="bool")
+        self.create_property("initial_temperature_c", 20.0, widget_type="float")
         self.create_property("external_work_dir", "", widget_type="folder")
         self.create_property("external_timeout_s", 3600.0, widget_type="float")
 
@@ -237,9 +242,21 @@ class FEASolverSettings(SettingsBlock):
             job_name=job_name,
             cancel_callback=cancel_callback,
             allow_partial_results=bool(self.get_property("allow_partial_results")),
+            initial_temperature=self.initial_temperature(),
         )
         config.timeout_s = config.validated_timeout()
         return config
+
+    def initial_temperature(self) -> float | None:
+        """The initial temperature of the model in °C, or None when it is not set."""
+        if not self.has_property("initial_temperature_enabled") or not bool(
+            self.get_property("initial_temperature_enabled")
+        ):
+            return None
+        value = require_number(self.get_property("initial_temperature_c"), "Initial temperature")
+        if value <= -273.15:
+            raise StudyError("Initial temperature must be above absolute zero (-273.15 °C).")
+        return value
 
 
 def _has_prescribed_displacement(constraints: list[dict[str, Any]]) -> bool:

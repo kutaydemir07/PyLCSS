@@ -74,6 +74,8 @@ class ManufacturingStructureOptions:
     grading_field_invert: bool = False
     cell_size_grading_mode: str = "Uniform"
     cell_size_end_voxels: float = 0.0
+    cell_size_formula: str = ""
+    cell_size_field_path: str = ""
     # Multi-morphology hybrid TPMS blending.
     hybrid_second_family: str = ""
     hybrid_blend_axis: str = "Z"
@@ -88,6 +90,11 @@ class ManufacturingStructureOptions:
     spinodoid_seed: int = 42
     voronoi_seed_count: int = 0
     voronoi_seed: int = 42
+    mesh_lattice_file: str = ""
+    mesh_lattice_cell: str = "Mesh edges"
+    # Isotropic remeshing of the contoured surface: even triangles in place
+    # of marching-cubes slivers, for meshing or analysis downstream.
+    surface_remesh: bool = False
     # Additive manufacturing build direction and overhang limit.
     build_direction: str = "+Z"
     overhang_limit_deg: float = 45.0

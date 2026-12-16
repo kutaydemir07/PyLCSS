@@ -10,6 +10,7 @@ import math
 from typing import Any
 
 from pylcss.input_values import as_bool
+from ..geometry.lattice_fields import CELL_SIZE_GRADING_MODES, FIELD_CELL_SIZE_MODES
 from ..manufacturing.lattice_families import family_for
 from .lattice_definition import LatticeDefinitionMixin
 from .study_settings import DensityStudySettings
@@ -38,8 +39,11 @@ DEFAULT_BUILD_QUALITY = "High"
 # They are not printer capabilities or constants established by the AMR paper.
 MINIMUM_BUILD_WALL_VOXELS = 1.5
 
-# Conservative wall-to-pitch estimates for the initial build-resolution plan.
-WALL_PITCH_CONSTANT_STRUT = 0.44
+#: Revision of the geometry definitions saved with each infill study.
+LATTICE_GEOMETRY_REVISION = 2
+
+# Conservative wall-to-pitch estimate of sheet and prismatic walls for the
+# initial build-resolution plan. Other families use their calibrated member.
 WALL_PITCH_CONSTANT_SURFACE = 0.25
 
 
@@ -75,6 +79,9 @@ class LatticeInfillSettings(LatticeDefinitionMixin, DensityStudySettings):
             items=list(AUTOMATIC_FINENESS_FRACTIONS),
         )
         self.create_property("infill_cell_size_mm", 10.0, widget_type="float")
+        # Geometry definitions a saved file was written with (see
+        # ``migrate_saved_settings``); not a user setting.
+        self.create_property("lattice_geometry_revision", LATTICE_GEOMETRY_REVISION, widget_type="int")
         self.create_property("infill_allow_pitch_coarsening", False, widget_type="bool")
         self.create_property(
             "infill_skin_mode",
@@ -126,9 +133,11 @@ class LatticeInfillSettings(LatticeDefinitionMixin, DensityStudySettings):
             "infill_cell_size_grading_mode",
             "Uniform",
             widget_type="combo",
-            items=["Uniform", "Linear X", "Linear Y", "Linear Z", "Radial"],
+            items=list(CELL_SIZE_GRADING_MODES),
         )
         self.create_property("infill_cell_size_end_mm", 0.0, widget_type="float")
+        self.create_property("infill_cell_size_formula", "", widget_type="str")
+        self.create_property("infill_cell_size_field_path", "", widget_type="str")
         self.create_property("infill_hybrid_second_family", "", widget_type="str")
         self.create_property(
             "infill_hybrid_blend_axis",
@@ -144,6 +153,10 @@ class LatticeInfillSettings(LatticeDefinitionMixin, DensityStudySettings):
         self.create_property("infill_spinodoid_theta_y", 90.0, widget_type="float")
         self.create_property("infill_spinodoid_theta_z", 90.0, widget_type="float")
         self.create_property("infill_voronoi_seed_count", 0, widget_type="int")
+        self.create_property("infill_mesh_lattice_file", "", widget_type="str")
+        self.create_property("infill_effective_stiffness", False, widget_type="bool")
+        self.create_property("infill_surface_remesh", False, widget_type="bool")
+        self.create_property("infill_mesh_lattice_cell", "Mesh edges", widget_type="str")
         # AM printability parameters
         self.create_property("infill_build_direction", "+Z", widget_type="combo", items=["+Z", "+X", "+Y", "-Z", "-X", "-Y"])
         self.create_property("infill_overhang_limit_deg", 45.0, widget_type="float")
@@ -194,6 +207,50 @@ class LatticeInfillSettings(LatticeDefinitionMixin, DensityStudySettings):
             )
         return span * fraction
 
+    def to_dict(self) -> dict[str, Any]:
+        data = super().to_dict()
+        # Always written, so a file without it is known to predate it.
+        data["settings"]["lattice_geometry_revision"] = int(self.get_property("lattice_geometry_revision"))
+        return data
+
+    def migrate_saved_settings(self, saved: dict[str, Any]) -> list[str]:
+        """Carry a file saved under older geometry definitions over unchanged.
+
+        Revision 2: a honeycomb's cell size is its across-corners width. Older
+        files gave the circumradius, so a manual size doubles to keep the
+        delivered hexagons. Returns notes for the user.
+        """
+        notes: list[str] = []
+        try:
+            revision = int(saved.get("lattice_geometry_revision") or 1)
+        except (TypeError, ValueError):
+            revision = 1
+        if revision >= LATTICE_GEOMETRY_REVISION:
+            return notes
+        self.set_property("lattice_geometry_revision", LATTICE_GEOMETRY_REVISION, push_undo=False)
+        family = family_for(self.get_property("structure_mode"))
+        manual = str(self.get_property("infill_cell_size_mode") or "").strip().lower() == "manual"
+        if family is not None and family.key == "honeycomb" and manual:
+            changed = []
+            for name in ("infill_cell_size_mm", "infill_cell_size_y_mm", "infill_cell_size_z_mm",
+                         "infill_cell_size_end_mm"):
+                try:
+                    value = float(self.get_property(name) or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if value > 0.0:
+                    self.set_property(name, 2.0 * value, push_undo=False)
+                    changed.append((name, value))
+            if changed:
+                size = dict(changed).get("infill_cell_size_mm")
+                detail = f" from {size:g} mm to {2.0 * size:g} mm" if size else ""
+                notes.append(
+                    f"Honeycomb cell size changed{detail}. Older files gave the hexagon's "
+                    "circumradius as the cell size; it is now the across-corners width, as for "
+                    "the topology lattice. The delivered hexagons are the same size as before."
+                )
+        return notes
+
     def required_cell_voxels(self) -> float:
         """Build voxels per cell the current family and density need.
 
@@ -228,29 +285,83 @@ class LatticeInfillSettings(LatticeDefinitionMixin, DensityStudySettings):
             if not math.isfinite(low) or not 0.0 < low < 1.0:
                 raise ValueError("Graded density limits must be between 0 and 100%.")
             density = low
-        if family.is_spinodoid:
-            # The member a spinodoid is built to is its mean solid chord
-            # (``spinodoid_floor_density``), not a sheet wall.
-            from ..geometry.lattice_conformal import spinodoid_mean_chord
-
-            wall_fraction = spinodoid_mean_chord(density)
-        elif family.is_strut or family.is_voronoi:
-            # A Voronoi foam is a strut network: size it with the strut law.
-            wall_fraction = WALL_PITCH_CONSTANT_STRUT * density
-        else:
+        if (family.is_tpms and family.wall_mode == "sheet") or family.is_prismatic:
+            # Sheets and prismatic walls keep a conservative linear estimate
+            # (their calibrated wall is 1.2-1.7x thicker): a thin wall loses
+            # the most mass to sampling, over the largest area.
             wall_fraction = WALL_PITCH_CONSTANT_SURFACE * density
+        else:
+            # Struts grow with the square root of density, so a linear law
+            # under-sized them 3-10x at low density and over-refined the
+            # grid. Use the diameter or chord the family is calibrated to.
+            from ..geometry.geometry_lattice import member_fraction_for_density
+
+            wall_fraction = member_fraction_for_density(family, density)
         wall_floor = MINIMUM_BUILD_WALL_VOXELS / wall_fraction
         return max(family_floor, wall_floor)
+
+    def _cell_size_field_mode(self) -> str | None:
+        mode = str(self.get_property("infill_cell_size_grading_mode") or "Uniform").strip()
+        return mode if mode in FIELD_CELL_SIZE_MODES else None
+
+    def smallest_cell_size(self, pitch: float, bounds=None) -> float:
+        """Smallest cell edge the infill builds at ``pitch``, in model units.
+
+        Cell-size grading makes some cells smaller than the pitch; the build
+        grid must resolve those, not only the nominal cell. A cell-size field
+        (Formula, Field File) is absolute, so it needs the part's ``bounds``
+        and does not change with the pitch, which then only sets the Y/Z aspect.
+        """
+        pitch = float(pitch)
+        ratios = [1.0]
+        for name in ("infill_cell_size_y_mm", "infill_cell_size_z_mm"):
+            try:
+                value = float(self.get_property(name) or 0.0)
+            except (TypeError, ValueError):
+                value = 0.0
+            if value > 0.0:
+                nominal = float(self.get_property("infill_cell_size_mm") or 0.0) or pitch
+                ratios.append(value / nominal)
+        field_mode = self._cell_size_field_mode()
+        if field_mode is not None:
+            if bounds is None:
+                raise ValueError(f"{field_mode} cell-size grading needs the body to size its smallest cell.")
+            from ..geometry.lattice_fields import cell_size_field_function, cell_size_field_minimum
+            import numpy as np
+
+            lower, upper = (np.asarray(value, dtype=float) for value in bounds)
+            size_fn = cell_size_field_function(
+                field_mode, lower, upper,
+                formula=str(self.get_property("infill_cell_size_formula") or ""),
+                field_path=str(self.get_property("infill_cell_size_field_path") or ""),
+            )
+            return cell_size_field_minimum(size_fn, lower, upper) * min(ratios)
+        smallest = pitch * min(ratios)
+        mode = str(self.get_property("infill_cell_size_grading_mode") or "Uniform").strip()
+        if mode != "Uniform":
+            try:
+                end = float(self.get_property("infill_cell_size_end_mm") or 0.0)
+            except (TypeError, ValueError):
+                end = 0.0
+            if end > 0.0:
+                smallest = min(smallest, end * min(ratios))
+        return smallest
+
+    def build_edge(self, pitch: float, bounds=None) -> float:
+        """Build-grid edge that gives the smallest cell its required voxels."""
+        return self.smallest_cell_size(pitch, bounds) / self.required_cell_voxels()
 
     def resolve_build_plan(
         self,
         span: tuple[float, float, float],
         requested_cell_size: float,
+        bounds=None,
     ) -> tuple[float, tuple[int, int, int], bool]:
         """Return (pitch, grid, coarsened), with integer counts within budget.
 
         Automatic pitch may grow to preserve wall resolution. Manual pitch
-        grows only when Allow Larger Cells is explicitly enabled.
+        grows only when Allow Larger Cells is explicitly enabled. A cell-size
+        field fixes its own smallest cell, so no pitch can relieve it.
         """
         extents = tuple(float(value) for value in span)
         pitch = float(requested_cell_size)
@@ -275,21 +386,31 @@ class LatticeInfillSettings(LatticeDefinitionMixin, DensityStudySettings):
         budget = BUILD_VOXEL_BUDGET[quality]
         from .lattice_fit import LatticeSamplingBudgetError
 
+        field_mode = self._cell_size_field_mode()
+
         def check(cell_pitch):
-            counts = grid(cell_pitch / voxels_per_cell)
+            smallest = self.smallest_cell_size(cell_pitch, bounds)
+            counts = grid(smallest / voxels_per_cell)
             if math.prod(counts) > budget:
+                if field_mode is not None:
+                    raise LatticeSamplingBudgetError(
+                        f"The smallest cell of the {field_mode.lower()} cell-size field, {smallest:.3g} mm, "
+                        f"needs {math.prod(counts):,} build voxels. This grid resolution allows {budget:,}. "
+                        "Increase grid resolution or enlarge the smallest cell in the field."
+                    )
+                detail = f" (smallest graded cell {smallest:.3g} mm)" if smallest < cell_pitch * (1 - 1e-9) else ""
                 raise LatticeSamplingBudgetError(
-                    f"A {cell_pitch:g} mm cell needs {math.prod(counts):,} build voxels. "
+                    f"A {cell_pitch:g} mm cell{detail} needs {math.prod(counts):,} build voxels. "
                     f"This grid resolution allows {budget:,}. Increase grid resolution or allow larger cells."
                 )
-            self._surface_plan(cell_pitch, counts, quality, check_resources=False)
+            self._surface_plan(cell_pitch, counts, quality, check_resources=False, bounds=bounds)
             return counts
 
         try:
             return pitch, check(pitch), False
         except LatticeSamplingBudgetError:
             manual = str(self.get_property("infill_cell_size_mode") or "").strip().lower() == "manual"
-            if manual and not as_bool(self.get_property("infill_allow_pitch_coarsening")):
+            if field_mode is not None or (manual and not as_bool(self.get_property("infill_allow_pitch_coarsening"))):
                 raise
 
         lower = pitch
@@ -309,15 +430,17 @@ class LatticeInfillSettings(LatticeDefinitionMixin, DensityStudySettings):
         """No guided solver defaults: there is no solve to configure."""
         return {}
 
-    def _surface_plan(self, pitch, counts, quality, *, check_resources=True):
+    def _surface_plan(self, pitch, counts, quality, *, check_resources=True, bounds=None):
         from .lattice_fit import plan_lattice_sampling
         from .lattice_settings import infill_structure_options
 
-        edge = pitch / self.required_cell_voxels()
+        smallest = self.smallest_cell_size(pitch, bounds)
+        edge = smallest / self.required_cell_voxels()
         options = infill_structure_options(self, self.get_property("structure_mode"), edge, pitch)
         _, _, surface = plan_lattice_sampling(
             [n * edge for n in counts], pitch, options.member_thickness_voxels * edge,
             options.family, quality, check_resources=check_resources,
+            refined_pitch=smallest if smallest < pitch * (1.0 - 1e-9) else None,
         )
         return options.skin_thickness_voxels * edge, surface
 
@@ -331,9 +454,9 @@ class LatticeInfillSettings(LatticeDefinitionMixin, DensityStudySettings):
             raise ValueError("Select a closed body to estimate the lattice dimensions.")
         span = tuple(float(hi - lo) for lo, hi in zip(*bounds))
         requested = self.requested_infill_cell_size(_characteristic_bounds_span(bounds))
-        pitch, counts, coarsened = self.resolve_build_plan(span, requested)
+        pitch, counts, coarsened = self.resolve_build_plan(span, requested, bounds)
         quality = self.get_property("infill_build_quality") or DEFAULT_BUILD_QUALITY
-        skin, surface = self._surface_plan(pitch, counts, quality)
+        skin, surface = self._surface_plan(pitch, counts, quality, bounds=bounds)
         minimum_skin_fraction = None
         if skin > 0.0:
             from ..geometry.non_design import design_domain_shape
@@ -356,6 +479,7 @@ class LatticeInfillSettings(LatticeDefinitionMixin, DensityStudySettings):
                 minimum_skin_fraction = max(0., 1. - core_bound / source_volume)
         return {
             "requested_pitch": requested, "pitch": pitch, "grid": counts,
+            "build_edge": self.build_edge(pitch, bounds),
             "coarsened": coarsened, "skin": skin, "surface": surface, "span": span,
             "minimum_skin_fraction": minimum_skin_fraction,
         }
@@ -371,9 +495,7 @@ class LatticeInfillSettings(LatticeDefinitionMixin, DensityStudySettings):
         span = estimate["span"]
         nelx, nely, nelz = estimate["grid"]
         self._resolved_infill_cell_size = float(cell_size)
-        self._resolved_infill_voxel_size = (
-            float(cell_size) / self.required_cell_voxels()
-        )
+        self._resolved_infill_voxel_size = float(estimate["build_edge"])
         self._infill_pitch_coarsened = estimate["coarsened"]
         self._requested_infill_cell_size = estimate["requested_pitch"]
         self.set_property("nelx", int(nelx))

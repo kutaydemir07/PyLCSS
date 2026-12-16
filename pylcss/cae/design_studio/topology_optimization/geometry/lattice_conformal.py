@@ -446,6 +446,82 @@ def _segment_distance_field(
     return dist
 
 
+def _calibrated_network_level(
+    axes: tuple[np.ndarray, np.ndarray, np.ndarray],
+    lattice: BeamLattice,
+    cached: dict[str, Any],
+    vol: float,
+    spacing: float,
+    thickness: float,
+    relative: np.ndarray | float | None,
+    *,
+    fillet_radius: float = 0.0,
+    envelope_sdf: np.ndarray | None = None,
+    name: str = "strut network",
+) -> tuple[np.ndarray, np.ndarray]:
+    """Distance field and calibrated strut radius of an irregular strut network.
+
+    The radius for a relative density is read from the sorted distances of the
+    network's own samples (inside ``envelope_sdf`` when given), so node
+    overlaps and boundary trimming are counted exactly as built; a graded
+    ``relative`` uses the same curve locally. ``relative`` of ``None`` is the
+    member floor, struts of diameter ``thickness``. ``cached`` keeps the
+    distance field and its band between calls on the same network.
+    """
+    strut_length = float(np.sum(lattice.lengths))
+    floor_radius = 0.5 * float(thickness)
+    if relative is None:
+        rho_need = 0.0
+    else:
+        rho_need = float(np.max(np.clip(np.asarray(relative, dtype=float), 0.0, 0.95)))
+    # Thin-strut volume pi r^2 L overcounts the overlap at junctions, so the
+    # true radius is larger than this estimate; the band leaves room for that.
+    r_thin = math.sqrt(max(rho_need, 1e-6) * vol / (math.pi * max(strut_length, 1e-12)))
+    band = max(2.5 * r_thin, floor_radius) + float(fillet_radius) + 2.0 * spacing
+
+    for _attempt in range(4):
+        if cached.get("dist") is None or cached.get("band", 0.0) < band:
+            cached["dist"] = _segment_distance_field(axes, lattice.nodes, lattice.beams, band)
+            cached["band"] = band
+        dist = cached["dist"]
+        if relative is None:
+            return dist, np.float32(floor_radius)
+        domain = envelope_sdf > 0.0 if envelope_sdf is not None else np.ones(dist.shape, dtype=bool)
+        samples = np.sort(dist[domain], kind="stable")
+        if not samples.size:
+            raise ValueError(f"The {name} has no samples inside the part.")
+        index = min(int(math.ceil(rho_need * samples.size)), samples.size - 1)
+        if np.isfinite(samples[index]):
+            fractions = np.linspace(0.0, 1.0, 513)[1:-1]
+            finite = samples[np.isfinite(samples)]
+            radii_curve = np.quantile(finite, np.clip(fractions * samples.size / finite.size, 0.0, 1.0))
+            rho = np.clip(np.asarray(relative, dtype=float), fractions[0], fractions[-1])
+            radius_field = np.maximum(np.interp(rho, fractions, radii_curve), floor_radius).astype(np.float32)
+            return dist, radius_field
+        band *= 2.0
+    raise ValueError(f"The {name} strut radius for this density could not be resolved.")
+
+
+def network_export_record(lattice: BeamLattice, axes, radius_field) -> dict[str, np.ndarray]:
+    """Centrelines and built radius of a strut network, for a 1-D analysis export.
+
+    The radius is the calibrated field at each strut's midpoint, before the
+    density fit's level offset (the caller adds that).
+    """
+    nodes = np.asarray(lattice.nodes, dtype=float)
+    beams = np.asarray(lattice.beams, dtype=np.int64)
+    mids = 0.5 * (nodes[beams[:, 0]] + nodes[beams[:, 1]])
+    field = np.asarray(radius_field, dtype=float)
+    if field.ndim == 0:
+        radius = np.full(len(beams), float(field))
+    else:
+        from scipy.interpolate import RegularGridInterpolator
+
+        radius = RegularGridInterpolator(tuple(np.asarray(a, dtype=float) for a in axes), field,
+                                         bounds_error=False, fill_value=None)(mids)
+    return {"nodes": nodes.copy(), "beams": beams.copy(), "radius_mm": np.asarray(radius, dtype=float)}
+
+
 _VORONOI_CACHE: dict[str, Any] = {}
 
 
@@ -503,39 +579,10 @@ def voronoi_level_field(
         _VORONOI_CACHE["entry"] = cached
 
     strut_length = float(np.sum(lattice.lengths))
-    floor_radius = 0.5 * float(thickness)
-    if relative is None:
-        rho_need = 0.0
-    else:
-        rho_need = float(np.max(np.clip(np.asarray(relative, dtype=float), 0.0, 0.95)))
-    # Thin-strut volume pi r^2 L overcounts the overlap at junctions, so the
-    # true radius is larger than this estimate; the band leaves room for that.
-    r_thin = math.sqrt(max(rho_need, 1e-6) * vol / (math.pi * max(strut_length, 1e-12)))
-    band = max(2.5 * r_thin, floor_radius) + float(fillet_radius) + 2.0 * spacing
-
-    for _attempt in range(4):
-        if cached["dist"] is None or cached["band"] < band:
-            cached["dist"] = _segment_distance_field(axes, lattice.nodes, lattice.beams, band)
-            cached["band"] = band
-        dist = cached["dist"]
-        if relative is None:
-            radius_field: Any = np.float32(floor_radius)
-            break
-        domain = envelope_sdf > 0.0 if envelope_sdf is not None else np.ones(dist.shape, dtype=bool)
-        samples = np.sort(dist[domain], kind="stable")
-        if not samples.size:
-            raise ValueError("The Voronoi foam has no samples inside the part.")
-        index = min(int(math.ceil(rho_need * samples.size)), samples.size - 1)
-        if np.isfinite(samples[index]):
-            fractions = np.linspace(0.0, 1.0, 513)[1:-1]
-            finite = samples[np.isfinite(samples)]
-            radii_curve = np.quantile(finite, np.clip(fractions * samples.size / finite.size, 0.0, 1.0))
-            rho = np.clip(np.asarray(relative, dtype=float), fractions[0], fractions[-1])
-            radius_field = np.maximum(np.interp(rho, fractions, radii_curve), floor_radius).astype(np.float32)
-            break
-        band *= 2.0
-    else:
-        raise ValueError("The Voronoi strut radius for this density could not be resolved.")
+    dist, radius_field = _calibrated_network_level(
+        axes, lattice, cached, vol, spacing, thickness, relative,
+        fillet_radius=fillet_radius, envelope_sdf=envelope_sdf, name="Voronoi foam",
+    )
 
     if report is not None:
         report.update({
@@ -546,6 +593,7 @@ def voronoi_level_field(
             "voronoi_random_seed": int(random_seed),
             "voronoi_strut_diameter_mm": float(2.0 * np.mean(radius_field)),
             "voronoi_radius_calibration": "Sorted distances of this foam's own samples",
+            "_network": network_export_record(lattice, axes, radius_field),
         })
     return (np.asarray(radius_field, dtype=np.float32) - dist).astype(np.float32)
 
@@ -771,6 +819,7 @@ def conformal_tube_beam_lattice(
 
 
 __all__ = [
+    "network_export_record",
     "MAXIMUM_VORONOI_SEEDS",
     "conformal_hex_beam_lattice",
     "conformal_tube_beam_lattice",

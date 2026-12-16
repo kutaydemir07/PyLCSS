@@ -122,6 +122,202 @@ def integrated_linear_phase(
     return np.log(local_pitch / p0) / slope
 
 
+CELL_SIZE_GRADING_MODES: tuple[str, ...] = (
+    "Uniform", "Linear X", "Linear Y", "Linear Z", "Radial", "Formula", "Field File",
+)
+#: Cell-size modes whose size is a 3-D field, solved as a least-squares phase.
+FIELD_CELL_SIZE_MODES = frozenset({"Formula", "Field File"})
+
+
+def cell_size_field_function(
+    mode: str,
+    lower: np.ndarray,
+    upper: np.ndarray,
+    *,
+    formula: str = "",
+    field_path: str = "",
+) -> Callable[[np.ndarray, np.ndarray, np.ndarray], np.ndarray]:
+    """Return ``L(x, y, z)``, the local X cell size in mm, of a cell-size field.
+
+    ``Formula`` is a safe expression in ``x, y, z`` (mm), ``xn, yn, zn``
+    (0..1 across the part's box) and ``r`` (mm from the box centre).
+    ``Field File`` reads ``x, y, z, size`` points (see :func:`load_point_field`)
+    and interpolates them by inverse-distance weighting.
+    """
+    lower = np.asarray(lower, dtype=float)[:3]
+    upper = np.asarray(upper, dtype=float)[:3]
+    span = np.maximum(upper - lower, 1e-12)
+    centre = 0.5 * (lower + upper)
+
+    def checked(values: np.ndarray, shape) -> np.ndarray:
+        values = np.broadcast_to(np.asarray(values, dtype=float), shape)
+        if not np.all(np.isfinite(values)) or float(np.min(values)) <= 0.0:
+            raise ValueError("The cell-size field must be finite and positive everywhere in the part.")
+        return values
+
+    if mode == "Formula":
+        expr = str(formula or "").strip()
+        if not expr:
+            raise ValueError("Enter a cell-size formula in x, y, z, xn, yn, zn or r (mm).")
+
+        def formula_size(x, y, z):
+            x, y, z = np.broadcast_arrays(np.asarray(x, dtype=float), np.asarray(y, dtype=float),
+                                          np.asarray(z, dtype=float))
+            variables = {
+                "x": x, "y": y, "z": z,
+                "xn": (x - lower[0]) / span[0], "yn": (y - lower[1]) / span[1], "zn": (z - lower[2]) / span[2],
+                "r": np.sqrt((x - centre[0]) ** 2 + (y - centre[1]) ** 2 + (z - centre[2]) ** 2),
+            }
+            return checked(evaluate_safe_spatial_formula(expr, variables), x.shape)
+
+        return formula_size
+    if mode == "Field File":
+        if not str(field_path or "").strip():
+            raise ValueError("Choose a cell-size field file with x, y, z, size (mm) columns.")
+        from scipy.spatial import cKDTree
+
+        points, values = load_point_field(field_path)
+        finite = np.isfinite(values) & np.all(np.isfinite(points), axis=1)
+        points, values = points[finite], values[finite]
+        if not len(points) or float(np.min(values)) <= 0.0:
+            raise ValueError("Every cell size in the field file must be a finite positive length (mm).")
+        pad = 0.05 * span
+        if not np.any(np.all((points >= lower - pad) & (points <= upper + pad), axis=1)):
+            raise ValueError(
+                "No point of the cell-size field lies within the part's bounding box. "
+                "Check that the file uses the same model coordinates and units."
+            )
+        tree = cKDTree(points)
+        k = min(8, len(points))
+
+        def file_size(x, y, z):
+            x, y, z = np.broadcast_arrays(np.asarray(x, dtype=float), np.asarray(y, dtype=float),
+                                          np.asarray(z, dtype=float))
+            query = np.column_stack((x.ravel(), y.ravel(), z.ravel()))
+            distances, indices = tree.query(query, k=k)
+            if k == 1:
+                sized = values[indices]
+            else:
+                weights = 1.0 / np.maximum(distances, 1e-9) ** 2
+                sized = np.sum(weights * values[indices], axis=1) / np.sum(weights, axis=1)
+            return checked(sized.reshape(x.shape), x.shape)
+
+        return file_size
+    raise ValueError(f"{mode!r} is not a cell-size field mode.")
+
+
+def cell_size_field_minimum(size_fn, lower: np.ndarray, upper: np.ndarray, samples: int = 33) -> float:
+    """Smallest cell size of ``size_fn`` over the box, sampled on a regular grid."""
+    axes = [np.linspace(float(lower[d]), float(upper[d]), samples) for d in range(3)]
+    grid = np.meshgrid(*axes, indexing="ij")
+    return float(np.min(size_fn(*grid)))
+
+
+def _interpolate_axis(values: np.ndarray, axis: int, coarse: np.ndarray, fine: np.ndarray) -> np.ndarray:
+    """Piecewise-linear resampling along one axis; linear extrapolation past the ends."""
+    index = np.clip(np.searchsorted(coarse, fine) - 1, 0, len(coarse) - 2)
+    t = ((fine - coarse[index]) / (coarse[index + 1] - coarse[index])).astype(np.float32)
+    shape = [1, 1, 1]
+    shape[axis] = len(fine)
+    t = t.reshape(shape)
+    return np.take(values, index, axis=axis) * (1.0 - t) + np.take(values, index + 1, axis=axis) * t
+
+
+def least_squares_cell_phase(
+    axes: tuple[np.ndarray, np.ndarray, np.ndarray],
+    lower: np.ndarray,
+    upper: np.ndarray,
+    pitch_xyz: tuple[float, float, float],
+    size_fn: Callable[[np.ndarray, np.ndarray, np.ndarray], np.ndarray],
+    *,
+    rotation_deg: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    phase_offset: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    report: dict | None = None,
+    max_nodes: int = 128,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Cell coordinates whose cells best follow a 3-D cell-size field.
+
+    The cell coordinate ``u_i`` should have gradient ``g_i = R e_i L0 / (L_i L(x))``:
+    cells of size ``L(x)`` along X and ``L(x) L_i / L0`` along the other
+    axes, in the (rotated) lattice frame. A field that varies across a cell
+    axis has ``curl g != 0``, so no coordinate meets it exactly; this one
+    minimizes ``integral |grad u_i - g_i|^2`` (Neumann Poisson problem, solved
+    by cosine transform on a coarse grid and resampled linearly). The
+    remaining relative Jacobian error is reported, not hidden.
+    """
+    from scipy.fft import dctn, idctn
+
+    lower = np.asarray(lower, dtype=float)[:3]
+    upper = np.asarray(upper, dtype=float)[:3]
+    span = upper - lower
+    if np.any(span <= 0.0):
+        raise ValueError("A cell-size field needs a part with positive extent in X, Y and Z.")
+    pitches = tuple(max(float(value), 1e-9) for value in pitch_xyz)
+    smallest = cell_size_field_minimum(size_fn, lower, upper, 17)
+    step = smallest / 4.0
+    counts = [int(np.clip(math.ceil(float(span[d]) / step) + 1, 9, max_nodes)) for d in range(3)]
+    coarse = [np.linspace(lower[d], upper[d], counts[d]) for d in range(3)]
+    spacing = [float(coarse[d][1] - coarse[d][0]) for d in range(3)]
+    sizes = np.asarray(size_fn(*np.meshgrid(*coarse, indexing="ij")), dtype=float)
+    rotation = rotation_matrix_xyz(tuple(float(value) for value in rotation_deg))
+
+    eigen = np.zeros(counts)
+    for d in range(3):
+        k = np.arange(counts[d])
+        shape = [1, 1, 1]
+        shape[d] = counts[d]
+        eigen = eigen + ((2.0 - 2.0 * np.cos(np.pi * k / counts[d])) / spacing[d] ** 2).reshape(shape)
+    eigen[0, 0, 0] = 1.0
+
+    centre_index = tuple(c // 2 for c in counts)
+    coarse_phase = []
+    errors_sq = np.zeros(counts)
+    target_sq = np.zeros(counts)
+    for i in range(3):
+        rate = pitches[0] / (pitches[i] * sizes)
+        rhs = np.zeros(counts)
+        targets = []
+        for d in range(3):
+            target = rotation[d, i] * rate
+            targets.append(target)
+            edge = 0.5 * (np.take(target, np.arange(counts[d] - 1), axis=d)
+                          + np.take(target, np.arange(1, counts[d]), axis=d))
+            pad = [(0, 0)] * 3
+            pad[d] = (1, 1)
+            padded = np.pad(edge, pad)
+            rhs += (np.take(padded, np.arange(counts[d]), axis=d)
+                    - np.take(padded, np.arange(1, counts[d] + 1), axis=d)) / spacing[d]
+        transformed = dctn(rhs, type=2, norm="ortho") / eigen
+        transformed[0, 0, 0] = 0.0
+        phase = idctn(transformed, type=2, norm="ortho")
+        phase -= phase[centre_index]
+        coarse_phase.append(phase)
+        gradient = np.gradient(phase, *spacing)
+        for d in range(3):
+            errors_sq += (gradient[d] - targets[d]) ** 2
+            target_sq += targets[d] ** 2
+
+    relative = np.sqrt(errors_sq / np.maximum(target_sq, 1e-30))
+    if report is not None:
+        report.update({
+            "method": "Least-squares cell coordinates (Neumann Poisson)",
+            "solve_grid": list(counts),
+            "smallest_cell_mm": float(np.min(sizes)),
+            "largest_cell_mm": float(np.max(sizes)),
+            "cell_size_error_rms": float(np.sqrt(np.mean(relative ** 2))),
+            "cell_size_error_p95": float(np.quantile(relative, 0.95)),
+            "cell_size_error_max": float(np.max(relative)),
+        })
+
+    result = []
+    for i in range(3):
+        values = coarse_phase[i].astype(np.float32)
+        for d in range(3):
+            values = _interpolate_axis(values, d, coarse[d], np.asarray(axes[d], dtype=float))
+        result.append((values + np.float32(float(phase_offset[i]))).astype(np.float32))
+    return result[0], result[1], result[2]
+
+
 def build_cell_coordinates(
     axes: tuple[np.ndarray, np.ndarray, np.ndarray],
     lower: np.ndarray,
@@ -135,27 +331,40 @@ def build_cell_coordinates(
     cylindrical_circumferential_cells: int = 12,
     cell_size_grading_mode: str = "Uniform",
     cell_size_end_mm: float = 0.0,
+    cell_size_fn: Callable[[np.ndarray, np.ndarray, np.ndarray], np.ndarray] | None = None,
+    report: dict | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Map physical grid axes ``(ax, ay, az)`` into normalized unit-cell coordinates ``(u, v, w)``.
 
     Returns either broadcastable 1-D arrays (fast separable Cartesian case) or
     3-D float32 arrays (rotated, cylindrical, spherical, or radially graded).
 
-    Cell-size grading is applied along a cell axis, never across it, so cells
-    stay continuous. ``Linear X/Y/Z`` grades along the lattice's own axis: the
-    world axis when unrotated, the rotated cell axis otherwise, and in
-    cylindrical coordinates only along the cylinder axis. ``Radial`` grades the
-    radial cell coordinate. Combinations with no such axis are refused rather
-    than silently dropped.
+    ``Linear X/Y/Z`` grades one cell axis exactly (closed-form phase
+    integral): the world axis when unrotated, the rotated cell axis otherwise,
+    and in cylindrical coordinates only the cylinder axis. In cylindrical and
+    spherical coordinates ``Radial`` grades the radial cell coordinate exactly.
+    In Cartesian coordinates ``Radial``, ``Formula`` and ``Field File`` are 3-D
+    cell-size fields: no coordinate meets those exactly, so the least-squares
+    one is used (:func:`least_squares_cell_phase`) and its error goes into
+    ``report``. Combinations with no such axis are refused, not dropped.
     """
     csys = str(coordinate_system or "Cartesian").strip()
     px, py, pz = (max(float(v), 1e-9) for v in pitch_xyz)
     ox, oy, oz = (float(v) for v in phase_offset)
     rx, ry, rz = (float(v) for v in rotation_deg)
     gmode = str(cell_size_grading_mode or "Uniform").strip()
-    if gmode not in {"Uniform", "Linear X", "Linear Y", "Linear Z", "Radial"}:
+    if gmode not in CELL_SIZE_GRADING_MODES:
         raise ValueError(f"Unsupported cell-size grading mode: {gmode!r}.")
     has_rot = max(abs(rx), abs(ry), abs(rz)) > 1e-9
+    if gmode in FIELD_CELL_SIZE_MODES:
+        if csys != "Cartesian":
+            raise ValueError(f"{gmode} cell-size grading needs Cartesian lattice coordinates.")
+        if cell_size_fn is None:
+            raise ValueError(f"{gmode} cell-size grading needs a cell-size field.")
+        return least_squares_cell_phase(
+            axes, lower, upper, (px, py, pz), cell_size_fn,
+            rotation_deg=(rx, ry, rz), phase_offset=(ox, oy, oz), report=report,
+        )
     p_end = float(cell_size_end_mm) if float(cell_size_end_mm or 0.0) > 0.0 else px
     grad_axis = {"Linear X": 0, "Linear Y": 1, "Linear Z": 2}.get(gmode, -1)
     if gmode != "Uniform" and abs(p_end - px) <= 1e-9 * px:
@@ -164,6 +373,23 @@ def build_cell_coordinates(
     # Fast separable Cartesian path when unrotated and uniform/axial-linear graded
     if csys not in {"Cartesian", "Cylindrical", "Spherical"}:
         raise ValueError(f"Unsupported lattice coordinate system: {csys!r}.")
+    if csys == "Cartesian" and gmode == "Radial":
+        # The cell size grows linearly with the distance from the part's box
+        # centre. No Cartesian coordinate has cells of size L(r) both along
+        # and across the radius; the least-squares one comes closest (on a
+        # 6 -> 12 mm cube 7.6 % RMS cell-size error, against 19 % for scaling
+        # the radial phase) and reports what is left.
+        centre_r = 0.5 * (np.asarray(lower, dtype=float) + np.asarray(upper, dtype=float))
+        r_max = max(float(np.linalg.norm(0.5 * (np.asarray(upper, dtype=float) - np.asarray(lower, dtype=float)))), 1e-9)
+
+        def radial_size(x, y, z):
+            r = np.sqrt((x - centre_r[0]) ** 2 + (y - centre_r[1]) ** 2 + (z - centre_r[2]) ** 2)
+            return px + (p_end - px) * np.minimum(r / r_max, 1.0)
+
+        return least_squares_cell_phase(
+            axes, lower, upper, (px, py, pz), radial_size,
+            rotation_deg=(rx, ry, rz), phase_offset=(ox, oy, oz), report=report,
+        )
     if csys == "Cartesian" and not has_rot and gmode in {"Uniform", "Linear X", "Linear Y", "Linear Z"}:
         ax_list = []
         pitches = (px, py, pz)
@@ -249,18 +475,6 @@ def build_cell_coordinates(
 
     # Rotated or radially graded Cartesian
     half_span = np.float32(0.5) * (np.asarray(upper, dtype=np.float32) - np.asarray(lower, dtype=np.float32))
-    if gmode == "Radial":
-        # The radial cell coordinate integrates 1/L(r) exactly. Tangentially the
-        # cell count at radius r is the same, so cells there have the
-        # path-averaged size r / phase(r), not L(r): strongly graded parts get
-        # cells elongated around the centre. The phase stays continuous.
-        r = np.sqrt(x3 * x3 + y3 * y3 + z3 * z3)
-        r_max = max(float(r.max()), 1e-6)
-        r_safe = np.maximum(r, np.float32(1e-9))
-        r_phase = integrated_linear_phase(r, 0.0, r_max, px, p_end).astype(np.float32)
-        scale = r_phase / r_safe
-        return x3 * scale + np.float32(ox), y3 * scale + np.float32(oy), z3 * scale + np.float32(oz)
-
     local = (x3, y3, z3)
     pitches = (px, py, pz)
     offsets = (ox, oy, oz)
@@ -276,6 +490,205 @@ def build_cell_coordinates(
         else:
             result.append((coord + half_span[dim]) / np.float32(pitches[dim]) + np.float32(offsets[dim]))
     return result[0], result[1], result[2]
+
+
+
+def _inverse_linear_phase(u: np.ndarray, lo: float, hi: float, pitch_start: float, pitch_end: float) -> np.ndarray:
+    """Position ``lo + s`` whose :func:`integrated_linear_phase` is ``u``."""
+    p0 = max(float(pitch_start), 1e-9)
+    p1 = max(float(pitch_end), 1e-9)
+    span = max(float(hi - lo), 1e-9)
+    u = np.asarray(u, dtype=float)
+    if abs(p1 - p0) <= 1e-9 * max(p0, p1):
+        return float(lo) + u * p0
+    slope = (p1 - p0) / span
+    return float(lo) + p0 * np.expm1(u * slope) / slope
+
+
+class CellCoordinateInverse:
+    """Physical points of given cell coordinates: the inverse of :func:`build_cell_coordinates`.
+
+    ``extent_lower``/``extent_upper`` are the extreme sample positions of the
+    grid the forward map was built on, because a graded or radial map takes its
+    end points from that grid. Uniform, linear, rotated, cylindrical and
+    spherical maps invert in closed form. Least-squares maps (3-D cell-size
+    fields, Cartesian Radial) are tabulated on a grid and inverted by Newton
+    iteration. Points below the radial origin or past a pole are clamped onto
+    it, where the cells of a curvilinear map collapse.
+    """
+
+    def __init__(
+        self,
+        lower: np.ndarray,
+        upper: np.ndarray,
+        pitch_xyz: tuple[float, float, float],
+        *,
+        extent_lower: np.ndarray,
+        extent_upper: np.ndarray,
+        coordinate_system: str = "Cartesian",
+        rotation_deg: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        phase_offset: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        cylindrical_axis: str = "Z",
+        cylindrical_circumferential_cells: int = 12,
+        cell_size_grading_mode: str = "Uniform",
+        cell_size_end_mm: float = 0.0,
+        cell_size_fn: Callable[[np.ndarray, np.ndarray, np.ndarray], np.ndarray] | None = None,
+        max_nodes_per_axis: int = 160,
+    ) -> None:
+        self.lower = np.asarray(lower, dtype=float)
+        self.upper = np.asarray(upper, dtype=float)
+        self.pitches = tuple(max(float(v), 1e-9) for v in pitch_xyz)
+        self.offsets = tuple(float(v) for v in phase_offset)
+        self.csys = str(coordinate_system or "Cartesian").strip()
+        rot = tuple(float(v) for v in rotation_deg)
+        self.has_rot = max(abs(v) for v in rot) > 1e-9
+        self.rot = rotation_matrix_xyz(rot) if self.has_rot else np.eye(3)
+        self.center = 0.5 * (self.lower + self.upper)
+        gmode = str(cell_size_grading_mode or "Uniform").strip()
+        p_end = float(cell_size_end_mm) if float(cell_size_end_mm or 0.0) > 0.0 else self.pitches[0]
+        self.grad_axis = {"Linear X": 0, "Linear Y": 1, "Linear Z": 2}.get(gmode, -1)
+        if gmode not in FIELD_CELL_SIZE_MODES and gmode != "Uniform" and abs(p_end - self.pitches[0]) <= 1e-9 * self.pitches[0]:
+            gmode, self.grad_axis = "Uniform", -1
+        self.gmode, self.p_end = gmode, p_end
+        self.axis_key = str(cylindrical_axis or "Z").strip().upper()
+        self.n_theta = max(3, int(cylindrical_circumferential_cells))
+        lo_e = np.asarray(extent_lower, dtype=float)
+        hi_e = np.asarray(extent_upper, dtype=float)
+        corners = np.array([[(lo_e, hi_e)[i][0], (lo_e, hi_e)[j][1], (lo_e, hi_e)[k][2]]
+                            for i in (0, 1) for j in (0, 1) for k in (0, 1)])
+        self.local_corners = (corners - self.center) @ self.rot  # rows: R^T (x - c)
+        self.lsq = gmode in FIELD_CELL_SIZE_MODES or (self.csys == "Cartesian" and gmode == "Radial")
+        if self.lsq:
+            pad = max(self.pitches) if gmode != "Radial" else max(self.pitches + (p_end,))
+            lo_g, hi_g = lo_e - pad, hi_e + pad
+            step = min(self.pitches) / 8.0
+            if cell_size_fn is not None:
+                step = min(step, cell_size_field_minimum(cell_size_fn, self.lower, self.upper) / 8.0)
+            counts = np.clip(np.ceil((hi_g - lo_g) / step).astype(int) + 1, 9, int(max_nodes_per_axis))
+            self.grid_axes = tuple(np.linspace(lo_g[d], hi_g[d], counts[d]) for d in range(3))
+            forward = build_cell_coordinates(
+                self.grid_axes, self.lower, self.upper, self.pitches,
+                coordinate_system=self.csys, rotation_deg=rot, phase_offset=self.offsets,
+                cylindrical_axis=self.axis_key, cylindrical_circumferential_cells=self.n_theta,
+                cell_size_grading_mode=gmode, cell_size_end_mm=cell_size_end_mm, cell_size_fn=cell_size_fn,
+            )
+            from scipy.interpolate import RegularGridInterpolator
+
+            shape = tuple(int(c) for c in counts)
+            self.forward = [RegularGridInterpolator(self.grid_axes, np.broadcast_to(np.asarray(c, dtype=float), shape),
+                                                    bounds_error=False, fill_value=None) for c in forward]
+            stride = max(1, int(np.ceil((np.prod(counts) / 200_000.0) ** (1.0 / 3.0))))
+            sub = tuple(axis[::stride] for axis in self.grid_axes)
+            points = np.stack(np.meshgrid(*sub, indexing="ij"), axis=-1).reshape((-1, 3))
+            values = np.column_stack([np.broadcast_to(np.asarray(c, dtype=float), shape)[::stride, ::stride, ::stride].ravel()
+                                      for c in forward])
+            from scipy.spatial import cKDTree
+
+            self._seed_points, self._seed_tree = points, cKDTree(values)
+            self._step = float(np.min([(a[-1] - a[0]) / max(len(a) - 1, 1) for a in self.grid_axes]))
+
+    def valid(self, cell_points: np.ndarray) -> np.ndarray:
+        """Cell coordinates the forward map can produce.
+
+        A radial coordinate below the origin or a polar one past a pole has no
+        physical point; the closed-form inverse would clamp it onto the axis
+        and invent members there.
+        """
+        u = np.asarray(cell_points, dtype=float).reshape((-1, 3))
+        ok = np.ones(len(u), dtype=bool)
+        if self.csys in {"Cylindrical", "Spherical"} and not self.lsq:
+            ok &= u[:, 0] >= self.offsets[0] - 1e-9
+        if self.csys == "Spherical" and not self.lsq:
+            n_el = max(2, max(4, self.n_theta) // 2)
+            ok &= (u[:, 2] >= self.offsets[2] - 1e-9) & (u[:, 2] <= self.offsets[2] + n_el + 1e-9)
+        return ok
+
+    def _from_local(self, local: np.ndarray) -> np.ndarray:
+        return self.center + local @ self.rot.T
+
+    def _forward_points(self, points: np.ndarray) -> np.ndarray:
+        return np.column_stack([f(points) for f in self.forward])
+
+    def __call__(self, cell_points: np.ndarray) -> np.ndarray:
+        u = np.asarray(cell_points, dtype=float).reshape((-1, 3))
+        if self.lsq:
+            return self._newton(u)
+        px, py, pz = self.pitches
+        ox, oy, oz = self.offsets
+        if self.csys == "Cartesian":
+            if not self.has_rot:
+                out = np.empty_like(u)
+                for d in range(3):
+                    if d == self.grad_axis:
+                        out[:, d] = _inverse_linear_phase(u[:, d] - self.offsets[d], self.lower[d], self.upper[d],
+                                                          self.pitches[d], self.p_end)
+                    else:
+                        out[:, d] = self.lower[d] + (u[:, d] - self.offsets[d]) * self.pitches[d]
+                return out
+            half_span = 0.5 * (self.upper - self.lower)
+            local = np.empty_like(u)
+            for d in range(3):
+                if d == self.grad_axis:
+                    lo_l, hi_l = float(self.local_corners[:, d].min()), float(self.local_corners[:, d].max())
+                    local[:, d] = _inverse_linear_phase(u[:, d] - self.offsets[d], lo_l, hi_l, self.pitches[d], self.p_end)
+                else:
+                    local[:, d] = (u[:, d] - self.offsets[d]) * self.pitches[d] - half_span[d]
+            return self._from_local(local)
+        if self.csys == "Cylindrical":
+            axis_dim = {"X": 0, "Y": 1, "Z": 2}.get(self.axis_key, 2)
+            planar = [(1, 2), (2, 0), (0, 1)][axis_dim]
+            radial = np.hypot(self.local_corners[:, planar[0]], self.local_corners[:, planar[1]])
+            if self.gmode == "Radial":
+                r = _inverse_linear_phase(u[:, 0] - ox, 0.0, float(radial.max()), px, self.p_end)
+            else:
+                r = (u[:, 0] - ox) * px
+            r = np.maximum(r, 0.0)
+            theta = (u[:, 1] - oy) * (2.0 * math.pi / self.n_theta)
+            if self.grad_axis == axis_dim:
+                lo_a, hi_a = float(self.local_corners[:, axis_dim].min()), float(self.local_corners[:, axis_dim].max())
+                axial = _inverse_linear_phase(u[:, 2] - oz, lo_a, hi_a, pz, self.p_end)
+            else:
+                axial = (u[:, 2] - oz) * pz - (self.center[axis_dim] - self.lower[axis_dim])
+            local = np.empty_like(u)
+            local[:, axis_dim] = axial
+            local[:, planar[0]] = r * np.cos(theta)
+            local[:, planar[1]] = r * np.sin(theta)
+            return self._from_local(local)
+        # Spherical
+        radius = np.linalg.norm(self.local_corners, axis=1)
+        n_az = max(4, self.n_theta)
+        n_el = max(2, n_az // 2)
+        if self.gmode == "Radial":
+            r = _inverse_linear_phase(u[:, 0] - ox, 0.0, float(radius.max()), px, self.p_end)
+        else:
+            r = (u[:, 0] - ox) * px
+        r = np.maximum(r, 0.0)
+        theta = (u[:, 1] - oy) * (2.0 * math.pi / n_az)
+        phi = np.clip((u[:, 2] - oz) * (math.pi / n_el), 0.0, math.pi)
+        local = np.column_stack([r * np.sin(phi) * np.cos(theta), r * np.sin(phi) * np.sin(theta), r * np.cos(phi)])
+        return self._from_local(local)
+
+    def _newton(self, u: np.ndarray) -> np.ndarray:
+        _, nearest = self._seed_tree.query(u)
+        x = self._seed_points[nearest].copy()
+        lo = np.array([a[0] for a in self.grid_axes])
+        hi = np.array([a[-1] for a in self.grid_axes])
+        h = 0.25 * self._step
+        for _ in range(40):
+            f = self._forward_points(x) - u
+            if float(np.max(np.abs(f))) < 1e-7:
+                break
+            jac = np.empty((len(x), 3, 3))
+            for d in range(3):
+                shifted = x.copy()
+                shifted[:, d] += h
+                jac[:, :, d] = (self._forward_points(shifted) - u - f) / h
+            step = np.linalg.solve(jac, f[:, :, None])[:, :, 0]
+            # A damped step keeps a far initial guess from leaving the table.
+            limit = 2.0 * self._step
+            scale = np.minimum(1.0, limit / np.maximum(np.linalg.norm(step, axis=1), 1e-30))
+            x = np.clip(x - step * scale[:, None], lo, hi)
+        return x
 
 
 # ── Field-Driven Relative Density Grading & Hybrid S-Blending ─────────────────
@@ -660,7 +1073,7 @@ _AUXETIC_SEGMENTS = (
     ((0.50, 0.86), (0.50, 1.0)),
 )
 
-_PRISMATIC_CURVES: dict[str, tuple[np.ndarray, np.ndarray, float]] = {}
+_PRISMATIC_CURVES: dict[tuple[str, float], tuple[np.ndarray, np.ndarray, float]] = {}
 
 
 def _prismatic_key(base_key: str) -> str:
@@ -670,29 +1083,59 @@ def _prismatic_key(base_key: str) -> str:
     return key
 
 
-def prismatic_wall_distance(base_key: str, c1: np.ndarray, c2: np.ndarray) -> np.ndarray:
-    """Distance to the nearest wall midline, in pitch units, at cell coordinates ``(c1, c2)``."""
+def _line_scale(normal: tuple[float, float], stretch: tuple[float, float]) -> float:
+    """Physical-over-cell distance factor of lines with unit ``normal`` in a stretched cell.
+
+    A line family ``n . c = k`` in cell coordinates lies at ``(S^-1 n) . x = k``
+    in the stretched cell ``x = S c``, so cell distances scale by ``1 / |S^-1 n|``.
+    """
+    return 1.0 / math.hypot(normal[0] / stretch[0], normal[1] / stretch[1])
+
+
+def _stretch_pair(stretch) -> tuple[float, float]:
+    s1, s2 = (float(value) for value in (stretch if stretch is not None else (1.0, 1.0)))
+    if not (s1 > 0.0 and s2 > 0.0 and math.isfinite(s1) and math.isfinite(s2)):
+        raise ValueError("Prismatic cell stretch must be positive.")
+    return s1, s2
+
+
+def prismatic_wall_distance(
+    base_key: str,
+    c1: np.ndarray,
+    c2: np.ndarray,
+    stretch: tuple[float, float] = (1.0, 1.0),
+) -> np.ndarray:
+    """Distance to the nearest wall midline, in pitch units, at cell coordinates ``(c1, c2)``.
+
+    ``stretch`` is the in-plane cell size over the pitch, ``(L1, L2) / L``.
+    Distances are measured in the stretched cell, so a rectangular grid or a
+    stretched hexagon keeps one wall thickness in every direction.
+    """
     key = _prismatic_key(base_key)
+    s1, s2 = _stretch_pair(stretch)
     c1 = np.asarray(c1)
     c2 = np.asarray(c2)
     if key == "square_grid":
         dx = np.abs(np.mod(c1, 1.0) - 0.5)
         dy = np.abs(np.mod(c2, 1.0) - 0.5)
-        return 0.5 - np.maximum(dx, dy)
+        return np.minimum((0.5 - dx) * s1, (0.5 - dy) * s2)
     if key == "triangular_honeycomb":
         # Three families of parallel lines at 0, 60 and 120 degrees, spaced by
         # the triangle height h; together they bound equilateral triangles of side 1.
         h = 0.5 * _SQRT3
-        d0 = np.abs(np.mod(c2 / h + 0.5, 1.0) - 0.5) * h
-        d1 = np.abs(np.mod((0.5 * c2 + 0.5 * _SQRT3 * c1) / h + 0.5, 1.0) - 0.5) * h
-        d2 = np.abs(np.mod((0.5 * c2 - 0.5 * _SQRT3 * c1) / h + 0.5, 1.0) - 0.5) * h
+        d0 = np.abs(np.mod(c2 / h + 0.5, 1.0) - 0.5) * h * _line_scale((0.0, 1.0), (s1, s2))
+        d1 = (np.abs(np.mod((0.5 * c2 + 0.5 * _SQRT3 * c1) / h + 0.5, 1.0) - 0.5) * h
+              * _line_scale((0.5 * _SQRT3, 0.5), (s1, s2)))
+        d2 = (np.abs(np.mod((0.5 * c2 - 0.5 * _SQRT3 * c1) / h + 0.5, 1.0) - 0.5) * h
+              * _line_scale((-0.5 * _SQRT3, 0.5), (s1, s2)))
         return np.minimum(d0, np.minimum(d1, d2))
     if key == "auxetic_honeycomb":
         # Re-entrant bow-tie cell on [0, 1]^2, periodic in both directions.
-        u_mod = np.mod(c1, 1.0)
-        v_mod = np.mod(c2, 1.0)
+        u_mod = np.mod(c1, 1.0) * s1
+        v_mod = np.mod(c2, 1.0) * s2
         best = np.full(np.broadcast_shapes(u_mod.shape, v_mod.shape), np.inf, dtype=np.float32)
         for (ax, ay), (bx, by) in _AUXETIC_SEGMENTS:
+            ax, bx, ay, by = ax * s1, bx * s1, ay * s2, by * s2
             vx_s, vy_s = bx - ax, by - ay
             lsq = max(vx_s * vx_s + vy_s * vy_s, 1e-12)
             t = np.clip(((u_mod - ax) * vx_s + (v_mod - ay) * vy_s) / lsq, 0.0, 1.0)
@@ -701,41 +1144,53 @@ def prismatic_wall_distance(base_key: str, c1: np.ndarray, c2: np.ndarray) -> np
             np.minimum(best, np.sqrt(dx * dx + dy * dy), out=best)
         return best
     # Regular hexagons, circumradius 1/2. In doubled coordinates the hexagon
-    # has circumradius 1, rows 1.5 apart and columns sqrt(3) apart.
+    # has circumradius 1, rows 1.5 apart and columns sqrt(3) apart. Its edges
+    # have normals at 0 and +-60 degrees; each signed edge distance is scaled
+    # into the stretched cell before the convex-polygon maximum.
     x2 = np.asarray(c1) * 2.0
     y2 = np.asarray(c2) * 2.0
+    k0 = _line_scale((1.0, 0.0), (s1, s2))
+    k1 = _line_scale((0.5, 0.5 * _SQRT3), (s1, s2))
     best = np.full(np.broadcast_shapes(x2.shape, y2.shape), np.inf, dtype=np.float32)
     for row_offset in (-1, 0, 1):
         row = np.rint(y2 / 1.5) + row_offset
         col = np.rint(x2 / _SQRT3 - 0.5 * np.mod(row, 2.0))
         dx = np.abs(x2 - _SQRT3 * (col + 0.5 * np.mod(row, 2.0)))
         dy = np.abs(y2 - 1.5 * row)
-        border = np.maximum(dx, 0.5 * dx + 0.5 * _SQRT3 * dy) - 0.5 * _SQRT3
+        border = np.maximum((dx - 0.5 * _SQRT3) * k0, (0.5 * dx + 0.5 * _SQRT3 * dy - 0.5 * _SQRT3) * k1)
         np.minimum(best, np.abs(border), out=best)
     return best * 0.5
 
 
-def _prismatic_curve(base_key: str) -> tuple[np.ndarray, np.ndarray, float]:
+def _prismatic_curve(base_key: str, stretch=(1.0, 1.0)) -> tuple[np.ndarray, np.ndarray, float]:
     key = _prismatic_key(base_key)
-    cached = _PRISMATIC_CURVES.get(key)
+    s1, s2 = _stretch_pair(stretch)
+    cache_key = (key, round(s2 / s1, 4))
+    cached = _PRISMATIC_CURVES.get(cache_key)
     if cached is not None:
-        return cached
+        fractions, half_walls, opening = cached
+        return fractions, half_walls * s1, opening * s1
     period_x, period_y = _PRISMATIC_PERIODS[key]
+    ratio = s2 / s1
     samples = 384
     nx = samples
-    ny = max(8, int(round(samples * period_y / period_x)))
+    ny = max(8, int(round(samples * period_y * ratio / period_x)))
     c1 = ((np.arange(nx) + 0.5) / nx * period_x)[:, None]
     c2 = ((np.arange(ny) + 0.5) / ny * period_y)[None, :]
-    distances = np.sort(np.asarray(prismatic_wall_distance(key, c1, c2), dtype=float).ravel())
+    distances = np.sort(np.asarray(prismatic_wall_distance(key, c1, c2, (1.0, ratio)), dtype=float).ravel())
     fractions = np.linspace(0.001, 0.999, 999)
     curve = (fractions, np.quantile(distances, fractions), float(distances[-1]))
-    _PRISMATIC_CURVES[key] = curve
-    return curve
+    if len(_PRISMATIC_CURVES) > 64:
+        _PRISMATIC_CURVES.clear()
+    _PRISMATIC_CURVES[cache_key] = curve
+    return curve[0], curve[1] * s1, curve[2] * s1
 
 
-def prismatic_half_wall_for_density(base_key: str, relative: np.ndarray | float) -> np.ndarray:
+def prismatic_half_wall_for_density(
+    base_key: str, relative: np.ndarray | float, stretch=(1.0, 1.0),
+) -> np.ndarray:
     """Wall half-thickness, in pitch units, whose extruded walls occupy ``relative`` of the cell."""
-    fractions, half_walls, _ = _prismatic_curve(base_key)
+    fractions, half_walls, _ = _prismatic_curve(base_key, stretch)
     rho = np.clip(np.asarray(relative, dtype=float), fractions[0], fractions[-1])
     return np.interp(rho, fractions, half_walls)
 
@@ -760,34 +1215,44 @@ def prismatic_level_field(
     relative: np.ndarray | float | None,
     *,
     extrusion_axis: str = "Z",
+    cell_sizes: tuple[float, float, float] | None = None,
 ) -> np.ndarray:
     """Positive-inside signed distance of extruded 2-D cells.
 
     ``honeycomb`` (regular hexagons), ``auxetic_honeycomb`` (re-entrant
     bow-ties), ``triangular_honeycomb`` (isogrid) and ``square_grid``. The
     wall is never thinner than ``thickness``; above that it is sized to
-    ``relative`` from the calibrated period of the pattern.
+    ``relative`` from the calibrated period of the pattern. ``cell_sizes`` are
+    the X, Y, Z cell sizes of a Cartesian cell; the two in the cross-section
+    stretch the pattern, and walls are measured in the stretched cell.
     """
     ax_key = str(extrusion_axis or "Z").strip().upper()
     if ax_key == "X":
-        c1, c2 = v, w
+        c1, c2, dims = v, w, (1, 2)
     elif ax_key == "Y":
-        c1, c2 = w, u
+        c1, c2, dims = w, u, (2, 0)
     else:
-        c1, c2 = u, v
+        c1, c2, dims = u, v, (0, 1)
 
     p = max(float(pitch), 1e-9)
+    stretch = (1.0, 1.0) if cell_sizes is None else tuple(float(cell_sizes[d]) / p for d in dims)
     half_wall_min = 0.5 * max(float(thickness), 1e-6)
-    dist = np.asarray(prismatic_wall_distance(base_key, c1, c2), dtype=np.float32) * np.float32(p)
+    dist = np.asarray(prismatic_wall_distance(base_key, c1, c2, stretch), dtype=np.float32) * np.float32(p)
     if relative is not None:
-        half_wall = np.maximum(half_wall_min, p * prismatic_half_wall_for_density(base_key, relative))
+        half_wall = np.maximum(half_wall_min, p * prismatic_half_wall_for_density(base_key, relative, stretch))
     else:
         half_wall = half_wall_min
     return np.broadcast_to(np.asarray(half_wall, dtype=np.float32) - dist, shape).astype(np.float32).copy()
 
 
 __all__ = [
+    "CellCoordinateInverse",
+    "CELL_SIZE_GRADING_MODES",
+    "FIELD_CELL_SIZE_MODES",
     "GRADING_MODES",
+    "cell_size_field_function",
+    "cell_size_field_minimum",
+    "least_squares_cell_phase",
     "build_cell_coordinates",
     "evaluate_density_grading_field",
     "evaluate_safe_spatial_formula",

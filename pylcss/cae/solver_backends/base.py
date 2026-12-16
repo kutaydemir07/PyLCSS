@@ -46,6 +46,9 @@ class ExternalRunConfig:
     cancel_callback: Callable[[], bool] | None = None
     progress_callback: Callable[[str], None] | None = None
     allow_partial_results: bool = False
+    # Temperature of every node before the first step (°C): the state that
+    # temperature-dependent material data and thermal strain start from.
+    initial_temperature: float | None = None
 
     def validated_timeout(self) -> float:
         """Return a finite, positive timeout suitable for subprocess APIs."""

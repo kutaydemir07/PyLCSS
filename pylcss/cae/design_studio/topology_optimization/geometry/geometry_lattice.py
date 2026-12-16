@@ -8,6 +8,7 @@ An independent geometric sampling tolerance controls triangulation accuracy.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import asdict
 from typing import Any
 
@@ -102,6 +103,28 @@ class _BoundaryDistance:
         self._poly.SetPolys(cells)
         self._distance = vtkImplicitPolyDataDistance()
         self._distance.SetInput(self._poly)
+
+    def at_points(self, points) -> np.ndarray:
+        """Signed distance, negative outside, at arbitrary points."""
+        from vtkmodules.util.numpy_support import numpy_to_vtk, vtk_to_numpy
+        from vtkmodules.vtkCommonCore import vtkDoubleArray
+
+        points = np.ascontiguousarray(np.asarray(points, dtype=np.float64).reshape((-1, 3)))
+        if not len(points):
+            return np.zeros(0)
+        values = vtkDoubleArray()
+        self._distance.FunctionValue(numpy_to_vtk(points, deep=True), values)
+        return -vtk_to_numpy(values).astype(float)
+
+    def closest_points(self, points) -> np.ndarray:
+        """Nearest point on the surface to each point."""
+        points = np.asarray(points, dtype=np.float64).reshape((-1, 3))
+        out = np.empty_like(points)
+        closest = [0.0, 0.0, 0.0]
+        for index, point in enumerate(points):
+            self._distance.EvaluateFunctionAndGetClosestPoint(point.tolist(), closest)
+            out[index] = closest
+        return out
 
     def sample(self, slab_axes):
         """Signed distance, negative outside, at every node of one slab; and the native node count."""
@@ -330,6 +353,70 @@ def _normalized_tpms_half_thickness(mode, relative):
     return table[indices]
 
 
+_SKELETAL_CHORD_TABLES: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+
+#: Strut length per volume of the relaxed Voronoi foam, times pitch squared.
+#: A Poisson-Voronoi foam has 5.83; two Lloyd steps lower it. The larger value
+#: gives the thinner (resolution-conservative) strut.
+VORONOI_STRUT_LENGTH_DENSITY = 5.9
+
+
+def _skeletal_mean_chord(mode, relative):
+    """Mean solid chord ``4 rho / S_V``, in pitch units, of a skeletal TPMS network."""
+    table = _SKELETAL_CHORD_TABLES.get(mode)
+    if table is None:
+        from skimage.measure import mesh_surface_area
+
+        samples, pad = 48, 2
+        field = families.tpms_implicit_field((samples + 2 * pad,) * 3, mode, float(samples),
+                                             origin=(-pad, -pad, -pad))
+        core = field[pad:-pad, pad:-pad, pad:-pad]
+        densities = np.linspace(0.03, 0.6, 20)
+        chords = []
+        for rho in densities:
+            band = float(_tpms_band_for_relative_density(np.asarray(rho), mode))
+            vertices, faces, _, _ = marching_cubes(field, level=band)
+            centroids = vertices[faces].mean(axis=1)
+            inside = np.all((centroids >= pad) & (centroids < pad + samples), axis=1)
+            area = float(mesh_surface_area(vertices, faces[inside])) / float(samples ** 2)
+            occupancy = float(np.mean(core <= band))
+            chords.append(4.0 * occupancy / max(area, 1e-9))
+        table = densities, np.asarray(chords)
+        _SKELETAL_CHORD_TABLES[mode] = table
+    densities, chords = table
+    return float(np.interp(float(relative), densities, chords))
+
+
+def member_fraction_for_density(family, relative):
+    """Thinnest designed member, as a fraction of the pitch, at relative density ``relative``.
+
+    The member each family is calibrated to: strut diameter (struts, Voronoi
+    foam), wall thickness (sheet TPMS, prismatic walls), or mean solid chord
+    (skeletal TPMS, spinodoid). Build planning sizes its grid on this.
+    """
+    rho = float(np.clip(float(relative), 1e-4, 1.0))
+    if family.is_strut:
+        return 2.0 * float(_radius_for_density(family.key, rho))
+    if family.is_voronoi:
+        return 2.0 * math.sqrt(rho / (math.pi * VORONOI_STRUT_LENGTH_DENSITY))
+    if family.is_mesh_lattice:
+        from .lattice_mesh import MESH_LATTICE_STRUT_LENGTH_DENSITY
+
+        return 2.0 * math.sqrt(rho / (math.pi * MESH_LATTICE_STRUT_LENGTH_DENSITY))
+    if family.is_spinodoid:
+        from .lattice_conformal import spinodoid_mean_chord
+
+        return spinodoid_mean_chord(rho)
+    if family.is_prismatic:
+        from .lattice_fields import prismatic_half_wall_for_density
+
+        return 2.0 * float(prismatic_half_wall_for_density(family.base, rho))
+    if family.is_tpms and family.wall_mode == "skeletal":
+        return _skeletal_mean_chord(family.key, rho)
+    # Sheet: material volume over midsurface area.
+    return rho / families.tpms_specific_surface_area(family.key)
+
+
 def _tpms_member_band(options, pitch, thickness, relative):
     family = options.family
     fraction = families.tpms_specific_surface_area(options.mode) * thickness / pitch
@@ -356,7 +443,9 @@ def _built_member(options, pitch, thickness, level_shift, contour_level):
         fitted = max(radius + shift, thickness / 2. - contour_level)
         return {"label": "Strut diameter", "value": 2. * fitted}
     if family.is_tpms:
-        if family.wall_mode == "skeletal":
+        hybrid = str(getattr(options, "hybrid_second_family", "") or "").strip().lower() not in {"", "none"}
+        if family.wall_mode == "skeletal" or hybrid:
+            # A hybrid has two cells, each with its own wall; no single value.
             return {}
         scale = 2. * np.pi / pitch
         floor = _tpms_member_band(options, pitch, thickness, None) - contour_level * scale
@@ -369,7 +458,7 @@ def _built_member(options, pitch, thickness, level_shift, contour_level):
             "value": equivalent,
             "description": "Fitted cell material volume divided by its midsurface area. Local thickness varies.",
         }
-    if family.is_spinodoid or family.is_voronoi:
+    if family.is_aperiodic:
         return {}
     return {"label": "Wall thickness", "value": max(thickness + 2. * shift, thickness - 2. * contour_level)}
 
@@ -386,6 +475,54 @@ def lattice_unit_cell_section(family, relative_density, samples=48):
                            1. / 24., options, float(relative_density), None, np.ones(3),
                            upper=np.ones(3))
     return level[:, :, 0] > 0.
+
+
+def cell_coordinate_settings(options, lower, upper, pitch, cell_scale, *, axes=None) -> dict[str, Any]:
+    """Keyword arguments of :func:`build_cell_coordinates` for ``options``, plus ``upper``.
+
+    Shared by the level field and by anything that must reproduce its cells
+    (the 1-D/2-D analysis export inverts this map).
+    """
+    px = float(pitch)
+    py = float(options.cell_size_y_voxels) * cell_scale if float(getattr(options, "cell_size_y_voxels", 0.0) or 0.0) > 0.0 else px
+    pz = float(options.cell_size_z_voxels) * cell_scale if float(getattr(options, "cell_size_z_voxels", 0.0) or 0.0) > 0.0 else px
+    if upper is None:
+        upper = np.array([float(axes[i][-1]) if len(axes[i]) else float(lower[i]) + px for i in range(3)], dtype=float)
+    cell_end_mm = (
+        float(options.cell_size_end_voxels) * cell_scale
+        if float(getattr(options, "cell_size_end_voxels", 0.0) or 0.0) > 0.0
+        else 0.0
+    )
+    cell_size_mode = str(getattr(options, "cell_size_grading_mode", "Uniform") or "Uniform")
+    cell_size_fn = None
+    if cell_size_mode in {"Formula", "Field File"}:
+        from .lattice_fields import cell_size_field_function
+
+        cell_size_fn = cell_size_field_function(
+            cell_size_mode, np.asarray(lower, dtype=float), np.asarray(upper, dtype=float),
+            formula=str(getattr(options, "cell_size_formula", "") or ""),
+            field_path=str(getattr(options, "cell_size_field_path", "") or ""),
+        )
+    return {
+        "upper": np.asarray(upper, dtype=float),
+        "pitch_xyz": (px, py, pz),
+        "coordinate_system": getattr(options, "coordinate_system", "Cartesian"),
+        "rotation_deg": (
+            float(getattr(options, "rotation_x_deg", 0.0)),
+            float(getattr(options, "rotation_y_deg", 0.0)),
+            float(getattr(options, "rotation_z_deg", 0.0)),
+        ),
+        "phase_offset": (
+            float(getattr(options, "phase_offset_x", 0.0)),
+            float(getattr(options, "phase_offset_y", 0.0)),
+            float(getattr(options, "phase_offset_z", 0.0)),
+        ),
+        "cylindrical_axis": getattr(options, "cylindrical_axis", "Z"),
+        "cylindrical_circumferential_cells": int(getattr(options, "cylindrical_circumferential_cells", 12)),
+        "cell_size_grading_mode": cell_size_mode,
+        "cell_size_end_mm": cell_end_mm,
+        "cell_size_fn": cell_size_fn,
+    }
 
 
 def _lattice_level(
@@ -418,39 +555,20 @@ def _lattice_level(
     )
 
     shape = tuple(len(axis) for axis in axes)
-    cell_scale = float(np.mean(analysis_cell))
-    px = float(pitch)
-    py = float(options.cell_size_y_voxels) * cell_scale if float(getattr(options, "cell_size_y_voxels", 0.0) or 0.0) > 0.0 else px
-    pz = float(options.cell_size_z_voxels) * cell_scale if float(getattr(options, "cell_size_z_voxels", 0.0) or 0.0) > 0.0 else px
-    if upper is None:
-        upper = np.array([float(axes[i][-1]) if len(axes[i]) else float(lower[i]) + px for i in range(3)], dtype=float)
-    cell_end_mm = (
-        float(options.cell_size_end_voxels) * cell_scale
-        if float(getattr(options, "cell_size_end_voxels", 0.0) or 0.0) > 0.0
-        else 0.0
-    )
-
+    settings = cell_coordinate_settings(options, lower, upper, pitch, float(np.mean(analysis_cell)), axes=axes)
+    px, py, pz = settings["pitch_xyz"]
+    upper = settings.pop("upper")
+    cell_size_mode = settings["cell_size_grading_mode"]
+    cell_size_report: dict[str, Any] | None = {} if report is not None else None
     coordinates = build_cell_coordinates(
         axes,
         np.asarray(lower, dtype=float),
         np.asarray(upper, dtype=float),
-        (px, py, pz),
-        coordinate_system=getattr(options, "coordinate_system", "Cartesian"),
-        rotation_deg=(
-            float(getattr(options, "rotation_x_deg", 0.0)),
-            float(getattr(options, "rotation_y_deg", 0.0)),
-            float(getattr(options, "rotation_z_deg", 0.0)),
-        ),
-        phase_offset=(
-            float(getattr(options, "phase_offset_x", 0.0)),
-            float(getattr(options, "phase_offset_y", 0.0)),
-            float(getattr(options, "phase_offset_z", 0.0)),
-        ),
-        cylindrical_axis=getattr(options, "cylindrical_axis", "Z"),
-        cylindrical_circumferential_cells=int(getattr(options, "cylindrical_circumferential_cells", 12)),
-        cell_size_grading_mode=getattr(options, "cell_size_grading_mode", "Uniform"),
-        cell_size_end_mm=cell_end_mm,
+        report=cell_size_report,
+        **settings,
     )
+    if cell_size_report:
+        report["cell_size_grading"] = {"mode": cell_size_mode, **cell_size_report}
     family = options.family
     if member_plan is not None and family is not None and family.is_strut:
         nodes = lower + np.asarray(member_plan.nodes_fractional) * (analysis_cell * np.asarray(member_plan.grid_shape))
@@ -471,6 +589,7 @@ def _lattice_level(
         implicit = np.broadcast_to(family.implicit(*phase), shape).astype(np.float32, copy=False)
         # Optional multi-morphology hybrid S-blending with a second TPMS surface
         sec_name = str(getattr(options, "hybrid_second_family", "") or "").strip()
+        blend = None  # (weight, second-family options, amplitude ratio) of a hybrid
         if sec_name and sec_name.lower() != "none":
             sec_fam = families.family_for(sec_name)
             if sec_fam is None or not sec_fam.is_tpms or sec_fam.implicit is None:
@@ -490,17 +609,31 @@ def _lattice_level(
                 envelope_sdf=envelope_sdf,
             )
             implicit = ((1.0 - w_blend) * implicit + w_blend * (imp_b * (std_a / std_b))).astype(np.float32)
+            from dataclasses import replace
+
+            blend = w_blend, replace(options, mode=sec_fam.key, hybrid_second_family=""), std_a / std_b
 
         if bool(getattr(options, "normalize_tpms_thickness", False)) and family.wall_mode == "sheet" and spacing is not None:
             sdf_mid = gradient_normalized_tpms_sdf(implicit, spacing)
             half_t = np.float32(0.5 * thickness)
             if relative is not None:
                 calibrated = _normalized_tpms_half_thickness(options.mode, relative) * float(pitch)
+                if blend is not None:
+                    # Each cell keeps its own calibration across the transition.
+                    weight, second, _ = blend
+                    calibrated = ((1.0 - weight) * calibrated
+                                  + weight * _normalized_tpms_half_thickness(second.mode, relative) * float(pitch))
                 half_t = np.maximum(half_t, np.asarray(calibrated, dtype=np.float32))
             level_out = (half_t - np.abs(sdf_mid)).astype(np.float32)
             return (level_out, sdf_mid, half_t) if return_raw_tpms else level_out
 
         band = _tpms_member_band(options, pitch, thickness, relative)
+        if blend is not None:
+            # The second cell's band, in the first cell's amplitude units, so
+            # each side of the transition is sized by its own calibration.
+            weight, second, ratio = blend
+            band_b = _tpms_member_band(second, pitch, thickness, relative) * ratio
+            band = ((1.0 - weight) * band + weight * band_b).astype(np.float32)
         level = band - (implicit if family.wall_mode == "skeletal" else np.abs(implicit))
         level_out = (level * (pitch / (2.0 * np.pi))).astype(np.float32)
         return (level_out, implicit, band) if return_raw_tpms else level_out
@@ -552,6 +685,27 @@ def _lattice_level(
         )
         return (level_out, None, None) if return_raw_tpms else level_out
 
+    if family is not None and family.is_mesh_lattice:
+        from .lattice_mesh import mesh_lattice_level_field
+
+        nominal = float(options.target_relative_density or 0.0) or float(
+            getattr(options, "grading_max_density", 0.3) or 0.3)
+        level_out = mesh_lattice_level_field(
+            axes,
+            np.asarray(lower, dtype=float),
+            np.asarray(upper, dtype=float),
+            pitch,
+            thickness,
+            relative,
+            nominal_density=nominal,
+            mesh_path=str(getattr(options, "mesh_lattice_file", "") or ""),
+            mesh_cell=str(getattr(options, "mesh_lattice_cell", "Mesh edges") or "Mesh edges"),
+            envelope_sdf=envelope_sdf,
+            fillet_radius=float(getattr(options, "smooth_blend_radius_mm", 0.0)),
+            report=report,
+        )
+        return (level_out, None, None) if return_raw_tpms else level_out
+
     # Unified 2-D extruded prismatic families (Hexagonal Honeycomb, Auxetic
     # Honeycomb, Triangular Isogrid, Square Grid) with consistent pitch & density.
     base_key = family.base if family is not None else "honeycomb"
@@ -565,6 +719,7 @@ def _lattice_level(
         thickness,
         relative,
         extrusion_axis=getattr(options, "extrusion_axis", "Z"),
+        cell_sizes=(px, py, pz) if str(getattr(options, "coordinate_system", "Cartesian") or "Cartesian") == "Cartesian" else None,
     )
     return (level_out, None, None) if return_raw_tpms else level_out
 
@@ -607,6 +762,62 @@ def _double_precision_contour(field, spacing, origin, level):
     vertices = vtk_to_numpy(output.GetPoints().GetData()).copy()
     faces = vtk_to_numpy(output.GetPolys().GetConnectivityArray()).reshape(-1, 3).copy()
     return vertices, faces
+
+
+#: Largest volume change an isotropic remesh may make before it is rejected.
+REMESH_VOLUME_TOLERANCE = 0.003
+
+
+def _remesh_lattice_surface(mesh: trimesh.Trimesh, target: float):
+    """Isotropic remeshing (MeshLab/VCG) of a closed lattice surface, kept only if it stays valid.
+
+    Marching cubes leaves slivers that a downstream tetrahedral mesher or a
+    surface analysis handles badly. The remeshed surface must stay closed and
+    consistently wound, not intersect itself and keep its volume within
+    ``REMESH_VOLUME_TOLERANCE``; otherwise the contour is kept and the report
+    says why.
+    """
+    import time
+
+    from .mesh_screening import screen_mesh_intersections
+
+    start = time.perf_counter()
+    before_angles = np.degrees(mesh.face_angles.min(axis=1))
+    report = {"applied": False, "source_faces": int(len(mesh.faces)), "target_edge_mm": float(target),
+              "source_sliver_share": float(np.mean(before_angles < 15.0))}
+    try:
+        import pymeshlab
+
+        mesh_set = pymeshlab.MeshSet()
+        mesh_set.add_mesh(pymeshlab.Mesh(np.asarray(mesh.vertices, dtype=np.float64),
+                                         np.asarray(mesh.faces, dtype=np.int32)))
+        mesh_set.meshing_isotropic_explicit_remeshing(
+            iterations=5, targetlen=pymeshlab.PureValue(float(target)), featuredeg=45.0,
+            checksurfdist=True, maxsurfdist=pymeshlab.PureValue(0.05 * float(target)),
+        )
+        result = mesh_set.current_mesh()
+        remeshed = trimesh.Trimesh(np.asarray(result.vertex_matrix(), dtype=float),
+                                   np.asarray(result.face_matrix(), dtype=np.int64), process=True)
+    except Exception as exc:  # the contour stays a valid surface
+        report["reason"] = f"Remeshing failed: {exc}"
+        return mesh, report
+    report["seconds"] = time.perf_counter() - start
+    change = abs(float(remeshed.volume)) / max(abs(float(mesh.volume)), 1e-30) - 1.0
+    report["volume_change"] = change
+    if not remeshed.is_watertight or not remeshed.is_winding_consistent:
+        report["reason"] = "The remeshed surface was not closed; the contour was kept."
+        return mesh, report
+    if abs(change) > REMESH_VOLUME_TOLERANCE:
+        report["reason"] = f"Remeshing changed the volume by {100.0 * change:+.2f} %; the contour was kept."
+        return mesh, report
+    screening = screen_mesh_intersections(remeshed.vertices, remeshed.faces)
+    if screening.get("screening_scope") != "full" or screening.get("self_intersecting_faces") != 0:
+        report["reason"] = "The remeshed surface intersected itself; the contour was kept."
+        return mesh, report
+    after_angles = np.degrees(remeshed.face_angles.min(axis=1))
+    report.update(applied=True, faces=int(len(remeshed.faces)), sliver_share=float(np.mean(after_angles < 15.0)),
+                  minimum_angle_deg=float(after_angles.min()))
+    return remeshed, report
 
 
 def _contour_lattice_mesh(field, spacing, origin, level):
@@ -932,6 +1143,18 @@ def recover_geometry_lattice(density, bounds, cutoff, options: ManufacturingStru
                 np.maximum(lattice, floor_level, out=lattice)
             else:
                 lattice += level_shift
+    cell_size_grading = family_report.pop("cell_size_grading", None)
+    network = family_report.pop("_network", None)
+    if network is not None:
+        # The fitted offset moves every strut surface by level_shift; a
+        # negative one stops at the member floor, as the level field does.
+        radius = np.asarray(network["radius_mm"], dtype=float) + level_shift
+        if level_shift < 0:
+            radius = np.maximum(radius, 0.5 * thickness)
+        network["radius_mm"] = np.maximum(radius, 1e-6)
+    if family_report.get("mesh_lattice_strut_diameter_mm") is not None:
+        family_report["mesh_lattice_strut_diameter_mm"] = max(
+            0.0, float(family_report["mesh_lattice_strut_diameter_mm"]) + 2.0 * level_shift)
     if family_report.get("voronoi_strut_diameter_mm") is not None:
         # The fitted offset moves every strut surface outward by level_shift.
         family_report["voronoi_strut_diameter_mm"] = max(
@@ -1013,6 +1236,10 @@ def recover_geometry_lattice(density, bounds, cutoff, options: ManufacturingStru
         mesh = trimesh.util.concatenate(bodies)
     if not mesh.is_watertight or not mesh.is_winding_consistent:
         raise ValueError("Bore and preserved-geometry constraints produced an invalid lattice boundary.")
+    remesh_report = None
+    if bool(getattr(options, "surface_remesh", False)):
+        stage("Remeshing the lattice surface")
+        mesh, remesh_report = _remesh_lattice_surface(mesh, float(np.mean(spacing)))
     stage("Checking the lattice surface for intersections")
     from .mesh_screening import screen_mesh_intersections
     screening = screen_mesh_intersections(mesh.vertices, mesh.faces)
@@ -1048,7 +1275,8 @@ def recover_geometry_lattice(density, bounds, cutoff, options: ManufacturingStru
               "member_thickness_voxels": options.member_thickness_voxels,
               "member_thickness_model_units": thickness, "member_scale": options.member_scale,
               "cell_level_offset_model_units": level_shift,
-              "grading": grading_report, "stochastic_cell": family_report or None}
+              "grading": grading_report, "cell_size_grading": cell_size_grading,
+              "stochastic_cell": family_report or None}
     report = {"method": "Continuous cell level sets intersected with CAD/STL signed distances",
               "contour": contour_report,
               "envelope_basis": "CAD/STL triangle boundary", "analysis_occupancy_used_for_boundary": False,
@@ -1115,6 +1343,8 @@ def recover_geometry_lattice(density, bounds, cutoff, options: ManufacturingStru
                                         "repaired_samples": repaired_samples,
                                         "repaired_fraction": repaired_samples / max(built_count, 1),
                                        "prescribed_region_samples": prescribed_region_samples},
+              "lattice_network": network,
+              "surface_remesh": remesh_report,
               "resolved_structure_options": asdict(options), "effective_recovery_cutoff": .5,
               "structure_resolution_scale": float(np.mean(cell) / np.mean(spacing)),
               "recovery_grid_shape": [int(value) for value in intervals], "surface_recovery_report": report,

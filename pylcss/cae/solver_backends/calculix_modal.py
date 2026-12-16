@@ -21,12 +21,15 @@ from pylcss.cae.solver_backends.calculix import (
     resolve_calculix_executable,
 )
 from pylcss.cae.solver_backends.calculix_deck import (
+    _material_block,
     _resolve_constraint_dofs_and_transform,
     elastic_support_deck_lines,
     elastic_support_springs,
     is_elastic_support,
 )
 from pylcss.cae.solver_backends.calculix_results import _resolve_deformation_scale
+from pylcss.cae.solver_backends.calculix_locale_fix import calculix_launch_path
+from pylcss.cae.solver_backends.calculix_loads import with_initial_temperature
 from pylcss.cae.solver_backends.calculix_runtime import calculix_thread_environment, model_node_count
 from pylcss.cae.solver_backends.execution import make_work_dir, run_process, tail
 from pylcss.cae.solver_backends.frd_reader import parse_100c_header, read_record_block
@@ -43,7 +46,6 @@ from pylcss.cae.solver_backends.selection import (
 )
 from pylcss.cae.solver_backends.validation import (
     integer,
-    positive_float,
     record_list,
     validate_isotropic_material,
 )
@@ -139,24 +141,15 @@ def _build_modal_deck(
         node_strs = ", ".join(str(int(node_idx) + 1) for node_idx in conn)
         lines.append(f"{idx}, {node_strs}")
 
-    # Material definition
-    # MaterialNode's public structural payload uses the compact CalculiX keys
-    # E/nu/rho.  Also accept the descriptive aliases used by external callers.
-    youngs_modulus = positive_float(
-        material.get("E", material.get("youngs_modulus", 210000.0)),
-        label="Young's modulus",
-    )
-    poissons_ratio = float(material.get("nu", material.get("poissons_ratio", 0.3)))
-    lines.extend(
-        [
-            "*MATERIAL, NAME=MAT1",
-            "*ELASTIC",
-            f"{youngs_modulus:.12g}, {poissons_ratio:.12g}",
-            "*DENSITY",
-            f"{rho:.12g}",
-            "*SOLID SECTION, ELSET=EALL, MATERIAL=MAT1",
-        ]
-    )
+    # The material cards of a static deck: orthotropic and anisotropic
+    # elasticity, its orientation, and temperature tables, which the initial
+    # temperature selects. Descriptive aliases from external callers map to
+    # the compact keys of the study payload.
+    card_material = dict(material)
+    for key, alias in (("E", "youngs_modulus"), ("nu", "poissons_ratio"), ("rho", "density")):
+        if key not in card_material and alias in card_material:
+            card_material[key] = card_material[alias]
+    lines.extend(line for line in _material_block(card_material, include_plasticity=False) if line)
 
     # Boundary conditions
     boundary_lines: list[str] = []
@@ -513,7 +506,7 @@ def run_calculix_modal(
             mesh, material, constraints_list, num_modes, warnings, min_hz=min_hz, max_hz=max_hz,
         )
     try:
-        inp_path.write_text(deck_str, encoding="utf-8")
+        inp_path.write_text(with_initial_temperature(deck_str, config.initial_temperature), encoding="utf-8")
     except OSError as exc:
         raise SolverBackendError(
             f"Could not write CalculiX modal deck {inp_path}: {exc}"
@@ -545,7 +538,7 @@ def run_calculix_modal(
         equation_solver_threads = int(thread_env["CCX_NPROC_EQUATION_SOLVER"])
         started = time.perf_counter()
         proc = run_process(
-            [executable, job_name],
+            [calculix_launch_path(executable), job_name],
             cwd=work_dir,
             timeout_s=timeout_s,
             extra_path_dirs=(exe_dir,),

@@ -333,6 +333,43 @@ def emit_initial_temperature(nset: str, temperature: float) -> list[str]:
     return ["*INITIAL CONDITIONS, TYPE=TEMPERATURE", f"{nset}, {float(temperature):.12g}"]
 
 
+def with_initial_temperature(deck: str, temperature: float | None) -> str:
+    """Give every node of a written deck the initial *temperature* (°C).
+
+    The card goes right before the first ``*STEP``, after any initial
+    temperature a load wrote for its own nodes, so the whole model starts at
+    *temperature*: a Body Temperature load then strains from it.
+    """
+    if temperature is None:
+        return deck
+    lines = deck.split("\n")
+    node_ids: list[int] = []
+    in_nodes = False
+    first_step = None
+    for index, line in enumerate(lines):
+        text = line.strip()
+        if text.startswith("*") and not text.startswith("**"):
+            keyword = text.split(",", 1)[0].strip().upper()
+            in_nodes = keyword == "*NODE"
+            if keyword == "*STEP":
+                first_step = index
+                break
+            continue
+        if in_nodes and text:
+            try:
+                node_ids.append(int(text.split(",", 1)[0]))
+            except ValueError:
+                pass
+    if first_step is None or not node_ids:
+        return deck
+    card = [
+        "*NSET, NSET=PYLCSS_INITIAL_T",
+        *id_lines(sorted(set(node_ids))),
+        *emit_initial_temperature("PYLCSS_INITIAL_T", float(temperature)),
+    ]
+    return "\n".join(lines[:first_step] + card + lines[first_step:])
+
+
 def emit_initial_velocity(
     node_ids_1based: np.ndarray,
     coords: np.ndarray,
@@ -464,6 +501,7 @@ __all__ = [
     "emit_convection_film",
     "emit_dflux",
     "emit_initial_temperature",
+    "with_initial_temperature",
     "emit_initial_velocity",
     "emit_per_face_dload_pressures",
     "emit_physical_constants",

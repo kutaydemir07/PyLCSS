@@ -87,6 +87,8 @@ def infill_structure_options(node, mode, voxel_size, cell_physical):
         grading_field_invert=as_bool(_opt("infill_grading_field_invert", False)),
         cell_size_grading_mode=str(_opt("infill_cell_size_grading_mode", "Uniform")),
         cell_size_end_voxels=cell_end_mm / voxel_size if cell_end_mm > 0.0 else 0.0,
+        cell_size_formula=str(_opt("infill_cell_size_formula", "")),
+        cell_size_field_path=str(_opt("infill_cell_size_field_path", "")),
         hybrid_second_family=str(_opt("infill_hybrid_second_family", "")),
         hybrid_blend_axis=str(_opt("infill_hybrid_blend_axis", "Z")),
         hybrid_transition_width=float(_opt("infill_hybrid_transition_width", 0.15)),
@@ -96,6 +98,9 @@ def infill_structure_options(node, mode, voxel_size, cell_physical):
         spinodoid_theta_y=float(_opt("infill_spinodoid_theta_y", 90.0)),
         spinodoid_theta_z=float(_opt("infill_spinodoid_theta_z", 90.0)),
         voronoi_seed_count=int(_opt("infill_voronoi_seed_count", 0)),
+        mesh_lattice_file=str(_opt("infill_mesh_lattice_file", "")),
+        mesh_lattice_cell=str(_opt("infill_mesh_lattice_cell", "Mesh edges") or "Mesh edges"),
+        surface_remesh=as_bool(_opt("infill_surface_remesh", False)),
         build_direction=str(_opt("infill_build_direction", "+Z")),
         overhang_limit_deg=float(_opt("infill_overhang_limit_deg", 45.0)),
     )

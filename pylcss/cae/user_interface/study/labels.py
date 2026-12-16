@@ -237,9 +237,17 @@ PROPERTY_TOOLTIPS = {'topology_minimum_solid_size_mm': 'Length scale for the den
                               'columns, in model mm), or an N×4 .npy array. Values are scaled between '
                               'the 5th and 98th percentiles onto the density range.',
  'infill_grading_field_invert': 'Map high field values to low density instead of high density.',
- 'infill_cell_size_grading_mode': 'Change the cell size continuously along a cell axis, from the cell size '
-                                  'to the end cell size. With a rotation the axis is the rotated cell '
-                                  'axis; in cylindrical coordinates only Radial or the cylinder axis apply.',
+ 'infill_cell_size_grading_mode': 'Change the cell size continuously. Linear X/Y/Z grade one cell axis '
+                                  'exactly, from the cell size to the end cell size (with a rotation, the '
+                                  'rotated axis; in cylindrical coordinates only Radial or the cylinder '
+                                  'axis). Radial, Formula and Field File set a 3-D cell-size field: cells '
+                                  'follow it in the least-squares sense and the result reports the '
+                                  'remaining cell-size error.',
+ 'infill_cell_size_formula': 'Local cell size in mm as an expression of x, y, z (mm), xn, yn, zn (0 to 1 '
+                             'across the part) and r (mm from the part centre). The cell size above sets '
+                             'only the Y/Z aspect ratio.',
+ 'infill_cell_size_field_path': 'Text or CSV file with x, y, z, cell size (mm) per row, interpolated '
+                                'between points by inverse-distance weighting.',
  'infill_cell_size_end_mm': 'Cell size at the far end of the cell-size grading.',
  'infill_hybrid_second_family': 'Blend into a second surface cell of the same kind across the part.',
  'infill_hybrid_blend_axis': 'Direction of the blend from the first cell to the second.',
@@ -252,6 +260,19 @@ PROPERTY_TOOLTIPS = {'topology_minimum_solid_size_mm': 'Length scale for the den
                              'isotropic foam, one small angle gives plates, two give columns.',
  'infill_spinodoid_theta_y': 'Cone angle around Y. See Cone angle X.',
  'infill_spinodoid_theta_z': 'Cone angle around Z. See Cone angle X.',
+ 'infill_effective_stiffness': 'Homogenize the cell at the delivered density and report its Young\'s and '
+                               'shear moduli as fractions of the solid\'s (solid Poisson ratio 0.3), in the '
+                               'lattice axes. Stochastic cells use one periodic sample with the same '
+                               'statistics. Adds a few seconds per run.',
+ 'infill_surface_remesh': 'Replace the marching-cubes triangles with even, well-shaped ones of about the '
+                          'sampling size (isotropic remeshing). Kept only if the surface stays closed, does '
+                          'not intersect itself and keeps its volume within 0.3 %. Slower on large infills.',
+ 'infill_mesh_lattice_file': 'Volume mesh (Gmsh .msh, Abaqus/CalculiX .inp, VTK, MED, ...) whose edges become '
+                             'struts, in model coordinates. Empty: a tetrahedral mesh of the part with the '
+                             'cell size, its boundary struts lying along the surface. A graded mesh grades '
+                             'the strut length.',
+ 'infill_mesh_lattice_cell': 'Struts on the mesh edges, or a strut cell mapped into every hexahedron of the '
+                             'mesh so it follows the curved elements.',
  'infill_voronoi_seed_count': 'Number of foam cells. 0 sets it from the cell size (one cell per cell-size cube).',
  'infill_build_direction': 'Print direction used for the overhang check.',
  'infill_overhang_limit_deg': 'Down-facing surfaces flatter than this angle from the build plate count '

@@ -499,8 +499,12 @@ class LatticeFamily:
         return self.kind == "voronoi"
 
     @property
+    def is_mesh_lattice(self) -> bool:
+        return self.kind == "mesh"
+
+    @property
     def is_aperiodic(self) -> bool:
-        return self.kind in {"spinodoid", "voronoi"}
+        return self.kind in {"spinodoid", "voronoi", "mesh"}
 
     @property
     def implicit(self) -> Callable[..., np.ndarray] | None:
@@ -996,6 +1000,19 @@ _FAMILY_LIST: tuple[LatticeFamily, ...] = (
             "trabecular bone and natural cellular solids."
         ),
     ),
+    LatticeFamily(
+        key="mesh_lattice",
+        display_name="Conformal Mesh Lattice",
+        kind="mesh",
+        base="mesh",
+        homogenized=False,
+        maxwell="stretch",
+        minimum_cell_voxels=12.0,
+        notes=(
+            "Struts on the edges of a boundary-conforming tetrahedral mesh of the "
+            "part, or of a volume mesh file; boundary struts follow the surface."
+        ),
+    ),
 )
 
 
@@ -1083,6 +1100,9 @@ _ALIASES: dict[str, str] = {
     "voronoi": "voronoi",
     "3d voronoi": "voronoi",
     "voronoi foam": "voronoi",
+    "mesh lattice": "mesh_lattice",
+    "conformal mesh": "mesh_lattice",
+    "conformal mesh lattice": "mesh_lattice",
     "gyroid network": "gyroid_skeletal",
     "diamond network": "diamond_skeletal",
     "i wp network": "iwp_skeletal",

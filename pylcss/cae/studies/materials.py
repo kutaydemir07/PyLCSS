@@ -154,6 +154,13 @@ TEMPERATURE_TABLE_KEYS = (
     "density_table",
 )
 
+# Temperature tables of the directional expansion and conductivity along the
+# material axes, rows of (temperature °C, value 1, value 2, value 3).
+DIRECTIONAL_TEMPERATURE_TABLE_KEYS = (
+    "expansion_ortho_table",
+    "conductivity_ortho_table",
+)
+
 
 def temperature_table(raw: Any, label: str, *, positive: bool) -> list[list[float]]:
     """CalculiX rows (value, temperature) of a (temperature, value) table, by temperature."""
@@ -173,6 +180,26 @@ def temperature_table(raw: Any, label: str, *, positive: bool) -> list[list[floa
         if t1 <= t0:
             raise StudyError(f"{label} table: temperature {t0:g} °C appears twice.")
     return [[value, temp] for temp, value in rows]
+
+
+def directional_temperature_table(raw: Any, label: str, *, positive: bool) -> list[list[float]]:
+    """CalculiX rows (v1, v2, v3, temperature) of a (temperature, v1, v2, v3) table."""
+    rows: list[tuple[float, float, float, float]] = []
+    for row in raw or []:
+        try:
+            temp, *values = (float(row[column]) for column in range(4))
+        except (TypeError, ValueError, IndexError) as exc:
+            raise StudyError(f"{label} table: every row needs a temperature and three values.") from exc
+        if not all(math.isfinite(v) for v in (temp, *values)):
+            raise StudyError(f"{label} table: every entry must be a finite number.")
+        if positive and min(values) <= 0.0:
+            raise StudyError(f"{label} table: every value must be greater than zero.")
+        rows.append((temp, *values))
+    rows.sort()
+    for first, second in zip(rows, rows[1:]):
+        if second[0] <= first[0]:
+            raise StudyError(f"{label} table: temperature {first[0]:g} °C appears twice.")
+    return [[*values, temp] for temp, *values in rows]
 
 
 def parse_number_list(raw: Any, label: str) -> list[float]:
@@ -269,7 +296,7 @@ class MaterialSettings(SettingsBlock):
         # units of the fields above, density in kg/m³ as the form shows it; a
         # table replaces the constant. CalculiX interpolates linearly and
         # holds the end values outside the table.
-        for key in TEMPERATURE_TABLE_KEYS:
+        for key in TEMPERATURE_TABLE_KEYS + DIRECTIONAL_TEMPERATURE_TABLE_KEYS:
             self.create_property(key, [], widget_type="curve")
         # Rayleigh Damping
         self.create_property("damping_alpha", 0.0, widget_type="float")
@@ -481,9 +508,22 @@ class MaterialSettings(SettingsBlock):
                 raise StudyError("Directional thermal values must be finite.")
             payload.pop("thermal_expansion", None)
             payload.pop("thermal_conductivity", None)
-            if any(alphas):
+            expansion_rows = directional_temperature_table(
+                self.get_property("expansion_ortho_table"), "Directional thermal expansion", positive=False,
+            )
+            conductivity_rows = directional_temperature_table(
+                self.get_property("conductivity_ortho_table"), "Directional thermal conductivity", positive=True,
+            )
+            # A table replaces the constants, as for a single value.
+            if expansion_rows:
+                payload["expansion_table"] = expansion_rows
+                payload["thermal_expansion_ortho"] = True
+            elif any(alphas):
                 payload["thermal_expansion"] = alphas
-            if any(conductivities):
+            if conductivity_rows:
+                payload["conductivity_table"] = conductivity_rows
+                payload["conductivity_ortho"] = True
+            elif any(conductivities):
                 if min(conductivities) <= 0.0:
                     raise StudyError("Directional conductivity: k1, k2 and k3 must all be greater than zero.")
                 payload["thermal_conductivity"] = conductivities

@@ -72,6 +72,88 @@ def export_cad_model(workplane_or_shape, layouts=(), export_path=None, export_fo
     return path
 
 
+def faceted_solid(vertices, faces):
+    """A closed CAD body whose faces are the given triangles, with shared edges.
+
+    The mesh's own topology is kept: one vertex and one edge per mesh vertex
+    and edge, so no tolerance-based sewing can merge or tear anything. Each
+    separate body becomes one solid, with the cavity shells it contains; several
+    bodies are returned as a compound of solids. Raises ``ValueError`` when the
+    triangles do not enclose a consistently oriented volume or a solid fails
+    validation.
+    """
+    import trimesh
+    from OCP.BRep import BRep_Builder
+    from OCP.BRepBuilderAPI import (
+        BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeSolid, BRepBuilderAPI_MakeVertex,
+    )
+    from OCP.BRepLib import BRepLib
+    from OCP.TopoDS import TopoDS_Shell, TopoDS_Wire
+    from OCP.gp import gp_Pnt
+
+    points = np.asarray(vertices, dtype=float).reshape((-1, 3))
+    triangles = np.asarray(faces, dtype=np.int64).reshape((-1, 3))
+    skin = trimesh.Trimesh(vertices=points, faces=triangles, process=False)
+    if not skin.is_volume:
+        raise ValueError("The triangles do not enclose a consistently oriented volume.")
+    groups = [np.asarray(group, dtype=np.int64) for group in
+              trimesh.graph.connected_components(skin.face_adjacency, nodes=np.arange(len(triangles)))]
+    pieces = [trimesh.Trimesh(points, triangles[group], process=False) for group in groups]
+    volumes = [float(piece.volume) for piece in pieces]
+    outers = [i for i, volume in enumerate(volumes) if volume > 0.0]
+    if not outers:
+        raise ValueError("The triangles enclose no positive volume.")
+    # A cavity belongs to the smallest outer shell around it.
+    members = {i: [i] for i in outers}
+    for i, volume in enumerate(volumes):
+        if volume > 0.0:
+            continue
+        probe = points[triangles[groups[i][0], 0]][None, :]
+        around = [j for j in sorted(outers, key=lambda j: volumes[j]) if pieces[j].contains(probe)[0]]
+        if not around:
+            raise ValueError("A cavity shell lies outside every body.")
+        members[around[0]].append(i)
+
+    occ_vertices = {int(i): BRepBuilderAPI_MakeVertex(gp_Pnt(*points[i])).Vertex() for i in np.unique(triangles)}
+    edges = {}
+    topology = BRep_Builder()
+
+    def shell_of(group):
+        shell = TopoDS_Shell()
+        topology.MakeShell(shell)
+        for i, j, k in triangles[group].tolist():
+            wire = TopoDS_Wire()
+            topology.MakeWire(wire)
+            for first, last in ((i, j), (j, k), (k, i)):
+                a, b = min(first, last), max(first, last)
+                edge = edges.get((a, b))
+                if edge is None:
+                    edge = edges[a, b] = BRepBuilderAPI_MakeEdge(occ_vertices[a], occ_vertices[b]).Edge()
+                topology.Add(wire, edge if first == a else edge.Reversed())
+            wire.Closed(True)
+            topology.Add(shell, BRepBuilderAPI_MakeFace(wire, True).Face())
+        shell.Closed(True)
+        return shell
+
+    solids = []
+    for outer, shells in members.items():
+        builder = BRepBuilderAPI_MakeSolid()
+        for index in shells:
+            builder.Add(shell_of(groups[index]))
+        if not builder.IsDone():
+            raise ValueError("Could not build a solid from the triangles.")
+        solid = builder.Solid()
+        BRepLib.OrientClosedSolid_s(solid)
+        body = cq.Shape.cast(solid)
+        expected = sum(volumes[index] for index in shells)
+        if not body.isValid():
+            raise ValueError("A faceted solid failed the CAD geometry check.")
+        if not np.isclose(body.Volume(), expected, rtol=1e-5, atol=1e-6):
+            raise ValueError(f"A faceted solid encloses {body.Volume():.6g} mm³, not its mesh's {expected:.6g} mm³.")
+        solids.append(body)
+    return solids[0] if len(solids) == 1 else cq.Compound.makeCompound(solids)
+
+
 def _closed(shape):
     solids = shape.Solids()
     return (bool(solids) and len(shape.Faces()) == sum(len(solid.Faces()) for solid in solids)

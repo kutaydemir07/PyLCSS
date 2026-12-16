@@ -1459,7 +1459,9 @@ class ResultsPage(Page):
         if self.study.kind == "topopt":
             self._add_fea_verification(payload)
         if self.study.kind == "lattice":
-            export = QtWidgets.QPushButton("Export STL…")
+            export = QtWidgets.QPushButton("Export…")
+            export.setToolTip("STL for printing; a CalculiX beam/shell mesh (.inp) of strut and sheet cells; "
+                              "a faceted STEP solid for CAD.")
             export.clicked.connect(workbench.export_lattice_stl)
             self.body.addWidget(export)
         if self.study.kind == "crash":

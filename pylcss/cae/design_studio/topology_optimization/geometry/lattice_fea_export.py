@@ -44,6 +44,24 @@ def _emit_id_lines(ids: np.ndarray, per_line: int = 12) -> list[str]:
     ]
 
 
+def _mesh_only_comments(include_material: bool, material_name: str) -> list[str]:
+    if include_material:
+        return []
+    return [
+        "** Mesh only: nodes, elements, node sets and section sizes. No material,",
+        f"** step, load or support. Define *MATERIAL, NAME={material_name} in the",
+        "** analysis deck before *INCLUDE-ing this file.",
+    ]
+
+
+def _emit_extra_sets(lines: list[str], node_sets: dict[str, np.ndarray] | None) -> None:
+    for name, ids in (node_sets or {}).items():
+        ids = np.unique(np.asarray(ids, dtype=np.int64).reshape(-1))
+        if len(ids):
+            lines.append(f"*NSET, NSET={name}")
+            lines.extend(_emit_id_lines(ids + 1))
+
+
 def beam_lattice_to_calculix_deck(
     lattice: BeamLattice,
     *,
@@ -56,8 +74,19 @@ def beam_lattice_to_calculix_deck(
     compression_axis: str = "Z",
     compression_disp_mm: float = -0.1,
     output_path: str | Path | None = None,
+    mid_nodes: np.ndarray | None = None,
+    material_name: str = "MAT_LATTICE",
+    include_material: bool = True,
+    extra_node_sets: dict[str, np.ndarray] | None = None,
+    heading: str | None = None,
 ) -> str:
     """Export a ``BeamLattice`` (strut, conformal, or Voronoi) to a CalculiX ``B32R``/``B32``/``B31`` deck.
+
+    ``mid_nodes`` (one point per beam) places the quadratic middle node off
+    the chord, so a curved member keeps its shape. ``include_material=False``
+    writes a mesh-only file: sections refer to ``material_name``, which the
+    including analysis deck defines. ``extra_node_sets`` holds 0-based node
+    indices.
 
     CalculiX requires quadratic beam elements (``B32``/``B32R``) for circular
     cross-sections (``SECTION=CIRC``). When linear ``B31``/``B31R`` is
@@ -78,7 +107,10 @@ def beam_lattice_to_calculix_deck(
 
     # Build quadratic mid-nodes if B32 / B32R requested
     if quadratic:
-        mids = 0.5 * (nodes[beams[:, 0]] + nodes[beams[:, 1]])
+        mids = (np.asarray(mid_nodes, dtype=float).reshape((-1, 3)) if mid_nodes is not None
+                else 0.5 * (nodes[beams[:, 0]] + nodes[beams[:, 1]]))
+        if len(mids) != len(beams):
+            raise ValueError("Give one middle node per beam.")
         n_orig = len(nodes)
         all_nodes = np.vstack([nodes, mids])
         mid_ids = np.arange(n_orig, n_orig + len(beams), dtype=np.int64)
@@ -108,7 +140,8 @@ def beam_lattice_to_calculix_deck(
 
     lines: list[str] = [
         "*HEADING",
-        f"PyLCSS 1-D Beam Lattice Model ({lattice.family or 'strut'}, {len(beams)} {etype} elements)",
+        heading or f"PyLCSS 1-D Beam Lattice Model ({lattice.family or 'strut'}, {len(beams)} {etype} elements)",
+        *_mesh_only_comments(include_material, material_name),
         "*NODE, NSET=NALL",
     ]
     for idx, pt in enumerate(all_nodes, start=1):
@@ -138,7 +171,7 @@ def beam_lattice_to_calculix_deck(
             if quadratic:
                 section_cards.extend(
                     [
-                        f"*BEAM SECTION, ELSET={elset}, MATERIAL=MAT_LATTICE, SECTION=CIRC",
+                        f"*BEAM SECTION, ELSET={elset}, MATERIAL={material_name}, SECTION=CIRC",
                         f"{r_val:.10g}, {r_val:.10g}",
                         normal,
                     ]
@@ -148,7 +181,7 @@ def beam_lattice_to_calculix_deck(
                 eq_side = r_val * math.sqrt(math.pi)
                 section_cards.extend(
                     [
-                        f"*BEAM SECTION, ELSET={elset}, MATERIAL=MAT_LATTICE, SECTION=RECT",
+                        f"*BEAM SECTION, ELSET={elset}, MATERIAL={material_name}, SECTION=RECT",
                         f"{eq_side:.10g}, {eq_side:.10g}",
                         normal,
                     ]
@@ -164,16 +197,18 @@ def beam_lattice_to_calculix_deck(
             lines.append(f"*NSET, NSET={name}")
             lines.extend(_emit_id_lines(nids))
 
-    lines.extend(
-        [
-            "*MATERIAL, NAME=MAT_LATTICE",
-            "*ELASTIC",
-            f"{float(young_mpa):.10g}, {float(poisson):.10g}",
-            "*DENSITY",
-            f"{float(density_t_mm3):.10g}",
-            *section_cards,
-        ]
-    )
+    _emit_extra_sets(lines, extra_node_sets)
+    if include_material:
+        lines.extend(
+            [
+                f"*MATERIAL, NAME={material_name}",
+                "*ELASTIC",
+                f"{float(young_mpa):.10g}, {float(poisson):.10g}",
+                "*DENSITY",
+                f"{float(density_t_mm3):.10g}",
+            ]
+        )
+    lines.extend(section_cards)
 
     if include_compression_step:
         ax = str(compression_axis or "Z").strip().upper()
@@ -257,8 +292,18 @@ def tpms_midsurface_to_calculix_deck(
     compression_axis: str = "Z",
     compression_disp_mm: float = -0.1,
     output_path: str | Path | None = None,
+    nodal_thickness: np.ndarray | None = None,
+    material_name: str = "MAT_TPMS",
+    include_material: bool = True,
+    extra_node_sets: dict[str, np.ndarray] | None = None,
+    heading: str | None = None,
 ) -> str:
-    """Export a TPMS midsurface triangulation directly to a CalculiX ``S3``/``S6`` shell deck."""
+    """Export a TPMS midsurface triangulation directly to a CalculiX ``S3``/``S6`` shell deck.
+
+    ``nodal_thickness`` (one value per vertex) writes ``*NODAL THICKNESS`` for
+    a graded wall; ``wall_thickness_mm`` is then only the section's nominal
+    value. ``include_material=False`` writes a mesh-only file, as for beams.
+    """
     etype = str(element_type or "S3").strip().upper()
     if etype not in {"S3", "S6"}:
         raise ValueError(f"Unsupported TPMS shell element type {etype!r}; choose S3 or S6.")
@@ -297,7 +342,8 @@ def tpms_midsurface_to_calculix_deck(
 
     lines: list[str] = [
         "*HEADING",
-        f"PyLCSS 2-D TPMS Shell Model ({len(elems)} {etype} elements, t={t_val:.4g} mm)",
+        heading or f"PyLCSS 2-D TPMS Shell Model ({len(elems)} {etype} elements, t={t_val:.4g} mm)",
+        *_mesh_only_comments(include_material, material_name),
         "*NODE, NSET=NALL",
     ]
     for idx, pt in enumerate(all_nodes, start=1):
@@ -314,17 +360,36 @@ def tpms_midsurface_to_calculix_deck(
             lines.append(f"*NSET, NSET={name}")
             lines.extend(_emit_id_lines(nids))
 
+    _emit_extra_sets(lines, extra_node_sets)
+    if include_material:
+        lines.extend(
+            [
+                f"*MATERIAL, NAME={material_name}",
+                "*ELASTIC",
+                f"{float(young_mpa):.10g}, {float(poisson):.10g}",
+                "*DENSITY",
+                f"{float(density_t_mm3):.10g}",
+            ]
+        )
+    nodal = None
+    if nodal_thickness is not None:
+        nodal = np.asarray(nodal_thickness, dtype=float).reshape(-1)
+        if len(nodal) != len(verts) or not np.all(np.isfinite(nodal)) or np.any(nodal <= 0.0):
+            raise ValueError("Give one positive shell thickness per midsurface vertex.")
+        if etype == "S6":
+            # A quadratic edge node takes the mean of its edge's end nodes.
+            pairs = np.asarray(sorted(edge_to_mid, key=edge_to_mid.get), dtype=np.int64).reshape((-1, 2))
+            nodal = np.concatenate([nodal, 0.5 * (nodal[pairs[:, 0]] + nodal[pairs[:, 1]])]) if len(pairs) else nodal
     lines.extend(
         [
-            "*MATERIAL, NAME=MAT_TPMS",
-            "*ELASTIC",
-            f"{float(young_mpa):.10g}, {float(poisson):.10g}",
-            "*DENSITY",
-            f"{float(density_t_mm3):.10g}",
-            "*SHELL SECTION, ELSET=EL_TPMS, MATERIAL=MAT_TPMS",
+            f"*SHELL SECTION, ELSET=EL_TPMS, MATERIAL={material_name}"
+            + (", NODAL THICKNESS" if nodal is not None else ""),
             f"{t_val:.10g}",
         ]
     )
+    if nodal is not None:
+        lines.append("*NODAL THICKNESS")
+        lines.extend(f"{index}, {value:.8g}" for index, value in enumerate(nodal, start=1))
 
     if include_compression_step:
         ax = str(compression_axis or "Z").strip().upper()

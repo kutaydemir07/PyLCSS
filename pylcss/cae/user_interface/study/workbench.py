@@ -613,6 +613,13 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         self._set_study(study, str(Path(path).resolve()))
         self.timeline.add_event(f"Opened {path}")
         self.statusBar().showMessage(f"Opened {Path(path).name}")
+        notes = list(getattr(study, "load_notes", []) or [])
+        if notes:
+            for note in notes:
+                self.timeline.add_event(note)
+            QtWidgets.QMessageBox.information(
+                self, "Study Updated", f"{Path(path).name} was saved by an older PyLCSS.\n\n" + "\n\n".join(notes),
+            )
         return True
 
     def _confirm_code(self, study: Study, path: str) -> bool:
@@ -3182,8 +3189,10 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         formats = topopt_export_formats(result) if isinstance(result, dict) else ()
         if not formats:
             return
-        filters = {"STEP": "STEP Files (*.step *.stp)", "STL": "STL Files (*.stl)", "3MF": "3MF Lattice (*.3mf)"}
-        suffixes = {"STEP": (".step", ".stp"), "STL": (".stl",), "3MF": (".3mf",)}
+        filters = {"STEP": "STEP Files (*.step *.stp)", "STL": "STL Files (*.stl)", "3MF": "3MF Lattice (*.3mf)",
+                   "INP": "CalculiX beam/shell mesh (*.inp)", "FSTEP": "Faceted STEP solid (*.step *.stp)"}
+        suffixes = {"STEP": (".step", ".stp"), "STL": (".stl",), "3MF": (".3mf",), "INP": (".inp",),
+                    "FSTEP": (".step", ".stp")}
         current = str(node.get_property("cad_export_format") or formats[0]).upper()
         if current not in formats:
             current = formats[0]
@@ -3681,10 +3690,16 @@ class StudyWorkbench(QtWidgets.QMainWindow):
             self._crash_curves_dialog.close()
 
     def export_lattice_stl(self) -> None:
+        """Export the infill: STL, or a choice with its beam/shell INP and faceted STEP."""
         if self.study is not None and self.study.kind == "lattice" and self.result is not None:
-            self.topopt_panel._export_topopt_unified(
-                self.study.solver, export_format="STL", prompt=True,
-            )
+            from pylcss.cae.design_studio.topology_optimization.geometry.lattice_cad import topopt_export_formats
+
+            node = self.study.solver
+            result = getattr(node, "_last_result", None)
+            if isinstance(result, dict) and len(topopt_export_formats(result)) > 1:
+                self._export_topology_geometry(node)
+                return
+            self.topopt_panel._export_topopt_unified(node, export_format="STL", prompt=True)
 
     def export_shape_opt_stl(self) -> None:
         """Export the morphed watertight surface mesh(es) of a Shape & Size Optimization run."""

@@ -18,6 +18,8 @@ from pylcss.cae.solver_backends.calculix_results import (
     parse_calculix_cvg,
     parse_calculix_sta,
 )
+from pylcss.cae.solver_backends.calculix_locale_fix import calculix_launch_path
+from pylcss.cae.solver_backends.calculix_loads import with_initial_temperature
 from pylcss.cae.solver_backends.calculix_runtime import calculix_thread_environment, model_node_count
 from pylcss.cae.solver_backends.calculix_assembly import (
     assembly_result_summary,
@@ -71,11 +73,15 @@ def _collect_calculix_failure_context(
 
     Reads the small log files CalculiX writes (.sta, .cvg, .dat, .log) and
     surfaces them.  Also detects common Windows native failure codes such as
-    0xC0000135 (missing DLL) and 0xC0000005 (access violation / OOM crash).
+    0xC0000135 (missing DLL) and 0xC0000005 (access violation: the Fortran
+    runtime's locale bug when unpatched, or memory exhaustion).
     """
     parts: list[str] = []
     parts.append(f"Exit code: {returncode} (0x{(returncode & 0xFFFFFFFF):08X})")
     parts.append(f"Executable: {executable}")
+    launched = calculix_launch_path(executable)
+    if launched != str(executable):
+        parts.append(f"Started as: {launched} (the copy without the Fortran runtime's locale bug)")
 
     if returncode in (-1073741515, 3221225781):
         parts.append(
@@ -87,10 +93,18 @@ def _collect_calculix_failure_context(
             "--only ccx  to refresh the path."
         )
     elif returncode in (-1073741819, 3221225477):
+        parts.append("Windows reports STATUS_ACCESS_VIOLATION (0xC0000005).")
+        if str(executable).lower().endswith(".exe") and launched == str(executable):
+            parts.append(
+                "This CalculiX ran without the PyLCSS fix for the locale "
+                "use-after-free of its Fortran runtime (PYLCSS_CALCULIX_LOCALE_FIX "
+                "is off, or the build does not match the known pattern). That bug "
+                "stops about one run in tens at random; when the same model solves "
+                "on a second try, it is the cause."
+            )
         parts.append(
-            "Windows reports STATUS_ACCESS_VIOLATION (0xC0000005).  On large "
-            "meshes this typically means the sparse direct equation solver "
-            "exhausted available RAM or the Windows commit limit (buffered "
+            "On large meshes the sparse direct equation solver may also have "
+            "exhausted the available RAM or the Windows commit limit (buffered "
             "solver output right before the crash may be missing above).  Try "
             "a coarser element size, linear C3D4 elements, closing other "
             "memory-heavy applications, or increasing the Windows paging file."
@@ -171,7 +185,7 @@ def check_calculix_deck(path: Path, *, executable=None, timeout_s=120.0, cancel_
     check_name = path.stem + "_check"
     (path.parent / f"{check_name}.inp").write_text("\n".join(deck) + "\n", encoding="utf-8")
     proc = run_process(
-        [executable, check_name], cwd=path.parent, timeout_s=timeout_s,
+        [calculix_launch_path(executable), check_name], cwd=path.parent, timeout_s=timeout_s,
         extra_path_dirs=(str(Path(executable).resolve().parent),), cancel_callback=cancel_callback,
     )
     log = proc.stdout or ""
@@ -270,14 +284,17 @@ def run_calculix_static(
     inp_path = work_dir / f"{job_name}.inp"
     try:
         inp_path.write_text(
-            section.text if section is not None else _build_input_deck(
-                mesh,
-                material,
-                constraints,
-                loads,
-                warnings,
-                analysis_type=effective_analysis_type,
-                step_controls=step_controls,
+            with_initial_temperature(
+                section.text if section is not None else _build_input_deck(
+                    mesh,
+                    material,
+                    constraints,
+                    loads,
+                    warnings,
+                    analysis_type=effective_analysis_type,
+                    step_controls=step_controls,
+                ),
+                config.initial_temperature,
             ),
             encoding="utf-8",
         )
@@ -305,7 +322,7 @@ def run_calculix_static(
             solver_threads = int(thread_env["OMP_NUM_THREADS"])
             started = time.perf_counter()
             proc = run_process(
-                [executable, job_name],
+                [calculix_launch_path(executable), job_name],
                 cwd=work_dir,
                 timeout_s=timeout_s,
                 extra_path_dirs=(exe_dir,),
@@ -450,7 +467,7 @@ def run_calculix_assembly(
     work_dir = make_work_dir("pylcss_calculix_", config.work_dir)
     inp_path = work_dir / f"{job_name}.inp"
     try:
-        inp_path.write_text(prepared.deck, encoding="utf-8")
+        inp_path.write_text(with_initial_temperature(prepared.deck, config.initial_temperature), encoding="utf-8")
     except OSError as exc:
         raise SolverBackendError(
             f"Could not write CalculiX input deck {inp_path}: {exc}"
@@ -475,7 +492,7 @@ def run_calculix_assembly(
         solver_threads = int(thread_env["OMP_NUM_THREADS"])
         started = time.perf_counter()
         proc = run_process(
-            [executable, job_name],
+            [calculix_launch_path(executable), job_name],
             cwd=work_dir,
             timeout_s=timeout_s,
             extra_path_dirs=(exe_dir,),

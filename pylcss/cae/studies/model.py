@@ -290,6 +290,8 @@ class Study:
         self.load_cases: list[LoadCase] = []
         self.solver: SettingsBlock = solver_settings_class(kind)()
         self.project_dir: str | None = None
+        # What loading an older file changed, for the user; never saved.
+        self.load_notes: list[str] = []
         # Advanced FEA model collections (fully serializable, optional for backward compat)
         self.model_space: str = "3D"
         self.unit_system: str = "mm-t-s-MPa-N"
@@ -298,7 +300,7 @@ class Study:
         self.amplitudes: list[dict[str, Any]] = []
         self.constraints: list[dict[str, Any]] = []
         self._steps: list[dict[str, Any]] = []
-        self.initial_temperature: float | None = None
+        self._initial_temperature: float | None = None
         self.initial_velocities: list[dict[str, Any]] = []
         self.keyword_edits: list[dict[str, Any]] = []
         self.section_prints: list[dict[str, Any]] = []
@@ -389,6 +391,35 @@ class Study:
                 self.solver.set_property("analysis_type", "Multi-Step", push_undo=False)
         else:
             self._steps = entries
+
+    def _initial_temperature_in_solver(self) -> bool:
+        solver = getattr(self, "solver", None)
+        return solver is not None and solver.has_property("initial_temperature_enabled")
+
+    @property
+    def initial_temperature(self) -> float | None:
+        """Temperature of the whole model before the first step (°C), or None.
+
+        An FEA study keeps it in the solver settings, which the solver page
+        edits.
+        """
+        if self._initial_temperature_in_solver():
+            if not bool(self.solver.get_property("initial_temperature_enabled")):
+                return None
+            try:
+                return float(self.solver.get_property("initial_temperature_c"))
+            except (TypeError, ValueError):
+                return None
+        return self._initial_temperature
+
+    @initial_temperature.setter
+    def initial_temperature(self, value: float | None) -> None:
+        if self._initial_temperature_in_solver():
+            self.solver.set_property("initial_temperature_enabled", value is not None, push_undo=False)
+            if value is not None:
+                self.solver.set_property("initial_temperature_c", float(value), push_undo=False)
+        else:
+            self._initial_temperature = None if value is None else float(value)
 
     def add_step(self, step: dict[str, Any]) -> dict[str, Any]:
         """Append a step and make the analysis a Multi-Step one."""
@@ -917,6 +948,12 @@ class Study:
                 "mm, t, s, MPa and N. Enter the values in these units and set the unit system "
                 "to 'mm-t-s-MPa-N'."
             )
+        initial_temperature = getattr(self.solver, "initial_temperature", None)
+        if callable(initial_temperature):
+            try:
+                initial_temperature()
+            except StudyError as exc:
+                issues.append(str(exc))
         active_supports = self.enabled_supports()
         active_loads = self.enabled_loads()
         case_load_names = self.topology_case_load_names()
@@ -1483,7 +1520,7 @@ class Study:
             val = getattr(self, attr, None)
             if val:
                 data[attr] = list(val)
-        if self.initial_temperature is not None:
+        if self.initial_temperature is not None and not self._initial_temperature_in_solver():
             data["initial_temperature"] = float(self.initial_temperature)
         return data
 
@@ -1535,6 +1572,9 @@ class Study:
             )
         study.load_cases = loaded_cases
         study.solver.update(data.get("solver") or {})
+        migrate = getattr(study.solver, "migrate_saved_settings", None)
+        if callable(migrate):
+            study.load_notes.extend(migrate(dict(data.get("solver") or {})) or [])
         study.model_space = str(data.get("model_space") or "3D")
         study.unit_system = str(data.get("unit_system") or "mm-t-s-MPa-N")
         for attr in (

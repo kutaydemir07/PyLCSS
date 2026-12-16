@@ -621,6 +621,18 @@ def topopt_export_formats(options: Any) -> tuple[str, ...]:
         if mesh_lattice and (report.get('analysis_occupancy_used_for_boundary') is False or result.get('source_lattice_geometry') is not None):
             # The delivered cells include continuous boundary clipping. The
             # density-derived beam graph cannot reproduce those trimmed ends.
+            # An infill rebuilds its own cells as a 1-D/2-D analysis mesh.
+            from .lattice_infill_fea import faceted_step_unavailable_reason, infill_fea_unavailable_reason
+
+            if result.get('study_kind') == 'lattice_infill':
+                formats = ['STL']
+                if not infill_fea_unavailable_reason(result):
+                    formats.append('INP')
+                if not faceted_step_unavailable_reason(result):
+                    # Not 'STEP': that key routes a result through CAD
+                    # reconstruction, which an infill has no use for.
+                    formats.append('FSTEP')
+                return tuple(formats)
             return ('STL',)
         options = recovered.get('resolved_structure_options') or result.get('structure_options')
         fit = (result.get('generated_lattice') or {}).get('fit') or {}

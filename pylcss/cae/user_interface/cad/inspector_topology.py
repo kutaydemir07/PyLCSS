@@ -939,6 +939,7 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
 
         from pylcss.cae.design_studio.topology_optimization.manufacturing.lattice_families import (
             ALL_INFILL_FAMILY_NAMES,
+            STRUT_FAMILIES,
             TPMS_FAMILIES,
             FAMILIES,
         )
@@ -1018,33 +1019,44 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
             grading_form.addRow("Density formula", text_edit("infill_grading_formula", "0.15 + 0.40 * zn"))
         if g_mode == "Attractor":
             grading_form.addRow("Attractors", text_edit("infill_grading_attractors", "x, y, z, radius; x, y, z, radius"))
-        if g_mode == "Field File":
-            path_edit = text_edit("infill_grading_field_path", "CSV/TXT with x, y, z, value")
+        def file_row(prop, placeholder, title):
+            path_edit = text_edit(prop, placeholder)
             browse = QtWidgets.QPushButton("Browse…")
 
             def choose_field_file():
                 path, _ = QtWidgets.QFileDialog.getOpenFileName(
-                    self, "Density field point cloud", path_edit.text(),
+                    self, title, path_edit.text(),
                     "Point clouds (*.csv *.txt *.xyz *.dat *.npy);;All files (*)",
                 )
                 if path:
                     path_edit.setText(path)
-                    update("infill_grading_field_path", path)
+                    update(prop, path)
 
             browse.clicked.connect(choose_field_file)
             row = QtWidgets.QHBoxLayout()
             row.addWidget(path_edit, 1)
             row.addWidget(browse)
-            grading_form.addRow("Field file", row)
+            return row
+
+        if g_mode == "Field File":
+            grading_form.addRow("Field file", file_row(
+                "infill_grading_field_path", "CSV/TXT with x, y, z, value", "Density field point cloud"))
             grading_form.addRow(checkbox("infill_grading_field_invert", "High values give low density"))
+        from pylcss.cae.design_studio.topology_optimization.geometry.lattice_fields import CELL_SIZE_GRADING_MODES
+
         cg_mode = str(node.get_property("infill_cell_size_grading_mode") or "Uniform")
         grading_form.addRow("Cell-size grading", combo(
             "infill_cell_size_grading_mode",
-            [(m, m) for m in ("Uniform", "Linear X", "Linear Y", "Linear Z", "Radial")],
+            [(m, m) for m in CELL_SIZE_GRADING_MODES],
             rebuild=True,
         ))
-        if cg_mode != "Uniform":
+        if cg_mode in {"Linear X", "Linear Y", "Linear Z", "Radial"}:
             grading_form.addRow("End cell size", number("infill_cell_size_end_mm", 0., 10000., 2, 1., " mm"))
+        elif cg_mode == "Formula":
+            grading_form.addRow("Cell-size formula", text_edit("infill_cell_size_formula", "4 + 8 * zn"))
+        elif cg_mode == "Field File":
+            grading_form.addRow("Cell-size file", file_row(
+                "infill_cell_size_field_path", "CSV/TXT with x, y, z, size (mm)", "Cell-size point cloud"))
         if cur_fam is not None and cur_fam.is_tpms:
             tpms_opts = [("", "None")] + [
                 (FAMILIES[k].display_name, FAMILIES[k].display_name) for k in TPMS_FAMILIES
@@ -1063,6 +1075,32 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
             from pylcss.cae.design_studio.topology_optimization.geometry.lattice_conformal import MAXIMUM_VORONOI_SEEDS
             grading_form.addRow("Voronoi cell count (0=auto)", number(
                 "infill_voronoi_seed_count", 0., float(MAXIMUM_VORONOI_SEEDS), 0, 10., ""))
+        if cur_fam is not None and cur_fam.is_mesh_lattice:
+            from pylcss.cae.design_studio.topology_optimization.geometry.lattice_mesh import MESH_EDGE_CELL
+
+            mesh_row = QtWidgets.QHBoxLayout()
+            mesh_edit = text_edit("infill_mesh_lattice_file", "Automatic: tetrahedra of the part")
+            mesh_browse = QtWidgets.QPushButton("Browse…")
+
+            def choose_mesh_file():
+                path, _ = QtWidgets.QFileDialog.getOpenFileName(
+                    self, "Volume mesh for the lattice", mesh_edit.text(),
+                    "Volume meshes (*.msh *.inp *.vtu *.vtk *.med *.mesh *.xdmf);;All files (*)",
+                )
+                if path:
+                    mesh_edit.setText(path)
+                    update("infill_mesh_lattice_file", path)
+
+            mesh_browse.clicked.connect(choose_mesh_file)
+            mesh_row.addWidget(mesh_edit, 1)
+            mesh_row.addWidget(mesh_browse)
+            grading_form.addRow("Lattice mesh", mesh_row)
+            if str(node.get_property("infill_mesh_lattice_file") or "").strip():
+                strut_cells = [(MESH_EDGE_CELL, MESH_EDGE_CELL)] + [
+                    (FAMILIES[k].display_name, f"{FAMILIES[k].display_name} in each hexahedron")
+                    for k in STRUT_FAMILIES
+                ]
+                grading_form.addRow("Struts", combo("infill_mesh_lattice_cell", strut_cells))
         self.props_layout.addWidget(grading_group)
 
         advanced = QtWidgets.QGroupBox("Advanced")
@@ -1077,6 +1115,8 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
         if manual:
             advanced_form.addRow(checkbox("infill_allow_pitch_coarsening", "Allow larger cells"))
         advanced_form.addRow(checkbox("repair_lattice_connections", "Join trimmed fragments", needs_refresh=False))
+        advanced_form.addRow(checkbox("infill_effective_stiffness", "Report effective stiffness", needs_refresh=False))
+        advanced_form.addRow(checkbox("infill_surface_remesh", "Remesh surface evenly", needs_refresh=False))
         advanced_form.addRow("Build direction", combo("infill_build_direction", [(d, d) for d in ("+Z", "+X", "+Y", "-Z", "-X", "-Y")]))
         advanced_form.addRow("Overhang limit", number("infill_overhang_limit_deg", 10., 80., 1, 5., " °"))
         self.props_layout.addWidget(advanced)
@@ -1476,7 +1516,7 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
         if not path:
             path = str(node.get_property("cad_export_filename") or "").strip()
 
-        ext_map = {"STEP": ".step", "STL": ".stl", "3MF": ".3mf"}
+        ext_map = {"STEP": ".step", "STL": ".stl", "3MF": ".3mf", "INP": ".inp", "FSTEP": ".step"}
         req_ext = ext_map.get(fmt, ".step")
 
         # If user did not specify an absolute path, prompt with file chooser
@@ -1485,6 +1525,8 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
                 "STEP": "STEP Files (*.step *.stp)",
                 "STL": "STL Files (*.stl)",
                 "3MF": "3MF Files (*.3mf)",
+                "INP": "CalculiX beam/shell mesh (*.inp)",
+                "FSTEP": "Faceted STEP solid (*.step *.stp)",
             }
             filter_str = filters.get(fmt, "All Files (*.*)")
             default_name = path if path else f"topology_optimized{req_ext}"
@@ -1505,6 +1547,8 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
             self._execute_export_stl(node, path)
         elif fmt == "3MF":
             self._execute_export_3mf(node, path)
+        elif fmt in {"INP", "FSTEP"}:
+            self._execute_export_infill(node, path, fmt)
 
     def _status_window(self):
         """Resolve the hosted study workbench so CAEMainWindow never spawns a second status bar."""
@@ -1751,6 +1795,86 @@ class TopologyInspectorMixin(TopOptFeaInspectorMixin, NonDesignInspectorMixin):
         worker.export_cancelled.connect(_cancelled, queued)
         worker.finished.connect(worker.deleteLater)
         self._show_status_message("Exporting beam lattice as 3MF...")
+        worker.start()
+        _update_window_actions()
+
+    def _execute_export_infill(self, node, export_path: str, fmt: str):
+        """Write the infill's beam/shell CalculiX mesh (INP) or its faceted STEP solid (FSTEP)."""
+        result = getattr(node, "_last_result", None)
+        if not isinstance(result, dict):
+            QtWidgets.QMessageBox.warning(self, "No Result", "Run the study first before exporting.")
+            return
+        active_worker = getattr(self, "_topopt_mesh_export_worker", None)
+        if active_worker is not None and active_worker.isRunning():
+            self._show_status_message("An export is already running.")
+            return
+        from pylcss.cae.design_studio.topology_optimization.geometry.lattice_infill_fea import (
+            faceted_step_unavailable_reason,
+            infill_fea_unavailable_reason,
+        )
+
+        reason = infill_fea_unavailable_reason(result) if fmt == "INP" else faceted_step_unavailable_reason(result)
+        if reason:
+            QtWidgets.QMessageBox.information(
+                self, "No Beam or Shell Model" if fmt == "INP" else "No Faceted STEP", reason)
+            return
+
+        node.set_property("cad_export_filename", export_path)
+        worker = TopOptMeshExportWorker(export_path, topology_result=result, export_format=fmt.lower(), parent=self)
+        self._topopt_mesh_export_worker = worker
+
+        def _update_window_actions():
+            win = self._status_window()
+            upd = getattr(win, "_update_actions", None)
+            if callable(upd):
+                upd()
+
+        def _finish(details):
+            self._topopt_mesh_export_worker = None
+            _update_window_actions()
+            if fmt == "FSTEP":
+                note = (f"Reduced from {int(details.get('source_faces', 0)):,} triangles; surface moved by up to "
+                        f"{float(details.get('deviation_mm') or 0.0):.3g} mm, volume "
+                        f"{100.0 * float(details.get('volume_change') or 0.0):+.2f} %."
+                        if details.get("decimated") else "")
+                self._show_status_message(
+                    f"Exported a faceted STEP solid of {int(details.get('faces', 0)):,} triangles to "
+                    f"{details['path']}. {note}", tooltip=note)
+                return
+            kind = "B32R beams" if details.get("kind") == "beam" else "S3 shells"
+            notes = [f"Mesh only: define *MATERIAL, NAME={details.get('material_name', 'LATTICE')} "
+                     "and the analysis steps, then *INCLUDE the file."]
+            if details.get("dropped_fragments"):
+                notes.append(f"{details['dropped_fragments']} disconnected fragment(s) dropped "
+                             f"({100.0 * float(details.get('dropped_share') or 0.0):.2g} % of the model).")
+            if details.get("beam_volume_ratio"):
+                notes.append(f"Beam volume pi r^2 L is {float(details['beam_volume_ratio']):.2f}x the solid: "
+                             "members overlap at the joints.")
+            if details.get("kind") == "shell" and details.get("sliver_share"):
+                notes.append(f"{100.0 * float(details['sliver_share']):.2g} % of the triangles have an angle under 15 deg.")
+            message = " ".join(notes)
+            self._show_status_message(
+                f"Exported {int(details.get('elements', 0)):,} {kind} to {details['path']}. {message}",
+                tooltip=message,
+            )
+
+        def _fail(message):
+            self._topopt_mesh_export_worker = None
+            _update_window_actions()
+            QtWidgets.QMessageBox.critical(self, "Export Error", message)
+
+        def _cancelled():
+            self._topopt_mesh_export_worker = None
+            _update_window_actions()
+            self._show_status_message("Export cancelled.")
+
+        queued = QtCore.Qt.ConnectionType.QueuedConnection
+        worker.export_finished.connect(_finish, queued)
+        worker.export_error.connect(_fail, queued)
+        worker.export_cancelled.connect(_cancelled, queued)
+        worker.finished.connect(worker.deleteLater)
+        self._show_status_message("Building the beam/shell model..." if fmt == "INP"
+                                  else "Building the faceted STEP solid...")
         worker.start()
         _update_window_actions()
 
