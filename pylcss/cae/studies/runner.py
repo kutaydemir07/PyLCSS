@@ -64,16 +64,66 @@ class GeometryCache:
     def __init__(self) -> None:
         self._shapes: dict[str, Any] = {}
         self._meshes: dict[str, Any] = {}
+        self._contact_meshes: dict[tuple[str, ...], list[Any]] = {}
 
     def clear(self) -> None:
         self._shapes.clear()
         self._meshes.clear()
+        self._contact_meshes.clear()
 
     def fork(self) -> "GeometryCache":
         """Reuse matching entries without retaining trial geometries in the parent."""
         branch = GeometryCache()
         branch._shapes.update(self._shapes)
         branch._meshes.update(self._meshes)
+        branch._contact_meshes.update(self._contact_meshes)
+        return branch
+
+    def for_contact(self, study, progress_callback, cancel_callback, notes):
+        """Use an assembly-specific mesh for both the solver and its selections."""
+        from .meshing import generate_contact_meshes
+
+        mesh = study.mesh
+        solver = study.solver
+        if (mesh.get_property("mesh_type") not in {"Tet", "Tet10", "Tet10T"}
+                or solver.get_property("analysis_type") != "Static Structural"
+                or solver.get_property("contact_formulation") != "Surface-to-Surface"
+                or not study._has_frictional_contact(solver, solver.get_property("assembly_connection"))
+                or any(part.geometry.is_mesh_source() for part in study.parts)):
+            return self
+        # Never discard a face sizing control to obtain a matching mesh.
+        if study.mesh_controls or mesh.get_property("refinement_size"):
+            return self
+        solids = []
+        keys = []
+        for part in study.parts:
+            _check_cancel(cancel_callback)
+            bodies = cad_solids(self.shape(part))
+            if not bodies:
+                return self
+            key = self._mesh_key(part, mesh)
+            for idx, body in enumerate(bodies):
+                solids.append(body)
+                keys.append(key if len(bodies) == 1 else f"{key}::solid:{idx}")
+        if len(solids) < 2 or len(set(keys)) != len(keys):
+            return self
+        if not mesh.get_property("compound_parts") and all(
+            face.geomType() == "PLANE" for solid in solids for face in solid.Faces()
+        ):
+            return self
+        assembly = tuple(keys)
+        if assembly not in self._contact_meshes:
+            _stage(progress_callback, "Matching frictional contact meshes")
+            try:
+                meshes = generate_contact_meshes(solids, mesh, cancel_callback)
+            except StudyError as exc:
+                _check_cancel(cancel_callback)
+                notes.append(f"Using independent meshes. Check initial contact gaps. {exc}")
+                return self
+            self._contact_meshes[assembly] = meshes
+        # Keep independent preview meshes and other assemblies out of this run.
+        branch = self.fork()
+        branch._meshes.update(zip(keys, self._contact_meshes[assembly]))
         return branch
 
     @staticmethod
@@ -663,6 +713,7 @@ def _run_fea(study, cache, progress_callback, cancel_callback) -> StudyResult:
     used_component_names: set[str] = set()
     expansion_notes: list[str] = []
     mesh_type = study.mesh.get_property("mesh_type")
+    cache = cache.for_contact(study, progress_callback, cancel_callback, expansion_notes)
 
     for part in study.parts:
         _check_cancel(cancel_callback)

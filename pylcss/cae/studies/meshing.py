@@ -533,6 +533,48 @@ def generate_mesh(
         raise StudyError(f"Mesh generation failed: {exc}") from exc
 
 
+def generate_contact_meshes(solids, settings: MeshSettings, cancel_callback=None):
+    """Mesh touching CAD solids together but keep separate displacement DOFs."""
+    import meshio
+    from .cad_meshing import mesh_compound_parts_with_gmsh
+    from .mesh_quality import attach_mesh_quality
+    from pylcss.cae.solver_backends.tet10_geometry import straighten_folded_tet10
+
+    size = require_number(settings.get_property("element_size"), "Element size", positive=True)
+    mesh_type = settings.get_property("mesh_type")
+    controls = mesh_controls(settings, size, size)
+    # Growth rate only applies to the transition from a local refinement.
+    controls.pop("growth_rate")
+    data = mesh_compound_parts_with_gmsh(
+        [(str(i), solid) for i, solid in enumerate(solids)],
+        size=size, mesh_type=mesh_type, cancel_callback=cancel_callback,
+        optimize_high_order=bool(settings.get_property("optimize_high_order")), **controls,
+    )
+    points = data["points"]
+    kind = "tetra" if mesh_type == "Tet" else "tetra10"
+    if any(key != kind for key, _ in data["cell_blocks"]):
+        raise StudyError("Unexpected element type in the contact mesh.")
+    if kind == "tetra10":
+        # meshio already puts Gmsh's last two edge nodes in CalculiX order.
+        # Repair a folded edge once, on BOTH sides of the interface.
+        straighten_folded_tet10(points, np.vstack([c for _, c in data["cell_blocks"]]))
+
+    group = object()
+    meshes = []
+    for i in range(len(solids)):
+        cells = np.vstack([c for _, c in data["parts"][str(i)]])
+        ids, local = np.unique(cells, return_inverse=True)
+        part = meshio.Mesh(points[ids], [(kind, local.reshape(cells.shape))])
+        mesh = _load_generated_mesh(part, mesh_type, settings)
+        report = attach_mesh_quality(mesh)
+        if not report["solver_ready"]:
+            raise StudyError(report["assessment"])
+        _attach_cad_selection_metadata(mesh, size)
+        mesh.contact_mesh_group = group
+        meshes.append(mesh)
+    return meshes
+
+
 def _solid_volume(base: Any) -> float:
     """Volume of the closed solids of a CAD shape; zero for a surface model."""
     try:

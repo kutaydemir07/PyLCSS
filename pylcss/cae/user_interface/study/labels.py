@@ -330,7 +330,7 @@ PROPERTY_TOOLTIPS = {'topology_minimum_solid_size_mm': 'Length scale for the den
  'contact_gap_conductance': 'Heat flow through closed contact per area and temperature difference. Off lets no heat through.',
  'self_contact': 'Also detect contact between surfaces of the same part that face each other within the search '
                  'tolerance, such as the sides of a slot. Uses the friction coefficient of the connection type.',
- 'contact_stiffness': "Penalty stiffness of the contact: contact pressure per mm of penetration (N/mm³). Automatic uses 50 × the softer part's Young's modulus per mm.",
+ 'contact_stiffness': "Contact pressure per mm of penetration (N/mm³). Automatic uses 5 × the softer part's Young's modulus per mm for matching frictional surface meshes with a linear law. Otherwise it uses 50 × the lowest assembly modulus per mm.",
  'mesh_type': 'Tet: linear C3D4 (fast). Tet10: quadratic C3D10 (more accurate, often several times '
               'slower). Shell: quad-dominant or triangle reference-surface shells for explicit impact.',
  'refinement_size': 'Local element size at refinement zones [mm].  0 = no local refinement.',

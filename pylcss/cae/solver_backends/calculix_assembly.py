@@ -21,7 +21,6 @@ from pylcss.cae.solver_backends.calculix_deck import (
     _force_load_nodal_vectors,
     _material_block,
     _moment_load_nodal_vectors,
-    _resolve_constraint_dofs_and_transform,
     _step_header,
     constraint_transform_spec,
     elastic_support_deck_lines,
@@ -32,7 +31,6 @@ from pylcss.cae.solver_backends.calculix_deck import (
     rotate_cloads_for_transforms,
 )
 from pylcss.cae.solver_backends.calculix_results import (
-    _is_transformed_constraint,
     brittle_safety_factor,
     compute_moment_equilibrium,
     compute_support_reactions,
@@ -220,6 +218,42 @@ def _outward_tet_face_geometry(
     norms = np.linalg.norm(normals, axis=1, keepdims=True)
     normals = normals / np.maximum(norms, 1e-30)
     return triangles, normals
+
+
+def _matching_contact_faces(first, faces_a, second, faces_b):
+    """Find shared CAD facets before the proximity search can pick up edge neighbours."""
+    group = getattr(first, "contact_mesh_group", None)
+    if group is None or group is not getattr(second, "contact_mesh_group", None):
+        return None
+
+    def by_corners(mesh, faces):
+        triangles, _ = _outward_tet_face_geometry(mesh, faces)
+        # The two local node tables are copies of one mesh. No tolerance or
+        # rounding here: a real clearance must never be treated as coincidence.
+        return {tuple(sorted(map(tuple, tri))): face for tri, face in zip(triangles, faces)}
+
+    a = by_corners(first, faces_a)
+    b = by_corners(second, faces_b)
+    shared = [key for key in a if key in b]
+    if not shared:
+        return None
+    return [a[key] for key in shared], [b[key] for key in shared]
+
+
+def _include_contact_gaps(first, faces_a, second, faces_b, matched, tolerance):
+    """Keep distinct near-contact patches even when the same parts touch elsewhere."""
+    shared_a, shared_b = matched
+    used_a, used_b = set(shared_a), set(shared_b)
+    rest_a = [f for f in faces_a if f not in used_a]
+    rest_b = [f for f in faces_b if f not in used_b]
+    # Search only between unmatched patches. Comparing the remaining faces
+    # against the shared patch would also pick up its coplanar neighbours.
+    near_a = _filter_opposing_contact_faces(first, rest_a, second, rest_b, tolerance)
+    if near_a:
+        near_b = _filter_opposing_contact_faces(second, rest_b, first, near_a, tolerance)
+        if near_b:
+            return shared_a + near_a, shared_b + near_b
+    return matched
 
 
 def _filter_opposing_contact_faces(
@@ -745,7 +779,8 @@ def _build_connections(
     pair_types: set[str] = set()
 
     def contact_pair(
-        surf_a: str, surf_b: str, mu: float, override: dict[str, Any] | None = None
+        surf_a: str, surf_b: str, mu: float, override: dict[str, Any] | None = None,
+        *, matched_modulus: float | None = None,
     ) -> dict[str, Any]:
         """Write the contact of slave ``surf_b`` on master ``surf_a``; return its report entries."""
 
@@ -757,17 +792,26 @@ def _build_connections(
         ccx_form = contact_pair_type(formulation)
         pair_types.add(ccx_form)
         behavior = str(setting("behavior", options.behavior) or "Linear")
+        stiffness = float(setting("stiffness", 0.0))
+        stick_slope = float(setting("stick_slope", 0.0))
+        if (matched_modulus is not None and mu > 0 and ccx_form == "SURFACE TO SURFACE"
+                and behavior.upper() == "LINEAR" and not contact_stiffness and not stiffness):
+            # Use the low end of the CalculiX penalty range for coincident
+            # frictional surfaces. A stiff stick law amplifies stick/slip chatter.
+            stiffness = max(5.0 * matched_modulus, 1e3)
+            if not stick_slope:
+                stick_slope = 0.01 * stiffness
         conductance = setting("gap_conductance", options.gap_conductance if options.thermal else 0.0)
         int_name = interaction(
             mu,
             behavior=behavior,
-            stiffness=float(setting("stiffness", 0.0)),
+            stiffness=stiffness,
             sinf=float(setting("sinf", 0.0)),
             c0=float(setting("c0", options.c0)),
             p0=float(setting("p0", options.p0)),
             tabular_points=tuple(tuple(pt) for pt in setting("tabular_points", options.table)),
             gap_conductance=float(conductance),
-            stick_slope=float(setting("stick_slope", 0.0)),
+            stick_slope=stick_slope,
             mortar="MORTAR" in ccx_form,
         )
         header = f"*CONTACT PAIR, INTERACTION={int_name}, TYPE={ccx_form}"
@@ -790,6 +834,8 @@ def _build_connections(
             "label": label,
             "friction": mu,
             "formulation": ccx_form,
+            "matching_mesh": matched_modulus is not None,
+            "normal_stiffness": (stiffness or k_normal) if behavior.upper() == "LINEAR" else None,
         }
 
     for first_index, first in enumerate(parts):
@@ -815,10 +861,17 @@ def _build_connections(
                 continue
             pair_type = override["type"] if override else default_type
             secondary_nodes = None
+            matched = None
+            if pair_type == "Frictional" and not scoped:
+                matched = _matching_contact_faces(first.mesh, faces_a, second.mesh, faces_b)
             if pair_type == "Bonded" and second.name not in scoped:
                 secondary_nodes = _automatic_tie_nodes(first.mesh, faces_a, second.mesh, faces_b, tolerance)
                 if not secondary_nodes.size:
                     continue
+            elif matched:
+                faces_a, faces_b = _include_contact_gaps(
+                    first.mesh, faces_a, second.mesh, faces_b, matched, tolerance
+                )
             elif pair_type in ("Frictionless", "Frictional"):
                 # Filter out non-mating perpendicular side faces touching the bbox edge.
                 filtered_a = (
@@ -895,7 +948,8 @@ def _build_connections(
                     mu = override["friction"] if override else default_mu
                 report.update(
                     name=f"CNT_{master_part.token}_{slave_part.token}"[:72],
-                    **contact_pair(surf_a, surf_b, mu, override),
+                    **contact_pair(surf_a, surf_b, mu, override,
+                                   matched_modulus=min(e_a, e_b) if matched else None),
                 )
                 if contact_sides is not None:
                     contact_sides.append((slave_part, master_part, slave_faces, mu))

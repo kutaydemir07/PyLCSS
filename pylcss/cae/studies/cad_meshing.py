@@ -223,7 +223,7 @@ def mesh_with_gmsh(
             transfinite_lines.append("Mesh.TransfiniteAutomatic = 1;\nTransfinite Volume {:};\nRecombine Volume {:};\n")
         elif algorithm == "Sweep":
             if int(sweep_layers or 0) > 0:
-                transfinite_lines.append(f"Mesh.TransfiniteAutomatic = 1;\n")
+                transfinite_lines.append("Mesh.TransfiniteAutomatic = 1;\n")
             options += "Mesh.SubdivisionAlgorithm = 2;\n"
         else:
             # SubdivisionAlgorithm=2 guarantees conformal all-hex elements on arbitrary solids!
@@ -258,6 +258,7 @@ def mesh_compound_parts_with_gmsh(
     algorithm: str = "Delaunay",
     curvature_elements: int = 0,
     min_size: float = 0.0,
+    optimize_high_order: bool = False,
     cancel_callback=None,
 ) -> dict[str, Any]:
     """Generate a single conformal shared-topology mesh across multiple CAD solids (Compound Parts).
@@ -267,7 +268,6 @@ def mesh_compound_parts_with_gmsh(
     Returns ``{"points": (N, 3), "parts": {part_name: [(ctype, conn), ...]}, "cell_blocks": ...}``.
     """
     import tempfile
-    import cadquery as cq
     import meshio
     from pylcss.cae.design_studio.topology_optimization.geometry.cad_gmsh_cli import resolve_gmsh_executable
     from pylcss.cae.solver_backends.execution import run_process
@@ -284,29 +284,40 @@ def mesh_compound_parts_with_gmsh(
             'SetFactory("OpenCASCADE");',
             "General.AbortOnError = 2;",
         ]
-        part_names: list[str] = []
-        for idx, (name, shape) in enumerate(shapes, start=1):
+        original = []
+        for idx, (_, shape) in enumerate(shapes, start=1):
             base = shape.val() if hasattr(shape, "val") else shape
             step_file = folder / f"part_{idx}.step"
             base.exportStep(str(step_file))
             merge_lines.append(f'v{idx}() = ShapeFromFile("part_{idx}.step");')
-            part_names.append(name)
+            original.append((base.Volume(), *base.Center().toTuple()))
 
         # Fragment all imported volumes together for conformal shared interfaces
         all_vols = ", ".join(f"v{i}()" for i in range(1, len(shapes) + 1))
         merge_lines.append(f"BooleanFragments{{ Volume{{{all_vols}}}; Delete; }}{{ }}")
-        # Assign Physical Volume IDs by matching centers of mass after fragmentation
+        # A pin and its bore can have identical centres. Require a one-to-one
+        # mapping of the original volumes, never guess material ownership.
         merge_lines.append(
             'vols() = Volume{:};\n'
+            f'If (#vols() != {len(shapes)})\n'
+            '  Error("Expected one unchanged volume per part");\nEndIf'
+        )
+        merge_lines.append(
             'For i In {0:#vols()-1}\n'
-            '  Physical Volume(i + 1) = {vols(i)};\n'
-            'EndFor\n'
+            '  v = vols(i);\n'
+            '  m = Mass Volume{v};\n'
+            '  c() = CenterOfMass Volume{v};\n'
+            '  Printf("%.16g %.16g %.16g %.16g", m, c(0), c(1), c(2)) >> "volumes.txt";\n'
+            '  Physical Volume(i + 1) = {v};\n'
+            'EndFor'
         )
         order = 2 if mesh_type in {"Tet10", "Tet10T", "Hex20"} else 1
         merge_lines.append(f"Mesh.MeshSizeMax = {float(size):.12g};")
         merge_lines.append(f"Mesh.ElementOrder = {order};")
         merge_lines.append("Mesh.SecondOrderLinear = 0;")
         merge_lines.append("Mesh.SecondOrderIncomplete = 1;")
+        if order == 2 and optimize_high_order:
+            merge_lines.append("Mesh.HighOrderOptimize = 2;")
         merge_lines.append("Mesh.Optimize = 1;")
         merge_lines.append("Mesh.MshFileVersion = 2.2;")
         if min_size > 0:
@@ -330,15 +341,27 @@ def mesh_compound_parts_with_gmsh(
         )
         if res.returncode or "Error   :" in (res.stdout or ""):
             raise StudyError(f"Compound Gmsh meshing failed.\n{(res.stdout or '')[-1500:]}")
-        msh = meshio.read(folder / "compound.msh")
+        try:
+            msh = meshio.read(folder / "compound.msh")
+            volumes = np.loadtxt(folder / "volumes.txt", ndmin=2)
+        except (OSError, ValueError, meshio.ReadError) as exc:
+            raise StudyError(f"Could not read the compound mesh. {exc}") from exc
+        if volumes.shape != (len(shapes), 4):
+            raise StudyError("Missing Gmsh volume properties.")
 
-    # Map physical group IDs back to input part names via bounding-box centroid proximity
+    # OCC integrates trimmed surfaces slightly differently after fragmentation.
+    # Require unique volume and centroid matches, independent of Gmsh tag order.
+    reference = np.asarray(original)
+    part_names = []
+    for mass, *center in volumes:
+        matches = np.flatnonzero(
+            np.isclose(reference[:, 0], mass, rtol=1e-3, atol=0.)
+            & (np.linalg.norm(reference[:, 1:] - center, axis=1) <= 1e-3 * np.cbrt(mass))
+        )
+        if len(matches) != 1:
+            raise StudyError("Cannot uniquely identify a part after CAD fragmentation.")
+        part_names.append(shapes[matches[0]][0])
     pts = np.asarray(msh.points, dtype=float)
-    part_centers = []
-    for name, shape in shapes:
-        base = shape.val() if hasattr(shape, "val") else shape
-        bb = base.BoundingBox()
-        part_centers.append((name, np.array([(bb.xmin + bb.xmax) / 2.0, (bb.ymin + bb.ymax) / 2.0, (bb.zmin + bb.zmax) / 2.0])))
 
     phys_data = msh.cell_data.get("gmsh:physical") or []
     parts_blocks: dict[str, list[tuple[str, np.ndarray]]] = {name: [] for name in part_names}
@@ -350,12 +373,15 @@ def mesh_compound_parts_with_gmsh(
             continue
         conn = np.asarray(cell_block.data, dtype=int)
         all_blocks.append((cell_block.type, conn))
-        tags = np.asarray(phys_data[b_idx], dtype=int) if b_idx < len(phys_data) else np.ones(len(conn), dtype=int)
+        if b_idx >= len(phys_data):
+            raise StudyError("Missing Gmsh part identifiers.")
+        tags = np.asarray(phys_data[b_idx], dtype=int)
         for tag in np.unique(tags):
-            sub_conn = conn[tags == tag]
-            sub_center = pts[sub_conn].mean(axis=(0, 1))
-            best_name = min(part_centers, key=lambda pc: float(np.linalg.norm(sub_center - pc[1])))[0]
-            parts_blocks[best_name].append((cell_block.type, sub_conn))
+            if not 1 <= tag <= len(part_names):
+                raise StudyError("Unexpected Gmsh part identifier.")
+            parts_blocks[part_names[tag - 1]].append((cell_block.type, conn[tags == tag]))
+    if len(parts_blocks) != len(shapes) or not all(parts_blocks.values()):
+        raise StudyError("Could not identify every meshed part uniquely.")
 
     return {
         "points": pts,
