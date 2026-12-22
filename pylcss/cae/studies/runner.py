@@ -655,7 +655,7 @@ def _run_fea(study, cache, progress_callback, cancel_callback) -> StudyResult:
     import cadquery as cq
 
     from .meshing import SECTION_MESH_TYPES, apply_shell_section, shell_thickness_warning, solid_skin_warning
-    from .solvers import run_modal, run_static
+    from .solvers import _scoped_contact_pairs, run_modal, run_static
 
     settings = study.solver
     components = []
@@ -794,6 +794,10 @@ def _run_fea(study, cache, progress_callback, cancel_callback) -> StudyResult:
             settings,
             cancel_callback=cancel_callback,
             job_name=_input_job_name(case_name) if (settings.input_file_dir or str(settings.get_property("external_work_dir") or "").strip()) else "pylcss_calculix",
+            contact_pairs=(
+                _scoped_contact_pairs(components, settings.get_property("contact_pairs") or [], study.selection_sets)
+                if len(components) > 1 else None
+            ),
         )
         if expansion_notes:
             payload.setdefault("warnings", []).extend(expansion_notes)

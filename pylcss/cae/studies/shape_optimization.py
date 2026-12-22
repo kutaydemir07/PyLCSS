@@ -54,9 +54,11 @@ from .shape_morphing import (
 )
 from .shape_responses import measure_response_limits, resolve_response_nodes, validate_response_limits
 from .solvers import (
+    CONTACT_OPTION_NAMES,
     DEFORMATION_SCALES,
     FEA_VISUALIZATIONS,
     FEASolverSettings,
+    declare_contact_options,
     run_static,
 )
 
@@ -543,6 +545,7 @@ class ShapeOptSolverSettings(SettingsBlock):
         self.create_property("connection_tolerance_mm", 0.25, widget_type="float")
         self.create_property("contact_friction", 0.15, widget_type="float")
         self.create_property("contact_stiffness", 0.0, widget_type="float")
+        declare_contact_options(self)
         self.create_property("contact_pairs", [], widget_type="contact_pairs")
         self.create_property("visualization", "Von Mises Stress", widget_type="combo", items=FEA_VISUALIZATIONS)
         self.create_property("deformation_scale", "Auto", widget_type="combo", items=DEFORMATION_SCALES)
@@ -611,6 +614,7 @@ class ShapeOptSolverSettings(SettingsBlock):
             "connection_tolerance_mm",
             "contact_friction",
             "contact_stiffness",
+            *CONTACT_OPTION_NAMES,
             "contact_pairs",
             "visualization",
             "deformation_scale",

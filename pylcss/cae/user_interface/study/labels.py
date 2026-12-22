@@ -311,6 +311,25 @@ PROPERTY_TOOLTIPS = {'topology_minimum_solid_size_mm': 'Length scale for the den
                       'validate an impact model.',
  'validated_rate_min_per_s': 'Lowest strain rate covered by the material validation evidence.',
  'validated_rate_max_per_s': 'Highest strain rate covered by the material validation evidence.',
+ 'contact_formulation': 'Surface-to-Surface and Node-to-Surface are penalty contact. Mortar uses Lagrange '
+                        'multipliers: fewer iterations at a higher cost each, static analyses only. '
+                        'All contact interfaces of a model use the same formulation.',
+ 'contact_surface_behavior': 'Contact pressure against penetration. Linear uses the contact stiffness. Hard uses the '
+                             "solver's own stiffness, and no penetration with Mortar. Exponential builds up pressure "
+                             'before the surfaces touch. Tabular needs Node-to-Surface or Mortar. Tied glues the '
+                             'surfaces also in tension and needs Surface-to-Surface.',
+ 'contact_exponential_c0': 'Clearance at which the contact pressure has dropped to 1 % of p0. Small values give hard contact.',
+ 'contact_exponential_p0': 'Contact pressure at zero clearance.',
+ 'contact_pressure_table': 'Pressure, overclosure points separated by semicolons, for example 0, 0; 100, 0.001. The '
+                           'pressure stays constant outside the table.',
+ 'contact_small_sliding': 'Pair each node with one face for a whole increment instead of searching again in every '
+                          'iteration. Converges better when the parts slide little.',
+ 'contact_adjust': 'Move contact nodes onto the opposite surface before the first step where the gap is at most this '
+                   'large. Penetrating nodes always move. Use it when parts that should touch have a small gap, '
+                   'which otherwise often prevents convergence.',
+ 'contact_gap_conductance': 'Heat flow through closed contact per area and temperature difference. Off lets no heat through.',
+ 'self_contact': 'Also detect contact between surfaces of the same part that face each other within the search '
+                 'tolerance, such as the sides of a slot. Uses the friction coefficient of the connection type.',
  'contact_stiffness': "Penalty stiffness of the contact: contact pressure per mm of penetration (N/mm³). Automatic uses 50 × the softer part's Young's modulus per mm.",
  'mesh_type': 'Tet: linear C3D4 (fast). Tet10: quadratic C3D10 (more accurate, often several times '
               'slower). Shell: quad-dominant or triangle reference-surface shells for explicit impact.',

@@ -12,6 +12,7 @@ and iterative Archard Slip Wear.
 from __future__ import annotations
 
 import logging
+import math
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -70,6 +71,7 @@ from pylcss.cae.solver_backends.calculix_runtime import calculix_thread_environm
 from pylcss.cae.solver_backends.execution import make_work_dir, run_process, tail
 from pylcss.cae.solver_backends.frd_reader import read_frd
 from pylcss.cae.solver_backends.mesh import id_lines
+from pylcss.cae.solver_backends.selection import TET_FACE_CORNERS
 
 logger = logging.getLogger(__name__)
 
@@ -736,70 +738,257 @@ def run_calculix_multistep(
     return result
 
 
+# Corner nodes joined by each midside node of a C3D10 element.
+_TET10_SIDES = ((4, 0, 1), (5, 1, 2), (6, 2, 0), (7, 0, 3), (8, 1, 3), (9, 2, 3))
+# Midside nodes of the tetrahedron faces S1 to S4.
+_TET10_FACE_SIDES = np.asarray(((4, 5, 6), (4, 8, 7), (5, 9, 8), (6, 9, 7)))
+
+
+def worn_surface(
+    points: np.ndarray, element_blocks: list[tuple[str, str, np.ndarray]], faces: list[tuple[int, int]]
+) -> tuple[np.ndarray, np.ndarray]:
+    """Nodes of tetrahedron faces, and the unit normal into the material at each.
+
+    ``faces`` are (element, face) pairs: elements count from 0 over all blocks,
+    faces are S1 to S4. The normal is the area-weighted one of the listed faces.
+    """
+    elements, local = np.asarray(faces, dtype=int).T
+    inward = np.zeros((points.shape[0], 3))
+    worn = np.zeros(points.shape[0], dtype=bool)
+    start = 0
+    for _etype, _elset, cells in element_blocks:
+        here = (elements >= start) & (elements < start + cells.shape[0])
+        if np.any(here):
+            if cells.shape[1] not in (4, 10):
+                raise SolverBackendError("Slip Wear needs Tet or Tet10 meshes on the contact surfaces.")
+            rows, face = cells[elements[here] - start], local[here] - 1
+            nodes = np.take_along_axis(rows, TET_FACE_CORNERS[face], axis=1)
+            xyz = points[nodes]
+            area = np.cross(xyz[:, 1] - xyz[:, 0], xyz[:, 2] - xyz[:, 0])
+            into = points[rows[:, :4]].mean(axis=1) - xyz.mean(axis=1)
+            area[np.einsum("ij,ij->i", area, into) < 0.0] *= -1.0
+            if cells.shape[1] == 10:
+                nodes = np.hstack((nodes, np.take_along_axis(rows, _TET10_FACE_SIDES[face], axis=1)))
+            for column in nodes.T:
+                np.add.at(inward, column, area)
+                worn[column] = True
+        start += cells.shape[0]
+    node_idx = np.flatnonzero(worn)
+    normals = inward[node_idx]
+    return node_idx, normals / np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-30)
+
+
+def friction_path(increments: list[dict[str, Any]], rows: np.ndarray) -> np.ndarray:
+    """Contact pressure integrated over the slip path (MPa·mm) at the given result rows.
+
+    Each increment adds its mean pressure times the change of the slip vector
+    where the surfaces touch at both ends of it. The first one starts unloaded.
+    """
+    total = np.zeros(rows.size)
+    pressure = np.zeros(rows.size)
+    slip = np.zeros((rows.size, 2))
+    touching = np.ones(rows.size, dtype=bool)
+    for increment in increments:
+        fields = increment.get("contact_fields") or {}
+
+        def at_nodes(name: str) -> np.ndarray:
+            values = fields.get(name)
+            return np.zeros(rows.size) if values is None else np.nan_to_num(values[rows], nan=0.0)
+
+        new_pressure = np.maximum(at_nodes("contact_pressure_mpa"), 0.0)
+        new_slip = np.column_stack((at_nodes("contact_slip1_mm"), at_nodes("contact_slip2_mm")))
+        closed = new_pressure > 0.0
+        path = np.linalg.norm(new_slip - slip, axis=1)
+        total += np.where(closed & touching, 0.5 * (pressure + new_pressure) * path, 0.0)
+        pressure, slip, touching = new_pressure, new_slip, closed
+    return total
+
+
+def _worn_points(
+    points: np.ndarray, element_blocks: list[tuple[str, str, np.ndarray]],
+    node_idx: np.ndarray, moves: np.ndarray,
+) -> np.ndarray:
+    """Coordinates with the worn nodes moved and the other midside nodes kept between their corners."""
+    offset = np.zeros_like(points)
+    offset[node_idx] = moves
+    worn = np.zeros(points.shape[0], dtype=bool)
+    worn[node_idx] = True
+    for _etype, _elset, cells in element_blocks:
+        if cells.shape[1] == 10:
+            for mid, a, b in _TET10_SIDES:
+                free = ~worn[cells[:, mid]]
+                offset[cells[free, mid]] = 0.5 * (offset[cells[free, a]] + offset[cells[free, b]])
+    return points + offset
+
+
+def _tet_volumes(points: np.ndarray, corners: np.ndarray) -> np.ndarray:
+    a, b, c, d = (points[corners[:, k]] for k in range(4))
+    return np.einsum("ij,ij->i", np.cross(b - a, c - a), d - a) / 6.0
+
+
+@dataclass(frozen=True)
+class WearPart:
+    """A part of a Slip Wear model: its first node (0-based) and the axes nothing but contact holds."""
+
+    name: str
+    node_start: int
+    node_count: int
+    free_axes: tuple[int, ...] = ()
+
+
+def seating_shifts(
+    points: np.ndarray, parts: list[WearPart], sides: np.ndarray,
+    inward: np.ndarray, depth: np.ndarray, pressure: np.ndarray,
+) -> np.ndarray:
+    """Translation (mm) of every part that closes the worn gaps, along its free axes only.
+
+    The load pushes a loose part after the wear, but CalculiX rarely
+    converges from a part that floats over a gap. Where a part starts makes
+    no difference to its equilibrium, so it may start in touch. ``sides`` are
+    the (slave part, master part) indices of every worn node; the least
+    squares weigh each node by its contact pressure.
+    """
+    shifts = np.zeros((len(parts), 3))
+    unknowns = [(index, axis) for index, part in enumerate(parts) for axis in part.free_axes]
+    weight = np.sqrt(np.maximum(pressure, 0.0))
+    if not unknowns or not np.any(weight > 0.0):
+        return shifts
+    matrix = np.column_stack([
+        ((sides[:, 0] == index).astype(float) - (sides[:, 1] == index)) * inward[:, axis]
+        for index, axis in unknowns
+    ])
+    # Directions the surfaces hardly resist, such as sliding, stay at zero.
+    values = np.linalg.lstsq(matrix * weight[:, None], -depth * weight, rcond=0.05)[0]
+    for (index, axis), value in zip(unknowns, values):
+        shifts[index, axis] = value
+    return shifts
+
+
 def run_calculix_slip_wear(
     *,
     deck_builder,
-    wear_node_indices_0based: np.ndarray,
-    wear_inward_normals: np.ndarray,
-    wear_coefficient: float,
-    num_cycles: int = 3,
-    cycles_per_step: float = 1.0,
+    points: np.ndarray,
+    element_blocks: list[tuple[str, str, np.ndarray]],
+    interfaces: list[tuple[int, int, list[tuple[int, int]]]],
+    parts: list[WearPart],
+    wear_rate: float,
+    cycles: int = 5,
     config: ExternalRunConfig | None = None,
+    mesh: Any = None,
+    read_section_elements: bool = False,
 ) -> dict[str, Any]:
-    """Iterative Archard slip-wear solver loop (``dh = k * p_c * s_slip * N_sub``).
+    """Archard slip wear: solve, wear the contact surface, and solve the worn geometry again.
 
-    ``deck_builder(coords_offset)`` returns a valid CalculiX contact deck string
-    with ``*CONTACT FILE`` (``CDIS, CSTR``) using the updated worn geometry.
+    Every cycle removes ``wear_rate`` (mm²/N) times the contact pressure
+    integrated over the slip path of the step. ``deck_builder(points)``
+    returns the CalculiX input for the worn coordinates; it must request the
+    contact pressure and slip (``*CONTACT FILE`` with ``CDIS, CSTR``).
+    ``interfaces`` are the worn (slave) part, its counterpart (both indices
+    of ``parts``) and the worn element faces.
     """
-    n_iter = max(1, int(num_cycles))
-    k_archard = float(wear_coefficient)
-    if k_archard <= 0.0:
-        raise SolverBackendError("Wear coefficient must be positive.")
-    wear_nodes = np.asarray(wear_node_indices_0based, dtype=int)
-    normals = np.asarray(wear_inward_normals, dtype=float)
-    normals = normals / np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-30)
-
-    cumulative_depth = np.zeros(wear_nodes.size, dtype=float)
-    coord_offset: np.ndarray | None = None
-    cycle_history: list[dict[str, Any]] = []
-    last_result: dict[str, Any] = {}
-
-    for cycle in range(1, n_iter + 1):
-        deck = deck_builder(coord_offset)
-        last_result = run_calculix_multistep(deck, config=config)
-        nodes = last_result.get("nodes")
-        if coord_offset is None and nodes is not None:
-            coord_offset = np.zeros_like(nodes, dtype=float)
-        cpress = np.nan_to_num(last_result.get("contact_pressure_mpa", np.zeros(len(nodes))), nan=0.0)
-        cslip = np.nan_to_num(last_result.get("contact_slip_mm", np.zeros(len(nodes))), nan=0.0)
-        dh = k_archard * np.maximum(cpress[wear_nodes], 0.0) * np.maximum(cslip[wear_nodes], 0.0) * float(cycles_per_step)
-        cumulative_depth += dh
-        if coord_offset is not None:
-            coord_offset[wear_nodes] += dh[:, None] * normals
-        cycle_history.append(
-            {
-                "cycle": cycle,
-                "max_contact_pressure_mpa": float(np.max(cpress[wear_nodes])) if wear_nodes.size else 0.0,
-                "max_slip_mm": float(np.max(cslip[wear_nodes])) if wear_nodes.size else 0.0,
-                "step_max_wear_mm": float(np.max(dh)) if dh.size else 0.0,
-                "cumulative_max_wear_mm": float(np.max(cumulative_depth)) if cumulative_depth.size else 0.0,
-            }
+    if not (math.isfinite(wear_rate) and wear_rate > 0.0):
+        raise SolverBackendError("Slip Wear: the wear coefficient, hardness and scale must be above zero.")
+    if not interfaces:
+        raise SolverBackendError(
+            "Slip Wear needs a frictional contact interface between the parts. "
+            "Without friction CalculiX reports no slip."
         )
+    cycles = max(1, int(cycles))
+    points = np.asarray(points, dtype=float)
+    node_idx, inward = worn_surface(
+        points, element_blocks, [face for _slave, _master, faces in interfaces for face in faces]
+    )
+    sides = np.zeros((node_idx.size, 2), dtype=int)
+    for slave, master, faces in interfaces:
+        sides[np.isin(node_idx, worn_surface(points, element_blocks, faces)[0])] = slave, master
+    part_of_node = np.repeat(np.arange(len(parts)), [part.node_count for part in parts])
+    is_worn = np.zeros(points.shape[0], dtype=bool)
+    is_worn[node_idx] = True
+    corners = np.vstack([
+        cells[np.any(is_worn[cells[:, :4]], axis=1), :4]
+        for _etype, _elset, cells in element_blocks if cells.shape[1] in (4, 10)
+    ])
+    volumes = _tet_volumes(points, corners)
 
-    full_wear = np.zeros(len(last_result.get("nodes", ())), dtype=float)
-    if full_wear.size:
-        full_wear[wear_nodes] = cumulative_depth
-    last_result["wear_depth_mm"] = full_wear
-    last_result["peak_wear_depth_mm"] = float(np.max(cumulative_depth)) if cumulative_depth.size else 0.0
-    last_result["wear_history"] = cycle_history
-    return last_result
+    depth = np.zeros(node_idx.size)
+    current = points
+    shifts = np.zeros((len(parts), 3))
+    history: list[dict[str, float]] = []
+    notes: list[str] = []
+    result: dict[str, Any] = {}
+    solved_shifts = shifts
+    for cycle in range(1, cycles + 1):
+        try:
+            solved = run_calculix_multistep(
+                deck_builder(current), config, mesh=mesh, read_section_elements=read_section_elements
+            )
+        except SolverBackendError as exc:
+            if cycle == 1:
+                raise
+            raise SolverBackendError(f"Slip Wear cycle {cycle} of {cycles}: {exc}") from exc
+        if solved["external_status"] == "deck_written":
+            return solved
+        if solved["external_status"] != "completed":
+            result = result or solved
+            notes.append(f"Slip Wear cycle {cycle} of {cycles} did not converge; its wear is not included.")
+            break
+        result, solved_shifts = solved, shifts
+        rows = np.searchsorted(np.asarray(result["node_ids"]), node_idx + 1)
+        pressure = np.zeros(node_idx.size)
+        if "contact_pressure_mpa" in result:
+            pressure = np.nan_to_num(result["contact_pressure_mpa"][rows], nan=0.0)
+        # Wear evens the pressure out. When it peaks instead, the last cycle removed
+        # more than the parts deform, and the error grows with every further cycle.
+        if history and np.max(pressure) > 1.25 * history[-1]["max_contact_pressure_mpa"] > 0.0:
+            notes.append(
+                f"Slip Wear stopped at cycle {cycle} of {cycles}; the wear depth is that of {cycle - 1}. "
+                f"The peak contact pressure rose from {history[-1]['max_contact_pressure_mpa']:.3g} to "
+                f"{np.max(pressure):.3g} MPa, so one cycle removes too much material for a reliable result. "
+                "Lower the wear depth scale and use more cycles."
+            )
+            break
+        removed = wear_rate * friction_path(result.get("increments") or [], rows)
+        depth += removed
+        history.append({
+            "cycle": cycle,
+            "max_contact_pressure_mpa": float(np.max(pressure)),
+            "cycle_max_wear_mm": float(np.max(removed)),
+            "total_max_wear_mm": float(np.max(depth)),
+        })
+        shifts = seating_shifts(points, parts, sides, inward, depth, pressure)
+        current = _worn_points(points, element_blocks, node_idx, depth[:, None] * inward) + shifts[part_of_node]
+        if cycle < cycles and np.any(_tet_volumes(current, corners) / volumes < 0.2):
+            notes.append(
+                f"Slip Wear stopped after cycle {cycle} of {cycles}: a wear depth of {np.max(depth):.3g} mm "
+                "uses up the elements at the contact surface. Lower the wear per cycle or use larger elements."
+            )
+            break
+    if not np.any(depth > 0.0):
+        notes.append("The contact surfaces did not wear: no slip under pressure was found.")
+    for part, shift in zip(parts, solved_shifts):
+        distance = float(np.linalg.norm(shift))
+        if distance > 0.0:
+            notes.append(
+                f"{part.name} follows the wear: it started the last cycle {distance:.3g} mm closer to the "
+                "worn surface. The displacements do not include this."
+            )
+
+    wear = np.zeros(points.shape[0])
+    wear[node_idx] = depth
+    result.update(wear_depth=wear, max_wear_depth=float(np.max(depth)), wear_history=history)
+    result["warnings"].extend(notes)
+    return result
 
 
 __all__ = [
     "AnalysisStepSpec",
+    "WearPart",
     "STEP_TYPES",
     "build_multistep_deck",
     "emit_step_block",
     "run_calculix_multistep",
+    "friction_path",
     "run_calculix_slip_wear",
+    "seating_shifts",
+    "worn_surface",
 ]

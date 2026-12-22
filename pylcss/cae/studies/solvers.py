@@ -39,6 +39,19 @@ EQUATION_SOLVERS = (
 )
 CONTACT_FORMULATIONS = ("Surface-to-Surface", "Node-to-Surface", "Mortar")
 CONTACT_SURFACE_BEHAVIORS = ("Linear", "Hard", "Exponential", "Tabular", "Tied")
+# Settings of every contact interface of an assembly, beside its connection type,
+# friction and stiffness. Studies that solve an assembly declare all of them.
+CONTACT_OPTION_NAMES = (
+    "contact_formulation",
+    "contact_surface_behavior",
+    "contact_exponential_c0",
+    "contact_exponential_p0",
+    "contact_pressure_table",
+    "contact_small_sliding",
+    "contact_adjust",
+    "contact_gap_conductance",
+    "self_contact",
+)
 STEP_CONTROL_MODES = ("Program Controlled", "Manual")
 FEA_VISUALIZATIONS = (
     "Von Mises Stress",
@@ -61,6 +74,38 @@ INDUSTRIAL_HOURGLASS_IHQ = 4
 INDUSTRIAL_HOURGLASS_COEFFICIENT = 0.10
 
 CancelCallback = Callable[[], bool]
+
+
+def declare_contact_options(block: SettingsBlock) -> None:
+    """Declare the settings listed in ``CONTACT_OPTION_NAMES``."""
+    block.create_property("contact_formulation", "Surface-to-Surface", widget_type="combo", items=CONTACT_FORMULATIONS)
+    block.create_property("contact_surface_behavior", "Linear", widget_type="combo", items=CONTACT_SURFACE_BEHAVIORS)
+    # Exponential law: the pressure is p0 (MPa) at contact and 1 % of it at the clearance c0 (mm).
+    block.create_property("contact_exponential_c0", 1e-3, widget_type="float")
+    block.create_property("contact_exponential_p0", 1.0, widget_type="float")
+    # Tabular law: "pressure, overclosure" points in MPa and mm, separated by semicolons.
+    block.create_property("contact_pressure_table", "", widget_type="string")
+    block.create_property("contact_small_sliding", False, widget_type="bool")
+    block.create_property("contact_adjust", 0.0, widget_type="float")
+    block.create_property("contact_gap_conductance", 0.0, widget_type="float")
+    block.create_property("self_contact", False, widget_type="bool")
+
+
+def _pressure_table(text: Any) -> tuple[tuple[float, float], ...]:
+    """Points of a ``pressure, overclosure; ...`` table."""
+    points = []
+    for entry in str(text or "").split(";"):
+        if not entry.strip():
+            continue
+        try:
+            pressure, overclosure = (float(value) for value in entry.split(","))
+        except ValueError:
+            raise StudyError(
+                f"Connections: {entry.strip()!r} is not a pressure, overclosure point. "
+                "Write the table as 0, 0; 100, 0.001."
+            ) from None
+        points.append((pressure, overclosure))
+    return tuple(points)
 
 
 def _project_path(value: Any, project_dir: str | None) -> str | None:
@@ -140,12 +185,7 @@ class FEASolverSettings(SettingsBlock):
         self.create_property("connection_tolerance_mm", 0.25, widget_type="float")
         self.create_property("contact_friction", 0.15, widget_type="float")
         self.create_property("contact_stiffness", 0.0, widget_type="float")
-        self.create_property("contact_formulation", "Surface-to-Surface", widget_type="combo", items=CONTACT_FORMULATIONS)
-        self.create_property("contact_surface_behavior", "Linear", widget_type="combo", items=CONTACT_SURFACE_BEHAVIORS)
-        self.create_property("contact_small_sliding", False, widget_type="bool")
-        self.create_property("contact_adjust", 0.0, widget_type="float")
-        self.create_property("contact_gap_conductance", 0.0, widget_type="float")
-        self.create_property("self_contact", False, widget_type="bool")
+        declare_contact_options(self)
         # Per-pair overrides of the connection type:
         # [{"parts": [a, b], "type": "Bonded" | "Frictionless" | "Frictional"
         # | "None", "friction": mu}]. Other touching pairs use assembly_connection.
@@ -210,6 +250,41 @@ class FEASolverSettings(SettingsBlock):
         if ctrls:
             out["controls"] = ctrls
         return out
+
+    def procedures(self) -> frozenset[str]:
+        """The analysis type, or the step types of a Multi-Step analysis."""
+        analysis_type = str(self.get_property("analysis_type") or "Static Structural")
+        if analysis_type != "Multi-Step":
+            return frozenset({analysis_type})
+        return frozenset(
+            str(step.get("step_type") or "Static")
+            for step in self.get_property("analysis_steps") or []
+            if isinstance(step, dict)
+        )
+
+    def contact_options(self):
+        """The settings all contact interfaces share, for the CalculiX input."""
+        from pylcss.cae.solver_backends.calculix_assembly import ContactOptions
+
+        def number(name: str, label: str) -> float:
+            try:
+                return float(self.get_property(name) or 0.0)
+            except (TypeError, ValueError):
+                raise StudyError(f"Connections: {label} must be numeric.") from None
+
+        behavior = str(self.get_property("contact_surface_behavior") or "Linear")
+        return ContactOptions(
+            formulation=str(self.get_property("contact_formulation") or "Surface-to-Surface"),
+            behavior=behavior,
+            c0=number("contact_exponential_c0", "the clearance c0"),
+            p0=number("contact_exponential_p0", "the pressure p0"),
+            table=_pressure_table(self.get_property("contact_pressure_table")) if behavior == "Tabular" else (),
+            small_sliding=bool(self.get_property("contact_small_sliding")),
+            adjust=number("contact_adjust", "the initial gap adjust"),
+            gap_conductance=number("contact_gap_conductance", "the thermal gap conductance"),
+            self_contact=bool(self.get_property("self_contact")),
+            procedures=self.procedures(),
+        )
 
     def rename_contact_part(self, old: str, new: str) -> None:
         """Follow a part rename in the per-pair connections."""
@@ -376,6 +451,7 @@ def run_static(
             contact_pairs=_scoped_contact_pairs(
                 components, settings.get_property("contact_pairs") or [], selection_sets or {},
             ),
+            contact_options=settings.contact_options(),
             **common,
         )
     except SolverBackendError as exc:

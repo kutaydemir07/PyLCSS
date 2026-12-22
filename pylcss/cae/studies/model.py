@@ -856,6 +856,53 @@ class Study:
                     issues.append(f"{label}: the friction coefficient cannot be negative.")
         return types
 
+    @staticmethod
+    def _positive(value) -> bool:
+        """Whether a setting is a number above zero; text that is no number is reported elsewhere."""
+        try:
+            return 0.0 < float(value or 0.0) < float("inf")
+        except (TypeError, ValueError):
+            return False
+
+    def _has_frictional_contact(self, solver, conn_mode: str) -> bool:
+        return (conn_mode == "Frictional Contact" and self._positive(solver.get_property("contact_friction"))) or any(
+            pair.get("type") == "Frictional" and self._positive(pair.get("friction"))
+            for pair in solver.get_property("contact_pairs") or [] if isinstance(pair, dict)
+        )
+
+    def _slip_wear_issues(self, conn_mode: str) -> list[str]:
+        """What the Archard wear of a Slip Wear analysis cannot do without."""
+        issues = [
+            f"Solver: {label} must be above zero."
+            for name, label in (
+                ("slip_wear_cycles", "the number of wear cycles"),
+                ("slip_wear_coeff", "the Archard wear coefficient"),
+                ("slip_wear_hardness", "the surface hardness"),
+                ("slip_wear_scale", "the wear depth scale"),
+            )
+            if not self._positive(self.solver.get_property(name))
+        ]
+        if not self._has_frictional_contact(self.solver, conn_mode):
+            issues.append(
+                "Connections: Slip Wear needs frictional contact with a coefficient above zero. "
+                "Without friction CalculiX reports no slip."
+            )
+        return issues
+
+    def _contact_option_issues(self, conn_mode: str) -> list[str]:
+        """Contact settings CalculiX rejects or cannot solve together."""
+        from pylcss.cae.solver_backends.base import SolverBackendError
+
+        solver = self.solver.fea_solver_proxy() if self.kind in SHAPE_SIZE_KINDS else self.solver
+
+        friction = self._has_frictional_contact(solver, conn_mode)
+        try:
+            return [f"Connections: {text}" for text in solver.contact_options().problems(friction=friction)]
+        except StudyError as exc:
+            return [str(exc)]
+        except SolverBackendError as exc:
+            return [f"Connections: {exc}"]
+
     def _spot_weld_issues(self, issues: list[str]) -> None:
         """Check the spot-weld connections of a crash assembly."""
         import math as _math
@@ -1129,6 +1176,8 @@ class Study:
                 if str(self.solver.get_property("analysis_type") or "") not in FEA_ANALYSIS_TYPES:
                     issues.append("Solver: choose Static Structural or Modal as the analysis type.")
             conn_mode = str(self.solver.get_property("assembly_connection") or "Automatic Bonded")
+            if self.kind == "fea" and self.solver.get_property("analysis_type") == "Slip Wear":
+                issues.extend(self._slip_wear_issues(conn_mode))
             pair_types = set()
             if len(self.parts) > 1 and not modal:
                 pair_types = self._contact_pair_types(issues)
@@ -1172,6 +1221,7 @@ class Study:
                             issues.append("Connections: friction coefficient cannot be negative.")
                     except (TypeError, ValueError):
                         issues.append("Connections: friction coefficient must be numeric.")
+                issues.extend(self._contact_option_issues(conn_mode))
         if self.kind == "topopt":
             if any(s.get_property("support_type") == "Displacement" for s in active_supports):
                 issues.append("Topology optimization supports cannot prescribe a displacement.")

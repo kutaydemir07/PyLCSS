@@ -271,6 +271,109 @@ def _filter_opposing_contact_faces(
     return [face for face, ok in zip(src_faces, keep) if ok]
 
 
+def _self_contact_sides(
+    mesh: Any,
+    faces: list[tuple[int, int]],
+    tolerance: float,
+    *,
+    max_angle_deg: float = 60.0,
+) -> tuple[list[tuple[list[tuple[int, int]], list[tuple[int, int]]]], int]:
+    """Split the facing surfaces of one part into ``(master, slave)`` face lists.
+
+    CalculiX does not resolve a contact pair that names one surface twice: the
+    penalty formulations diverge and mortar contact converges without seeing
+    the contact. Each gap no wider than ``tolerance`` therefore becomes a pair
+    of separate surfaces. Two faces face each other when their outward normals
+    oppose and the gap lies outside the material, which rules out the two
+    sides of a thin wall. Also returns the number of faces left out because
+    their gap has no two distinct sides, as inside a closed bore.
+    """
+    import trimesh
+
+    if not faces:
+        return [], 0
+    triangles, normals = _outward_tet_face_geometry(mesh, faces)
+    _, cells = mesh_to_tet4(mesh, [])
+    elements, local = np.asarray(faces, dtype=int).T
+    corners = cells[elements[:, None], TET_FACE_CORNERS[local - 1]]
+    tree = trimesh.triangles.bounds_tree(triangles)
+    boxes = np.concatenate(
+        [triangles.min(axis=1) - tolerance, triangles.max(axis=1) + tolerance], axis=1
+    )
+    cos_limit = -math.cos(math.radians(max_angle_deg))
+    first, second = [], []
+    for index, box in enumerate(boxes):
+        near = np.fromiter(tree.intersection(box), dtype=int)
+        near = near[normals[near] @ normals[index] <= cos_limit]
+        near = near[~np.isin(corners[near], corners[index]).any(axis=1)]
+        first.append(np.full(near.size, index, dtype=int))
+        second.append(near)
+    source, target = np.concatenate(first), np.concatenate(second)
+    if not source.size:
+        return [], 0
+
+    # Nearest facing triangle of the centroid and of three interior points.
+    centroids = triangles.mean(axis=1)
+    samples = np.concatenate(
+        [centroids[:, None, :], 0.75 * triangles + 0.25 * centroids[:, None, :]], axis=1
+    )
+    facing: set[tuple[int, int]] = set()
+    for k in range(samples.shape[1]):
+        offset = trimesh.triangles.closest_point(triangles[target], samples[source, k]) - samples[source, k]
+        distance = np.linalg.norm(offset, axis=1)
+        outward = np.einsum("ij,ij->i", offset, normals[source]) >= -1e-6
+        valid = np.flatnonzero(outward & (distance <= tolerance + 1e-6))
+        valid = valid[np.lexsort((distance[valid], source[valid]))]
+        _, nearest = np.unique(source[valid], return_index=True)
+        facing.update(zip(source[valid[nearest]].tolist(), target[valid[nearest]].tolist()))
+
+    # Facing faces lie on opposite sides; smoothly connected neighbours on one side.
+    links: dict[int, list[tuple[int, int]]] = {face: [] for pair in facing for face in pair}
+    for a, b in facing:
+        links[a].append((b, 1))
+        links[b].append((a, 1))
+    edges: dict[tuple[int, int], list[int]] = {}
+    for face in links:
+        a, b, c = sorted(corners[face].tolist())
+        for edge in ((a, b), (b, c), (a, c)):
+            edges.setdefault(edge, []).append(face)
+    for shared in edges.values():
+        for a, b in zip(shared, shared[1:]):
+            if float(normals[a] @ normals[b]) > 0.7:
+                links[a].append((b, 0))
+                links[b].append((a, 0))
+
+    regions, left_out = [], 0
+    side: dict[int, int] = {}
+    for start in sorted(links):
+        if start in side:
+            continue
+        side[start] = 0
+        region, stack, consistent = [], [start], True
+        while stack:
+            face = stack.pop()
+            region.append(face)
+            for other, flip in links[face]:
+                if other not in side:
+                    side[other] = side[face] ^ flip
+                    stack.append(other)
+                elif side[other] != side[face] ^ flip:
+                    consistent = False
+        if not consistent:
+            left_out += len(region)
+            continue
+        # The coarser side is the master; a node may lie on one side only.
+        slave, master = sorted(
+            (sorted(face for face in region if side[face] == value) for value in (0, 1)),
+            key=len, reverse=True,
+        )
+        slave_nodes = np.unique(corners[slave])
+        master = [face for face in master if not np.isin(corners[face], slave_nodes).any()]
+        if master:
+            regions.append(([faces[face] for face in master], [faces[face] for face in slave]))
+    return regions, left_out
+
+
 def _automatic_tie_nodes(master, master_faces, secondary, secondary_faces, tolerance):
     """Scope an automatic tie to nearby secondary nodes, rather than whole bounding-box faces."""
     import trimesh
@@ -321,6 +424,126 @@ DEFAULT_PAIR_TYPE = {
     "Frictional Contact": "Frictional",
     "None (Disconnected)": "None",
 }
+
+
+# CalculiX *CONTACT PAIR type of each formulation name; one input file uses one type.
+CONTACT_PAIR_TYPES = {
+    "SURFACE TO SURFACE": "SURFACE TO SURFACE",
+    "NODE TO SURFACE": "NODE TO SURFACE",
+    "MORTAR": "MORTAR",
+    "LINMORTAR": "LINMORTAR",
+    "PGLINMORTAR": "PGLINMORTAR",
+    "SMALL SLIDING": "SURFACE TO SURFACE",
+}
+
+
+# Analysis and step types CalculiX solves with *STATIC, and those with a temperature field.
+STATIC_PROCEDURES = frozenset({"Static Structural", "Static", "Submodel"})
+THERMAL_PROCEDURES = frozenset({
+    "Heat Transfer", "Coupled Thermo-Mechanical", "Uncoupled Thermo-Mechanical",
+})
+
+
+def contact_pair_type(formulation: Any) -> str:
+    """The *CONTACT PAIR type of a formulation name such as ``Node-to-Surface``."""
+    name = str(formulation or "Surface-to-Surface").strip().upper().replace("-", " ")
+    if name not in CONTACT_PAIR_TYPES:
+        raise SolverBackendError(f"Unsupported contact formulation: {formulation!r}.")
+    return CONTACT_PAIR_TYPES[name]
+
+
+@dataclass(frozen=True)
+class ContactOptions:
+    """Settings of every contact interface; a named pair may override single values.
+
+    ``c0`` (mm) and ``p0`` (MPa) define the Exponential law, ``table`` holds the
+    (pressure, overclosure) points of the Tabular law. ``adjust`` closes initial
+    gaps up to that size (mm), zero leaves the geometry as it is.
+    ``gap_conductance`` (mW/mm²·K) acts only in a thermal analysis.
+    ``procedures`` are the analysis type or the step types of the model.
+    """
+
+    formulation: str = "Surface-to-Surface"
+    behavior: str = "Linear"
+    c0: float = 1e-3
+    p0: float = 1.0
+    table: tuple[tuple[float, float], ...] = ()
+    small_sliding: bool = False
+    adjust: float = 0.0
+    gap_conductance: float = 0.0
+    self_contact: bool = False
+    procedures: frozenset[str] = frozenset({"Static Structural"})
+
+    @property
+    def thermal(self) -> bool:
+        return bool(self.procedures & THERMAL_PROCEDURES)
+
+    def problems(self, *, friction: bool) -> list[str]:
+        """Combinations CalculiX rejects, ignores or fails to solve (checked with ccx 2.23)."""
+        found: list[str] = []
+        ccx_type = contact_pair_type(self.formulation)
+        mortar = "MORTAR" in ccx_type
+        law = str(self.behavior or "Linear").strip().capitalize()
+        if law not in {"Linear", "Hard", "Exponential", "Tabular", "Tied"}:
+            found.append(f"unsupported pressure-overclosure law {self.behavior!r}.")
+        for value, label in (
+            (self.adjust, "the initial gap adjust"),
+            (self.gap_conductance, "the thermal gap conductance"),
+        ):
+            if not math.isfinite(value) or value < 0.0:
+                found.append(f"{label} cannot be negative.")
+        if "Slip Wear" in self.procedures:
+            if mortar:
+                found.append(
+                    "Slip Wear needs another formulation: the slip CalculiX reports for Mortar "
+                    "contact is not the sliding distance."
+                )
+            if law == "Tied":
+                found.append("Slip Wear needs surfaces that slide. Choose another law than Tied.")
+            if self.adjust > 0.0:
+                found.append("the initial gap adjust would close the worn gap again. Turn it off for Slip Wear.")
+        elif mortar and not self.procedures <= STATIC_PROCEDURES:
+            found.append("Mortar contact works in static analyses only. Choose another formulation.")
+        if (
+            "Uncoupled Thermo-Mechanical" in self.procedures
+            and ccx_type == "SURFACE TO SURFACE"
+            and friction and law != "Tied"
+        ):
+            found.append(
+                "CalculiX crashes in an Uncoupled Thermo-Mechanical analysis with frictional "
+                "Surface-to-Surface contact. Choose Coupled Thermo-Mechanical or Node-to-Surface."
+            )
+        if law == "Tied" and ccx_type != "SURFACE TO SURFACE":
+            found.append("the Tied law needs the Surface-to-Surface formulation.")
+        if law == "Exponential":
+            if not all(math.isfinite(v) and v > 0.0 for v in (self.c0, self.p0)):
+                found.append("the Exponential law needs a clearance c0 and a pressure p0 above zero.")
+            if mortar:
+                found.append(
+                    "CalculiX does not solve the Exponential law with Mortar contact. "
+                    "Choose another law or formulation."
+                )
+        if law == "Tabular":
+            if ccx_type == "SURFACE TO SURFACE":
+                found.append(
+                    "CalculiX does not solve the Tabular law with the Surface-to-Surface "
+                    "formulation. Choose Node-to-Surface or Mortar."
+                )
+            pressures = [point[0] for point in self.table]
+            overclosures = [point[1] for point in self.table]
+            if (
+                len(self.table) < 2
+                or not all(math.isfinite(v) for v in (*pressures, *overclosures))
+                or any(b <= a for a, b in zip(overclosures, overclosures[1:]))
+                or any(b < a for a, b in zip(pressures, pressures[1:]))
+            ):
+                found.append(
+                    "the Tabular law needs at least two pressure, overclosure points in "
+                    "order of rising overclosure and without falling pressure."
+                )
+            if self.thermal and not self.gap_conductance > 0.0:
+                found.append("the Tabular law needs a thermal gap conductance in a thermal analysis.")
+        return found
 
 
 def _pair_key(first: str, second: str) -> frozenset[str]:
@@ -393,16 +616,22 @@ def _build_connections(
     contact_friction: float = 0.0,
     contact_stiffness: float = 0.0,
     contact_pairs: list[dict[str, Any]] | None = None,
+    contact_options: ContactOptions | None = None,
     sample_clearance: bool = False,
+    contact_sides: list[tuple[PartLayout, PartLayout, list[tuple[int, int]], float]] | None = None,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     """Tie or contact every touching component pair.
 
     ``connection_mode`` sets the type of the pairs that the search finds;
     ``contact_pairs`` overrides the type of named pairs, as Ansys contact
     regions do. A pair named there must touch within ``tolerance``.
+    ``contact_options`` holds the settings all contact interfaces share.
+    ``contact_sides`` receives the slave part, the master part, the slave
+    faces and the friction coefficient of every contact interface.
     """
     if len(parts) < 2:
         return [], []
+    options = contact_options or ContactOptions()
     default_type = DEFAULT_PAIR_TYPE.get(connection_mode)
     if default_type is None:
         raise SolverBackendError(
@@ -419,6 +648,15 @@ def _build_connections(
     default_mu = 0.0
     if default_type == "Frictional":
         default_mu = nonnegative_float(contact_friction, label="Contact friction coefficient")
+    uses_contact = default_type in ("Frictionless", "Frictional") or any(
+        o["type"] in ("Frictionless", "Frictional") for o in overrides.values()
+    )
+    if uses_contact:
+        problems = options.problems(
+            friction=default_mu > 0.0 or any(o["friction"] > 0.0 for o in overrides.values())
+        )
+        if problems:
+            raise SolverBackendError("Contact settings: " + " ".join(problems))
 
     ext_faces = {}
     bboxes = {}
@@ -453,6 +691,7 @@ def _build_connections(
         tabular_points: tuple[tuple[float, float], ...] = (),
         gap_conductance: float = 0.0,
         stick_slope: float = 0.0,
+        mortar: bool = False,
     ) -> str:
         k_val = float(stiffness) if float(stiffness or 0.0) > 0.0 else k_normal
         beh = str(behavior or "Linear").strip().upper()
@@ -469,7 +708,10 @@ def _build_connections(
             interactions[key_i] = name
             interaction_lines.append(f"*SURFACE INTERACTION, NAME={name}")
             if beh == "HARD":
-                interaction_lines.append("*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=HARD")
+                # Penalty contact replaces HARD by a stiff linear law. Mortar contact
+                # is truly hard when the interaction has no law at all.
+                if not mortar:
+                    interaction_lines.append("*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=HARD")
             elif beh == "EXPONENTIAL":
                 interaction_lines.append("*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=EXPONENTIAL")
                 interaction_lines.append(f"{float(c0) or 1e-3:.12g}, {float(p0) or 1.0:.12g}")
@@ -486,9 +728,10 @@ def _build_connections(
                     interaction_lines.append(f"{k_val:.12g}, {float(sinf):.12g}")
                 else:
                     interaction_lines.append(f"{k_val:.12g}")
-            if mu > 0.0:
+            if mu > 0.0 or beh == "TIED":
+                # A Tied law ignores the coefficient but needs the stick slope.
                 k_stick = float(stick_slope) if float(stick_slope or 0.0) > 0.0 else max(0.1 * k_val, 1e2)
-                interaction_lines.extend(["*FRICTION", f"{mu:.12g}, {k_stick:.12g}"])
+                interaction_lines.extend(["*FRICTION", f"{mu or 1.0:.12g}, {k_stick:.12g}"])
             if float(gap_conductance or 0.0) > 0.0:
                 interaction_lines.extend(["*GAP CONDUCTANCE", f"{float(gap_conductance):.12g}, 0.0"])
         return interactions[key_i]
@@ -499,6 +742,56 @@ def _build_connections(
     excluded: list[str] = []
     touching: set[frozenset[str]] = set()
     pair_index = 0
+    pair_types: set[str] = set()
+
+    def contact_pair(
+        surf_a: str, surf_b: str, mu: float, override: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Write the contact of slave ``surf_b`` on master ``surf_a``; return its report entries."""
+
+        def setting(name: str, default: Any) -> Any:
+            value = (override or {}).get(name)
+            return default if value is None else value
+
+        formulation = setting("formulation", options.formulation)
+        ccx_form = contact_pair_type(formulation)
+        pair_types.add(ccx_form)
+        behavior = str(setting("behavior", options.behavior) or "Linear")
+        conductance = setting("gap_conductance", options.gap_conductance if options.thermal else 0.0)
+        int_name = interaction(
+            mu,
+            behavior=behavior,
+            stiffness=float(setting("stiffness", 0.0)),
+            sinf=float(setting("sinf", 0.0)),
+            c0=float(setting("c0", options.c0)),
+            p0=float(setting("p0", options.p0)),
+            tabular_points=tuple(tuple(pt) for pt in setting("tabular_points", options.table)),
+            gap_conductance=float(conductance),
+            stick_slope=float(setting("stick_slope", 0.0)),
+            mortar="MORTAR" in ccx_form,
+        )
+        header = f"*CONTACT PAIR, INTERACTION={int_name}, TYPE={ccx_form}"
+        # Only node-to-face contact distinguishes small from large sliding.
+        named_small_sliding = str(formulation or "").strip().upper() == "SMALL SLIDING"
+        if named_small_sliding or (
+            bool(setting("small_sliding", options.small_sliding)) and ccx_form == "NODE TO SURFACE"
+        ):
+            header += ", SMALL SLIDING"
+        adjust = setting("adjust", options.adjust if options.adjust > 0.0 else False)
+        if adjust is not False:
+            header += f", ADJUST={tolerance if adjust is True else float(adjust):.12g}"
+        conn_lines.append(header)
+        conn_lines.append(f"{surf_b}, {surf_a}")
+        label = f"Frictional (mu={mu:g})" if mu > 0.0 else "Frictionless"
+        if behavior.strip().upper() == "TIED":
+            label = "Tied contact"
+        return {
+            "type": "frictional_contact" if mu > 0.0 else "frictionless_contact",
+            "label": label,
+            "friction": mu,
+            "formulation": ccx_form,
+        }
+
     for first_index, first in enumerate(parts):
         a_min, a_max = bboxes[first.token]
         for second in parts[first_index + 1 :]:
@@ -600,45 +893,12 @@ def _build_connections(
                 mu = 0.0
                 if pair_type == "Frictional":
                     mu = override["friction"] if override else default_mu
-                form_raw = str((override or {}).get("formulation") or "SURFACE TO SURFACE").strip().upper()
-                ccx_form = {
-                    "SURFACE TO SURFACE": "SURFACE TO SURFACE",
-                    "NODE TO SURFACE": "NODE TO SURFACE",
-                    "MORTAR": "MORTAR",
-                    "LINMORTAR": "LINMORTAR",
-                    "PGLINMORTAR": "PGLINMORTAR",
-                    "SMALL SLIDING": "SURFACE TO SURFACE",
-                }.get(form_raw, "SURFACE TO SURFACE")
-                small_sliding = bool((override or {}).get("small_sliding")) or form_raw == "SMALL SLIDING"
-                adjust_val = (override or {}).get("adjust")
-                int_name = interaction(
-                    mu,
-                    behavior=str((override or {}).get("behavior") or "Linear"),
-                    stiffness=float((override or {}).get("stiffness") or 0.0),
-                    sinf=float((override or {}).get("sinf") or 0.0),
-                    c0=float((override or {}).get("c0") or 0.0),
-                    p0=float((override or {}).get("p0") or 0.0),
-                    tabular_points=tuple(tuple(pt) for pt in ((override or {}).get("tabular_points") or ())),
-                    gap_conductance=float((override or {}).get("gap_conductance") or 0.0),
-                    stick_slope=float((override or {}).get("stick_slope") or 0.0),
-                )
-                cp_hdr = f"*CONTACT PAIR, INTERACTION={int_name}, TYPE={ccx_form}"
-                if small_sliding:
-                    cp_hdr += ", SMALL SLIDING"
-                if adjust_val is not None and adjust_val is not False:
-                    if isinstance(adjust_val, bool) and adjust_val:
-                        cp_hdr += f", ADJUST={tolerance:.12g}"
-                    else:
-                        cp_hdr += f", ADJUST={float(adjust_val):.12g}"
-                conn_lines.append(cp_hdr)
-                conn_lines.append(f"{surf_b}, {surf_a}")
                 report.update(
                     name=f"CNT_{master_part.token}_{slave_part.token}"[:72],
-                    type="frictional_contact" if mu > 0.0 else "frictionless_contact",
-                    label=f"Frictional (mu={mu:g})" if mu > 0.0 else "Frictionless",
-                    friction=mu,
-                    formulation=ccx_form,
+                    **contact_pair(surf_a, surf_b, mu, override),
                 )
+                if contact_sides is not None:
+                    contact_sides.append((slave_part, master_part, slave_faces, mu))
             reports.append(report)
 
     for key, override in overrides.items():
@@ -657,6 +917,54 @@ def _build_connections(
         )
     if excluded:
         warnings.append("No interface, as defined: " + "; ".join(excluded) + ".")
+    if uses_contact and options.self_contact:
+        left_out: list[str] = []
+        found_self_contact = False
+        for part in parts:
+            regions, skipped = _self_contact_sides(part.mesh, ext_faces[part.token], tolerance)
+            if skipped:
+                left_out.append(f"{part.name} ({skipped} faces)")
+            for master_faces, slave_faces in regions:
+                found_self_contact = True
+                pair_index += 1
+                surf_a = f"SA_{pair_index}_{part.token}"[:72]
+                surf_b = f"SB_{pair_index}_{part.token}"[:72]
+                for name, faces in ((surf_a, master_faces), (surf_b, slave_faces)):
+                    surface_lines.append(f"*SURFACE, NAME={name}, TYPE=ELEMENT")
+                    surface_lines.extend(f"{part.element_start + el + 1}, S{fid}" for el, fid in faces)
+                report = {
+                    "component_a": part.name,
+                    "component_b": part.name,
+                    "search_tolerance_mm": tolerance,
+                    "bounding_box_gap_mm": 0.0,
+                    "faces_a": len(master_faces),
+                    "faces_b": len(slave_faces),
+                    "scoped_parts": [],
+                    "review_status": "automatic_requires_review",
+                    "name": f"SELF_{pair_index}_{part.token}"[:72],
+                }
+                report.update(contact_pair(surf_a, surf_b, default_mu))
+                if contact_sides is not None:
+                    contact_sides.append((part, part, slave_faces, default_mu))
+                report["label"] = f"Self-contact, {report['label']}"
+                if sample_clearance:
+                    report.update(_sample_initial_clearance(part.mesh, master_faces, part.mesh, slave_faces, tolerance))
+                reports.append(report)
+        if not found_self_contact:
+            warnings.append(
+                f"Self-contact found no surfaces of one part facing each other within {tolerance:g} mm. "
+                "Increase the search tolerance if a wider gap can close."
+            )
+        if left_out:
+            warnings.append(
+                "Self-contact left out facing surfaces that have no two separate sides: "
+                + ", ".join(left_out) + "."
+            )
+    if len(pair_types) > 1:
+        raise SolverBackendError(
+            "CalculiX allows one contact formulation per model, but the pairs use "
+            + ", ".join(sorted(pair_types)) + "."
+        )
     if not reports:
         warnings.append(disconnected_warning)
         return [], []
@@ -1089,6 +1397,7 @@ def prepare_calculix_assembly(
     contact_friction: float = 0.0,
     contact_stiffness: float = 0.0,
     contact_pairs: list[dict[str, Any]] | None = None,
+    contact_options: ContactOptions | None = None,
     step_controls: dict[str, Any] | None = None,
     sample_clearance: bool = False,
 ) -> PreparedAssembly:
@@ -1189,6 +1498,7 @@ def prepare_calculix_assembly(
         contact_friction=contact_friction,
         contact_stiffness=contact_stiffness,
         contact_pairs=contact_pairs,
+        contact_options=contact_options,
         sample_clearance=sample_clearance,
     )
     connection_types = {report["type"] for report in connection_reports}
@@ -1527,6 +1837,7 @@ def assembly_result_summary(
 
 __all__ = [
     "CombinedMesh",
+    "ContactOptions",
     "DEFAULT_PAIR_TYPE",
     "PAIR_CONNECTION_TYPES",
     "PartLayout",

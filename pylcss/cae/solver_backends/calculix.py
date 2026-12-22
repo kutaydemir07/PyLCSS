@@ -22,6 +22,7 @@ from pylcss.cae.solver_backends.calculix_locale_fix import calculix_launch_path
 from pylcss.cae.solver_backends.calculix_loads import with_initial_temperature
 from pylcss.cae.solver_backends.calculix_runtime import calculix_thread_environment, model_node_count
 from pylcss.cae.solver_backends.calculix_assembly import (
+    ContactOptions,
     assembly_result_summary,
     prepare_calculix_assembly,
 )
@@ -435,6 +436,7 @@ def run_calculix_assembly(
     contact_friction: float = 0.0,
     contact_stiffness: float = 0.0,
     contact_pairs: list[dict[str, Any]] | None = None,
+    contact_options: ContactOptions | None = None,
     step_controls: dict[str, Any] | None = None,
 ) -> dict:
     """Write and optionally solve a bonded or contacting multi-component CalculiX model."""
@@ -458,6 +460,7 @@ def run_calculix_assembly(
         contact_friction=contact_friction,
         contact_stiffness=contact_stiffness,
         contact_pairs=contact_pairs,
+        contact_options=contact_options,
         step_controls=step_controls,
         sample_clearance=not config.run_solver,
     )

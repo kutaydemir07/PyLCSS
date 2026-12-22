@@ -63,6 +63,7 @@ from pylcss.cae.solver_backends.calculix_loads import (
 )
 from pylcss.cae.solver_backends.calculix_multistep import (
     AnalysisStepSpec,
+    WearPart,
     build_multistep_deck,
     run_calculix_multistep,
     run_calculix_slip_wear,
@@ -195,7 +196,7 @@ def thermal_reset_keywords(fragments: list[StepFragment]) -> list[str]:
 # Steps whose nodal forces are in static balance, so a support reaction
 # and the equilibrium of loads and reactions mean something.
 REACTION_STEP_TYPES = frozenset({
-    "Static", "Coupled Thermo-Mechanical", "Uncoupled Thermo-Mechanical", "Submodel",
+    "Static", "Coupled Thermo-Mechanical", "Uncoupled Thermo-Mechanical", "Submodel", "Slip Wear",
 })
 
 
@@ -528,8 +529,13 @@ def compile_and_run_calculix_study(
     settings: Any,
     cancel_callback: Any = None,
     job_name: str = "pylcss_calculix",
+    *,
+    contact_pairs: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Compile and solve any multi-step / multi-physics PyLCSS FEA Study on CalculiX."""
+    """Compile and solve any multi-step / multi-physics PyLCSS FEA Study on CalculiX.
+
+    ``contact_pairs`` are the pair overrides with their face selections resolved.
+    """
     warnings: list[str] = []
     model_space = str(getattr(study, "model_space", "3D") or "3D")
     analysis_type = str(settings.get_property("analysis_type") or "Static Structural")
@@ -624,12 +630,16 @@ def compile_and_run_calculix_study(
     submodel_specs: list[dict[str, Any]] = []
     has_radiation = False
     has_contact = False
+    conn_reports: list[dict[str, Any]] = []
+    contact_sides: list[tuple[PartLayout, PartLayout, list[tuple[int, int]], float]] = []
 
     # 2. Automatic multi-part connections (ties / contact)
     if len(layouts) > 1:
         conn_mode = str(settings.get_property("assembly_connection") or "Automatic Bonded")
-        if conn_mode != "None (Disconnected)":
+        contact_pairs = contact_pairs or []
+        if conn_mode != "None (Disconnected)" or any(pair.get("type") != "None" for pair in contact_pairs):
             raw_tol = settings.get_property("connection_tolerance_mm")
+            contact_options = settings.contact_options()
             conn_lines, conn_reports = _build_connections(
                 layouts,
                 tolerance=0.25 if raw_tol is None else float(raw_tol),
@@ -637,10 +647,16 @@ def compile_and_run_calculix_study(
                 warnings=warnings,
                 contact_friction=float(settings.get_property("contact_friction") or 0.0),
                 contact_stiffness=float(settings.get_property("contact_stiffness") or 0.0),
-                contact_pairs=settings.get_property("contact_pairs") or [],
+                contact_pairs=contact_pairs,
+                contact_options=contact_options,
+                contact_sides=contact_sides,
             )
             extra_model_lines.extend(conn_lines)
             has_contact = any(r.get("type") != "bonded_tie" for r in conn_reports)
+            if has_contact and contact_options.thermal and not contact_options.gap_conductance > 0.0:
+                warnings.append(
+                    "No heat flows through the contact interfaces: the thermal gap conductance is off."
+                )
 
     # 3. Coordinate Systems & Reference Points
     for cs in getattr(study, "coordinate_systems", ()) or ():
@@ -777,6 +793,8 @@ def compile_and_run_calculix_study(
     load_parts: list[int] = []
     transformed_nodes: set[int] = set()
     node_transforms: dict[int, np.ndarray] = {}
+    # Global axes in which something other than contact holds each part.
+    held_axes: list[set[int]] = [set() for _ in components]
 
     for idx, sup in enumerate(supports, start=1):
         pidx, nids = _resolve_nodes_global(sup, components, node_offsets, warnings, label=f"Support {idx}")
@@ -794,6 +812,8 @@ def compile_and_run_calculix_study(
             node_sets[set_name] = nids
             frag.boundary_blocks.append(emit_temperature_bc(set_name, float(sup.get("temperature", 20.0)), amplitude=amp))
             continue
+        if stype_low in ("submodel", "compression-only", "compression_only") or is_elastic_support(sup):
+            held_axes[pidx].update(range(3))
         if stype_low == "submodel":
             node_sets[set_name] = nids
             gfrd = str(sup.get("submodel_global_frd") or settings.get_property("submodel_global_frd") or "").strip()
@@ -853,6 +873,7 @@ def compile_and_run_calculix_study(
 
         node_sets[set_name] = nids
         fixed_dofs, transform_spec = constraint_transform_spec(sup, geoms, f"Support {idx}")
+        held_axes[pidx].update(fixed_dofs if transform_spec is None else range(3))
         if part_section_kinds[pidx] in ("shell", "beam"):
             if stype_low == "fixed":
                 fixed_dofs = [0, 1, 2, 3, 4, 5]
@@ -1272,6 +1293,7 @@ def compile_and_run_calculix_study(
                     pretension_actions=pt_actions,
                     submodel_bcs=submodel_bcs,
                     binary_output=binary_out,
+                    contact_outputs=["CDIS", "CSTR"] if stype == "Slip Wear" else [],
                     section_prints=sec_prints,
                     node_prints=node_prints,
                     element_prints=elem_prints,
@@ -1313,58 +1335,83 @@ def compile_and_run_calculix_study(
     if bool(settings.get_property("allow_partial_results")):
         config.allow_partial_results = True
 
-    if analysis_type == "Slip Wear":
-        wear_res = run_calculix_slip_wear(
-            points=combined_pts,
+    def deck_for(points: np.ndarray) -> str:
+        return build_multistep_deck(
+            points=points,
             element_blocks=element_blocks,
             materials=materials_spec,
-            step_template=steps[0],
-            config=config,
-            wear_cycles=int(settings.get_property("slip_wear_cycles") or 5),
-            wear_coefficient=float(settings.get_property("slip_wear_coeff") or 1e-8),
-            hardness=float(settings.get_property("slip_wear_hardness") or 1.0),
-            wear_scale=float(settings.get_property("slip_wear_scale") or 1.0),
+            steps=steps,
+            heading=f"PyLCSS CalculiX ({analysis_type})",
             node_sets=node_sets,
             surfaces=surfaces,
-            extra_model_lines=extra_model_lines,
+            amplitudes=getattr(study, "amplitudes", None) or None,
+            initial_temperature=("NALL", float(init_temp)) if init_temp is not None else None,
+            initial_velocities=init_vels or None,
+            physical_constants={"absolute_zero": -273.15, "stefan_boltzmann": 5.670374419e-11} if has_radiation else None,
+            submodel_specs=submodel_specs or None,
+            extra_model_lines=extra_model_lines or None,
+            output_3d=output_3d,
+            keyword_edits=getattr(study, "keyword_edits", None) or None,
         )
-        wear_res["mesh"] = viewer_mesh
-        wear_res["analysis_type"] = analysis_type
-        wear_res["visualization_mode"] = "Wear Depth"
-        return wear_res
 
-    deck = build_multistep_deck(
-        points=combined_pts,
-        element_blocks=element_blocks,
-        materials=materials_spec,
-        steps=steps,
-        heading=f"PyLCSS CalculiX ({analysis_type})",
-        node_sets=node_sets,
-        surfaces=surfaces,
-        amplitudes=getattr(study, "amplitudes", None) or None,
-        initial_temperature=("NALL", float(init_temp)) if init_temp is not None else None,
-        initial_velocities=init_vels or None,
-        physical_constants={"absolute_zero": -273.15, "stefan_boltzmann": 5.670374419e-11} if has_radiation else None,
-        submodel_specs=submodel_specs or None,
-        extra_model_lines=extra_model_lines or None,
-        output_3d=output_3d,
-        keyword_edits=getattr(study, "keyword_edits", None) or None,
-    )
-
-    res = run_calculix_multistep(
-        deck,
-        config,
-        mesh=viewer_mesh,
-        read_section_elements=output_3d,
-    )
+    if analysis_type == "Slip Wear":
+        worn = [(slave, master, faces) for slave, master, faces, friction in contact_sides if friction > 0.0]
+        index_of = {offset: index for index, offset in enumerate(node_offsets)}
+        # Joints, couplings and springs may hold any part; bonds and other contacts hold the parts they join.
+        if any("Mass" not in str(cst.get("type") or "") for cst in getattr(study, "constraints", ()) or ()):
+            held_axes = [{0, 1, 2} for _ in components]
+        for report in conn_reports:
+            if report["type"] != "frictional_contact":
+                for index, comp in enumerate(components):
+                    if comp["name"] in (report["component_a"], report["component_b"]):
+                        held_axes[index].update(range(3))
+        coefficient, hardness, scale = (
+            float(settings.get_property(name) or 0.0)
+            for name in ("slip_wear_coeff", "slip_wear_hardness", "slip_wear_scale")
+        )
+        res = run_calculix_slip_wear(
+            deck_builder=deck_for,
+            points=combined_pts,
+            element_blocks=element_blocks,
+            interfaces=[
+                (index_of[slave.node_start], index_of[master.node_start],
+                 [(slave.element_start + el, fid) for el, fid in faces])
+                for slave, master, faces in worn
+            ],
+            parts=[
+                WearPart(str(comp["name"]), start, end - start, tuple(sorted({0, 1, 2} - held)))
+                for comp, start, end, held in zip(
+                    components, node_offsets, [*node_offsets[1:], n_total_nodes], held_axes
+                )
+            ],
+            wear_rate=coefficient * scale / hardness if hardness > 0.0 else 0.0,
+            cycles=int(settings.get_property("slip_wear_cycles") or 1),
+            config=config,
+            mesh=viewer_mesh,
+            read_section_elements=output_3d,
+        )
+        names = ", ".join(dict.fromkeys(slave.name for slave, _master, _faces in worn))
+        warnings.append(f"Slip Wear removes material from the contact surfaces of {names} only.")
+    else:
+        res = run_calculix_multistep(
+            deck_for(combined_pts),
+            config,
+            mesh=viewer_mesh,
+            read_section_elements=output_3d,
+        )
     res["analysis_type"] = analysis_type
     res["visualization_mode"] = str(settings.get_property("visualization") or (
         "Temperature" if analysis_type == "Heat Transfer" else "Von Mises Stress"
     ))
+    if "wear_depth" in res:
+        res["visualization_mode"] = "Wear Depth"
     res.setdefault("warnings", []).extend(warnings)
 
     # Slice nodal fields to viewer mesh size if auxiliary solver nodes were added
-    for key in ("stress", "temperature", "heat_flux_mag", "equiv_strain", "plastic_strain", "reaction_heat_flux"):
+    for key in (
+        "stress", "temperature", "heat_flux_mag", "equiv_strain", "plastic_strain", "reaction_heat_flux",
+        "contact_pressure_mpa", "contact_opening_mm", "contact_shear_mpa", "contact_slip_mm",
+    ):
         val = res.get(key)
         if isinstance(val, np.ndarray) and val.shape[0] > n_total_nodes:
             res[key] = val[:n_total_nodes]

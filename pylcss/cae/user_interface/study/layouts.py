@@ -12,6 +12,7 @@ from pylcss.cae.studies.materials import (
     directional_temperature_table,
     temperature_table,
 )
+from pylcss.cae.solver_backends.calculix_assembly import THERMAL_PROCEDURES
 from pylcss.cae.studies.settings import StudyError
 from pylcss.cae.studies.model import Study
 
@@ -828,10 +829,17 @@ def fea_solver_layout(study: Study) -> list:
         Field("coriolis", "Coriolis gyroscopic forces", comp_freq),
         Field("submodel_global_frd", "Global FRD path", submod),
         Field("submodel_step", "Global FRD step", submod, minimum=1),
-        Field("slip_wear_cycles", "Wear cycles", wear, minimum=1, maximum=500),
-        Field("slip_wear_coeff", "Archard wear coeff k", wear, minimum=0.0),
-        Field("slip_wear_hardness", "Surface hardness H", wear, minimum=0.0),
-        Field("slip_wear_scale", "Wear depth scale", wear, minimum=0.0),
+        Field("slip_wear_cycles", "Wear cycles", wear, minimum=1, maximum=500,
+              tooltip="Number of solves. After each one the contact surface is worn, and the next "
+                      "solve starts from the worn geometry."),
+        Field("slip_wear_coeff", "Archard wear coeff k", wear, minimum=0.0,
+              tooltip="Dimensionless. The wear depth is k / H times the contact pressure integrated "
+                      "over the sliding distance of the step."),
+        Field("slip_wear_hardness", "Surface hardness H (MPa)", wear, minimum=0.0,
+              tooltip="Hardness of the worn surface. Leave it at 1 to enter k as a specific wear rate in mm²/N."),
+        Field("slip_wear_scale", "Wear depth scale", wear, minimum=0.0,
+              tooltip="Load cycles that one wear cycle stands for: its wear depth is multiplied by this. "
+                      "Too large a value makes the pressure jump from cycle to cycle."),
     ]
     fields.append(Section("Steps", [
         Field("analysis_steps", "Steps",
@@ -996,6 +1004,13 @@ def connections_layout(study: Study) -> list:
             or bool(pair_types(block) - {"None"})
         )
 
+    def law(*names):
+        return lambda block: contact(block) and block.get_property("contact_surface_behavior") in names
+
+    def thermal(block):
+        procedures = getattr(block, "procedures", None)
+        return contact(block) and callable(procedures) and bool(procedures() & THERMAL_PROCEDURES)
+
     return [
         Field("assembly_connection", "Connection type",
               tooltip="How touching parts are joined where no pair override applies."),
@@ -1004,14 +1019,18 @@ def connections_layout(study: Study) -> list:
         Field("contact_friction", "Friction coefficient",
               lambda block: block.get_property("assembly_connection") == "Frictional Contact",
               minimum=0.0),
-        Field("contact_stiffness", "Contact stiffness (N/mm³)", contact, minimum=0.0,
+        Field("contact_stiffness", "Contact stiffness (N/mm³)", law("Linear", "Tied"), minimum=0.0,
               special_zero="Automatic"),
         Section("Advanced Contact Settings", [
             Field("contact_formulation", "Formulation", contact),
             Field("contact_surface_behavior", "Pressure-overclosure law", contact),
-            Field("contact_small_sliding", "Small sliding", contact),
+            Field("contact_exponential_c0", "Clearance c0 (mm)", law("Exponential"), minimum=0.0),
+            Field("contact_exponential_p0", "Contact pressure p0 (MPa)", law("Exponential"), minimum=0.0),
+            Field("contact_pressure_table", "Pressure, overclosure table (MPa, mm)", law("Tabular")),
+            Field("contact_small_sliding", "Small sliding",
+                  lambda block: contact(block) and block.get_property("contact_formulation") == "Node-to-Surface"),
             Field("contact_adjust", "Initial gap adjust (mm)", contact, minimum=0.0, special_zero="Off"),
-            Field("contact_gap_conductance", "Thermal gap conductance", contact, minimum=0.0, special_zero="Off"),
+            Field("contact_gap_conductance", "Thermal gap conductance (mW/mm²·K)", thermal, minimum=0.0, special_zero="Off"),
             Field("self_contact", "Self-contact", contact),
         ], visible=contact, collapsed=True),
         Field("contact_pairs", "Pair overrides",

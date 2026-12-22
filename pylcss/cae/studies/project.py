@@ -18,6 +18,7 @@ from pathlib import Path
 
 from .model import STUDY_KINDS, STUDY_SHORT_NAMES, Study
 from .settings import StudyError
+from .solvers import CONTACT_OPTION_NAMES
 
 PROJECT_FORMAT = "pylcss-cae-project"
 PROJECT_VERSION = 1
@@ -122,6 +123,7 @@ def derive_study(source: Study, kind: str, name: str | None = None) -> tuple[Stu
             "connection_tolerance_mm",
             "contact_friction",
             "contact_stiffness",
+            *CONTACT_OPTION_NAMES,
             "contact_pairs",
         ):
             val = source.solver.get_property(key)
