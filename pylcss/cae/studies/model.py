@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator
+from typing import TYPE_CHECKING, Any, Iterator
 
 from .conditions import (
     FACE_ONLY_LOAD_TYPES,
@@ -32,6 +32,9 @@ from .meshing import BeamSectionSettings, MeshSettings, SECTION_MESH_TYPES, Shel
 from .selection import SelectionSettings
 from .settings import SettingsBlock, StudyError
 from .solvers import CrashSolverSettings, FEASolverSettings
+
+if TYPE_CHECKING:
+    from .runner import StudyResult
 
 STUDY_FORMAT = "pylcss-study"
 STUDY_VERSION = 1
@@ -1648,14 +1651,25 @@ class Study:
         study.set_project_dir(project_dir)
         return study
 
-    def save(self, path: str | Path) -> Path:
+    def save(self, path: str | Path, *, result: StudyResult | None = None, active_case: str | None = None) -> Path:
         target = Path(path)
         if target.suffix.lower() != STUDY_SUFFIX:
             target = target.with_suffix(STUDY_SUFFIX)
-        text = json.dumps(self.to_dict(), indent=2, ensure_ascii=False)
+        data = self.to_dict()
+        if result is not None:
+            from .result_storage import encode_result
+
+            if result.kind != self.kind:
+                raise StudyError("The result belongs to a different study type.")
+            data["result"] = encode_result(result, active_case)
         temporary = target.with_name(target.name + ".tmp")
-        temporary.write_text(text + "\n", encoding="utf-8")
-        temporary.replace(target)
+        try:
+            with temporary.open("w", encoding="utf-8") as stream:
+                json.dump(data, stream, indent=2, ensure_ascii=False)
+                stream.write("\n")
+            temporary.replace(target)
+        finally:
+            temporary.unlink(missing_ok=True)
         self.set_project_dir(str(target.resolve().parent))
         return target
 

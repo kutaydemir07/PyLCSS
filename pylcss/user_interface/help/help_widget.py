@@ -107,7 +107,8 @@ pip install -e ".[mdao,cae]"</pre>
 <h2>MDAO Project Folder</h2>
 <p>In MDAO, select <b>File &rarr; Save Project</b>. This creates a folder named after the product and saves Modeling, Surrogates, Solution Space, Optimization, and Sensitivity state. Select <b>File &rarr; Load Project</b> to restore the project folder.</p>
 <h2>CAE Study Files</h2>
-<p>A CAE study (FEA, crash, topology optimization or lattice infill) is saved as one <code>.study</code> file holding its parts, mesh, supports, loads and solver settings. Geometry files it references are stored relative to the study file, so keep them together when moving a project. Results are not saved in the study; run it again or use <b>File &rarr; Export Results</b>.</p>
+<p>After a successful run, use <b>Ctrl+S</b> to save the setup and results together in the <code>.study</code> file. Reopening the file shows the saved results. Keep any referenced geometry files with the study. Older files that contain only the setup need one run and a save to include results.</p>
+<p>Use <b>Ctrl+Z</b> to undo a study edit and <b>Ctrl+Y</b> to redo it. Each open study has its own edit history. Changing analysis inputs clears the current results. Undoing those changes can restore the latest solution.</p>
 <h2>Combined Workflows</h2>
 <p>Load the project folder in MDAO. MDAO models call CAE studies by their <code>.study</code> path; select <b>Open</b> on the CAE toolbar and choose that file to edit the study.</p>
 <h2>Computed Results Export</h2>

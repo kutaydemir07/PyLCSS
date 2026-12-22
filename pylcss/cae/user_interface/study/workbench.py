@@ -10,6 +10,7 @@ type lists only the items it needs, in the order they are filled in.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from tempfile import TemporaryDirectory
@@ -34,6 +35,7 @@ from pylcss.cae.studies.model import (
     STUDY_SUFFIX,
     Part,
     Study,
+    read_study_file,
 )
 from pylcss.cae.studies.project import (
     OPEN_FILE_FILTER,
@@ -94,6 +96,12 @@ _KIND_ICON = {"fea": "fa5s.clipboard-list", "crash": "fa5s.car-crash",
               "size_opt": "fa5s.sliders-h", "lattice": "fa5s.border-all"}
 
 
+@dataclass(frozen=True)
+class _Revision:
+    setup: str
+    solution: int | None
+
+
 @dataclass(eq=False)
 class _Session:
     """One open study of the project and what the workbench holds for it."""
@@ -108,6 +116,41 @@ class _Session:
     mesh_reference: dict[str, Any] | None = None
     verification_report: dict[str, Any] | None = None
     hidden_geometry_parts: set[str] = field(default_factory=set)
+    undo_stack: list[_Revision] = field(default_factory=list)
+    redo_stack: list[_Revision] = field(default_factory=list)
+    revision: _Revision = field(init=False)
+    saved_revision: _Revision | None = field(init=False)
+    solution_number: int = field(init=False, default=0)
+    last_solution: StudyResult | None = field(init=False)
+    last_case: str | None = field(init=False)
+
+    def __post_init__(self):
+        self.last_solution = self.result
+        self.last_case = self.active_case
+        self.revision = self.snapshot(self.result)
+        self.saved_revision = None if self.modified else self.revision
+
+    def snapshot(self, result: StudyResult | None) -> _Revision:
+        # Deep snapshot of the setup only. Retain at most one solve per session,
+        # even when undoing many edits to a model with a large crash history.
+        return _Revision(json.dumps(self.study.to_dict()), self.solution_number if result is not None else None)
+
+    def record_edit(self, result: StudyResult | None) -> None:
+        revision = self.snapshot(result)
+        if revision != self.revision:
+            self.undo_stack.append(self.revision)
+            del self.undo_stack[:-50]
+            self.redo_stack.clear()
+            self.revision = revision
+
+    def solved(self, result: StudyResult, case: str | None) -> None:
+        self.solution_number += 1
+        self.last_solution = self.result = result
+        self.last_case = self.active_case = case
+        # A run can resolve automatic solver settings. These are part of
+        # the current setup, not another user edit.
+        self.revision = self.snapshot(result)
+        self.redo_stack.clear()
 
 
 class StudyWorkbench(QtWidgets.QMainWindow):
@@ -235,6 +278,10 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         bar.addAction(_icon("fa5s.folder-open"), "Open", self._open_project)
         bar.addAction(_icon("fa5s.book-open"), "Examples", self._open_example)
         self.save_action = bar.addAction(_icon("fa5s.save"), "Save", self._save_project)
+        self.undo_action = bar.addAction(_icon("fa5s.undo"), "Undo", self.undo)
+        self.undo_action.setShortcut("Ctrl+Z")
+        self.redo_action = bar.addAction(_icon("fa5s.redo"), "Redo", self.redo)
+        self.redo_action.setShortcut("Ctrl+Y")
         bar.addSeparator()
         self.run_action = bar.addAction(_icon("fa5s.play", "#4caf50"), "Run", self.run_study)
         self.run_action.setShortcut("F5")
@@ -392,10 +439,13 @@ class StudyWorkbench(QtWidgets.QMainWindow):
 
     def _set_study(self, study: Study | None, path: str | None) -> None:
         """Replace the open project by *study* alone (or by nothing)."""
-        self.sessions = [] if study is None else [_Session(study, path)]
+        self._replace_project(_Session(study, path) if study is not None else None)
+
+    def _replace_project(self, session: _Session | None) -> None:
+        self.sessions = [] if session is None else [session]
         self.project_file = None
         self._project_modified = False
-        self._activate(self.sessions[0] if self.sessions else None)
+        self._activate(session)
 
     def _stash_session(self) -> None:
         """Keep the shown study's result and state in its session."""
@@ -411,6 +461,8 @@ class StudyWorkbench(QtWidgets.QMainWindow):
 
     def _activate(self, session: _Session | None) -> None:
         """Show *session*'s study with the result and outline item it had."""
+        if hasattr(self, "_preview_timer"):
+            self._preview_timer.stop()
         self._end_pick_session()
         self._close_crash_curves()
         self._study_generation += 1
@@ -423,6 +475,9 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         self.study = study
         self.current_file = session.path if session is not None else None
         self.result = session.result if session is not None else None
+        if study is not None and study.kind in {"topopt", "lattice"} and self.result and self.result.primary:
+            study.solver._last_result = self.result.primary
+            study.solver._last_structure_options = self.result.primary.get("structure_options")
         self.active_case = session.active_case if session is not None else None
         self.cache = session.cache if session is not None else GeometryCache()
         self._modified = bool(session.modified) if session is not None else False
@@ -491,16 +546,16 @@ class StudyWorkbench(QtWidgets.QMainWindow):
             self.switch_study(open_session)
             return
         try:
-            study = Study.load(resolved)
+            session = self._read_session(resolved)
         except (OSError, StudyError, ValueError) as exc:
             QtWidgets.QMessageBox.warning(self, "Add Study", f"Could not open {Path(path).name}:\n{exc}")
             return
-        if not self._confirm_code(study, resolved):
+        if session is None:
             return
         if self.study is None:
-            self._set_study(study, resolved)
+            self._replace_project(session)
         else:
-            self._add_session(_Session(study, resolved))
+            self._add_session(session)
 
     def remove_from_project(self, session: _Session) -> None:
         if session not in self.sessions or len(self.sessions) < 2:
@@ -572,12 +627,12 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         sessions, problems = [], []
         for study_path in study_paths:
             try:
-                study = Study.load(study_path)
+                session = self._read_session(study_path)
             except (OSError, StudyError, ValueError) as exc:
                 problems.append(f"{study_path.name}: {exc}")
                 continue
-            if self._confirm_code(study, str(study_path)):
-                sessions.append(_Session(study, str(study_path)))
+            if session is not None:
+                sessions.append(session)
         if not sessions:
             QtWidgets.QMessageBox.warning(self, "Open Project", "The project has no study that could be opened.\n\n"
                                           + "\n".join(problems))
@@ -602,15 +657,35 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         if path is not None:
             self.load_study_file(str(path))
 
+    def _read_session(self, path: str | Path) -> _Session | None:
+        source = Path(path).resolve()
+        data = read_study_file(source)
+        study = Study.from_dict(data, str(source.parent))
+        if not self._confirm_code(study, str(source)):
+            return None
+        if "result" in data:
+            from pylcss.cae.studies.result_storage import decode_result
+
+            try:
+                result, case = decode_result(data["result"], study.kind)
+                return _Session(study, str(source), result, case, key=("results", None))
+            except Exception as exc:
+                logger.warning("Cannot restore results from %s", source, exc_info=True)
+                QtWidgets.QMessageBox.warning(
+                    self, "Open Study", f"{source.name} opened without its saved results.\n{exc}",
+                )
+        return _Session(study, str(source))
+
     def load_study_file(self, path: str) -> bool:
         try:
-            study = Study.load(path)
+            session = self._read_session(path)
         except (OSError, StudyError, ValueError) as exc:
             QtWidgets.QMessageBox.warning(self, "Open Study", f"Could not open {Path(path).name}:\n{exc}")
             return False
-        if not self._confirm_code(study, path):
+        if session is None:
             return False
-        self._set_study(study, str(Path(path).resolve()))
+        study = session.study
+        self._replace_project(session)
         self.timeline.add_event(f"Opened {path}")
         self.statusBar().showMessage(f"Opened {Path(path).name}")
         notes = list(getattr(study, "load_notes", []) or [])
@@ -662,8 +737,8 @@ class StudyWorkbench(QtWidgets.QMainWindow):
     def _write(self, path: str) -> bool:
         old_dir = self.study.project_dir
         try:
-            target = self.study.save(path)
-        except OSError as exc:
+            target = self.study.save(path, result=self.result, active_case=self.active_case)
+        except (OSError, ValueError, TypeError, RuntimeError) as exc:
             QtWidgets.QMessageBox.critical(self, "Save Study", f"Could not save:\n{exc}")
             return False
         self.current_file = str(target.resolve())
@@ -672,6 +747,7 @@ class StudyWorkbench(QtWidgets.QMainWindow):
             self.cache.clear()
         self._modified = False
         self._stash_session()
+        self._session.saved_revision = self._session.revision
         if self.project_file and all(session.path for session in self.sessions):
             self._write_project_file(self.project_file)
         self._update_title()
@@ -693,18 +769,20 @@ class StudyWorkbench(QtWidgets.QMainWindow):
             if not path:
                 return False
         try:
-            target = session.study.save(path)
-        except OSError as exc:
+            target = session.study.save(path, result=session.result, active_case=session.active_case)
+        except (OSError, ValueError, TypeError, RuntimeError) as exc:
             QtWidgets.QMessageBox.critical(self, "Save Study", f"Could not save:\n{exc}")
             return False
         session.path = str(target.resolve())
         session.modified = False
+        session.saved_revision = session.revision
         return True
 
     def save_project_file(self) -> bool:
         """Save every study of the project and the project file listing them."""
         if not self.sessions:
             return False
+        flush_pending_edits(self)
         self._stash_session()
         for session in self.sessions:
             if (session.modified or not session.path) and not self._save_session(session):
@@ -746,7 +824,61 @@ class StudyWorkbench(QtWidgets.QMainWindow):
     def load_project(self) -> None:
         self._open_project()
 
+    def undo(self) -> None:
+        self._move_history(redo=False)
+
+    def redo(self) -> None:
+        self._move_history(redo=True)
+
+    def _move_history(self, *, redo: bool) -> None:
+        session = self._session
+        if session is None or self.worker is not None or self._active_topopt_subworkers():
+            return
+        flush_pending_edits(self)
+        source, target = session.undo_stack, session.redo_stack
+        if redo:
+            source, target = target, source
+        if not source:
+            return
+        revision = source[-1]
+        study = Study.from_dict(json.loads(revision.setup), self.study.project_dir)
+        # Outline keys refer to the old model's objects. Rebind the current
+        # editor to the replacement, or its group if the item disappeared.
+        kind, obj = self._current_key or ("study", None)
+        if kind in {"part", "support", "load"}:
+            old = getattr(self.study, kind + "s")
+            new = getattr(study, kind + "s")
+            index = next((i for i, item in enumerate(old) if item is obj), len(new))
+            if index < len(new):
+                obj = new[index]
+            else:
+                kind, obj = kind + "s", None
+        elif kind == "impact":
+            obj = study.impact
+        target.append(session.revision)
+        source.pop()
+        session.study = study
+        session.key = (kind, obj)
+        session.result = session.last_solution if revision.solution == session.solution_number else None
+        session.active_case = session.last_case if session.result is not None else None
+        if study.kind == "crash" and session.result is not None:
+            self._apply_crash_filters(study, session.result)
+        session.revision = session.snapshot(session.result)
+        session.modified = session.revision != session.saved_revision
+        session.cache = GeometryCache()
+        session.mesh_reference = None
+        session.hidden_geometry_parts.intersection_update(part.name for part in study.parts)
+        self._activate(session)
+
+    def _update_history_actions(self) -> None:
+        session = self._session
+        self.undo_action.setEnabled(self.worker is None and bool(session and session.undo_stack))
+        self.redo_action.setEnabled(self.worker is None and bool(session and session.redo_stack))
+
     def _set_modified(self) -> None:
+        if self._session is not None:
+            self._session.record_edit(self.result)
+            self._update_history_actions()
         if not self._modified:
             self._modified = True
             self._update_title()
@@ -1352,7 +1484,6 @@ class StudyWorkbench(QtWidgets.QMainWindow):
     # -- changes ----------------------------------------------------------------
     def mark_dirty(self, what: str, part: Part | None = None) -> None:
         """A setting changed: the shown result no longer matches the study."""
-        self._set_modified()
         if what not in {"display"}:
             self._last_render_data = None
         if self.result is not None and what not in {"display"}:
@@ -1364,6 +1495,7 @@ class StudyWorkbench(QtWidgets.QMainWindow):
             self.viewer.set_hidden_result_parts((), rerender=False)
             if self.study is not None and self.study.kind in {"topopt", "lattice"}:
                 self.study.solver._last_result = None
+        self._set_modified()
         if what in {"geometry", "parts"} and self.study is not None:
             if self.study.kind in {"topopt", "lattice"}:
                 self.study.solver.inputs = {}
@@ -1478,6 +1610,7 @@ class StudyWorkbench(QtWidgets.QMainWindow):
 
     def apply_display_settings(self) -> None:
         """Re-show the result with the current display settings (no new solve)."""
+        self._set_modified()
         if self.result is None:
             return
         self.show_case(self.active_case)
@@ -2640,6 +2773,7 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         return self.worker is not None and self.worker.isRunning()
 
     def _update_actions(self) -> None:
+        self._update_history_actions()
         running = self._execution_is_active()
         sub_running = bool(self._active_topopt_subworkers())
         task_running = self._task is not None and self._task.isRunning()
@@ -2649,7 +2783,7 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         self.run_action.setEnabled(has_study and not running and not sub_running)
         self.stop_action.setEnabled(running or sub_running or task_running)
         self.save_action.setEnabled(has_study)
-        if self._results_header is not None:
+        if self._results_header is not None and self.editor_stack.currentWidget() is self.results_scroll and has_study:
             self._results_header.refresh_topology_actions()
 
     def cached_crash_impact_issue(self) -> str | None:
@@ -2999,6 +3133,9 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         self.result = result
         reference_case = reference.get("case") if reference else None
         self.active_case = reference_case if reference_case in result.results else next(iter(result.results), None)
+        if self._session is not None:
+            self._session.solved(result, self.active_case)
+        self._set_modified()
         message = message or (
             f"Lattice generated in {result.elapsed_s:.1f} s."
             if study.kind == "lattice" else f"{study.title} finished in {result.elapsed_s:.1f} s."
@@ -3170,6 +3307,17 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         if self._execution_is_active() or self._active_topopt_subworkers():
             return
         node = self.study.solver
+        if action == "fea" and not node.inputs.get("material"):
+            # A reopened result has the fields and geometry, but no live
+            # selection objects. Resolve them before the verification starts.
+            if self.study.parts and self._cached_shape(self.study.part()) is None:
+                self.build_geometry(then=lambda: self.run_topology_result_action(action))
+                return
+            try:
+                prepare_density_settings(self.study, self.cache)
+            except StudyError as exc:
+                QtWidgets.QMessageBox.warning(self, "Verify with FEA", str(exc))
+                return
         if self.topopt_panel.current_node is not node:
             self._prepare_topopt_panel()
         if action == "cad":
@@ -3364,6 +3512,8 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         if payload is None:
             return
         self.active_case = case or next(iter(result.results))
+        if self._session is not None:
+            self._session.last_case = self.active_case
         study = self.study
         if study.kind == "crash" or (
             study.kind in {"fea", "shape_opt", "size_opt"} and not getattr(study.solver, "is_modal", False)
@@ -3650,31 +3800,36 @@ class StudyWorkbench(QtWidgets.QMainWindow):
         self._crash_curves_viewer = None
         self._crash_curves_dialog = None
 
-    def refilter_crash_results(self) -> None:
-        """Process the crash result again with the CFC classes set on the Results page."""
+    @staticmethod
+    def _apply_crash_filters(study: Study, result: StudyResult) -> bool:
         from pylcss.cae.solver_backends.opencourant_results import refilter_crash_result
         from pylcss.cae.studies.solvers import parse_cfc
-
-        study, result = self.study, self.result
-        if study is None or study.kind != "crash" or result is None:
-            return
-        self._set_modified()
         try:
             acceleration_cfc = parse_cfc(study.solver.get_property("acceleration_cfc"), 60)
             force_cfc = parse_cfc(study.solver.get_property("force_cfc"), 600)
         except (TypeError, ValueError):
-            return
+            return False
         changed = False
         for payload in result.results.values():
             changed |= refilter_crash_result(
                 payload, acceleration_cfc=acceleration_cfc, force_cfc=force_cfc
             )
-        if not changed:
+        if changed:
+            result.warnings = [str(w) for p in result.results.values() for w in p.get("warnings") or []]
+        return changed
+
+    def refilter_crash_results(self) -> None:
+        """Process the crash result again with the CFC classes set on the Results page."""
+        study, result = self.study, self.result
+        if study is None or study.kind != "crash" or result is None:
             return
-        result.warnings = [str(w) for p in result.results.values() for w in p.get("warnings") or []]
+        self._set_modified()
+        if not self._apply_crash_filters(study, result):
+            return
         curves_open = self._crash_curves_dialog is not None
         self._close_crash_curves()
-        self.timeline.add_event(f"Crash histories filtered: force CFC {force_cfc}, acceleration CFC {acceleration_cfc}")
+        self.timeline.add_event(f"Crash histories filtered: force {study.solver.get_property('force_cfc')}, "
+                                f"acceleration {study.solver.get_property('acceleration_cfc')}")
 
         def rebuild() -> None:
             # The page that sent the change is replaced once its signal returns.
