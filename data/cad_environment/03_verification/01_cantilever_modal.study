@@ -1,0 +1,62 @@
+{
+  "format": "pylcss-study",
+  "version": 1,
+  "kind": "fea",
+  "name": "Cantilever beam natural frequencies",
+  "description": "First six natural frequencies and mode shapes of a clamped steel beam.",
+  "parts": [
+    {
+      "name": "Beam",
+      "geometry": {
+        "description": "100 x 10 x 10 mm square bar along X; the root face is at x = 0.",
+        "source": "CadQuery Script",
+        "code": "result = cq.Workplane('XY').box(L, W, H, centered=(False, True, True))\n",
+        "parameters": "L = 100\nW = 10\nH = 10"
+      },
+      "material": {
+        "name": "Structural steel",
+        "settings": {}
+      }
+    }
+  ],
+  "solver": {
+    "analysis_type": "Modal"
+  },
+  "mesh": {
+    "element_size": 2.5
+  },
+  "supports": [
+    {
+      "name": "Clamped root",
+      "settings": {},
+      "selection": {
+        "description": "Root face at x = 0",
+        "part": "Beam",
+        "selector_type": "Direction",
+        "direction": "<X"
+      }
+    }
+  ],
+  "loads": [],
+  "info": {
+    "copyright": "Copyright (c) 2026 Kutay Demir.",
+    "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+    "group": "Verification",
+    "title": "Cantilever beam: natural frequencies",
+    "problem": "First six natural frequencies of a clamped steel bar of 100 x 10 x 10 mm, compared with beam theory.",
+    "loads": [
+      "Left end face fixed, no load"
+    ],
+    "published": [
+      "Timoshenko beam: 829 Hz and 4.97 kHz in bending",
+      "Torsion 7.37 kHz, axial vibration 12.93 kHz"
+    ],
+    "result": [
+      "833 Hz, 5.00 kHz, 7.40 kHz and 12.97 kHz: 0.3 to 0.5% above theory",
+      "Each bending frequency appears twice because the section is square"
+    ],
+    "simplifications": [
+      "Solid elements of 2.5 mm; the clamped face is slightly stiffer than in beam theory"
+    ]
+  }
+}

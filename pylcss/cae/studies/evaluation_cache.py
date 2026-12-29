@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Bounded, thread-safe storage for completed study evaluations."""
+"""Cache for the results of studies that were already run, safe to use from several threads."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import numpy as np
 
 
 def result_size_bytes(value: Any, seen: set[int] | None = None) -> int:
-    """Estimate retained Python/array memory without traversing CAD internals."""
+    """Estimate the memory of a result; CAD objects are not looked into."""
     seen = set() if seen is None else seen
     if id(value) in seen:
         return 0
@@ -40,7 +40,7 @@ def result_size_bytes(value: Any, seen: set[int] | None = None) -> int:
 
 
 class EvaluationCache:
-    """Least-recently-used cache with entry and estimated memory limits."""
+    """Least-recently-used cache, limited in entries and memory."""
 
     def __init__(self, max_entries: int = 32, max_bytes: int = 256 * 1024**2):
         if max_entries < 1 or max_bytes < 1:

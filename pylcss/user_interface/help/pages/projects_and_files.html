@@ -1,0 +1,24 @@
+<h1>Projects and files</h1>
+<p>A project holds everything you work on together: CAE studies, the MDAO model, and all of their results.</p>
+<h2>Saving</h2>
+<p>The first time you save, choose a name and a location. PyLCSS creates a folder there with that name. The folder holds the project file (<code>.pylcss</code>), the studies with their results, copies of the CAD and mesh files they use, and the MDAO model. To send a project to someone, send the whole folder.</p>
+<table>
+<tr><th>Main menu</th><th>What it does</th></tr>
+<tr><td>New project</td><td>Closes the current project and starts an empty one</td></tr>
+<tr><td>Open project&hellip;</td><td>Opens a <code>.pylcss</code> file, or a file of an older version</td></tr>
+<tr><td>Save project</td><td>Saves every study, the MDAO model and all results</td></tr>
+<tr><td>Save project as&hellip;</td><td>Saves the project under another name or in another location</td></tr>
+</table>
+<p>The top bar shows <b>Saved</b> or <b>Not saved</b>. Click it to see the state of each study and analysis. PyLCSS asks before it closes a project with unsaved changes.</p>
+<h2>Several studies in one project</h2>
+<p>Click the name of the study in the top bar to switch to another one, to use its setup in a new study, or to remove it from the project.</p>
+<ul>
+<li><b>Export study&hellip;</b> in the main menu of CAE saves the open study to a <code>.study</code> file.</li>
+<li><b>Add a study from a file&hellip;</b> adds such a file to the project.</li>
+</ul>
+<p>Undo and redo are separate for each study. A change to the setup clears the results, and undoing it can bring them back.</p>
+<h2>Files from older versions</h2>
+<p><b>Open project&hellip;</b> also opens <code>.study</code> and <code>.caeproj</code> files and the project folders of the MDAO program. These files stay as they are. The first save asks for a new location.</p>
+<p>You can also drop these files on the window. A CAD or mesh file that is dropped there comes into the open study, or into a new one.</p>
+<h2>Exporting results</h2>
+<p>In CAE, <b>Export</b> in the Results step saves result fields, geometry and a PDF report. The solution space, optimization and sensitivity pages save their tables and plots, and <b>Export report (PDF)&hellip;</b> on each of them writes a report with the results, charts and settings.</p>

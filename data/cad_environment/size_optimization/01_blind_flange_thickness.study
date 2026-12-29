@@ -1,0 +1,162 @@
+{
+  "format": "pylcss-study",
+  "version": 1,
+  "kind": "size_opt",
+  "name": "Blind flange DN50 PN40, plate thickness",
+  "description": "Thinnest stock plate for the flange, stress limit 163 MPa.",
+  "parts": [
+    {
+      "name": "Blind flange",
+      "geometry": {
+        "description": "EN 1092-1 type 05, DN50 PN40, flat face.",
+        "source": "CadQuery Script",
+        "code": "# Blind flange DN50 PN40, EN 1092-1 type 05 with a flat face. Units: mm. H is the flange thickness.\nD_outer, bolt_circle, bolt_hole, washer = 165.0, 125.0, 18.0, 30.0\ngasket_outer, gasket_mean = 102.0, 81.5\nlayer = 3.0                   # height of the layer that carries the outline of the gasket\nbolts = [(0.5 * bolt_circle * x, 0.5 * bolt_circle * y)\n         for x in (-math.sqrt(0.5), math.sqrt(0.5)) for y in (-math.sqrt(0.5), math.sqrt(0.5))]\nR, c = D_outer / 2, D_outer / 2 * math.sqrt(0.5)\n\n\ndef cylinders(diameter, z_1, z_2, points=((0, 0),)):\n    return cq.Workplane(\"XY\").workplane(offset=z_1).pushPoints(points).circle(diameter / 2).extrude(z_2 - z_1)\n\n\ndef disc(z_1, z_2):\n    \"\"\"The rim consists of four arcs, so that it has four points to hold.\"\"\"\n    arcs = (cq.Workplane(\"XY\").workplane(offset=z_1).moveTo(R, 0).threePointArc((c, c), (0, R))\n            .threePointArc((-c, c), (-R, 0)).threePointArc((-c, -c), (0, -R)).threePointArc((c, -c), (R, 0)))\n    return arcs.close().extrude(z_2 - z_1, clean=False)\n\n\n# Imprint the washers and the gasket without splitting the solid\npieces = [\n    disc(layer, H).cut(cylinders(washer, layer, H, bolts), clean=False),\n    cylinders(washer, layer, H, bolts).cut(cylinders(bolt_hole, layer, H, bolts)),\n    disc(0, layer).cut(cylinders(bolt_hole, 0, layer, bolts), clean=False).cut(cylinders(gasket_outer, 0, layer), clean=False),\n    cylinders(gasket_outer, 0, layer).cut(cylinders(gasket_mean, 0, layer)),\n    cylinders(gasket_mean, 0, layer),\n]\nresult = pieces[0]\nfor piece in pieces[1:]:\n    result = result.union(piece, clean=False)\n\nflat = [f for f in result.faces().vals() if f.geomType() == \"PLANE\"]\ninside = [f for f in flat if f.Center().z < 0.01 and f.BoundingBox().xmax < gasket_outer / 2 + 0.01]\nresult.newObject([max(inside, key=lambda f: f.Area())]).tag(\"wetted\")\nresult.newObject([min(inside, key=lambda f: f.Area())]).tag(\"gasket\")\nseats = [f for f in flat if f.Center().z > H - 0.01\n         and abs(math.hypot(f.Center().x, f.Center().y) - bolt_circle / 2) < 1]\nresult.newObject(seats).tag(\"washers\")\nrim = [v for v in result.vertices().vals() if abs(math.hypot(v.X, v.Y) - R) < 0.01 and v.Z < 0.01]\nresult.newObject([v for v in rim if abs(v.Y) < 1]).tag(\"rim on X\")\nresult.newObject([v for v in rim if abs(v.X) < 1]).tag(\"rim on Y\")\n",
+        "parameters": "H = 20.0"
+      },
+      "material": {
+        "name": "P245GH",
+        "settings": {
+          "youngs_modulus": 210000.0,
+          "poissons_ratio": 0.3,
+          "yield_strength": 245.0
+        }
+      }
+    }
+  ],
+  "solver": {
+    "stress_limit_mpa": 163.0,
+    "budget": 12,
+    "design_variables": [
+      {
+        "name": "Flange thickness",
+        "enabled": true,
+        "kind": "cad_param",
+        "part": "Blind flange",
+        "parameter": "H",
+        "min": 10.0,
+        "max": 24.0,
+        "allowed_values": "10, 12, 14, 16, 18, 20, 22, 24"
+      }
+    ]
+  },
+  "mesh": {
+    "element_size": 6.0,
+    "curvature_elements": 16
+  },
+  "supports": [
+    {
+      "name": "Rim points on X",
+      "settings": {
+        "support_type": "Displacement",
+        "displacement_x_enabled": false
+      },
+      "selection": {
+        "description": "Two points on the rim",
+        "part": "Blind flange",
+        "selector_type": "Tag",
+        "entity_type": "Vertex",
+        "tag": "rim on X"
+      }
+    },
+    {
+      "name": "Rim points on Y",
+      "settings": {
+        "support_type": "Displacement",
+        "displacement_y_enabled": false
+      },
+      "selection": {
+        "description": "Two points on the rim",
+        "part": "Blind flange",
+        "selector_type": "Tag",
+        "entity_type": "Vertex",
+        "tag": "rim on Y"
+      }
+    }
+  ],
+  "loads": [
+    {
+      "name": "Internal pressure",
+      "settings": {
+        "load_type": "Pressure",
+        "pressure": 4.0
+      },
+      "selection": {
+        "description": "Wetted face inside the gasket diameter",
+        "part": "Blind flange",
+        "selector_type": "Tag",
+        "tag": "wetted"
+      }
+    },
+    {
+      "name": "Gasket reaction",
+      "settings": {
+        "load_type": "Pressure",
+        "pressure": 12.0
+      },
+      "selection": {
+        "description": "Gasket ring",
+        "part": "Blind flange",
+        "selector_type": "Tag",
+        "tag": "gasket"
+      }
+    },
+    {
+      "name": "Bolt force",
+      "settings": {
+        "load_type": "Force",
+        "force_x": 0.0,
+        "force_y": 0.0,
+        "force_z": -56320.0
+      },
+      "selection": {
+        "description": "Four washer faces",
+        "part": "Blind flange",
+        "selector_type": "Tag",
+        "tag": "washers"
+      }
+    }
+  ],
+  "info": {
+    "copyright": "Copyright (c) 2026 Kutay Demir.",
+    "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+    "group": "Engineering",
+    "title": "Blind flange: thickness from stock plate",
+    "problem": "How thin could the DN50 PN40 blind flange be if stress were the only limit? Choose the thickness from stock plates.",
+    "loads": [
+      "40 bar inside the gasket diameter of 81.5 mm: 20.9 kN",
+      "12 MPa on the gasket ring: 35.5 kN",
+      "Bolt force of 56.3 kN on the four washer faces, in balance with the two others"
+    ],
+    "design_variables": [
+      "Flange thickness: 10, 12, 14, 16, 18, 20, 22 or 24 mm"
+    ],
+    "limits": [
+      "Von Mises stress at most 163 MPa (P245GH yield 245 MPa / 1.5)",
+      "Minimum mass"
+    ],
+    "published": [
+      "EN 1092-1 uses 20 mm"
+    ],
+    "result": [
+      "12 mm: 155 MPa and 1.92 kg instead of 3.20 kg. 10 mm fails with 222 MPa.",
+      "The plate formula of ASME UG-34 (C = 0.3) is more cautious and gives 15.0 mm for the same loads and stress.",
+      "The standard is thicker because it also covers bolting-up, higher temperature, corrosion and a tight gasket. None of these is in this model."
+    ],
+    "simplifications": [
+      "Flat face; the standard also has a raised face",
+      "Bolt force spread evenly over the washer faces, no bolt bending",
+      "Four points on the rim stop rigid motion and carry no force",
+      "Linear elastic at room temperature"
+    ],
+    "sources": [
+      {
+        "name": "EN 1092-1 PN 40 flange dimensions",
+        "url": "https://www.savoypipinginc.com/material-data-sheet/en-1092-1-pn-40-dimension-weight-flanges.pdf"
+      },
+      {
+        "name": "ASME UG-34 formula for bolted blind flanges",
+        "url": "https://materials-welding.blogspot.com/2012/02/re-mw13672-blind-thickness-design.html"
+      }
+    ]
+  }
+}

@@ -1,12 +1,12 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Shared type contracts for surrogate training and evaluation."""
+"""Types of the surrogate training."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any, TypeAlias, TypedDict
+from typing import Any, TypeAlias
 
 import numpy as np
 from numpy.typing import NDArray
@@ -16,9 +16,5 @@ ProgressCallback: TypeAlias = Callable[[int, str], None]
 StopFlag: TypeAlias = Callable[[], bool]
 LossCallback: TypeAlias = Callable[[dict[str, float | int]], None]
 Metrics: TypeAlias = dict[str, Any]
-
-
-class SpyPort(TypedDict):
-    """Named input or output exposed by generated spy-model code."""
-
-    name: str
+# The rows to fit and the rows to predict, once for each fold of a cross-validation.
+Folds: TypeAlias = list[tuple[NDArray[np.intp], NDArray[np.intp]]]

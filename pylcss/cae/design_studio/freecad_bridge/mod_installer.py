@@ -1,10 +1,8 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Install startup wrappers for FreeCAD GUI and console export observers.
-
-Wrappers execute the bundled macro, whose registration is idempotent. Existing
-wrappers are rewritten only when their contents change.
+"""Install the two small files in the Mod folder of FreeCAD that load the export macro. They are
+written only if they changed.
 """
 
 from __future__ import annotations
@@ -56,7 +54,7 @@ except Exception:
 
 
 def freecad_user_config_root() -> Optional[Path]:
-    """Find the user's FreeCAD configuration, preferring versioned directories."""
+    """Find the settings folder of FreeCAD; a folder with a version number comes first."""
     sysname = platform.system()
     if sysname == "Windows":
         appdata = os.environ.get("APPDATA")
@@ -92,7 +90,7 @@ def freecad_user_config_root() -> Optional[Path]:
 
 
 def _parse_version(name: str) -> tuple:
-    """Best-effort ``"v1-1"`` -> ``(1, 1)`` so ``sorted`` picks newest."""
+    """``"v1-1"`` -> ``(1, 1)``, for sorting."""
     try:
         digits = name.lstrip("v").split("-")
         return tuple(int(p) for p in digits)
@@ -100,23 +98,38 @@ def _parse_version(name: str) -> tuple:
         return (0,)
 
 
+def pylcss_mod_dir() -> Optional[Path]:
+    """The folder of the PyLCSS Mod in the user's FreeCAD configuration."""
+    root = freecad_user_config_root()
+    return root / "Mod" / "PyLCSS" if root else None
+
+
+def pylcss_mod_arguments() -> list[str]:
+    """Install the Mod and return the arguments that make FreeCAD load it.
+
+    Every FreeCAD version has its own configuration folder and creates it at its
+    first start. Until then the Mod is in another folder, such as the one of an
+    older version, where FreeCAD does not look by itself.
+    """
+    return ["--module-path", str(pylcss_mod_dir())] if install_pylcss_mod() else []
+
+
 def install_pylcss_mod() -> bool:
     """Keep ``Mod/PyLCSS/Init.py`` and ``InitGui.py`` up to date."""
     if not _MACRO_FILE.is_file():
         logger.warning(
-            "PyLCSS auto-export macro missing at %s; cannot install Mod.",
+            "The PyLCSS export macro is missing at %s, so the FreeCAD Mod cannot be installed.",
             _MACRO_FILE,
         )
         return False
 
-    root = freecad_user_config_root()
-    if root is None:
+    mod_dir = pylcss_mod_dir()
+    if mod_dir is None:
         logger.warning(
-            "Couldn't locate FreeCAD user config root; skipping Mod install."
+            "The FreeCAD user folder was not found, so the Mod was not installed."
         )
         return False
 
-    mod_dir = root / "Mod" / "PyLCSS"
     init = mod_dir / "Init.py"
     initgui = mod_dir / "InitGui.py"
 
@@ -127,7 +140,7 @@ def install_pylcss_mod() -> bool:
         if not (init.is_file() and init.read_text(encoding="utf-8") == desired):
             init.write_text(desired, encoding="utf-8")
             logger.info("Installed PyLCSS FreeCAD Mod at %s", init)
-        # The macro guard prevents duplicate observers when both hooks run.
+        # The macro registers only once, even if both files load it.
         if not (initgui.is_file() and initgui.read_text(encoding="utf-8") == desired):
             initgui.write_text(desired, encoding="utf-8")
         return True

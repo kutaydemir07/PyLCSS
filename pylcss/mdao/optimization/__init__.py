@@ -1,15 +1,18 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Optimization problem evaluation and solver orchestration."""
+"""Optimization of a model: problem, settings, solvers and result."""
 
-from .evaluator import ModelEvaluator
-from .models import Constraint, Objective, OptimizationResult, Variable
+from .models import Constraint, Objective, OptimizationResult, Problem, Variable
+from .run import OptimizationRun
+from .settings import Settings
 
 __all__ = [
     "Constraint",
-    "ModelEvaluator",
     "Objective",
     "OptimizationResult",
+    "OptimizationRun",
+    "Problem",
+    "Settings",
     "Variable",
 ]

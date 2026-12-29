@@ -1,779 +1,664 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Main application window and cross-feature UI orchestration."""
+"""The MDAO workspace: the steps from a model of blocks to its analyses."""
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from html import escape
 import logging
-from collections.abc import Callable, Sequence
-from pathlib import Path
 from typing import Any
 
-import qtawesome as qta
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from pylcss.mdao.system_modeling.model import SystemModel
-from pylcss.user_interface.help import HelpWidget
+from pylcss.mdao.user_interface.model_builder import ModelBuilder
 from pylcss.mdao.user_interface.optimization import OptimizationWidget
-from pylcss.user_interface.project_files import (
-    save_project_manifest,
-    sanitize_project_name,
-    validate_project_folder,
-)
+from pylcss.mdao.user_interface.run_control import RunControl, StepStatus
 from pylcss.mdao.user_interface.sensitivity import SensitivityAnalysisWidget
 from pylcss.mdao.user_interface.solution_space import SolutionSpaceWidget
 from pylcss.mdao.user_interface.surrogate import SurrogateTrainingWidget
-from pylcss.mdao.user_interface.system_modeling import ModelingWidget
-from pylcss.mdao.user_interface.system_modeling.merge_dialog import (
-    validate_merge_connections,
+from pylcss.mdao.user_interface.system_modeling import (
+    InputNode,
+    ModelingWidget,
+    OutputNode,
 )
-from pylcss.user_interface.common import (
-    LIGHT_WORKSPACE_PALETTES as ALL_WORKSPACE_PALETTES,
-    THEMES,
-    apply_theme,
-    current_theme,
-    is_theme_applied,
-    retheme_node_graph,
-    retheme_widget_styles,
+from pylcss.translation import tr, tr_c, tr_message, tr_n, tr_name
+from pylcss.user_interface.common.fields import enter_typed_value
+from pylcss.user_interface.common.language import listed
+from pylcss.user_interface.common.ui_kit import Notice
+from pylcss.user_interface.shell import (
+    Command,
+    CommandPalette,
+    WorkspaceFrame,
+    menu_commands,
+    panel_commands,
+    refresh_icons,
+    set_icon,
 )
-
-LIGHT_WORKSPACE_PALETTES = (ALL_WORKSPACE_PALETTES[0], *ALL_WORKSPACE_PALETTES[2:])
+from pylcss.user_interface.workspace_window import WorkspaceWindow, add_command, require_idle
 
 logger = logging.getLogger(__name__)
 
+__all__ = ["MainWindow"]
 
-class ModelBuildWorker(QtCore.QThread):
-    """Import and merge generated model source outside the GUI thread."""
+# Warns when a surrogate is asked about designs outside its training data.
+_SURROGATE_RANGE_LOGGER = "pylcss.mdao.surrogate_modeling.domain"
 
-    result_signal = QtCore.Signal(object)
-    error_signal = QtCore.Signal(str)
-
-    def __init__(self, models, product_name):
-        super().__init__()
-        self.models = list(models)
-        self.product_name = product_name
-
-    def run(self):
-        try:
-            model = SystemModel.from_models(self.models, self.product_name)
-        except Exception as exc:
-            logger.exception("Could not build the generated system model")
-            self.error_signal.emit(str(exc))
-        else:
-            self.result_signal.emit(model)
+MODEL, SPACE, OPTIMIZATION, SENSITIVITY, SURROGATES = (
+    "model", "space", "optimization", "sensitivity", "surrogates"
+)
+_TITLES = {
+    MODEL: tr("Model"),
+    SPACE: tr("Solution space"),
+    OPTIMIZATION: tr("Optimization"),
+    SENSITIVITY: tr("Sensitivity"),
+    SURROGATES: tr("Surrogates"),
+}
+_ANALYSES = (SPACE, OPTIMIZATION, SENSITIVITY)
+_RUN_ANALYSIS = tr("Run analysis")
 
 
-class _PageMenuBar(QtWidgets.QMenuBar):
-    """Menu bar that underlines the checked page action and draws separators."""
+class _WarningRelay(QtCore.QObject, logging.Handler):
+    """Pass log warnings from any thread on to a slot of the GUI thread."""
 
-    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
-        super().paintEvent(event)
-        colors = THEMES[current_theme()]
-        painter = QtGui.QPainter(self)
-        for action in self.actions():
-            rect = self.actionGeometry(action)
-            if action.isSeparator():
-                painter.setPen(QtGui.QColor(colors["border"]))
-                x = rect.center().x()
-                painter.drawLine(x, rect.top() + 6, x, rect.bottom() - 6)
-            elif action.isCheckable() and action.isChecked():
-                painter.fillRect(
-                    rect.left() + 4,
-                    rect.bottom() - 2,
-                    rect.width() - 8,
-                    3,
-                    QtGui.QColor(colors["primary"]),
-                )
-        painter.end()
+    message = QtCore.Signal(str)
+
+    def __init__(self, parent: QtCore.QObject) -> None:
+        QtCore.QObject.__init__(self, parent)
+        logging.Handler.__init__(self, logging.WARNING)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.message.emit(record.getMessage())
 
 
-class MainWindow(QtWidgets.QMainWindow):
-    """
-    MDAO workspace for system modeling and multidisciplinary optimization.
+class MainWindow(WorkspaceWindow):
+    """One product: its model, the analyses that use it, and its surrogates.
 
-    This window provides menu-bar navigation to six main sections:
-    - Modeling Environment: Visual node-based system modeling
-    - Surrogate Training: Machine learning surrogate model training
-    - Solution Space Analysis: Monte Carlo sampling and visualization
-    - Optimization: Multi-objective optimization tools
-    - Sensitivity Analysis: Global sensitivity analysis
-    - Help: Comprehensive documentation and about information
+    The step list at the left chooses the page in the middle and its settings at the
+    right. One button in the top bar runs the page. The model starts by itself when
+    an analysis needs it, see :class:`ModelBuilder`.
     """
 
-    def __init__(self) -> None:
-        """
-        Initialize the main application window with all components.
+    def __init__(self, project=None) -> None:
+        super().__init__("mdao", tr("PyLCSS MDAO"), project)
+        self.setMinimumSize(1010, 560)
+        self._model_is_current = False
+        self._build_pages()
+        self._build_frame()
+        self.top_bar.follow_project(self.project)
+        self.builder = ModelBuilder(self)
+        self._build_actions()
+        self._build_menu(self.top_bar.menu)
+        self._build_steps()
+        self._connect()
+        self.start_theme()
+        self._on_page_changed()
+        self.project.add_part(self.name, self)
 
-        Sets up the window title, size, theme, and creates all tab widgets
-        for the different application modules.
-        """
-        super().__init__()
+    # ======================================================================
+    # Layout
+    # ======================================================================
+    def _build_pages(self) -> None:
+        self.modeling_widget = ModelingWidget()
+        self.sol_space_widget = SolutionSpaceWidget()
+        self.optimization_widget = OptimizationWidget()
+        self.sensitivity_widget = SensitivityAnalysisWidget()
+        self.surrogate_widget = SurrogateTrainingWidget(modeling_widget=self.modeling_widget)
+        self._pages = {
+            MODEL: self.modeling_widget,
+            SPACE: self.sol_space_widget,
+            OPTIMIZATION: self.optimization_widget,
+            SENSITIVITY: self.sensitivity_widget,
+            SURROGATES: self.surrogate_widget,
+        }
 
-        # Window setup
-        self.setWindowTitle("PyLCSS MDAO")
+    def _build_frame(self) -> None:
+        self.frame = WorkspaceFrame()
+        self.top_bar = self.frame.top_bar
+        self.steps = self.frame.steps
+        self.pages = QtWidgets.QStackedWidget()
+        # Otherwise every page would be as tall as the tallest one needs to be.
+        self.pages.setMinimumHeight(1)
+        self.settings = QtWidgets.QStackedWidget()
+        for page in self._pages.values():
+            self.pages.addWidget(page)
+            self.settings.addWidget(page.settings_panel)
 
-        # Use absolute path for icon to support running from any directory
-        icon_path = Path(__file__).parents[2] / "user_interface" / "icon.png"
-        self.setWindowIcon(QtGui.QIcon(str(icon_path)))
+        # Above the pages: why the analyses do not use the blocks as they are now.
+        self.model_notice = Notice()
+        self.model_notice.linkActivated.connect(lambda _link: self.show_problems())
+        self._notice_row = QtWidgets.QWidget()
+        row = QtWidgets.QHBoxLayout(self._notice_row)
+        row.setContentsMargins(12, 10, 12, 0)
+        row.addWidget(self.model_notice)
+        self.frame.center_layout.addWidget(self._notice_row)
+        self.frame.center_layout.addWidget(self.pages, 1)
+        self.frame.set_settings_widget(self.settings)
+        self.frame.set_next(None)  # the analyses have no fixed order
+        self.setCentralWidget(self.frame)
 
-        self.resize(1600, 900)
-        self.setMinimumSize(
-            1024, 768
-        )  # Ensure window can be resized smaller than default
+        status = self.statusBar()
+        status.setSizeGripEnabled(False)
+        self.facts_label = QtWidgets.QLabel()
+        status.addPermanentWidget(self.facts_label)
+        status.addPermanentWidget(self.frame.steps_toggle)
+        status.addPermanentWidget(self.frame.settings_toggle)
 
-        # Menu Bar
-        self.menu_bar = _PageMenuBar(self)
-        self.setMenuBar(self.menu_bar)
-        self.file_menu = self.menu_bar.addMenu("File")
+    def _build_actions(self) -> None:
+        def action(text: str, slot, keys: str) -> QtGui.QAction:
+            made = QtGui.QAction(text, self)
+            made.triggered.connect(lambda _checked=False: slot())
+            made.setShortcut(keys)
+            self.addAction(made)
+            return made
 
-        self.action_save_project = QtGui.QAction("Save Project", self)
-        self.action_save_project.setShortcut("Ctrl+S")
-        self.action_save_project.setToolTip(
-            "Save the MDAO project and cached engineering results."
+        self.run_action = action(_RUN_ANALYSIS, self.run, "F5")
+        self.stop_action = action(tr("Stop"), self._stop, "Shift+F5")
+        action(tr("Find a command or setting"), self.open_command_palette, "Ctrl+K")
+        self.top_bar.set_run_actions(self.run_action, self.stop_action)
+        self.analysis_menu = QtWidgets.QMenu(self.top_bar)
+        self.analysis_menu.addAction(tr("Single design"), self.evaluate_design)
+        for name in _ANALYSES:
+            entry = self.analysis_menu.addAction(_TITLES[name], lambda name=name: self.run_analysis(name))
+            entry.setToolTip(self._pages[name].control.tip)
+        self.analysis_menu.setToolTipsVisible(True)
+
+        self.undo_action = self.modeling_widget.commands.undo
+        self.redo_action = self.modeling_widget.commands.redo
+        for history, keys, icon in ((self.undo_action, "Ctrl+Z", "ph.arrow-u-up-left"),
+                                    (self.redo_action, "Ctrl+Y", "ph.arrow-u-up-right")):
+            history.setShortcut(keys)
+            set_icon(history, icon)
+            self.addAction(history)
+        self.top_bar.set_history_actions(self.undo_action, self.redo_action)
+
+        self.title_menu = QtWidgets.QMenu(self.top_bar)
+        self.title_menu.aboutToShow.connect(self._fill_title_menu)
+        self.top_bar.title.set_menu(self.title_menu)
+        self.add_menu = QtWidgets.QMenu(self)
+        for add in self.modeling_widget.commands.adding:
+            self.add_menu.addAction(add)
+
+    def _build_menu(self, menu: QtWidgets.QMenu) -> None:
+        """Fill the main menu of the top bar."""
+        modeling = self.modeling_widget
+
+        def add(text: str, slot, tip: str = "") -> None:
+            add_command(self, menu, text, slot, tip=tip)
+
+        self.add_project_commands(menu)
+        menu.addSeparator()
+        add(tr("New model"), modeling.new_model, tr("Remove every block and start with an empty model"))
+        add(tr("Open systems file…"), modeling.load_graph, tr("Only the blocks, from a .json file"))
+        add(tr("Save systems to a file…"), modeling.save_graph, tr("Only the blocks, as a .json file"))
+        add(tr("Examples…"), self.choose_example)
+        menu.addSeparator()
+        add(tr("Check model"), self.show_problems, tr("List what stops an analysis, and the notes on units"))
+        self.add_window_commands(menu)
+
+    def _build_steps(self) -> None:
+        self._step_items = {}
+        for name, title in _TITLES.items():
+            if name == SPACE:
+                self.steps.add_heading(tr("Analyses"))
+            elif name == SURROGATES:
+                self.steps.add_heading(tr("For slow functions"))
+            self._step_items[name] = self.steps.add_step(title, name)
+        self.steps.setCurrentItem(self._step_items[MODEL])
+
+    def _connect(self) -> None:
+        self.steps.currentItemChanged.connect(self._on_step_chosen)
+        self.steps.add_requested.connect(lambda _what: self.add_menu.popup(QtGui.QCursor.pos()))
+        self.top_bar.attention_clicked.connect(self.show_problems)
+        self.top_bar.search_requested.connect(self.open_command_palette)
+        self.pages.currentChanged.connect(self._on_page_changed)
+
+        for page in (self.sol_space_widget, self.sensitivity_widget):
+            page.page_wanted.connect(self.open_page)
+        modeling = self.modeling_widget
+        modeling.may_replace_systems = self._may_replace_systems
+        modeling.may_trust_systems = lambda: self.project.may_run_code
+        modeling.model_changed.connect(self._on_model_changed)
+        modeling.selection_changed.connect(self._select_step)
+        modeling.systems_replaced.connect(self._on_systems_replaced)
+        modeling.surrogate_requested.connect(self._open_surrogate_of)
+        modeling.example_requested.connect(self.choose_example)
+        modeling.design.requested.connect(self.evaluate_design)
+        self.optimization_widget.surrogates_improved.connect(self._use_improved_surrogates)
+        for name, page in self._pages.items():
+            if name != MODEL:
+                page.control.changed.connect(lambda name=name: self._on_run_changed(name))
+        self.builder.changed.connect(self._on_model_changed)
+
+        self._warning_relay = _WarningRelay(self)
+        self._warning_relay.message.connect(
+            lambda text: self.statusBar().showMessage(text, 20000)
         )
-        self.action_save_project.triggered.connect(self.save_project)
-        self.file_menu.addAction(self.action_save_project)
-
-        self.action_load_project = QtGui.QAction("Load Project", self)
-        self.action_load_project.setShortcut("Ctrl+O")
-        self.action_load_project.setToolTip("Load a complete PyLCSS project folder.")
-        self.action_load_project.triggered.connect(self.load_project)
-        self.file_menu.addAction(self.action_load_project)
-
-        self.view_menu = self.menu_bar.addMenu("View")
-        theme_menu = self.view_menu.addMenu("Theme")
-        self._theme_action_group = QtGui.QActionGroup(self)
-        self._theme_action_group.setExclusive(True)
-        self._theme_actions = {}
-        for theme_name, label in (("dark", "Dark"), ("light", "Light")):
-            action = QtGui.QAction(label, self)
-            action.setCheckable(True)
-            action.setData(theme_name)
-            action.triggered.connect(
-                lambda checked=False, name=theme_name: self._set_theme(name)
-            )
-            self._theme_action_group.addAction(action)
-            theme_menu.addAction(action)
-            self._theme_actions[theme_name] = action
-
-        self._project_io_busy = False
-        self._project_io_dialog = None
-        self._model_build_worker = None
-
-        # Central Widget setup
-        self.central_widget: QtWidgets.QWidget = QtWidgets.QWidget()
-        self.setCentralWidget(self.central_widget)
-        self.layout: QtWidgets.QVBoxLayout = QtWidgets.QVBoxLayout(self.central_widget)
-        self.layout.setContentsMargins(0, 0, 0, 0)
-
-        # Tabs setup
-        self.tabs: QtWidgets.QTabWidget = QtWidgets.QTabWidget()
-        self.tabs.setMovable(False)  # Prevent tab reordering
-        self.tabs.setSizePolicy(
-            QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding
-        )
-        self.tabs.setStyleSheet("QTabWidget::pane { border: none; background: transparent; }")
-
-        self.content_widget = QtWidgets.QWidget()
-        self.content_layout = QtWidgets.QHBoxLayout(self.content_widget)
-        self.content_layout.setContentsMargins(0, 0, 0, 0)
-        self.content_layout.setSpacing(0)
-        self.content_layout.addWidget(self.tabs, 1)
-        self.layout.addWidget(self.content_widget, 1)
-
-        # 1. Modeling Tab
-        self.modeling_widget: ModelingWidget = ModelingWidget()
-        self.modeling_widget.build_requested.connect(self.transfer_model)
-        tab_index = self.tabs.addTab(
-            self.modeling_widget,
-            qta.icon("fa5s.project-diagram"),
-            "  Modeling",
-        )
-        self.tabs.setTabToolTip(
-            tab_index,
-            "Visual node-based system modeling environment. Create and connect computational nodes to define mathematical relationships between design variables and system outputs.",
-        )
-
-        # 3. Surrogate Training Tab (NEW)
-        # Pass modeling_widget to it so it can access the graph nodes
-        self.surrogate_widget: SurrogateTrainingWidget = SurrogateTrainingWidget(
-            modeling_widget=self.modeling_widget
-        )
-        tab_index = self.tabs.addTab(
-            self.surrogate_widget, qta.icon("fa5s.brain"), "  Surrogates"
-        )
-        self.tabs.setTabToolTip(
-            tab_index,
-            "Train machine learning surrogate models to replace expensive computational models. Supports MLP, Random Forest, Gradient Boosting, Gaussian Process, and deep neural networks.",
-        )
-
-        # 4. Solution Space Tab
-        self.sol_space_widget: SolutionSpaceWidget = SolutionSpaceWidget()
-        tab_index = self.tabs.addTab(
-            self.sol_space_widget, qta.icon("fa5s.chart-area"), "  Solution Space"
-        )
-        self.tabs.setTabToolTip(
-            tab_index,
-            "Explore and visualize the design space through Monte Carlo sampling. Analyze feasibility regions, constraint boundaries, and solution distributions.",
-        )
-
-        # 5. Optimization Tab
-        self.optimization_widget: OptimizationWidget = OptimizationWidget()
-        tab_index = self.tabs.addTab(
-            self.optimization_widget, qta.icon("fa5s.rocket"), "  Optimization"
-        )
-        self.tabs.setTabToolTip(
-            tab_index,
-            "Perform single and multi-objective optimization using various algorithms (SLSQP, NSGA-II, etc.). Includes real-time convergence plotting and constraint analysis.",
-        )
-
-        # 6. Sensitivity Analysis Tab (NEW)
-        self.sensitivity_widget: SensitivityAnalysisWidget = SensitivityAnalysisWidget(
-            optimization_widget=self.optimization_widget
-        )
-        tab_index = self.tabs.addTab(
-            self.sensitivity_widget,
-            qta.icon("fa5s.chart-bar"),
-            "  Sensitivity",
-        )
-        self.tabs.setTabToolTip(
-            tab_index,
-            "Conduct global sensitivity analysis using Sobol indices to identify which design variables have the most influence on system outputs.",
-        )
-
-        # 7. Help Tab (NEW)
-        self.help_widget: HelpWidget = HelpWidget()
-        tab_index = self.tabs.addTab(
-            self.help_widget, qta.icon("fa5s.question-circle"), "  Help"
-        )
-        self.tabs.setTabToolTip(
-            tab_index,
-            "Documentation, tutorials, and information about PyLCSS features, system requirements, and usage guidelines.",
-        )
-        self._tab_icon_names = (
-            "fa5s.project-diagram",
-            "fa5s.brain",
-            "fa5s.chart-area",
-            "fa5s.rocket",
-            "fa5s.chart-bar",
-            "fa5s.question-circle",
-        )
-
-        # Connect tab change to refresh nodes automatically when switching to this tab
-        self.tabs.currentChanged.connect(self.on_tab_changed)
-
-        # Keep page state and refresh signals while navigating from the menu row.
-        self.tabs.tabBar().hide()
-        self._page_actions = []
-        self._page_action_group = QtGui.QActionGroup(self)
-        self._page_action_group.setExclusive(True)
-        self.menu_bar.addSeparator()
-        for index in range(self.tabs.count()):
-            action = QtGui.QAction(self.tabs.tabText(index).strip(), self)
-            action.setCheckable(True)
-            action.setToolTip(self.tabs.tabToolTip(index))
-            action.triggered.connect(
-                lambda checked=False, page=index: self.tabs.setCurrentIndex(page)
-            )
-            if self.tabs.widget(index) is self.help_widget:
-                action.setShortcut("F1")
-            self._page_action_group.addAction(action)
-            self.menu_bar.addAction(action)
-            self._page_actions.append(action)
-
-        active_theme = current_theme()
-        if is_theme_applied(active_theme):
-            self.apply_theme(active_theme)
-        else:
-            self._set_theme(active_theme, persist=False)
-
-    def _set_theme(self, theme_name: str, *, persist: bool = True) -> None:
-        """Apply a complete application theme, including non-Qt canvases."""
-        theme_name = apply_theme(theme_name, persist=persist)
-        app = QtWidgets.QApplication.instance()
-        if app is None or self not in app.topLevelWidgets():
-            self.apply_theme(theme_name)
+        logging.getLogger(_SURROGATE_RANGE_LOGGER).addHandler(self._warning_relay)
 
     def apply_theme(self, theme_name: str) -> None:
-        """Apply theme to MDAO window components."""
-        for name, action in self._theme_actions.items():
-            action.setChecked(name == theme_name)
+        """Show the MDAO pages in the colors of the theme."""
+        super().apply_theme(theme_name)
+        for page in (self.modeling_widget, self.optimization_widget, self.sensitivity_widget):
+            page.show_theme()
+        refresh_icons(self)
 
-        palette = THEMES[theme_name]
-        self._apply_workspace_palettes(theme_name)
-        self._refresh_main_tab_chrome(theme_name)
-        graphs = []
-        current_system_graph = getattr(self.modeling_widget, "current_graph", None)
-        if current_system_graph is not None:
-            graphs.append(current_system_graph)
-        manager = getattr(self.modeling_widget, "system_manager", None)
-        for system in getattr(manager, "systems", []) if manager else []:
-            graph = (
-                system.get("graph")
-                if isinstance(system, dict)
-                else getattr(system, "graph", None)
-            )
-            if graph is not None:
-                graphs.append(graph)
-        for graph in graphs:
-            if graph is None:
-                continue
-            retheme_node_graph(graph, theme_name)
+    # ======================================================================
+    # Pages
+    # ======================================================================
+    def page_name(self) -> str:
+        page = self.pages.currentWidget()
+        return next(name for name, known in self._pages.items() if known is page)
 
-        themed_components = (
-            ("system modeling", self.modeling_widget),
-            ("help", self.help_widget),
-            ("optimization plots", self.optimization_widget.plots_widget),
-            ("sensitivity", self.sensitivity_widget),
-            ("surrogate training", self.surrogate_widget),
-        )
-        for label, component in themed_components:
-            try:
-                component.apply_theme(theme_name)
-            except Exception:
-                logger.warning(
-                    "Could not apply the %s theme to %s.",
-                    theme_name,
-                    label,
-                    exc_info=True,
-                )
-        retheme_widget_styles(self, theme_name)
+    def open_page(self, name: str, *, start_model: bool = True) -> None:
+        """Show a page; an analysis page starts the model it needs."""
+        page = self._pages[name]
+        if self.pages.currentWidget() is not page:
+            self.pages.setCurrentWidget(page)
+        if start_model and name in _ANALYSES:
+            self.builder.ensure()
 
-    def _apply_workspace_palettes(self, theme_name: str) -> None:
-        """Apply a harmonious workspace palette across all tabs for the active theme."""
-        light = str(theme_name).lower() == "light"
-        if light:
-            border = THEMES["light"]["border"]
-            text = THEMES["light"]["text_main"]
-            for index, workspace_palette in enumerate(LIGHT_WORKSPACE_PALETTES):
-                widget = self.tabs.widget(index)
-                if widget is None:
-                    continue
-                object_name = workspace_palette["object_name"]
-                widget.setObjectName(object_name)
-                background = workspace_palette["background"]
-                accent = workspace_palette["accent"]
-                accent_soft = workspace_palette["accent_soft"]
-                widget.setStyleSheet(
-                    f"""
-                    QWidget#{object_name} {{
-                        background: {background};
-                        color: {text};
-                    }}
-                    QWidget#{object_name} QGroupBox {{
-                        background: #ffffff;
-                        border-color: {border};
-                        color: {text};
-                    }}
-                    QWidget#{object_name} QGroupBox::title {{
-                        color: {accent};
-                    }}
-                    QWidget#{object_name} QTabWidget::pane {{
-                        background: #ffffff;
-                        border-color: {border};
-                    }}
-                    QWidget#{object_name} QTabBar::tab:selected {{
-                        color: {text};
-                        border-bottom-color: {accent};
-                    }}
-                    QWidget#{object_name} QHeaderView::section {{
-                        background: {accent_soft};
-                        color: {text};
-                        border-color: {border};
-                    }}
-                    """
-                )
-        else:
-            c = THEMES["dark"]
-            for index, workspace_palette in enumerate(LIGHT_WORKSPACE_PALETTES):
-                widget = self.tabs.widget(index)
-                if widget is None:
-                    continue
-                object_name = workspace_palette["object_name"]
-                widget.setObjectName(object_name)
-                widget.setStyleSheet(
-                    f"""
-                    QWidget#{object_name} {{
-                        background: {c["bg_dark"]};
-                        color: {c["text_main"]};
-                    }}
-                    QWidget#{object_name} QGroupBox {{
-                        background: {c["bg_dark"]};
-                        border: 1px solid {c["border"]};
-                        color: {c["text_main"]};
-                    }}
-                    QWidget#{object_name} QGroupBox::title {{
-                        color: {c["primary"]};
-                    }}
-                    QWidget#{object_name} QTabWidget::pane {{
-                        background: {c["bg_dark"]};
-                        border: 1px solid {c["border"]};
-                    }}
-                    QWidget#{object_name} QTabBar::tab {{
-                        background: {c["bg_dark"]};
-                        color: {c["text_dim"]};
-                    }}
-                    QWidget#{object_name} QTabBar::tab:selected {{
-                        background: {c["bg_dark"]};
-                        color: {c["text_main"]};
-                        border-bottom: 2px solid {c["primary"]};
-                    }}
-                    QWidget#{object_name} QHeaderView::section {{
-                        background: {c["bg_dark"]};
-                        color: {c["text_main"]};
-                        border: 1px solid {c["border"]};
-                    }}
-                    """
-                )
+    def _on_page_changed(self, _index: int = 0) -> None:
+        name = self.page_name()
+        self.settings.setCurrentWidget(self._pages[name].settings_panel)
+        on_model = name == MODEL
+        self.top_bar.set_run_menu(self.analysis_menu if on_model else None)
+        for action, button in ((self.undo_action, self.top_bar.undo_button),
+                               (self.redo_action, self.top_bar.redo_button)):
+            action.setVisible(on_model)  # its keys must not change blocks out of sight
+            button.setVisible(on_model)
+        self._refresh_page(name)
+        self._select_step()
+        self._on_model_changed()
 
-    def _refresh_main_tab_chrome(
-        self, theme_name: str, active_index: int | None = None
-    ) -> None:
-        """Keep the active page highlighted in the menu row."""
-        if active_index is None:
-            active_index = self.tabs.currentIndex()
-        for index, action in enumerate(self._page_actions):
-            action.setChecked(index == active_index)
-            font = action.font()
-            font.setBold(index == active_index)
-            action.setFont(font)
-        self.menu_bar.update()
+    def _refresh_page(self, name: str) -> None:
+        """Bring a page in line with what other pages changed."""
+        if name == SURROGATES:
+            self.surrogate_widget.refresh_nodes()
+        elif name == SPACE:
+            self.sol_space_widget.refresh_result_state()
+        elif name in (OPTIMIZATION, SENSITIVITY):
+            self.share_problem()
 
-    def _set_project_io_enabled(self, enabled: bool) -> None:
-        self.action_save_project.setEnabled(enabled)
-        self.action_load_project.setEnabled(enabled)
+    def share_problem(self) -> None:
+        """Let every analysis page work on the problem of the solution space."""
+        for page in (self.optimization_widget, self.sensitivity_widget):
+            page.set_problem(self.sol_space_widget.problem)
 
-    def _run_project_steps(
-        self,
-        title: str,
-        steps: Sequence[tuple[str, Callable[[], Any]]],
-        success_message: str,
-        error_title: str,
-    ) -> None:
-        if self._project_io_busy:
-            QtWidgets.QMessageBox.information(
-                self,
-                "Project Operation In Progress",
-                "Wait for the current project save/load operation to finish first.",
-            )
+    def show_problems(self) -> None:
+        """Open the model with the list of what to fix beside it."""
+        self.open_page(MODEL)
+        self.frame.show_settings(True)
+        self.modeling_widget.show_checks()
+
+    def _open_surrogate_of(self, node) -> None:
+        self.open_page(SURROGATES)
+        self.surrogate_widget.select_function(node)
+
+    def _use_improved_surrogates(self, models: dict[str, Any]) -> None:
+        """Keep what the surrogates learned while the optimization checked designs."""
+        try:
+            changed = self.surrogate_widget.use_improved(models)
+        except Exception as exc:
+            logger.exception("Could not save the improved surrogates")
+            QtWidgets.QMessageBox.critical(self, tr("The surrogate could not be saved"), tr_message(exc))
             return
+        if changed:
+            self.statusBar().showMessage(
+                tr("The surrogate was trained with the runs of the original functions."), 20000
+            )
+            self.builder.ensure(then=self.optimization_widget.keep_result)
 
-        self._project_io_busy = True
-        self._set_project_io_enabled(False)
+    # ======================================================================
+    # Steps
+    # ======================================================================
+    def _on_step_chosen(self, item, _previous) -> None:
+        if item is None:
+            return
+        name, _separator, block = self.steps.key_of(item).partition(":")
+        # The list must not change inside its own selection signal.
+        QtCore.QTimer.singleShot(0, self, lambda: self._follow_step(name, block))
 
-        dialog = QtWidgets.QProgressDialog(title, "Cancel", 0, len(steps), self)
-        dialog.setWindowTitle(title)
-        dialog.setWindowModality(QtCore.Qt.WindowModal)
-        dialog.setMinimumDuration(0)
-        dialog.setAutoClose(False)
-        dialog.setAutoReset(False)
-        dialog.setValue(0)
-        dialog.show()
-        self._project_io_dialog = dialog
-        self.statusBar().showMessage(title)
+    def _follow_step(self, name: str, block: str = "") -> None:
+        self.open_page(name)
+        if name == MODEL:
+            graph = self.modeling_widget.current_graph
+            node = graph.get_node_by_id(block) if block and graph is not None else None
+            self.modeling_widget.select_block(node)
+        self.steps.show_items_of_current()
 
-        state = {"index": 0, "cancelled": False}
+    def _select_step(self) -> None:
+        """Mark the page that is shown, or the block that is selected on the canvas."""
+        name = self.page_name()
+        chosen = item = self._step_items[name]
+        node = self.modeling_widget.selected_block() if name == MODEL else None
+        if node is not None:
+            chosen = next((item.child(row) for row in range(item.childCount())
+                           if self.steps.key_of(item.child(row)) == _block_key(node)), item)
+        with QtCore.QSignalBlocker(self.steps):
+            self.steps.setCurrentItem(chosen)
+        self.steps.show_items_of_current()
 
-        def finish(success: bool, message: str = "") -> None:
-            self._project_io_busy = False
-            self._set_project_io_enabled(True)
-            if self._project_io_dialog is not None:
-                self._project_io_dialog.close()
-                self._project_io_dialog.deleteLater()
-                self._project_io_dialog = None
+    def _refresh_steps(self) -> None:
+        """Name the blocks and say how far every page is."""
+        blocks = self.modeling_widget.blocks()
+        item = self._step_items[MODEL]
+        keys = [_block_key(node) for node in blocks]
+        if keys != [self.steps.key_of(item.child(row)) for row in range(item.childCount() - 1)]:
+            with QtCore.QSignalBlocker(self.steps):
+                item.takeChildren()
+                for node, key in zip(blocks, keys):
+                    self.steps.add_item(item, node.name(), key)
+                self.steps.add_action_row(item, tr("+ Add block"), "block")
+            self._select_step()
+        for row, node in enumerate(blocks):
+            self.steps.update_item(item.child(row), node.name())
+        for name in self._pages:
+            self._refresh_step(name)
 
-            if success:
-                self.statusBar().showMessage(success_message, 4000)
-                QtWidgets.QMessageBox.information(self, "Success", success_message)
-            elif message:
-                self.statusBar().showMessage(message, 5000)
-                QtWidgets.QMessageBox.critical(self, error_title, message)
+    def _refresh_step(self, name: str) -> None:
+        if name == MODEL:
+            status = self._model_status()
+        else:
+            status = self._pages[name].step_status()
+            if name in _ANALYSES and status.state == "done" and not self._model_is_current:
+                status = StepStatus("attention", tr("Model changed, run again"))
+        self.steps.update_step(self._step_items[name], state=status.state, summary=status.summary)
 
-        def run_next_step() -> None:
-            if state["cancelled"]:
-                finish(False, f"{title} cancelled.")
-                return
+    def _model_status(self) -> StepStatus:
+        report = self.modeling_widget.report
+        blocks = self.modeling_widget.blocks()
+        if report is None or not blocks:
+            return StepStatus("todo", tr("No blocks yet"))
+        if report.errors:
+            return StepStatus("attention", _things_to_fix(len(report.errors)))
+        return StepStatus("done", tr_n("{count} block", "{count} blocks", len(blocks)))
 
-            index = state["index"]
-            if index >= len(steps):
-                finish(True)
-                return
+    # ======================================================================
+    # Model state
+    # ======================================================================
+    def _on_model_changed(self) -> None:
+        """The blocks changed, or the model that the analyses use did."""
+        self._model_is_current = self.builder.is_current()
+        self._refresh_steps()
+        self._refresh_title()
+        self._refresh_notice()
+        report = self.modeling_widget.report
+        errors = report.errors if report is not None else ()
+        self.top_bar.set_attention(len(errors), "\n".join(str(tr_message(error)) for error in errors))
+        inputs, outputs = self._interface()
+        self.facts_label.setText(
+            listed((_design_variables(len(inputs)), _quantities_of_interest(len(outputs))))
+            if inputs or outputs else ""
+        )
+        self._sync_run()
 
-            label, func = steps[index]
-            if self._project_io_dialog is not None:
-                self._project_io_dialog.setLabelText(label)
-                self._project_io_dialog.setValue(index)
+    def _interface(self) -> tuple[set[str], set[str]]:
+        """Names of the variables that enter and leave the whole product."""
+        names: dict[type, set[str]] = {InputNode: set(), OutputNode: set()}
+        for system in self.modeling_widget.system_manager.systems:
+            for node in system["graph"].all_nodes():
+                for kind, found in names.items():
+                    if isinstance(node, kind):
+                        found.add(str(node.get_property("var_name")))
+        return names[InputNode] - names[OutputNode], names[OutputNode]
 
-            try:
-                func()
-            except Exception as exc:
-                logger.exception("Project step failed: %s", label)
-                finish(False, str(exc))
-                return
+    def _refresh_notice(self) -> None:
+        text = self._notice_text()
+        self.model_notice.setText(text)
+        self._notice_row.setVisible(bool(text))
 
-            state["index"] += 1
-            if self._project_io_dialog is not None:
-                self._project_io_dialog.setValue(state["index"])
-            QtCore.QTimer.singleShot(0, run_next_step)
+    def _notice_text(self) -> str:
+        """Why the analyses do not use the blocks as they are now, or nothing."""
+        name, report = self.page_name(), self.modeling_widget.report
+        if self.builder.running:
+            return ""
+        if report is None:
+            return "" if name == MODEL else (
+                tr("There are no blocks yet.") + ' <a href="model">' + tr("Open the model") + "</a>")
+        if not self.project.may_run_code and not self._model_is_current:
+            return (
+                tr("This model comes from a file that was not made here. An analysis runs its "
+                   "Python code, so start one only if you trust the author.")
+            )
+        if name not in _ANALYSES or self._model_is_current:
+            return ""
+        run = self._pages[name].control.run_action.text()
+        if report.errors:
+            text = tr_n("The model has {count} thing to fix before an analysis can run.",
+                        "The model has {count} things to fix before an analysis can run.", len(report.errors))
+        elif self.builder.error():
+            text = tr("The model could not be started: {error}", error=escape(self.builder.error()))
+        elif self.sol_space_widget.problem is None:
+            return tr("The model has not been started yet. {run} starts it.", run=run)
+        else:
+            return tr("The model changed. {run} uses the changes.", run=run)
+        return text + ' <a href="model">' + tr("Open the model") + "</a>"
 
-        dialog.canceled.connect(lambda: state.__setitem__("cancelled", True))
-        QtCore.QTimer.singleShot(0, run_next_step)
+    def _on_systems_replaced(self, trusted: bool) -> None:
+        """Other systems were opened: nothing that was computed belongs to them."""
+        self.sol_space_widget.forget_problem()
+        self.share_problem()
+        self.surrogate_widget.forget_data()
+        self.builder.forget()
+        self.project.start_from_loaded_systems(trusted)
+        self.modeling_widget.refresh_model()
+        self.open_page(MODEL)
 
-    def _collect_active_tasks(self) -> list[str]:
-        tasks: list[str] = []
+    # ======================================================================
+    # Run
+    # ======================================================================
+    def _shown_control(self) -> RunControl | None:
+        """The run in the top bar: the one of this page, or on the model whatever runs."""
+        name = self.page_name()
+        if name != MODEL:
+            return self._pages[name].control
+        controls = (page.control for other, page in self._pages.items() if other != MODEL)
+        return next((control for control in controls if control.running), None)
 
-        optimization_worker = getattr(self.optimization_widget, "worker", None)
-        if optimization_worker is not None and optimization_worker.isRunning():
-            tasks.append("optimization")
+    def run(self) -> None:
+        """Run what this page is for; the model asks which analysis."""
+        enter_typed_value()
+        name = self.page_name()
+        if name == MODEL:
+            self.top_bar.open_run_menu()
+        elif name == SURROGATES:
+            self.project.may_run_code = True
+            self.surrogate_widget.control.run_action.trigger()
+        else:
+            self.run_analysis(name)
 
-        if (
-            hasattr(self.sol_space_widget, "has_active_background_tasks")
-            and self.sol_space_widget.has_active_background_tasks()
-        ):
-            tasks.append("solution-space analysis")
+    def run_analysis(self, name: str) -> None:
+        """Open an analysis and run it with the blocks as they are now."""
+        self.open_page(name, start_model=False)
+        self.builder.ensure(asked=True, then=lambda: self._start(name))
 
-        sensitivity_worker = getattr(self.sensitivity_widget, "worker", None)
-        if sensitivity_worker is not None and sensitivity_worker.isRunning():
-            tasks.append("sensitivity analysis")
+    def evaluate_design(self) -> None:
+        """Calculate the design that is typed beside the model."""
+        self.open_page(MODEL)
+        self.frame.show_settings(True)
+        self.modeling_widget.show_design()
+        self.builder.ensure(asked=True, then=self.modeling_widget.design.start)
 
-        refresh_worker = getattr(self.sensitivity_widget, "refresh_worker", None)
-        if refresh_worker is not None and refresh_worker.isRunning():
-            tasks.append("sensitivity refresh")
+    def _start(self, name: str) -> None:
+        self._refresh_page(name)
+        control = self._pages[name].control
+        if control.run_action.isEnabled():
+            control.run_action.trigger()
+        elif control.blocker:
+            self.statusBar().showMessage(control.blocker, 8000)
 
-        model_build_worker = self._model_build_worker
-        if model_build_worker is not None and model_build_worker.isRunning():
-            tasks.append("model build")
+    def _stop(self) -> None:
+        control = self._shown_control()
+        if control is not None:
+            control.stop_action.trigger()
 
-        for attr_name, label in (
-            ("gen_worker", "surrogate data generation"),
-            ("worker", "surrogate training"),
-            ("adaptive_worker", "adaptive surrogate training"),
-            ("evaluation_worker", "surrogate evaluation"),
-        ):
-            thread = getattr(self.surrogate_widget, attr_name, None)
-            if thread is not None and thread.isRunning():
-                tasks.append(label)
+    def _on_run_changed(self, name: str) -> None:
+        self._refresh_step(name)
+        self._sync_run()
 
+    def _sync_run(self) -> None:
+        """Let the top bar show the run of this page."""
+        control = self._shown_control()
+        text, tip, blocker, running = _RUN_ANALYSIS, tr("Choose which analysis to run"), "", False
+        if control is not None:
+            running = control.running
+            if self.page_name() != MODEL:
+                text, tip = control.run_action.text(), control.tip
+                # Running starts the model if that is all that is missing.
+                blocker = "" if control.needs_model else control.blocker
+        if self.modeling_widget.report is None:
+            blocker = tr("Add blocks to the model first.")
+        self.run_action.setText(text)
+        self.run_action.setStatusTip(blocker or tip)
+        self.run_action.setEnabled(not (blocker or self.builder.running or running))
+        self.stop_action.setEnabled(control is not None and control.stop_action.isEnabled())
+        if running:
+            self.top_bar.set_progress(control.text, control.value, control.maximum)
+        elif self.builder.running:
+            self.top_bar.set_progress(tr("Starting the model\u2026"))
+        else:
+            self.top_bar.clear_progress()
+
+    def picture(self) -> QtGui.QImage | None:
+        return self.modeling_widget.picture()
+
+    def active_tasks(self) -> list[str]:
+        """What is computed right now, in words for a sentence."""
+        tasks = [text for name, text in (
+            (SPACE, tr("the solution space")),
+            (OPTIMIZATION, tr("the optimization")),
+            (SENSITIVITY, tr("the sensitivity analysis")),
+            (SURROGATES, tr("the surrogate training")),
+        ) if self._pages[name].control.running]
+        if not tasks and self.sol_space_widget.has_active_background_tasks():
+            tasks.append(tr("the solution space plots"))
+        if self.builder.running:
+            tasks.append(tr("starting the model"))
+        if self.modeling_widget.design.running:
+            tasks.append(tr("the single design"))
         return tasks
 
-    def _require_idle_workflows(self, action: str) -> bool:
-        tasks = self._collect_active_tasks()
-        if not tasks:
-            return True
-        QtWidgets.QMessageBox.information(
-            self,
-            "Background Tasks Running",
-            f"Wait for {', '.join(tasks)} before {action}.",
-        )
-        return False
+    def require_idle(self, action: str) -> bool:
+        """Whether nothing is computed; otherwise say what *action* has to wait for."""
+        return require_idle(self, [self], action)
 
-    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
-        from pylcss.user_interface.background_shutdown import prepare_window_close
+    def stop_tasks(self) -> None:
+        for name, page in self._pages.items():
+            if name != MODEL and page.control.stop_action.isEnabled():
+                page.control.stop_action.trigger()
 
-        prepare_window_close(self)
-        super().closeEvent(event)
+    # ======================================================================
+    # Title and search
+    # ======================================================================
+    def _refresh_title(self) -> None:
+        manager = self.modeling_widget.system_manager
+        names = manager.system_names()
+        kind = tr("System model")
+        if len(names) > 1:
+            current = manager.current_system_name()
+            kind = _place_of_system(current, names) if current in names else kind
+        self.top_bar.title.set_title(tr_name(manager.product_name.text().strip() or "Product"), kind)
 
-    def on_tab_changed(self, index: int) -> None:
-        """Refresh node list when switching to Surrogate Tab and outputs for Sensitivity Tab."""
-        if hasattr(self, "_tab_icon_names"):
-            self._refresh_main_tab_chrome(current_theme(), index)
-        current_widget = self.tabs.widget(index)
-        if current_widget == self.surrogate_widget:
-            self.surrogate_widget.refresh_nodes()
-        elif current_widget == self.sensitivity_widget:
-            self.sensitivity_widget.refresh_outputs()
+    def _fill_title_menu(self) -> None:
+        """The systems of the product."""
+        menu, manager = self.title_menu, self.modeling_widget.system_manager
+        menu.clear()
+        for name in manager.system_names():
+            entry = menu.addAction(tr_name(name), lambda name=name: self._open_system(name))
+            entry.setCheckable(True)
+            entry.setChecked(name == manager.current_system_name())
+        if manager.systems:
+            menu.addSeparator()
+        menu.addAction(tr("Add a system\u2026"), lambda: (self.open_page(MODEL), manager.add_system()))
+        if manager.systems:
+            menu.addAction(tr("Rename this system\u2026"), manager.rename_system)
+            menu.addAction(tr("Remove this system\u2026"), manager.remove_system)
+        if len(manager.systems) > 1:
+            menu.addAction(tr("How the systems connect\u2026"), self.modeling_widget.show_connections)
 
-    def transfer_model(self) -> None:
-        """Build one executable model and forward it to the analysis tabs."""
+    def _open_system(self, name: str) -> None:
+        self.open_page(MODEL)
+        self.modeling_widget.system_manager.graph_for_system(name)
 
-        active_worker = self._model_build_worker
-        if active_worker is not None and active_worker.isRunning():
-            QtWidgets.QMessageBox.information(
-                self, "Build Model", "A model build is already running."
-            )
-            return
-        if not self._require_idle_workflows("building a new model"):
-            return
+    def open_command_palette(self) -> None:
+        CommandPalette(self.commands(), self).show_below(self.top_bar.search)
 
-        if not self.modeling_widget.validate_graph():
-            return
+    def commands(self) -> Iterator[Command]:
+        """Everything that the search can open or run, the nearest first."""
+        for name, title in _TITLES.items():
+            yield Command(title, tr_c("workspace", "Step"), lambda name=name: self.open_page(name))
+        for node in self.modeling_widget.blocks():
+            yield Command(node.name(), tr("{kind} block", kind=node.KIND),
+                          lambda block=node.id: self._follow_step(MODEL, block))
+        if self.page_name() == MODEL and self.run_action.isEnabled():
+            yield from menu_commands(self.analysis_menu, _RUN_ANALYSIS)
+        elif self.run_action.isEnabled():
+            yield Command(self.run_action.text(), "", self.run, "F5")
+        for action in (self.stop_action, self.undo_action, self.redo_action):
+            if action.isEnabled() and action.isVisible():
+                yield Command(action.text(), "", action.trigger,
+                              action.shortcut().toString(QtGui.QKeySequence.NativeText))
+        canvas = self.modeling_widget.commands
+        for action in (*self.add_menu.actions(), canvas.tidy_up, canvas.fit, canvas.as_blocks, canvas.as_text):
+            if action.isVisible():
+                yield Command(action.property("command"), tr("Model"),
+                              lambda action=action: (self.open_page(MODEL), action.trigger()))
+        yield from menu_commands(self.top_bar.menu)
+        for name, page in self._pages.items():
+            def show(name=name) -> None:
+                self.open_page(name)
 
-        models = self.modeling_widget.get_compiled_code()
-        if not models:
-            return
-        if len(models) > 1 and not validate_merge_connections(models, self):
-            return
+            yield from panel_commands(page.settings_panel, _TITLES[name], show)
+            if name != MODEL:
+                yield from panel_commands(page, _TITLES[name], show)
+        yield from menu_commands(self.title_menu, tr("Systems"))
 
-        product_name = (
-            self.modeling_widget.system_manager.product_name.text().strip() or "Product"
-        )
-        worker = ModelBuildWorker(models, product_name)
-        self._model_build_worker = worker
-        self.modeling_widget.action_build.setEnabled(False)
-        self.statusBar().showMessage("Building system model...")
-        worker.result_signal.connect(self._on_model_built)
-        worker.error_signal.connect(self._on_model_build_error)
-        worker.finished.connect(self._on_model_build_stopped)
-        worker.finished.connect(worker.deleteLater)
-        worker.start()
+    # ======================================================================
+    # Project
+    # ======================================================================
+    def _may_replace_systems(self) -> bool:
+        return self.require_idle(tr("opening another model")) and self.project.confirm_discard(self.name)
 
-    def _on_model_built(self, system_model) -> None:
-        try:
-            self.sol_space_widget.load_models([system_model])
-            self.optimization_widget.load_models([system_model])
-            if self.sol_space_widget.problem is None:
-                raise RuntimeError("Solution Space rejected the built model.")
-            if self.optimization_widget.problem is None:
-                raise RuntimeError("Optimization rejected the built model.")
-        except Exception as exc:
-            logger.exception("Could not transport the built system model")
-            QtWidgets.QMessageBox.critical(
-                self,
-                "Build Error",
-                f"Could not transport the built model:\n{exc}",
-            )
-            return
+    def choose_example(self) -> None:
+        """Let the person pick one of the bundled system models."""
+        from pylcss.user_interface.example_browser import choose_bundled_example
 
-        self.tabs.setCurrentWidget(self.sol_space_widget)
-        self.statusBar().showMessage("System model built successfully.", 4000)
+        path = choose_bundled_example("modeling", self)
+        if path is not None:
+            self.open_example(path)
 
-    def _on_model_build_error(self, message) -> None:
-        QtWidgets.QMessageBox.critical(
-            self,
-            "Build Error",
-            f"Could not build the generated model:\n{message}",
-        )
+    def open_example(self, path) -> None:
+        """Open an example as a project of its own, which saving never writes back."""
+        if require_idle(self, self.neighbours(), tr("opening an example")) and self.project.new():
+            self.modeling_widget.open_example(path)
 
-    def _on_model_build_stopped(self) -> None:
-        self._model_build_worker = None
-        self.modeling_widget.action_build.setEnabled(True)
+    def project_opened(self) -> None:
+        self.builder.follow_loaded_problem()
+        self.modeling_widget.refresh_model()
+        self._refresh_page(self.page_name())
+        self.open_page(self.page_name())
 
-    def save_project(self) -> None:
-        """Save the entire project to a folder."""
-        if self._project_io_busy:
-            QtWidgets.QMessageBox.information(
-                self,
-                "Project Operation In Progress",
-                "Wait for the current project operation to finish first.",
-            )
-            return
-        if not self._require_idle_workflows("saving the project"):
-            return
+    def shut_down(self) -> None:
+        logging.getLogger(_SURROGATE_RANGE_LOGGER).removeHandler(self._warning_relay)
 
-        parent_folder = QtWidgets.QFileDialog.getExistingDirectory(
-            self, "Select Parent Folder for Project"
-        )
-        if not parent_folder:
-            return
 
-        product_name = self.modeling_widget.system_manager.product_name.text().strip()
-        safe_name = sanitize_project_name(product_name)
-        folder_path = str(Path(parent_folder) / safe_name)
+def _block_key(node) -> str:
+    return f"{MODEL}:{node.id}"
 
-        steps = [
-            (
-                "Saving modeling graph...",
-                lambda: self.modeling_widget.save_graph_to_file(folder_path),
-            ),
-            (
-                "Saving surrogate settings...",
-                lambda: self.surrogate_widget.save_to_folder(folder_path),
-            ),
-            (
-                "Saving solution-space data...",
-                lambda: self.sol_space_widget.save_to_folder(folder_path),
-            ),
-            (
-                "Saving optimization settings...",
-                lambda: self.optimization_widget.save_to_folder(folder_path),
-            ),
-            (
-                "Saving sensitivity settings...",
-                lambda: self.sensitivity_widget.save_to_folder(folder_path),
-            ),
-            (
-                "Writing project manifest...",
-                lambda: self._save_project_manifest(folder_path),
-            ),
-        ]
-        self._run_project_steps(
-            "Saving project...",
-            steps,
-            f"Project saved successfully to:\n{folder_path}",
-            "Save Error",
-        )
 
-    def load_project(self) -> None:
-        """Load the entire project from a folder."""
-        if self._project_io_busy:
-            QtWidgets.QMessageBox.information(
-                self,
-                "Project Operation In Progress",
-                "Wait for the current project operation to finish first.",
-            )
-            return
-        if not self._require_idle_workflows("loading another project"):
-            return
+def _place_of_system(name: str, names: list[str]) -> str:
+    return tr("{system} ({number} of {count})", system=tr_name(name), number=names.index(name) + 1, count=len(names))
 
-        folder_path = QtWidgets.QFileDialog.getExistingDirectory(
-            self, "Select Project Folder to Load"
-        )
-        if not folder_path:
-            return
-        try:
-            self._validate_project_folder(folder_path)
-        except Exception as exc:
-            QtWidgets.QMessageBox.critical(
-                self,
-                "Invalid Project Folder",
-                str(exc),
-            )
-            return
 
-        def transfer_solution_space_problem() -> None:
-            if self.sol_space_widget.problem:
-                if self.sol_space_widget.models:
-                    self.optimization_widget.load_models(self.sol_space_widget.models)
-                self.optimization_widget.set_problem(self.sol_space_widget.problem)
-                self.optimization_widget.system_code = self.sol_space_widget.system_code
+def _design_variables(number: int) -> str:
+    return tr_n("{count} design variable", "{count} design variables", number)
 
-        steps = [
-            (
-                "Loading modeling graph...",
-                lambda: self.modeling_widget.load_graph_from_file(folder_path),
-            ),
-            (
-                "Loading surrogate settings...",
-                lambda: self.surrogate_widget.load_from_folder(folder_path),
-            ),
-            (
-                "Loading solution-space data...",
-                lambda: self.sol_space_widget.load_from_folder(folder_path),
-            ),
-            ("Syncing optimization problem...", transfer_solution_space_problem),
-            (
-                "Loading optimization settings...",
-                lambda: self.optimization_widget.load_from_folder(folder_path),
-            ),
-            (
-                "Loading sensitivity settings...",
-                lambda: self.sensitivity_widget.load_from_folder(folder_path),
-            ),
-        ]
-        self._run_project_steps(
-            "Loading project...",
-            steps,
-            "Project loaded successfully!",
-            "Load Error",
-        )
 
-    @staticmethod
-    def _save_project_manifest(folder_path: str | Path) -> None:
-        """Compatibility wrapper for older callers of the window helper."""
-        save_project_manifest(folder_path)
+def _quantities_of_interest(number: int) -> str:
+    return tr_n("{count} quantity of interest", "{count} quantities of interest", number)
 
-    @staticmethod
-    def _validate_project_folder(folder_path: str | Path) -> None:
-        """Compatibility wrapper for older callers of the window helper."""
-        validate_project_folder(folder_path)
+
+def _things_to_fix(number: int) -> str:
+    return tr_n("{count} thing to fix", "{count} things to fix", number)

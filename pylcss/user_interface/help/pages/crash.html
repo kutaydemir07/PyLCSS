@@ -1,0 +1,60 @@
+<h1>Crash</h1>
+<p>A crash study uses OpenCourant to simulate an impact step by step over a few milliseconds. It can hold one part or an assembly.</p>
+<h2>Impact scenario</h2>
+<table>
+<tr><th>Scenario</th><th>Setup</th></tr>
+<tr><td>Moving impactor</td><td>A rigid wall with a mass hits the part, which needs a support, and slows down.</td></tr>
+<tr><td>Moving body</td><td>The part hits a fixed wall or pole. It can carry extra mass at its rear end.</td></tr>
+<tr><td>Prescribed wall motion</td><td>The wall or pole keeps its speed.</td></tr>
+</table>
+<p>The impactor is a <b>Flat wall</b> across the velocity or a <b>Rigid pole</b>. It starts just in front of the part. A pole hits the middle of the part, or of the faces that you select under <b>Impact face</b>. A pole has no mass, so to lose speed in a pole impact use <b>Moving body</b>.</p>
+<p>In the step <b>Analysis</b>, set <b>End time</b> long enough for the impactor to stop or bounce back. The default is 10 ms.</p>
+<p>The smallest elements set the time step. <b>Mass scaling</b> adds a little mass there, so that the run takes larger steps. <b>Automatic</b> adds up to 0.2% of the mass at the start. <b>Set time step</b> holds the step that you enter.</p>
+<h2>Materials and failure</h2>
+<p>Hardening is <b>Bilinear</b> (yield strength and tangent modulus) or a <b>Flow curve</b> of true stress against plastic strain. You can type the curve, paste it from a spreadsheet or start from a preset. The strain-rate option adds Cowper-Symonds hardening.</p>
+<p>With <b>Delete failed elements</b> on, elements are removed by one of these criteria:</p>
+<table>
+<tr><th>Failure model</th><th>An element is deleted when</th></tr>
+<tr><td>Plastic strain</td><td>its plastic strain reaches the limit</td></tr>
+<tr><td>Triaxiality curve (GISSMO)</td><td>its accumulated damage reaches 1. The fracture strain depends on the stress state.</td></tr>
+<tr><td>Principal strain</td><td>its largest principal strain passes the limit</td></tr>
+</table>
+<h2>Assemblies and spot welds</h2>
+<p>Each part has its own material and shell thickness. <b>Self-contact</b>, on by default, covers contact between parts as well as the folds of each wall; without it the parts pass through each other.</p>
+<p>To join two sheets, choose <b>Add spot welds</b> in the step <b>Analysis</b> and set the parts, pitch, diameter and failure forces. PyLCSS places the welds where the flanges overlap, starting from the middle of the overlap. Model the flanges so that they touch.</p>
+<h2>Results</h2>
+<p>The 3D view shows the end of the crash; the row under it plays the animation. Drag the time line, or type a time to go to the nearest saved frame. The speed can be set from 0.25× to 8×, and <b>Repeat</b> starts again when the end is reached. If the model is too large for the chosen speed, the animation runs slower.</p>
+<p><b>Crash curves</b> shows charts of force, energy, velocity and deceleration below the model. The line in each chart marks the time of the animation. Click a chart or drag the line to go to another time. The view can also show plastic strain, shell thinning and deleted elements. Intact spot welds are green and broken ones red.</p>
+<table>
+<tr><th>Value</th><th>Meaning</th></tr>
+<tr><td>Peak crushing force</td><td>In kN, from the filtered force</td></tr>
+<tr><td>Mean crushing force</td><td>Work of the wall divided by the crush distance, in kN</td></tr>
+<tr><td>Crush force efficiency (CFE)</td><td>Mean force divided by peak force. Near 100% the force stays almost constant during the collapse.</td></tr>
+<tr><td>Specific energy absorption (SEA)</td><td>Absorbed energy per mass, in kJ/kg</td></tr>
+<tr><td>Crush distance</td><td>The largest shortening of the part, in mm</td></tr>
+<tr><td>Maximum shell thinning</td><td>The largest loss of sheet thickness. Crushed walls often get thicker, so 0% is a valid result.</td></tr>
+<tr><td>Deleted elements</td><td>The number of elements that the failure model removed</td></tr>
+</table>
+<p>Force and deceleration are filtered with CFC filters, by default CFC 600 for force and CFC 60 for deceleration. Change them under <b>CFC filters</b> in the Results step. The curves update without another run.</p>
+<h2>Checking a run</h2>
+<p>A warning appears when a check does not pass. <b>Open checks and tables</b> lists all checks:</p>
+<table>
+<tr><th>Check</th><th>Pass</th><th>Warning</th></tr>
+<tr><td>Energy balance error</td><td>up to 5%</td><td>up to 15%</td></tr>
+<tr><td>Contact energy, share of the total energy</td><td>up to 15%</td><td>above 15%</td></tr>
+<tr><td>Added mass of each part</td><td>up to 1%</td><td>up to 3%</td></tr>
+<tr><td>Work of the wall force, difference to the lost kinetic energy</td><td>up to 5%</td><td>up to 15%</td></tr>
+<tr><td>Impulse of the wall force, difference to the change of momentum</td><td>up to 5%</td><td>up to 15%</td></tr>
+<tr><td>Closing speed at the end</td><td>up to 5% of the impact speed</td><td>above 5%</td></tr>
+</table>
+<p>With <b>Delete failed elements</b> off, PyLCSS also compares the plastic strain with the failure strain of the material. If it is higher, the real part could crack there, and the calculated force and energy may be too high.</p>
+<p>These checks cover the numerics only. To validate the model, compare it with a test.</p>
+<h2>Sources</h2>
+<table>
+<tr><td>Flow curve</td><td>E. Voce, The relationship between stress and strain for homogeneous deformation, Journal of the Institute of Metals 74 (1948), 537&ndash;562</td></tr>
+<tr><td>Failure and strain rate</td><td>G. R. Cowper and P. S. Symonds, Strain-hardening and strain-rate effects in the impact loading of cantilever beams, Brown University, Division of Applied Mathematics, Technical Report 28 (1957)</td></tr>
+<tr><td></td><td>W. Abramowicz and N. Jones, <a href="https://doi.org/10.1016/0734-743X(86)90017-5">Dynamic progressive buckling of circular and square tubes</a>, International Journal of Impact Engineering 4 (1986), 243&ndash;270</td></tr>
+<tr><td>Triaxiality curve (GISSMO)</td><td>F. Neukamm, M. Feucht and A. Haufe, <a href="https://www.dynalook.com/conferences/european-conf-2009/B-III-02.pdf">Considering damage history in crashworthiness simulations</a>, 7th European LS-DYNA Conference (2009)</td></tr>
+<tr><td>DP780/DP800 steel</td><td>V. Tarigopula, M. Langseth, O. S. Hopperstad and A. H. Clausen, <a href="https://doi.org/10.1016/j.ijimpeng.2005.07.010">Axial crushing of thin-walled high-strength steel sections</a>, International Journal of Impact Engineering 32 (2006), 847&ndash;882</td></tr>
+<tr><td>CFC filters</td><td><a href="https://www.sae.org/standards/content/j211/1_201403/">SAE J211/1</a>, Instrumentation for Impact Test, Part 1, Electronic Instrumentation, and <a href="https://www.iso.org/standard/64041.html">ISO 6487</a>, Road vehicles, Measurement techniques in impact tests, Instrumentation</td></tr>
+</table>

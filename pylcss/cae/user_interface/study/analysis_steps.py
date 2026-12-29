@@ -1,9 +1,8 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
-
 """Steps of a Multi-Step FEA analysis.
 
-Each row is one CalculiX ``*STEP``, solved in table order. A support or load
+Each one is a CalculiX ``*STEP``, solved in the order of the list. A support or load
 acts in the steps its Target step names, or in every step when it names none;
 from the second step on, every step resets the boundary conditions and loads
 of the steps before and writes the ones active in it again.
@@ -16,11 +15,15 @@ from typing import Any, Callable
 from PySide6 import QtCore, QtWidgets
 
 from pylcss.cae.studies.settings import SettingsBlock
+from pylcss.cae.studies.solvers import THERMAL_ANALYSES
+from pylcss.translation import tr
+from pylcss.user_interface.common.choices import shown_value
 
-from .forms import NumberEdit
+from .entries import NumberEdit
+from .form_rows import FieldGrid
 
-# The step types a row offers; a script may add the other CalculiX step types.
-STEP_TABLE_TYPES = (
+# The step types to choose from; a script may add the other CalculiX step types.
+STEP_LIST_TYPES = (
     "Static",
     "Dynamic",
     "Heat Transfer",
@@ -29,10 +32,8 @@ STEP_TABLE_TYPES = (
     "Modal",
     "Buckling",
 )
-THERMAL_STEP_TYPES = frozenset({"Heat Transfer", "Coupled Thermo-Mechanical", "Uncoupled Thermo-Mechanical"})
-# Types without a time period of their own.
+# Types without a duration of their own.
 UNTIMED_STEP_TYPES = frozenset({"Modal", "Buckling"})
-_HEADERS = ("Name", "Type", "Time (s)", "NLGEOM", "Steady", "", "")
 
 
 def default_step_name(existing: list[str]) -> str:
@@ -43,8 +44,8 @@ def default_step_name(existing: list[str]) -> str:
     return f"Step-{index}"
 
 
-class AnalysisStepTable(QtWidgets.QWidget):
-    """One row per step: name, type, time period, NLGEOM, steady state."""
+class AnalysisStepList(QtWidgets.QWidget):
+    """The steps below each other, each with the settings that its type has."""
 
     def __init__(
         self,
@@ -56,37 +57,21 @@ class AnalysisStepTable(QtWidgets.QWidget):
         self.block = block
         self._commit = commit
         self._steps: list[dict[str, Any]] = []
-        self._built = False
-        layout = QtWidgets.QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(4)
-        self._grid_host = QtWidgets.QWidget()
-        self._grid = QtWidgets.QGridLayout(self._grid_host)
-        self._grid.setContentsMargins(0, 0, 0, 0)
-        self._grid.setHorizontalSpacing(6)
-        self._grid.setVerticalSpacing(4)
-        self._grid.setColumnStretch(0, 1)
-        layout.addWidget(self._grid_host)
-        self._empty = QtWidgets.QLabel(
-            "No steps yet. Add the steps in solve order; a support or load acts in the "
-            "steps its Target step names, or in every step."
-        )
-        self._empty.setWordWrap(True)
-        self._empty.setEnabled(False)
-        layout.addWidget(self._empty)
-        self._add = QtWidgets.QPushButton("Add Step")
-        self._add.setToolTip("Append a step after the last one.")
+        self._forms: list[FieldGrid] = []
+        self._layout = QtWidgets.QVBoxLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setSpacing(14)
+        self._add = QtWidgets.QPushButton(tr("Add step"))
         self._add.clicked.connect(self.add_step)
-        layout.addWidget(self._add, alignment=QtCore.Qt.AlignLeft)
+        self._layout.addWidget(self._add, alignment=QtCore.Qt.AlignmentFlag.AlignLeft)
         self.set_value(block.get_property("analysis_steps"))
 
     # -- value -------------------------------------------------------------
     def set_value(self, value: Any) -> None:
         steps = [dict(step) for step in value or [] if isinstance(step, dict)]
-        if self._built and steps == self._steps:
-            return
-        self._steps = steps
-        self._rebuild()
+        if steps != self._steps:
+            self._steps = steps
+            self._rebuild()
 
     def value(self) -> list[dict[str, Any]]:
         return [dict(step) for step in self._steps]
@@ -95,82 +80,72 @@ class AnalysisStepTable(QtWidgets.QWidget):
         self._rebuild()
         self._commit(self.value())
 
-    # -- rows --------------------------------------------------------------
+    # -- one step ------------------------------------------------------------
     def _rebuild(self) -> None:
-        self._built = True
-        while self._grid.count():
-            widget = self._grid.takeAt(0).widget()
-            if widget is not None:
-                widget.hide()
-                widget.deleteLater()
-        self._grid_host.setVisible(bool(self._steps))
-        self._empty.setVisible(not self._steps)
-        if not self._steps:
-            return
-        for column, title in enumerate(_HEADERS):
-            header = QtWidgets.QLabel(title)
-            header.setEnabled(False)
-            self._grid.addWidget(header, 0, column)
-        for row, step in enumerate(self._steps, start=1):
-            index = row - 1
-            step_type = str(step.get("step_type") or "Static")
+        for form in self._forms:
+            form.hide()
+            form.deleteLater()
+        self._forms = [self._form(index, step) for index, step in enumerate(self._steps)]
+        for index, form in enumerate(self._forms):
+            self._layout.insertWidget(index, form)
 
-            name = QtWidgets.QLineEdit(str(step.get("name") or ""))
-            name.setToolTip("The name a support or load gives as its Target step.")
-            name.editingFinished.connect(lambda r=index, w=name: self._rename(r, w.text()))
-            self._grid.addWidget(name, row, 0)
+    def _form(self, index: int, step: dict[str, Any]) -> FieldGrid:
+        step_type = str(step.get("step_type") or "Static")
+        thermal = step_type in THERMAL_ANALYSES
+        steady = thermal and bool(step.get("steady_state", True))
+        form = FieldGrid()
+        form.add_row(tr("Step {number}", number=index + 1), self._title(index, step))
+        form.add_row(tr("Type"), self._type_choice(index, step_type))
+        if thermal:
+            form.add_row(None, self._check(index, "steady_state", tr("Steady state"), steady))
+        if step_type not in UNTIMED_STEP_TYPES and not steady:
+            period = NumberEdit(step.get("time_period", 1.0), minimum=0.0, unit="s")
+            period.committed.connect(lambda number: self._set_period(index, number))
+            form.add_row(tr("Duration (s)"), period)
+        if step_type not in UNTIMED_STEP_TYPES and step_type != "Heat Transfer":
+            check = self._check(index, "nlgeom", tr("Large deflection"), bool(step.get("nlgeom", False)))
+            check.setToolTip(tr("CalculiX keeps it on in all later steps."))
+            form.add_row(None, check)
+        return form
 
-            kind = QtWidgets.QComboBox()
-            options = list(STEP_TABLE_TYPES)
-            if step_type not in options:
-                options.append(step_type)
-            for option in options:
-                kind.addItem(option, option)
-            kind.setCurrentIndex(max(0, kind.findData(step_type)))
-            kind.setToolTip(
-                "A Modal or Buckling step after the first one is taken about the state "
-                "the steps before it left (a perturbation step)."
-            )
-            kind.currentIndexChanged.connect(
-                lambda _i, r=index, w=kind: self._set_field(r, "step_type", w.currentData())
-            )
-            self._grid.addWidget(kind, row, 1)
+    def _title(self, index: int, step: dict[str, Any]) -> QtWidgets.QWidget:
+        """The name of the step and the buttons that move and remove it."""
+        row = QtWidgets.QWidget()
+        layout = QtWidgets.QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(2)
+        name = QtWidgets.QLineEdit(str(step.get("name") or ""))
+        name.setToolTip(tr("Supports and loads refer to it as their target step."))
+        name.editingFinished.connect(lambda: self._rename(index, name.text()))
+        layout.addWidget(name, stretch=1)
+        for text, tip, action, enabled in (
+            ("\u2191", tr("Move up"), self._move_up, index > 0),
+            ("\u2715", tr("Remove"), self._remove, True),
+        ):
+            button = QtWidgets.QToolButton()
+            button.setText(text)
+            button.setToolTip(tip)
+            button.setAutoRaise(True)
+            button.setEnabled(enabled)
+            button.clicked.connect(lambda _checked=False, action=action: action(index))
+            layout.addWidget(button)
+        return row
 
-            period = NumberEdit(step.get("time_period", 1.0), minimum=0.0)
-            period.setFixedWidth(64)
-            period.setEnabled(step_type not in UNTIMED_STEP_TYPES)
-            period.setToolTip("Duration of the step; amplitudes in step time run over it.")
-            period.committed.connect(lambda number, r=index: self._set_period(r, number))
-            self._grid.addWidget(period, row, 2)
+    def _type_choice(self, index: int, step_type: str) -> QtWidgets.QComboBox:
+        choice = QtWidgets.QComboBox()
+        for option in dict.fromkeys((*STEP_LIST_TYPES, step_type)):
+            choice.addItem(shown_value(option), option)
+        choice.setCurrentIndex(choice.findData(step_type))
+        if index and step_type in UNTIMED_STEP_TYPES:
+            choice.setToolTip(tr("Starts from the deformed and stressed state that the steps before it leave."))
+        choice.currentIndexChanged.connect(lambda _i: self._set_field(index, "step_type", choice.currentData()))
+        return choice
 
-            nlgeom = QtWidgets.QCheckBox()
-            nlgeom.setChecked(bool(step.get("nlgeom", False)))
-            nlgeom.setEnabled(step_type not in UNTIMED_STEP_TYPES and step_type != "Heat Transfer")
-            nlgeom.setToolTip("Geometric nonlinearity; once on, CalculiX keeps it in the later steps.")
-            nlgeom.toggled.connect(lambda checked, r=index: self._set_field(r, "nlgeom", bool(checked)))
-            self._grid.addWidget(nlgeom, row, 3)
-
-            steady = QtWidgets.QCheckBox()
-            steady.setChecked(bool(step.get("steady_state", True)))
-            steady.setEnabled(step_type in THERMAL_STEP_TYPES)
-            steady.setToolTip("Steady-state heat transfer; uncheck for transient time stepping.")
-            steady.toggled.connect(lambda checked, r=index: self._set_field(r, "steady_state", bool(checked)))
-            self._grid.addWidget(steady, row, 4)
-
-            up = QtWidgets.QToolButton()
-            up.setText("↑")
-            up.setAutoRaise(True)
-            up.setEnabled(index > 0)
-            up.setToolTip("Solve this step one place earlier.")
-            up.clicked.connect(lambda _checked=False, r=index: self._move_up(r))
-            self._grid.addWidget(up, row, 5)
-
-            remove = QtWidgets.QToolButton()
-            remove.setText("✕")
-            remove.setAutoRaise(True)
-            remove.setToolTip("Remove this step.")
-            remove.clicked.connect(lambda _checked=False, r=index: self._remove(r))
-            self._grid.addWidget(remove, row, 6)
+    def _check(self, index: int, field: str, label: str, value: bool) -> QtWidgets.QCheckBox:
+        check = QtWidgets.QCheckBox(label)
+        check.setChecked(value)
+        check.toggled.connect(lambda checked: self._set_field(index, field, bool(checked)))
+        return check
 
     # -- edits -------------------------------------------------------------
     def add_step(self) -> None:

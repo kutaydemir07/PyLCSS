@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import platform
+import re
 from pathlib import Path
 from typing import Optional
 
@@ -15,14 +16,8 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent.parent
 _USER_DATA_ROOT = _REPO_ROOT / "data_freecad"
 
 
-# Default install locations probed in addition to env / config.  Match the
-# Windows installer's "FreeCAD 1.x" suffix family because users who install
-# from the .exe wizard instead of the portable 7z end up there.
-_WIN_INSTALL_CANDIDATES = [
-    r"C:\Program Files\FreeCAD 1.1\bin\FreeCAD.exe",
-    r"C:\Program Files\FreeCAD 1.0\bin\FreeCAD.exe",
-    r"C:\Program Files\FreeCAD\bin\FreeCAD.exe",
-]
+# Default install locations probed in addition to env / config.
+_WIN_PROGRAM_FILES = Path(r"C:\Program Files")
 _LINUX_INSTALL_CANDIDATES = [
     "/usr/bin/freecad",
     "/usr/local/bin/freecad",
@@ -33,10 +28,23 @@ _MAC_INSTALL_CANDIDATES = [
 ]
 
 
+def _windows_installs(program: str) -> list[str]:
+    """*program* in the folders of the FreeCAD setup, the newest version first.
+
+    The folder is named after the version, such as ``FreeCAD 26.3``.
+    """
+    folders = sorted(
+        _WIN_PROGRAM_FILES.glob("FreeCAD*"),
+        key=lambda folder: [int(number) for number in re.findall(r"\d+", folder.name)],
+        reverse=True,
+    )
+    return [str(folder / "bin" / program) for folder in folders]
+
+
 def _platform_candidates() -> list[str]:
     sysname = platform.system()
     if sysname == "Windows":
-        return _WIN_INSTALL_CANDIDATES + ["FreeCAD.exe"]
+        return _windows_installs("FreeCAD.exe") + ["FreeCAD.exe"]
     if sysname == "Linux":
         return _LINUX_INSTALL_CANDIDATES + ["freecad", "FreeCAD"]
     if sysname == "Darwin":
@@ -77,8 +85,7 @@ def find_freecad_cmd(explicit: Optional[str] = None) -> Optional[str]:
         env_vars=("PYLCSS_FREECAD_CMD",),
         candidates=[
             *companions,
-            r"C:\Program Files\FreeCAD 1.1\bin\FreeCADCmd.exe",
-            r"C:\Program Files\FreeCAD 1.0\bin\FreeCADCmd.exe",
+            *_windows_installs("FreeCADCmd.exe"),
             *companion_names,
         ],
     )
@@ -94,11 +101,8 @@ def freecad_console_command() -> Optional[list[str]]:
 
 
 def freecad_data_dir(create: bool = True) -> Path:
-    """Directory where node-owned ``.FCStd`` files live.
-
-    Path is stable across sessions so node IDs map deterministically to files
-    (``data_freecad/<safe_node_id>.FCStd``).  Created lazily so importing this
-    module on a clean checkout is side-effect-free.
+    """Folder of the ``.FCStd`` files that PyLCSS creates, named by the part. It is created when it
+    is first needed.
     """
     if create:
         _USER_DATA_ROOT.mkdir(parents=True, exist_ok=True)

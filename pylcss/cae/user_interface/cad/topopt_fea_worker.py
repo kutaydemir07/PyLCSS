@@ -1,16 +1,15 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE.
-"""Background CalculiX analysis requested from the TopOpt inspector."""
+"""FEA of a topology result, in a separate process."""
 
 import logging
 
 from PySide6 import QtCore
 
+from pylcss.cae.background.optimization_jobs import run_optimized_body_analysis
 from pylcss.cae.design_studio.topology_optimization.configuration.fea_meshing import (
     DEFAULT_FEA_QUALITY,
 )
-
-from .cad_background import run_cad_job
 
 
 class TopOptFeaWorker(QtCore.QThread):
@@ -43,55 +42,23 @@ class TopOptFeaWorker(QtCore.QThread):
     def run(self):
         try:
             # Keep mesh validation and the solver out of the GUI process.
-            analysis = run_cad_job(
-                'fea',
+            analysis = run_optimized_body_analysis(
                 self.result,
                 self.material,
                 self.supports,
                 self.loads,
                 {'quality': self.quality, 'mesh_options': self.mesh_options, 'load_cases': self.load_cases},
                 progress_callback=lambda payload, _density, _step, _total:
-                    self.analysis_progress.emit(str(payload.get('stage', 'CAD FEA'))),
+                    self.analysis_progress.emit(str(payload.get('stage', 'FEA'))),
                 cancel_callback=self.isInterruptionRequested,
             )
             if self.isInterruptionRequested() or analysis is None:
                 self.analysis_cancelled.emit()
             else:
-                # Precompute the matching geometry fingerprint off the GUI thread
-                # so the main-thread _finished slot and later limit edits stay instant.
-                self.geometry_fingerprint_cache = None
-                try:
-                    if isinstance(analysis, dict) and analysis.get("source") == "topopt_lattice_fea":
-                        surface = self.result.get("recovered_shape")
-                        if isinstance(surface, dict):
-                            from pylcss.cae.design_studio.topology_optimization.geometry.lattice_tet_mesh import (
-                                lattice_surface_fingerprint,
-                            )
-                            self.geometry_fingerprint_cache = (
-                                "lattice",
-                                surface.get("vertices"),
-                                surface.get("faces"),
-                                lattice_surface_fingerprint(surface),
-                            )
-                    elif isinstance(analysis, dict) and analysis.get("source") == "topopt_cad_fea":
-                        current_cad = self.result.get("cad_shape")
-                        if current_cad is None:
-                            current_cad = self.result.get("shape")
-                        if current_cad is not None:
-                            from pylcss.cae.design_studio.topology_optimization.geometry.cad_fingerprint import (
-                                cad_shape_fingerprint,
-                            )
-                            self.geometry_fingerprint_cache = (
-                                "cad",
-                                current_cad,
-                                cad_shape_fingerprint(current_cad),
-                            )
-                except Exception:
-                    self.geometry_fingerprint_cache = None
                 self.analysis_finished.emit(analysis)
         except Exception as exc:
             if self.isInterruptionRequested():
                 self.analysis_cancelled.emit()
             else:
-                logging.getLogger(__name__).exception("TopOpt FEA analysis failed")
+                logging.getLogger(__name__).exception("FEA of the optimized part failed")
                 self.analysis_error.emit(str(exc))

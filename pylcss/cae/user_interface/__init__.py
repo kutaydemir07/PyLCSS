@@ -1,1 +1,1 @@
-"""Workspace interface."""
+"""The pages of the CAE workspace."""

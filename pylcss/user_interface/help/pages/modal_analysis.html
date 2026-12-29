@@ -1,0 +1,11 @@
+<h1>Modal analysis</h1>
+<p>A modal analysis finds the frequencies at which a part vibrates freely, and the shape of each vibration. Set the analysis type of an FEA study to <b>Modal</b>. The parts need a density above zero. Parts of an assembly must be bonded. The supports influence the frequencies, loads only in a prestressed analysis.</p>
+<h2>Settings</h2>
+<ul>
+<li><b>Number of modes</b> is 6 by default and can go up to 200.</li>
+<li><b>Range minimum</b> and <b>Range maximum</b> limit the search to a frequency range.</li>
+<li><b>Prestressed</b> includes the stiffening or softening effect of the loads. Parts can then also be in contact: areas that touch under the load stay joined while the part vibrates.</li>
+</ul>
+<h2>Results</h2>
+<p>Click <b>Open tables</b>. The table <b>Natural frequencies</b> lists each mode's frequency in Hz and rad/s, its period and its effective mass. Click a row to see the mode shape in the 3D view.</p>
+<p>A mode shape has no physical amplitude. Use the deformation scale to make it easier to see, or <b>Animate</b> below the 3D view. A part without supports has modes near 0 Hz, its rigid body modes.</p>

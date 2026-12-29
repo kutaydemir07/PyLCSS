@@ -34,7 +34,7 @@ def _lower_bounds(vertices, reference, depth=0):
     samples = np.linalg.det(matrices) / reference[:, None]
     lower = np.min(samples @ _TO_BERNSTEIN, axis=1)
     # A negative coefficient alone does not prove a fold. Subdivide only
-    # ambiguous cells. An unresolved near-singularity is conservatively rejected.
+    # ambiguous cells. What stays unclear is rejected.
     if depth < 12:
         ambiguous = (lower <= _TOL) & np.all(samples > _TOL, axis=1)
         for idx in np.flatnonzero(ambiguous):
@@ -86,7 +86,7 @@ def straighten_folded_tet10(points, cells):
 
     Meshers place midside nodes on the CAD geometry. Where that folds an
     element, its edges are straightened, as commercial meshers do, and
-    neighbours the move folds are straightened in turn. A straight-sided
+    neighbors the move folds are straightened in turn. A straight-sided
     element with positive corner volume has a constant positive Jacobian.
     Each midside node moves at most once, so this ends. ``points`` is changed
     in place. Returns the counts of straightened elements and moved nodes.
@@ -126,6 +126,17 @@ def tet10_volumes(points, cells):
     return volumes
 
 
+def tet_body_rule(quadratic):
+    """Shape values, local gradients and weights of C3D4 (one point) or C3D10 (four points)."""
+    if not quadratic:
+        return np.full((1, 4), 0.25), _GRAD_L.T[None], np.array([1.0 / 6.0])
+    inner = (5.0 + 3.0 * np.sqrt(5.0)) / 20.0
+    bary = np.full((4, 4), (1.0 - inner) / 3.0)
+    np.fill_diagonal(bary, inner)
+    values = np.column_stack((bary * (2.0 * bary - 1.0), *[4.0 * bary[:, i] * bary[:, j] for i, j in _EDGES]))
+    return values, np.einsum("qv,vdi->qdi", bary, _VERTEX_GRAD), np.full(4, 1.0 / 24.0)
+
+
 def tet_nodal_volume_weights(points, cells):
     """Consistent nodal volume integrals ``integral(N_a dV)`` for Tet4 or Tet10."""
     n_points = len(points)
@@ -158,46 +169,3 @@ def tet_nodal_volume_weights(points, cells):
     return nodal
 
 
-def triangle_quadrature(xyz):
-    """Shape values and weighted oriented area vectors for Tri3 or Tri6 faces."""
-    from skfem.quadrature import get_quadrature_tri
-
-    sites, weights = get_quadrature_tri(5)
-    bary = np.column_stack((1 - sites.sum(axis=0), sites.T))
-    grad = np.array([[-1., -1.], [1., 0.], [0., 1.]])
-    if xyz.shape[1] == 6:
-        edges = ((0, 1), (1, 2), (2, 0))
-        values = np.column_stack((bary * (2 * bary - 1),
-                                  *[4 * bary[:, i] * bary[:, j] for i, j in edges]))
-        gradients = np.stack(
-            [(4 * bary[:, i, None] - 1) * grad[i] for i in range(3)] +
-            [4 * (bary[:, i, None] * grad[j] + bary[:, j, None] * grad[i]) for i, j in edges],
-            axis=2)
-    else:
-        values = bary
-        gradients = grad.T[None, :, :]
-    tangent = gradients @ (xyz - xyz[:, :1])[:, None]
-    vectors = np.cross(tangent[:, :, 0], tangent[:, :, 1]) * weights[None, :, None]
-    return values, vectors
-
-
-def inward_face_quadrature(mesh, faces, *, points_override=None):
-    """Integrate on CalculiX S1..S4 of positively oriented tetrahedra."""
-    from .mesh import mesh_to_tet4, mesh_to_tet10, tet10_connectivity
-
-    local = np.array(((0, 1, 2, 4, 5, 6), (0, 1, 3, 4, 8, 7),
-                      (1, 2, 3, 5, 9, 8), (0, 2, 3, 6, 9, 7)))
-    if tet10_connectivity(mesh) is None:
-        points, cells = mesh_to_tet4(mesh, [])
-        local = local[:, :3]
-    else:
-        points, cells = mesh_to_tet10(mesh, [])
-    if points_override is not None:
-        override = np.asarray(points_override, dtype=float)
-        if override.shape == points.shape:
-            points = override
-    elements, sides = np.asarray(faces, dtype=int).T - 1
-    nodes = cells[elements[:, None], local[sides]]
-    values, vectors = triangle_quadrature(points[nodes])
-    inward_sign = np.array([1., -1., -1., 1.])[sides]
-    return nodes, values, vectors * inward_sign[:, None, None]

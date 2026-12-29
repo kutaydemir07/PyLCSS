@@ -1,73 +1,243 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
-"""Mesh CAD STEP parts via Gmsh (Tet4/Tet10/Tet10T, Hex/Hex20 Transfinite/Sweep, Shell/Shell2, Beam/Beam2/Truss, Compound)."""
+"""Mesh CAD shapes with Gmsh in a separate process."""
 
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from .meshing import SURFACE_MESH_TYPES
 from .settings import StudyError
 
 # Gmsh Mesh.Algorithm3D codes of the volume mesher choices.
 GMSH_ALGORITHM_3D = {"Delaunay": 1, "Frontal": 4, "HXT": 10}
 
 
+def _matches(face, imported) -> list[int]:
+    """Gmsh numbers the faces itself: the numbers of the faces with this area and centroid."""
+    area = face.Area()
+    centre = np.asarray(face.Center().toTuple())
+    tolerance = max(1e-6, np.sqrt(area) * 1e-6)
+    return [key for key, mass, com in imported
+            if np.isclose(mass, area, rtol=1e-6, atol=1e-12) and np.linalg.norm(centre - com) <= tolerance]
+
+
 def _match_faces(selected, imported):
-    """STEP import may renumber faces. Match area and centroid, rejecting ambiguity."""
+    """The Gmsh number of every selected face, rejecting ambiguity."""
     identifiers = []
     for face in selected:
-        area = face.Area()
-        centre = np.asarray(face.Center().toTuple())
-        tolerance = max(1e-6, np.sqrt(area) * 1e-6)
-        matches = [key for key, mass, com in imported
-                   if np.isclose(mass, area, rtol=1e-6, atol=1e-12)
-                   and np.linalg.norm(centre - com) <= tolerance]
+        matches = _matches(face, imported)
         if len(matches) != 1:
-            raise StudyError("Cannot uniquely identify a refinement face after CAD import.")
+            raise StudyError("A face with a local mesh size could not be found again in the meshed CAD body.")
         identifiers.append(matches[0])
     return identifiers
 
 
-def _match_edges(selected, imported):
-    """Match CAD edges after STEP import by length and midpoint."""
-    identifiers = []
-    for edge in selected:
-        length = edge.Length()
-        centre = np.asarray(edge.Center().toTuple())
-        tolerance = max(1e-5, length * 1e-5)
-        matches = [key for key, mass, com in imported
-                   if np.isclose(mass, length, rtol=1e-5, atol=1e-10)
-                   and np.linalg.norm(centre - com) <= tolerance]
-        if len(matches) != 1:
-            raise StudyError("Cannot uniquely identify a refinement edge after CAD import.")
-        identifiers.append(matches[0])
-    return identifiers
+def _block_needed(reason: str) -> StudyError:
+    return StudyError(
+        f"Transfinite meshing needs a part made of six four-sided faces, like a box; {reason}. "
+        "Choose the Sweep or Delaunay algorithm, or split the part into such blocks."
+    )
 
 
-def _match_vertices(selected, imported):
-    """Match CAD vertices after STEP import by 3D coordinates."""
-    identifiers = []
-    for vertex in selected:
-        pt = np.asarray(vertex.Center().toTuple() if hasattr(vertex, "Center") else (vertex.X, vertex.Y, vertex.Z))
-        matches = [key for key, com in imported if np.linalg.norm(pt - com) <= 1e-5]
-        if len(matches) != 1:
-            raise StudyError("Cannot uniquely identify a refinement vertex after CAD import.")
-        identifiers.append(matches[0])
-    return identifiers
+def _transfinite_block(run, folder: Path, size: float) -> str:
+    """Gmsh lines for a structured mesh of a part with six four-sided faces.
+
+    Opposite edges of a face need the same number of elements, so an edge
+    shares its number with every edge it reaches across the faces.
+    """
+    run('v() = Volume{:};\nFor i In {0:#v()-1}\n  b() = Boundary{ Volume{v(i)}; };\n'
+        '  For j In {0:#b()-1}\n    Printf("%g %g",v(i),Fabs(b(j))) >> "blocks.txt";\n  EndFor\nEndFor\n'
+        's() = Surface{:};\nFor i In {0:#s()-1}\n  b() = Boundary{ Surface{s(i)}; };\n'
+        '  For j In {0:#b()-1}\n    Printf("%g %g",s(i),Fabs(b(j))) >> "sides.txt";\n  EndFor\nEndFor\n'
+        'c() = Curve{:};\nFor i In {0:#c()-1}\n  p() = Boundary{ Curve{c(i)}; };\n  l = Mass Curve{c(i)};\n'
+        '  a = 0; b = 0;\n  If (#p() == 2)\n    a = Fabs(p(0)); b = Fabs(p(1));\n  EndIf\n'
+        '  Printf("%g %.17g %g %g",c(i),l,a,b) >> "ends.txt";\nEndFor\n', ["-parse_and_exit"])
+    blocks = np.loadtxt(folder / "blocks.txt", ndmin=2).astype(int)
+    if any(np.count_nonzero(blocks[:, 0] == volume) != 6 for volume in np.unique(blocks[:, 0])):
+        raise _block_needed(f"this one has {np.count_nonzero(blocks[:, 0] == blocks[0, 0])} faces")
+    sides = np.loadtxt(folder / "sides.txt", ndmin=2).astype(int)
+    ends = {int(row[0]): (float(row[1]), {int(row[2]), int(row[3])}) for row in np.loadtxt(folder / "ends.txt", ndmin=2)}
+    group = {curve: curve for curve in ends}
+
+    def leader(curve: int) -> int:
+        while group[curve] != curve:
+            curve = group[curve]
+        return curve
+
+    for surface in np.unique(sides[:, 0]):
+        curves = sides[sides[:, 0] == surface, 1]
+        if len(set(curves.tolist())) != 4 or any(len(ends[int(curve)][1]) != 2 for curve in curves):
+            raise _block_needed("one of its faces does not have four edges")
+        first = int(curves[0])
+        opposite = [int(curve) for curve in curves[1:] if not ends[int(curve)][1] & ends[first][1]]
+        others = [int(curve) for curve in curves[1:] if int(curve) not in opposite]
+        if len(opposite) != 1:
+            raise _block_needed("one of its faces does not have four corners")
+        group[leader(first)] = leader(opposite[0])
+        group[leader(others[0])] = leader(others[1])
+    longest: dict[int, float] = {}
+    for curve, (length, _points) in ends.items():
+        longest[leader(curve)] = max(longest.get(leader(curve), 0.0), length)
+    lines = [
+        f"Transfinite Curve {{{curve}}} = {max(1, int(np.ceil(longest[leader(curve)] / size - 1e-6))) + 1};\n"
+        for curve in ends
+    ]
+    return "".join(lines) + "Transfinite Surface {:};\nRecombine Surface {:};\nTransfinite Volume {:};\n"
+
+
+def glue_surfaces(shape):
+    """Join the faces of a surface model where they touch, so that they share edges and nodes.
+
+    Returns the joined shape and a function that gives the pieces of an original face.
+    """
+    import cadquery as cq
+    from OCP.BOPAlgo import BOPAlgo_Builder
+
+    builder = BOPAlgo_Builder()
+    for face in shape.Faces():
+        builder.AddArgument(face.wrapped)
+    builder.Perform()
+    if builder.HasErrors():
+        raise StudyError("The faces of the surface model could not be joined. Repair the CAD geometry.")
+
+    def pieces(face):
+        return [cq.Shape.cast(piece) for piece in builder.Modified(face.wrapped)] or [face]
+
+    return cq.Shape.cast(builder.Shape()), pieces
+
+
+def _swept_prism(run, folder: Path, shape, layers: int, size: float) -> str:
+    """Gmsh lines for *layers* element layers between the two end faces of a prism; 0 layers follow *size*.
+
+    The sweep runs through the shortest direction in which the part is one
+    planar face moved along its normal.
+    """
+    solids = shape.Solids()
+    best = None
+    if len(solids) == 1:
+        volume, faces = solids[0].Volume(), solids[0].Faces()
+        planar = [face for face in faces if face.geomType() == "PLANE"]
+        for source in planar:
+            normal = np.asarray(source.normalAt().toTuple())
+            for target in planar:
+                move = np.asarray((target.Center() - source.Center()).toTuple())
+                height = float(-move @ normal)
+                if (
+                    height > 0.0
+                    and np.linalg.norm(move + height * normal) <= 1e-6 * max(height, np.sqrt(source.Area()))
+                    and np.isclose(source.Area(), target.Area(), rtol=1e-6)
+                    and np.isclose(source.Area() * height, volume, rtol=1e-6)
+                    and len(faces) == len(source.Edges()) + 2
+                    and (best is None or height < best[2] * (1.0 - 1e-9))
+                ):
+                    best = (source, move, height)
+    if best is None:
+        raise StudyError(
+            "Sweep needs one solid that is a planar face moved straight along its normal "
+            "(a plate, bar, tube or extruded profile). Choose another algorithm."
+        )
+    source, move, height = best
+    layers = layers or max(1, int(np.ceil(height / size - 1e-6)))
+    tag = _match_faces([source], _imported_faces(run, folder))[0]
+    vector = ", ".join(f"{value:.17g}" for value in move)
+    # Only the source face stays; its extrusion is the part again, in layers.
+    # Full-quad recombination of the source face leaves hardly any wedge. It needs an even
+    # number of elements on every edge, and Gmsh gives an edge shorter than the size only one.
+    return (
+        "Mesh.Algorithm = 5;\nMesh.RecombineAll = 1;\nMesh.RecombinationAlgorithm = 3;\n"
+        "Delete { Volume{:}; }\n"
+        f"rest() = Surface{{:}};\nrest() -= {{{tag}}};\nRecursive Delete {{ Surface{{rest()}}; }}\n"
+        "c() = Curve{:};\nFor i In {0:#c()-1}\n"
+        f"  l = Mass Curve{{c(i)}};\n  If (l < {size})\n    Transfinite Curve{{c(i)}} = 3;\n  EndIf\nEndFor\n"
+        f"Extrude {{{vector}}} {{ Surface{{{tag}}}; Layers{{{layers}}}; Recombine; }}\n"
+    )
+
+
+# Splits every tetrahedron into four hexahedra, which works for any solid. Their edges are half as
+# long as those of the tetrahedra.
+_SPLIT_INTO_HEXAHEDRA = "Mesh.SubdivisionAlgorithm = 2;\nMesh.MeshSizeFactor = 2;\n"
+
+
+def _hexahedra(run, folder: Path, shape, size: float, algorithm: str, layers: int, local_sizes: bool) -> str:
+    """Gmsh lines for hexahedra: a regular grid in a block, layers in a prism, else split tetrahedra."""
+    chosen = algorithm in {"Transfinite", "Sweep"}
+    if local_sizes:
+        if chosen:
+            raise StudyError(f"{algorithm} meshing takes no local sizes. "
+                             "Remove the local refinement, or use another mesh algorithm.")
+        return _SPLIT_INTO_HEXAHEDRA
+    for name in (algorithm,) if chosen else ("Transfinite", "Sweep"):
+        try:
+            if name == "Transfinite":
+                return _transfinite_block(run, folder, size)
+            return _swept_prism(run, folder, shape, layers if chosen else 0, size)
+        except StudyError:
+            if chosen:
+                raise
+    return _SPLIT_INTO_HEXAHEDRA
+
+
+def _imported_faces(run, folder: Path) -> list[tuple[int, float, np.ndarray]]:
+    """Number, area and centroid of every face as Gmsh imported it."""
+    run('surfaces() = Surface{:};\nFor i In {0:#surfaces()-1}\n  s = surfaces(i);\n'
+        '  c() = CenterOfMass Surface{s};\n  a = Mass Surface{s};\n'
+        '  Printf("%g %.17g %.17g %.17g %.17g",s,a,c(0),c(1),c(2)) >> "faces.txt";\n'
+        'EndFor\n', ["-parse_and_exit"])
+    return [(int(r[0]), r[1], r[2:]) for r in np.loadtxt(folder / "faces.txt", ndmin=2)]
+
+
+def _is_bent_or_closed(face) -> bool:
+    """Whether a face is a bend, or meets itself in a seam like the skin of a tube or a ball."""
+    from OCP.BRep import BRep_Tool
+
+    kind = face.geomType()
+    return kind in {"CYLINDER", "CONE"} or kind != "PLANE" and any(
+        BRep_Tool.IsClosed_s(edge.wrapped, face.wrapped) for edge in face.Edges())
+
+
+def _quads_on_curved_faces(faces, imported) -> str:
+    """Gmsh lines that give bent and closed faces their own mesher.
+
+    Frontal-Delaunay for Quads (8) leaves the inside of a closed face empty and wedges
+    triangles into bends. Frontal-Delaunay (6) with recombination meshes both with quads. Other
+    faces keep 8, which gives more regular quads.
+    """
+    tags = sorted({key for face in faces for key in _matches(face, imported)})
+    return f"MeshAlgorithm Surface {{{','.join(map(str, tags))}}} = 6;\n" if tags else ""
+
+
+def _size_fields(imported, refinements, size: float, growth_rate: float) -> str:
+    """Gmsh lines for the local sizes: each group of faces grades from its size to *size*."""
+    lines, thresholds = [], []
+    for index, (faces, local) in enumerate(refinements):
+        distance, threshold = 2 * index + 1, 2 * index + 2
+        tags = ",".join(map(str, _match_faces(faces, imported)))
+        reach = local + (size - local) / (growth_rate - 1.0) if growth_rate > 1.0 else 2 * size
+        lines.append(
+            f"Field[{distance}] = Distance; Field[{distance}].SurfacesList = {{{tags}}};\n"
+            f"Field[{threshold}] = Threshold; Field[{threshold}].InField = {distance};\n"
+            f"Field[{threshold}].SizeMin = {local}; Field[{threshold}].SizeMax = {size};\n"
+            f"Field[{threshold}].DistMin = {local}; Field[{threshold}].DistMax = {reach:.12g};\n"
+        )
+        thresholds.append(threshold)
+    smallest = 2 * len(refinements) + 1
+    lines.append(
+        f"Field[{smallest}] = Min; Field[{smallest}].FieldsList = {{{','.join(map(str, thresholds))}}};\n"
+        f"Background Field = {smallest};\n"
+    )
+    return "".join(lines)
 
 
 def mesh_with_gmsh(
     folder: Path,
+    shape,
     mesh_type,
     size,
-    selected,
-    local_size,
     *,
-    extra_refinements=None,
-    edge_refinements=None,
-    vertex_refinements=None,
-    transfinite_edges=None,
+    second_order,
+    refinements=(),
     cancel_callback=None,
     curvature_elements=0,
     min_size=0.0,
@@ -76,10 +246,13 @@ def mesh_with_gmsh(
     quad_dominant=False,
     optimize_high_order=False,
     sweep_layers=0,
-    compound_coherence=False,
 ):
-    """Invoke standalone Gmsh CLI to generate 1D/2D/3D linear or quadratic meshes."""
+    """Run Gmsh in a separate process to create a beam, shell or volume mesh.
+
+    *refinements* holds pairs of a face list and its element size.
+    """
     import meshio
+    from meshio._mesh import topological_dimension
     from pylcss.cae.design_studio.topology_optimization.geometry.cad_gmsh_cli import resolve_gmsh_executable
     from pylcss.cae.solver_backends.execution import run_process
 
@@ -89,13 +262,16 @@ def mesh_with_gmsh(
             "Standalone Gmsh was not found. Install it with scripts/install_solvers.py "
             "--only gmsh or configure PYLCSS_GMSH_EXE."
         )
+    if mesh_type in SURFACE_MESH_TYPES and not shape.Solids() and len(shape.Faces()) > 1:
+        shape, pieces = glue_surfaces(shape)
+        refinements = [([piece for face in faces for piece in pieces(face)], local) for faces, local in refinements]
+    # STEP writes the faces of a surface model one by one and loses their common edges.
+    shape.exportBrep(str(folder / "part.brep"))
     script = folder / "part.geo"
-    coherence_line = "Coherence;\n" if compound_coherence else ""
     header = (
         'SetFactory("OpenCASCADE");\n'
         "General.AbortOnError = 2;\n"
-        'Merge "part.step";\n'
-        + coherence_line
+        'Merge "part.brep";\n'
     )
 
     def run(contents, args):
@@ -106,97 +282,17 @@ def mesh_with_gmsh(
             3600.0,
             cancel_callback=cancel_callback,
         )
-        if result.returncode or "Error   :" in (result.stdout or ""):
-            raise StudyError(f"Gmsh meshing failed.\n{(result.stdout or '')[-1500:]}")
+        log = result.stdout or ""
+        errors = [line.partition(":")[2].strip() for line in log.splitlines() if line.startswith("Error   :")]
+        if result.returncode or errors:
+            raise StudyError(f"Gmsh could not mesh the part: {errors[0] if errors else log[-1500:]}")
 
-    groups = []
-    if selected and local_size > 0:
-        groups.append((selected, float(local_size)))
-    for grp_faces, grp_size in (extra_refinements or ()):
-        if grp_faces and float(grp_size) > 0:
-            groups.append((grp_faces, float(grp_size)))
+    curved = [face for face in shape.Faces() if _is_bent_or_closed(face)] if quad_dominant else []
+    imported = _imported_faces(run, folder) if refinements or curved else []
+    local_field = _size_fields(imported, refinements, size, growth_rate) if refinements else ""
+    curved_faces = _quads_on_curved_faces(curved, imported) if curved else ""
+    structured = ""
 
-    field_lines: list[str] = []
-    threshold_ids: list[int] = []
-    fid = 1
-
-    if groups:
-        run('surfaces() = Surface{:};\nFor i In {0:#surfaces()-1}\n  s = surfaces(i);\n'
-            '  c() = CenterOfMass Surface{s};\n  a = Mass Surface{s};\n'
-            '  Printf("%g %.17g %.17g %.17g %.17g",s,a,c(0),c(1),c(2)) >> "faces.txt";\n'
-            'EndFor\n', ["-parse_and_exit"])
-        rows = np.loadtxt(folder / "faces.txt", ndmin=2)
-        imported = [(int(r[0]), r[1], r[2:]) for r in rows]
-        for grp_faces, grp_size in groups:
-            tags = _match_faces(grp_faces, imported)
-            surfaces = ",".join(map(str, tags))
-            dist_id, thr_id = fid, fid + 1
-            fid += 2
-            dist_max = (grp_size + (size - grp_size) / (growth_rate - 1.0)
-                        if growth_rate > 1.0 else 2 * size)
-            field_lines.append(
-                f"Field[{dist_id}] = Distance; Field[{dist_id}].SurfacesList = {{{surfaces}}};\n"
-                f"Field[{thr_id}] = Threshold; Field[{thr_id}].InField = {dist_id};\n"
-                f"Field[{thr_id}].SizeMin = {grp_size}; Field[{thr_id}].SizeMax = {size};\n"
-                f"Field[{thr_id}].DistMin = {grp_size}; Field[{thr_id}].DistMax = {dist_max:.12g};\n"
-            )
-            threshold_ids.append(thr_id)
-
-    transfinite_lines: list[str] = []
-    if edge_refinements or transfinite_edges:
-        run('curves() = Curve{:};\nFor i In {0:#curves()-1}\n  e = curves(i);\n'
-            '  c() = CenterOfMass Curve{e};\n  l = Mass Curve{e};\n'
-            '  Printf("%g %.17g %.17g %.17g %.17g",e,l,c(0),c(1),c(2)) >> "edges.txt";\n'
-            'EndFor\n', ["-parse_and_exit"])
-        erows = np.loadtxt(folder / "edges.txt", ndmin=2)
-        imported_edges = [(int(r[0]), r[1], r[2:]) for r in erows]
-        for grp_edges, grp_size in (edge_refinements or ()):
-            if grp_edges and float(grp_size) > 0:
-                etags = _match_edges(grp_edges, imported_edges)
-                curves = ",".join(map(str, etags))
-                dist_id, thr_id = fid, fid + 1
-                fid += 2
-                dist_max = (grp_size + (size - grp_size) / (growth_rate - 1.0)
-                            if growth_rate > 1.0 else 2 * size)
-                field_lines.append(
-                    f"Field[{dist_id}] = Distance; Field[{dist_id}].CurvesList = {{{curves}}};\n"
-                    f"Field[{thr_id}] = Threshold; Field[{thr_id}].InField = {dist_id};\n"
-                    f"Field[{thr_id}].SizeMin = {grp_size}; Field[{thr_id}].SizeMax = {size};\n"
-                    f"Field[{thr_id}].DistMin = {grp_size}; Field[{thr_id}].DistMax = {dist_max:.12g};\n"
-                )
-                threshold_ids.append(thr_id)
-        for grp_edges, n_div in (transfinite_edges or ()):
-            if grp_edges and int(n_div) >= 1:
-                etags = _match_edges(grp_edges, imported_edges)
-                curves = ",".join(map(str, etags))
-                transfinite_lines.append(f"Transfinite Curve {{{curves}}} = {int(n_div) + 1};\n")
-
-    if vertex_refinements:
-        run('pts() = Point{:};\nFor i In {0:#pts()-1}\n  p = pts(i);\n'
-            '  c() = Point{p};\n'
-            '  Printf("%g %.17g %.17g %.17g",p,c(0),c(1),c(2)) >> "verts.txt";\n'
-            'EndFor\n', ["-parse_and_exit"])
-        vrows = np.loadtxt(folder / "verts.txt", ndmin=2)
-        imported_verts = [(int(r[0]), r[1:4]) for r in vrows]
-        for grp_verts, grp_size in vertex_refinements:
-            if grp_verts and float(grp_size) > 0:
-                vtags = _match_vertices(grp_verts, imported_verts)
-                pts_str = ",".join(map(str, vtags))
-                transfinite_lines.append(f"Characteristic Length {{{pts_str}}} = {float(grp_size):.12g};\n")
-
-    local_field = ""
-    if threshold_ids:
-        if len(threshold_ids) == 1:
-            field_lines.append(f"Background Field = {threshold_ids[0]};\n")
-        else:
-            joined = ",".join(map(str, threshold_ids))
-            field_lines.append(
-                f"Field[{fid}] = Min; Field[{fid}].FieldsList = {{{joined}}};\n"
-                f"Background Field = {fid};\n"
-            )
-        local_field = "".join(field_lines)
-
-    order = 2 if mesh_type in {"Tet10", "Tet10T", "Hex20", "Shell2", "Beam2"} else 1
     options = ""
     if min_size > 0:
         options += f"Mesh.MeshSizeMin = {min_size};\n"
@@ -211,42 +307,29 @@ def mesh_with_gmsh(
             "Mesh.RecombinationAlgorithm = 1;\n"
         )
     if mesh_type in {"Hex", "Hex20"}:
-        options += (
-            "Mesh.Algorithm = 8;\n"
-            "Mesh.RecombineAll = 1;\n"
-            "Mesh.RecombinationAlgorithm = 1;\n"
-            "Mesh.Recombine3DAll = 1;\n"
-            "Mesh.Recombine3DLevel = 0;\n"
-            "Mesh.Recombine3DConformity = 2;\n"
-        )
-        if algorithm == "Transfinite":
-            transfinite_lines.append("Mesh.TransfiniteAutomatic = 1;\nTransfinite Volume {:};\nRecombine Volume {:};\n")
-        elif algorithm == "Sweep":
-            if int(sweep_layers or 0) > 0:
-                transfinite_lines.append("Mesh.TransfiniteAutomatic = 1;\n")
-            options += "Mesh.SubdivisionAlgorithm = 2;\n"
-        else:
-            # SubdivisionAlgorithm=2 guarantees conformal all-hex elements on arbitrary solids!
-            options += "Mesh.SubdivisionAlgorithm = 2;\n"
-    if order == 2:
+        structured = _hexahedra(run, folder, shape, size, algorithm, int(sweep_layers or 0), bool(local_field))
+    if second_order:
         options += "Mesh.SecondOrderIncomplete = 1;\n"
         if optimize_high_order:
             options += "Mesh.HighOrderOptimize = 2;\n"
-    if mesh_type not in {"Beam", "Beam2", "Truss"}:
+    if mesh_type not in {"Beam", "Truss"}:
         options += "Mesh.Optimize = 1;\n"
+    if mesh_type == "Truss":
+        # Truss elements are hinged at both ends: a member of several elements is a chain.
+        structured = "Transfinite Curve {:} = 2;\n"
 
-    dim_flag = {
-        "Beam": "-1", "Beam2": "-1", "Truss": "-1",
-        "Shell": "-2", "Shell2": "-2",
-    }.get(mesh_type, "-3")
+    dim_flag = "-2" if mesh_type in SURFACE_MESH_TYPES else "-1" if mesh_type in {"Beam", "Truss"} else "-3"
     run(
-        f"Mesh.MeshSizeMax = {size}; Mesh.ElementOrder = {order};\n"
+        f"Mesh.MeshSizeMax = {size}; Mesh.ElementOrder = {2 if second_order else 1};\n"
         "Mesh.SecondOrderLinear = 0; Mesh.MshFileVersion = 2.2;\n"
         + options
-        + "".join(transfinite_lines)
+        + curved_faces
+        + structured
         + local_field,
         [dim_flag, "-o", "mesh.msh"],
     )
+    # meshio reads 15-node wedges but does not list their dimension.
+    topological_dimension.setdefault("wedge15", 3)
     return meshio.read(folder / "mesh.msh")
 
 
@@ -261,10 +344,8 @@ def mesh_compound_parts_with_gmsh(
     optimize_high_order: bool = False,
     cancel_callback=None,
 ) -> dict[str, Any]:
-    """Generate a single conformal shared-topology mesh across multiple CAD solids (Compound Parts).
-
-    Uses OpenCASCADE ``BooleanFragments`` inside Gmsh so adjacent parts share
-    identical interface nodes and triangles — eliminating the need for ``*TIE``.
+    """Create one conformal mesh for several CAD solids. ``BooleanFragments`` of OpenCASCADE makes
+    touching parts share nodes, so no ``*TIE`` is needed.
     Returns ``{"points": (N, 3), "parts": {part_name: [(ctype, conn), ...]}, "cell_blocks": ...}``.
     """
     import tempfile
@@ -276,7 +357,7 @@ def mesh_compound_parts_with_gmsh(
     if not executable:
         raise StudyError("Standalone Gmsh was not found.")
     if len(shapes) < 2:
-        raise StudyError("Compound meshing requires at least two parts.")
+        raise StudyError("A common mesh needs at least two parts.")
 
     with tempfile.TemporaryDirectory(prefix="pylcss_compound_") as tmp:
         folder = Path(tmp)
@@ -287,16 +368,15 @@ def mesh_compound_parts_with_gmsh(
         original = []
         for idx, (_, shape) in enumerate(shapes, start=1):
             base = shape.val() if hasattr(shape, "val") else shape
-            step_file = folder / f"part_{idx}.step"
-            base.exportStep(str(step_file))
-            merge_lines.append(f'v{idx}() = ShapeFromFile("part_{idx}.step");')
+            base.exportBrep(str(folder / f"part_{idx}.brep"))
+            merge_lines.append(f'v{idx}() = ShapeFromFile("part_{idx}.brep");')
             original.append((base.Volume(), *base.Center().toTuple()))
 
-        # Fragment all imported volumes together for conformal shared interfaces
+        # Split all volumes along their contact faces
         all_vols = ", ".join(f"v{i}()" for i in range(1, len(shapes) + 1))
         merge_lines.append(f"BooleanFragments{{ Volume{{{all_vols}}}; Delete; }}{{ }}")
-        # A pin and its bore can have identical centres. Require a one-to-one
-        # mapping of the original volumes, never guess material ownership.
+        # A pin and its bore can have identical centers. So each original volume must be found
+        # exactly once, or the materials could be swapped.
         merge_lines.append(
             'vols() = Volume{:};\n'
             f'If (#vols() != {len(shapes)})\n'
@@ -311,7 +391,7 @@ def mesh_compound_parts_with_gmsh(
             '  Physical Volume(i + 1) = {v};\n'
             'EndFor'
         )
-        order = 2 if mesh_type in {"Tet10", "Tet10T", "Hex20"} else 1
+        order = 2 if mesh_type in {"Tet10", "Hex20"} else 1
         merge_lines.append(f"Mesh.MeshSizeMax = {float(size):.12g};")
         merge_lines.append(f"Mesh.ElementOrder = {order};")
         merge_lines.append("Mesh.SecondOrderLinear = 0;")
@@ -325,9 +405,7 @@ def mesh_compound_parts_with_gmsh(
         if curvature_elements > 0:
             merge_lines.append(f"Mesh.MeshSizeFromCurvature = {int(curvature_elements)};")
         if mesh_type in {"Hex", "Hex20"}:
-            merge_lines.append("Mesh.RecombineAll = 1;")
-            merge_lines.append("Mesh.Recombine3DAll = 1;")
-            merge_lines.append("Mesh.SubdivisionAlgorithm = 2;")
+            merge_lines.append(_SPLIT_INTO_HEXAHEDRA)
         elif algorithm in GMSH_ALGORITHM_3D and algorithm != "Delaunay":
             merge_lines.append(f"Mesh.Algorithm3D = {GMSH_ALGORITHM_3D[algorithm]};")
 
@@ -340,17 +418,17 @@ def mesh_compound_parts_with_gmsh(
             cancel_callback=cancel_callback,
         )
         if res.returncode or "Error   :" in (res.stdout or ""):
-            raise StudyError(f"Compound Gmsh meshing failed.\n{(res.stdout or '')[-1500:]}")
+            raise StudyError(f"Gmsh could not mesh the parts together.\n{(res.stdout or '')[-1500:]}")
         try:
             msh = meshio.read(folder / "compound.msh")
             volumes = np.loadtxt(folder / "volumes.txt", ndmin=2)
         except (OSError, ValueError, meshio.ReadError) as exc:
-            raise StudyError(f"Could not read the compound mesh. {exc}") from exc
+            raise StudyError(f"Could not read the common mesh of the parts. {exc}") from exc
         if volumes.shape != (len(shapes), 4):
-            raise StudyError("Missing Gmsh volume properties.")
+            raise StudyError("Gmsh wrote no volume data for the parts.")
 
     # OCC integrates trimmed surfaces slightly differently after fragmentation.
-    # Require unique volume and centroid matches, independent of Gmsh tag order.
+    # So solids are matched by volume and centroid; the tags of Gmsh may be in another order.
     reference = np.asarray(original)
     part_names = []
     for mass, *center in volumes:
@@ -359,7 +437,7 @@ def mesh_compound_parts_with_gmsh(
             & (np.linalg.norm(reference[:, 1:] - center, axis=1) <= 1e-3 * np.cbrt(mass))
         )
         if len(matches) != 1:
-            raise StudyError("Cannot uniquely identify a part after CAD fragmentation.")
+            raise StudyError("A part could not be found again in the common mesh.")
         part_names.append(shapes[matches[0]][0])
     pts = np.asarray(msh.points, dtype=float)
 
@@ -374,14 +452,14 @@ def mesh_compound_parts_with_gmsh(
         conn = np.asarray(cell_block.data, dtype=int)
         all_blocks.append((cell_block.type, conn))
         if b_idx >= len(phys_data):
-            raise StudyError("Missing Gmsh part identifiers.")
+            raise StudyError("The common mesh has no part numbers.")
         tags = np.asarray(phys_data[b_idx], dtype=int)
         for tag in np.unique(tags):
             if not 1 <= tag <= len(part_names):
-                raise StudyError("Unexpected Gmsh part identifier.")
+                raise StudyError("The common mesh has an unknown part number.")
             parts_blocks[part_names[tag - 1]].append((cell_block.type, conn[tags == tag]))
     if len(parts_blocks) != len(shapes) or not all(parts_blocks.values()):
-        raise StudyError("Could not identify every meshed part uniquely.")
+        raise StudyError("Not every part could be found in the common mesh.")
 
     return {
         "points": pts,

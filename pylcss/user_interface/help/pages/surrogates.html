@@ -1,0 +1,33 @@
+<h1>Surrogates</h1>
+<p>A surrogate (or metamodel) approximates a function and runs in milliseconds. It is trained on samples of the function, and is worth the effort when one evaluation takes seconds or longer, as a CAE study does.</p>
+<ol>
+<li>Choose the function on the page <b>Surrogates</b>.</li>
+<li>Choose where the data come from. <b>Run the function</b> evaluates it at sampled points. <b>Load a file</b> reads a table with one column for each input and output, from CSV or other text files, Excel (<code>.xlsx</code>), JSON or NumPy.</li>
+<li>Choose the method and click <b>Train</b>.</li>
+<li>Check the accuracy, then click <b>Use in the model</b>. The function block now runs the surrogate.</li>
+</ol>
+<h2>Methods</h2>
+<p><b>Automatic</b> chooses a model for each output. It compares Kriging (Gaussian process regression), Kriging with a product kernel and polynomial chaos expansion by cross-validation, on linear and on logarithmic scales. Many laws of engineering are products of powers, which are straight lines on logarithmic scales and need far fewer samples there. Inputs without influence are left out if this does not increase the error.</p>
+<p><b>Neural network with your own layers</b> trains the network that you define on the tab <b>Architecture</b>, from a template, layer by layer or as a PyTorch class. PyLCSS trains five of these networks, each without another fifth of the samples, and uses their mean.</p>
+<h2>Accuracy</h2>
+<p>The table on the tab <b>Accuracy</b> shows for each output R<sup>2</sup>, the root mean square error (RMSE) and the largest error. The numbers in brackets are shares of the range of the output. Choose an output to see its predicted values over the values of the function. In a good model the points lie near the diagonal. Point at one to read its inputs.</p>
+<p>The errors come from cross-validation: every sample is predicted by a model that was trained without it. If you enter <b>Extra test samples</b>, or <b>Rows only for testing</b> for a file, they are measured with these samples instead.</p>
+<p>If the R<sup>2</sup> of the worst output is below 0.8, PyLCSS asks before it uses the surrogate. For <b>Automatic</b>, the tab <b>Model comparison</b> lists all models with their errors. The model in use is bold.</p>
+<h2>Response</h2>
+<p>The tab <b>Response</b> shows how an output depends on each input while the others stay at the orange lines. Drag a line to change that input. The band covers two standard deviations of the prediction on either side.</p>
+<h2>Samples</h2>
+<p>About 10 samples per input are a good start. <b>Stop</b> keeps the finished samples. <b>Train</b> then runs only the missing ones, also when you raise their number. If you change the range of a design variable that reaches the function, all samples have to run again. <b>Save as CSV</b> writes a table that <b>Load a file</b> can read.</p>
+<p><b>Parallel runs</b> runs several samples at the same time, each in its own process. Raise it for CAE studies and other slow functions, as far as the memory allows. The samples stay the same. If the function writes files, every run needs a file name of its own.</p>
+<p>A failed run gives no sample. When as many runs in a row fail as <b>Stop after</b> allows, PyLCSS shows the last error, and these runs are repeated the next time.</p>
+<h2>Adaptive sampling</h2>
+<p>If the error is too large, tick <b>Add samples until it is accurate</b>. In each round, PyLCSS runs the function where this lowers the uncertainty over the whole range most, and trains again. It stops when every output has reached the <b>Target accuracy</b> in two rounds in a row, or when it has added the number under <b>New samples at most</b>.</p>
+<div class="caution">A surrogate is only valid inside the ranges of its training data. PyLCSS shows a warning when it is used outside them. After an optimization, let PyLCSS check the optimum with the original functions.</div>
+<h2>Sources</h2>
+<table>
+<tr><td>Kriging</td><td>J. Sacks, W. J. Welch, T. J. Mitchell and H. P. Wynn, <a href="https://doi.org/10.1214/ss/1177012413">Design and Analysis of Computer Experiments</a>, Statistical Science 4 (1989), 409&ndash;423</td></tr>
+<tr><td></td><td>C. Hvarfner, E. O. Hellsten and L. Nardi, <a href="https://arxiv.org/abs/2402.02229">Vanilla Bayesian Optimization Performs Great in High Dimensions</a>, arXiv:2402.02229 (2024)</td></tr>
+<tr><td>Polynomial chaos</td><td>G. Blatman and B. Sudret, <a href="https://doi.org/10.1016/j.jcp.2010.12.021">Adaptive sparse polynomial chaos expansion based on least angle regression</a>, Journal of Computational Physics 230 (2011), 2345&ndash;2367</td></tr>
+<tr><td>Neural network</td><td>B. Lakshminarayanan, A. Pritzel and C. Blundell, <a href="https://arxiv.org/abs/1612.01474">Simple and Scalable Predictive Uncertainty Estimation using Deep Ensembles</a>, arXiv:1612.01474 (2016)</td></tr>
+<tr><td>Samples</td><td>R. Jin, W. Chen and A. Sudjianto, <a href="https://doi.org/10.1016/j.jspi.2004.02.014">An efficient algorithm for constructing optimal design of computer experiments</a>, Journal of Statistical Planning and Inference 134 (2005), 268&ndash;287</td></tr>
+<tr><td></td><td>J. L. Loeppky, J. Sacks and W. J. Welch, <a href="https://doi.org/10.1198/TECH.2009.08040">Choosing the Sample Size of a Computer Experiment: A Practical Guide</a>, Technometrics 51 (2009), 366&ndash;376</td></tr>
+</table>

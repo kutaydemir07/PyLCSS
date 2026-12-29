@@ -1,0 +1,45 @@
+<h1>Structural and thermal FEA</h1>
+<p>Choose the type in the step <b>Analysis</b>. All of them run in CalculiX.</p>
+<table>
+<tr><th>Analysis</th><th>Use it for</th></tr>
+<tr><td>Static structural</td><td>Stress, deformation and reaction forces under steady loads</td></tr>
+<tr><td>Linear buckling</td><td>The load factor at which a slender part buckles</td></tr>
+<tr><td>Modal</td><td>Natural frequencies and mode shapes. See Modal analysis.</td></tr>
+<tr><td>Dynamic</td><td>Impacts and other loads that change with time, including inertia</td></tr>
+<tr><td>Modal dynamics</td><td>The same for linear parts, computed from their modes</td></tr>
+<tr><td>Harmonic response</td><td>Vibration under a load that oscillates, over a range of frequencies</td></tr>
+<tr><td>Complex frequency</td><td>Natural frequencies of a rotating part. They are those that an observer turning with the part measures.</td></tr>
+<tr><td>Heat transfer</td><td>Temperature fields</td></tr>
+<tr><td>Uncoupled thermo-mechanical</td><td>Stress caused by heating and cooling. The temperatures are computed first, and then the stress.</td></tr>
+<tr><td>Coupled thermo-mechanical</td><td>The same when the deformation changes the heat flow, for example through a contact</td></tr>
+<tr><td>Submodel</td><td>A finer model of one region, driven by the displacements of a larger model</td></tr>
+<tr><td>Sliding wear</td><td>Wear depth of a sliding contact</td></tr>
+<tr><td>Multi-step</td><td>Several steps in sequence, for example bolt pretension and then the working load</td></tr>
+</table>
+<h2>When a static analysis is nonlinear</h2>
+<p>A linear analysis assumes small deformation and elastic material. Turn on <b>Large deflection</b> when the part bends or stretches enough to change how it carries the load. A plastic or hyperelastic material, or a contact connection, makes the analysis nonlinear without this setting. Nonlinear runs take longer because the load is applied in increments.</p>
+<p>Linear buckling, modal dynamics, harmonic response and a modal analysis without prestress are always linear. Parts that touch must be bonded there.</p>
+<h2>Analyses computed from the modes</h2>
+<p>Modal dynamics and harmonic response add up the modes that you ask for with <b>Number of modes</b>. PyLCSS warns when these modes hold less than 90% of the static deflection under the load. The last mode of a harmonic response should also lie above 1.5 times the highest frequency.</p>
+<h2>Solver input</h2>
+<p>Under <b>Tools</b>, <b>Write input file&hellip;</b> saves the CalculiX <code>.inp</code> file without solving it, <b>Check model</b> lets CalculiX read the input, <b>Job monitor</b> shows the output of the solver, and <b>Keyword editor&hellip;</b> adds or changes CalculiX keywords.</p>
+<h2>Reading the results</h2>
+<p>The Results step shows the yield safety factor, the maximum stress, the maximum displacement and the mass. The table <b>Summary</b> under <b>Open tables</b> also has two values that show how reliable the results are: the force equilibrium error, which should be small, and the error estimate at the maximum stress, which falls as the mesh gets finer.</p>
+<ul>
+<li><b>Mesh convergence&hellip;</b> finds the error that comes from the mesh. Choose a result, such as the maximum stress, a natural frequency or the stress at a point that you pinned with <b>Probe</b>, and the error that you allow. PyLCSS solves a coarser and a finer mesh, and further ones only while the error is too large. The button <b>Use the &hellip; mesh</b> appears when the mesh of the study is too coarse.</li>
+<li><b>Probe</b> below the 3D view reads values at a point or along a line.</li>
+<li><b>Open tables</b> shows tables and charts below the 3D view, among them the support reactions and the mesh quality. <b>Calculated field&hellip;</b> computes a new result from a formula with the others.</li>
+<li>If the analysis has several increments, the player below the 3D view chooses the one that is shown.</li>
+</ul>
+<p>The error is the distance to the value that the meshes approach (Richardson extrapolation) with the safety factor of Oberkampf and Roy: 1.25 when the results converge with the second order, otherwise 3.</p>
+<p>The stress at a sharp inner corner or at the edge of a fixed face keeps rising as the mesh is refined (a stress singularity). PyLCSS shows a note when the maximum is at such a place. Model the fillet, or pin a point a short distance away and follow the stress there. PyLCSS also shows a note when the estimated error of the maximum stress is 5% or more.</p>
+<h2>Sources</h2>
+<table>
+<tr><td>CalculiX</td><td>G. Dhondt, <a href="https://doi.org/10.1002/0470021217">The Finite Element Method for Three-Dimensional Thermomechanical Applications</a>, Wiley (2004)</td></tr>
+<tr><td>Mesh convergence</td><td>P. J. Roache, <a href="https://doi.org/10.1115/1.2910291">Perspective: A Method for Uniform Reporting of Grid Refinement Studies</a>, Journal of Fluids Engineering 116 (1994), 405&ndash;413</td></tr>
+<tr><td></td><td>I. B. Celik, U. Ghia, P. J. Roache, C. J. Freitas, H. Coleman and P. E. Raad, <a href="https://doi.org/10.1115/1.2960953">Procedure for Estimation and Reporting of Uncertainty Due to Discretization in CFD Applications</a>, Journal of Fluids Engineering 130 (2008), 078001</td></tr>
+<tr><td></td><td>W. L. Oberkampf and C. J. Roy, <a href="https://doi.org/10.1017/CBO9780511760396">Verification and Validation in Scientific Computing</a>, Cambridge University Press (2010)</td></tr>
+<tr><td>Stress error estimate</td><td>O. C. Zienkiewicz and J. Z. Zhu, <a href="https://doi.org/10.1002/nme.1620240206">A simple error estimator and adaptive procedure for practical engineering analysis</a>, International Journal for Numerical Methods in Engineering 24 (1987), 337&ndash;357</td></tr>
+<tr><td>Stress</td><td>M. L. Williams, <a href="https://doi.org/10.1115/1.4010553">Stress Singularities Resulting From Various Boundary Conditions in Angular Corners of Plates in Extension</a>, Journal of Applied Mechanics 19 (1952), 526&ndash;528</td></tr>
+<tr><td>Sliding wear</td><td>J. F. Archard, <a href="https://doi.org/10.1063/1.1721448">Contact and Rubbing of Flat Surfaces</a>, Journal of Applied Physics 24 (1953), 981&ndash;988</td></tr>
+</table>

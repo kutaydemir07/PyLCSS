@@ -1,0 +1,36 @@
+<h1>Optimization</h1>
+<p>Choose the objective on the right. The design variables vary within their ranges, and the constraints are the limits of the quantities of interest. The tab <b>Problem</b> shows the complete formulation.</p>
+<table>
+<tr><th>Solver</th><th>When to use it</th></tr>
+<tr><td>SLSQP</td><td>The quantities of interest change smoothly with the design variables. It is fast and finds the nearest local optimum.</td></tr>
+<tr><td>Multi-start</td><td>The quantities of interest are smooth, but there may be several local optima. It runs SLSQP from several starting points.</td></tr>
+<tr><td>L-SHADE</td><td>The quantities of interest are noisy or discontinuous, there are many local optima, or a design variable has a step. It searches the whole range by differential evolution, improves the best design with SLSQP, and needs thousands of evaluations.</td></tr>
+<tr><td>NSGA-II</td><td>Two or more objectives conflict. The result is a set of Pareto-optimal designs.</td></tr>
+</table>
+<h2>Several objectives</h2>
+<p>SLSQP, Multi-start and L-SHADE minimize a weighted sum. Each objective is divided by its scale and multiplied by its weight. With the scale on <b>Automatic</b>, PyLCSS uses how much the objective changes over the ranges of the design variables. NSGA-II does not use weights and scales.</p>
+<p>NSGA-II finds a Pareto front and proposes the design that is closest to the ideal point, which has the best value of every objective. Click another design in the chart or in the table to see its values. The report and the starting point <b>Last result</b> use the design you chose.</p>
+<h2>After a run</h2>
+<table>
+<tr><th>Status</th><th>Meaning</th></tr>
+<tr><td>Converged</td><td>The solver found no further improvement near the result.</td></tr>
+<tr><td>Completed</td><td>The search used all evaluations it was given. More evaluations may give a better design.</td></tr>
+<tr><td>Not converged</td><td>The run ended before it reached an optimum.</td></tr>
+<tr><td>Constraints not met</td><td>No design was found that meets all limits. The one shown violates them least.</td></tr>
+</table>
+<p>Run the optimization again from another starting point or with another seed, and compare the results.</p>
+<h2>Models with surrogates</h2>
+<p>An optimizer tends to end where a surrogate is wrong in its favor. With <b>Check the optimum</b> under <b>Original functions</b>, PyLCSS runs the original functions at the optimum, trains the surrogates with the new samples and searches again, until both agree within 0.1%. For NSGA-II it checks five designs of the Pareto front in each round, and the tolerance is 1%. <b>Maximum runs</b> limits the runs of the original functions.</p>
+<table>
+<tr><th>Status</th><th>Meaning</th></tr>
+<tr><td>Confirmed by the original functions</td><td>The values in the table are results of the original functions.</td></tr>
+<tr><td>Not confirmed by the original functions</td><td>The surrogates are still too inaccurate at the optimum, or an original function failed there. Allow more runs, or train the surrogates with more samples.</td></tr>
+</table>
+<p>If a surrogate has an R<sup>2</sup> below 0.95 over the whole range, a message says so, because there may be a better design in a region where it is inaccurate. The improved surrogates are saved in the model, so compute the solution space again afterwards. Neural networks and surrogates from earlier versions cannot be trained further. For them, PyLCSS corrects the predictions near the optimum.</p>
+<h2>Sources</h2>
+<table>
+<tr><td>SLSQP</td><td>D. Kraft, A software package for sequential quadratic programming, Report DFVLR-FB 88-28 (1988)</td></tr>
+<tr><td>L-SHADE</td><td>R. Tanabe and A. S. Fukunaga, <a href="https://doi.org/10.1109/CEC.2014.6900380">Improving the search performance of SHADE using linear population size reduction</a>, IEEE Congress on Evolutionary Computation (2014), 1658&ndash;1665</td></tr>
+<tr><td>NSGA-II</td><td>K. Deb, A. Pratap, S. Agarwal and T. Meyarivan, <a href="https://doi.org/10.1109/4235.996017">A fast and elitist multiobjective genetic algorithm: NSGA-II</a>, IEEE Transactions on Evolutionary Computation 6 (2002), 182&ndash;197</td></tr>
+<tr><td>Check the optimum</td><td>N. M. Alexandrov, J. E. Dennis Jr., R. M. Lewis and V. Torczon, <a href="https://doi.org/10.1007/BF01197433">A trust-region framework for managing the use of approximation models in optimization</a>, Structural Optimization 15 (1998), 16&ndash;23</td></tr>
+</table>

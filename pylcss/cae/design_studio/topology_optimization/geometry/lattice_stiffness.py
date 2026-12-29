@@ -1,216 +1,199 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
+"""Effective stiffness of the unit cell of a lattice infill, relative to its solid.
 
-"""Effective stiffness of a lattice infill's cell, relative to its solid.
-
-Periodic families are homogenized on one period of the cell at the delivered
-density. Stochastic families have no period, so a periodic statistical volume
-element with the same statistics stands in for them: a spinodoid built only
-from waves that fit the box, a Voronoi foam of periodically tiled seeds, the
-body-centred cubic tetrahedral cell of the automatic mesh lattice. All moduli
-are fractions of the solid's Young's modulus (the infill carries no material),
-for a solid Poisson ratio of 0.3, and in the lattice's own axes.
+A cell that repeats is homogenized on one period, with the cell sizes and the walls of the infill. A
+random cell has no period. For it a periodic sample with the same statistics is used: waves that
+fit into the box, a Voronoi foam of seeds that repeat, or the body-centered tetrahedra of the
+automatic mesh lattice. All moduli are fractions of the Young's modulus of the solid, in the axes
+of the cells, for a solid Poisson's ratio of 0.3.
 """
 
 from __future__ import annotations
 
 import itertools
 import math
+from dataclasses import replace
 from typing import Any
 
 import numpy as np
+from scipy.optimize import brentq
+from scipy.spatial import Voronoi
 
-from ..manufacturing import lattice_families as families
-from ..manufacturing.homogenization import homogenize_cell
+from ..manufacturing.cell_material import TABLE_RESOLUTION, cell_material_law
+from ..manufacturing.homogenization import CubicElasticity, cubic_elasticity, homogenize_cell
+from ..manufacturing.prismatic_cells import PERIODS, SECTION_AXES
+from ..manufacturing.spinodoid import in_cones, wave_field
 from ..manufacturing.structures import ManufacturingStructureOptions
+from .lattice_cells import lattice_cells
+from .lattice_grid import LatticeGrid
+from .strut_network import StrutNetwork, strut_network_distance
+from .voronoi_foam import RELAXATION_STEPS, cell_centroid, cell_edges
 
 SOLID_POISSON = 0.3
+#: Voxels along a cubic cell. A 10 % bcc cell is 18 % too stiff on 48 voxels, 11 % on 64.
+CELL_SAMPLES = 64
 _CACHE: dict[tuple, dict[str, Any]] = {}
+_NEIGHBORS = np.array(list(itertools.product((-1, 0, 1), repeat=3)), dtype=float)
+_CENTER = 13  # position of (0, 0, 0) in _NEIGHBORS
 
 
-def _occupancy_for_density(level: np.ndarray, voxel: float, relative: float) -> np.ndarray:
-    """Partial-volume occupancy of ``level > 0``, shifted so its mean is ``relative``."""
-    level = np.asarray(level, dtype=float)
-
-    def occupancy(shift: float) -> np.ndarray:
+def _share_of_material(level: np.ndarray, voxel: float, relative: float) -> np.ndarray:
+    """Share of material in each voxel for ``level > 0``, shifted so that its mean is ``relative``."""
+    def shares(shift: float) -> np.ndarray:
         return np.clip((level + shift) / voxel + 0.5, 0.0, 1.0)
 
-    lo, hi = -float(np.max(np.abs(level))) - voxel, float(np.max(np.abs(level))) + voxel
-    for _ in range(60):
-        mid = 0.5 * (lo + hi)
-        if float(np.mean(occupancy(mid))) < relative:
-            lo = mid
-        else:
-            hi = mid
-    return occupancy(0.5 * (lo + hi))
+    reach = float(np.abs(level).max()) + voxel
+    return shares(brentq(lambda shift: float(shares(shift).mean()) - relative, -reach, reach, xtol=1e-7 * reach))
 
 
-def _periodic_segment_level(nodes: np.ndarray, beams: np.ndarray, period: np.ndarray, samples: int,
-                            band: float) -> np.ndarray:
-    """Minus the distance to a periodic strut network on one period box, up to ``band``."""
-    from .lattice_conformal import _segment_distance_field
-
-    axes = tuple((np.arange(samples) + 0.5) / samples * period[d] for d in range(3))
-    used = np.unique(beams)
-    remap = np.full(len(nodes), -1, dtype=np.int64)
-    remap[used] = np.arange(len(used))
-    nodes, beams = np.asarray(nodes, dtype=float)[used], remap[beams]
-    shifts = np.array(list(itertools.product((-1, 0, 1), repeat=3)), dtype=float) * period
-    tiled_nodes = np.vstack([nodes + shift for shift in shifts])
-    tiled_beams = np.vstack([beams + index * len(nodes) for index in range(len(shifts))])
-    dist = _segment_distance_field(axes, tiled_nodes, tiled_beams, float(band))
-    return -np.where(np.isfinite(dist), dist, float(band)).astype(float)
+def _repeating_struts(network: StrutNetwork, period: float, samples: int) -> tuple[np.ndarray, float]:
+    """Level field of struts that repeat in a cube."""
+    count = len(network.nodes)
+    tiled = StrutNetwork(np.vstack([network.nodes + shift for shift in _NEIGHBORS * period]),
+                         np.vstack([network.members + index * count for index in range(len(_NEIGHBORS))]))
+    axis = (np.arange(samples) + 0.5) / samples * period
+    distance = strut_network_distance((axis, axis, axis), tiled, 0.6)
+    return -np.minimum(distance, 0.6).astype(float), period / samples
 
 
-def _periodic_spinodoid_level(theta_deg, relative, samples_per_cell=12, seed=42):
-    """Spinodoid of waves ``k = 2 pi n / L`` that fit a box of ``m`` cells exactly."""
-    theta = np.clip(np.asarray(theta_deg, dtype=float), 0.0, 90.0)
-    active = theta > 1e-6
-    if not np.any(active):
-        raise ValueError("A spinodoid needs at least one cone angle above 0 degrees.")
+def _spinodoid_sample(half_angles, samples_per_cell: int = 12, seed: int = 42) -> tuple[np.ndarray, float, str]:
+    """Spinodoid of waves that fit a cube of a few cells exactly."""
     for cells in (3, 4):
-        reach = int(math.ceil(cells * 1.15))
-        vectors = np.array([v for v in itertools.product(range(-reach, reach + 1), repeat=3)
-                            if 0.85 * cells <= math.sqrt(v[0] ** 2 + v[1] ** 2 + v[2] ** 2) <= 1.15 * cells], dtype=float)
-        # One of each +-n pair: cos(k.x + phi) covers both.
-        vectors = vectors[(vectors[:, 0] > 0) | ((vectors[:, 0] == 0) & ((vectors[:, 1] > 0) | ((vectors[:, 1] == 0) & (vectors[:, 2] > 0))))]
-        unit = vectors / np.linalg.norm(vectors, axis=1, keepdims=True)
-        keep = np.zeros(len(unit), dtype=bool)
-        for axis in range(3):
-            if active[axis]:
-                keep |= np.abs(unit[:, axis]) >= math.cos(math.radians(theta[axis]))
-        if int(np.count_nonzero(keep)) >= 6:
+        reach = math.ceil(1.15 * cells)
+        waves = np.array(list(itertools.product(range(-reach, reach + 1), repeat=3)), dtype=float)
+        length = np.linalg.norm(waves, axis=1)
+        # A wave and its opposite are the same.
+        half = (waves @ (1.0, 1e-2, 1e-4)) > 0.0
+        waves = waves[half & (length >= 0.85 * cells) & (length <= 1.15 * cells)]
+        waves = waves[in_cones(waves / np.linalg.norm(waves, axis=1, keepdims=True), half_angles)]
+        if len(waves) >= 6:
             break
     else:
-        raise ValueError("The spinodoid cone angles are too narrow for a periodic stiffness sample.")
-    vectors = vectors[keep]
-    n = samples_per_cell * cells
-    x = (np.arange(n) + 0.5) / n
-    phases = np.random.default_rng(int(seed)).uniform(0.0, 2.0 * math.pi, len(vectors))
-    grid = np.stack(np.meshgrid(x, x, x, indexing="ij"), axis=-1)
-    field = np.zeros((n, n, n))
-    for vector, phase in zip(vectors, phases):
-        field += np.cos(2.0 * math.pi * (grid @ vector) + phase)
-    field /= math.sqrt(len(vectors) / 2.0)
-    threshold = float(np.quantile(field, relative))
-    # Positive inside, roughly in cell units: the field has unit variance and
-    # gradient about 2 pi m per box, so divide by that.
-    level = (threshold - field) / (2.0 * math.pi * cells)
-    return level, 1.0 / n, f"periodic spinodoid, {len(vectors)} waves, {cells} cells across"
+        raise ValueError("The cone angles of the spinodoid are too small for a stiffness.")
+    count = samples_per_cell * cells
+    axis = (np.arange(count) + 0.5) / count
+    phases = np.random.default_rng(seed).uniform(0.0, 2.0 * math.pi, len(waves))
+    field = wave_field((axis, axis, axis), 2.0 * math.pi * waves, phases)
+    # The mean slope of the field is about 2 pi times the cells in the cube.
+    return -field.astype(float) / (2.0 * math.pi * cells), 1.0 / count, f"{len(waves)} waves, {cells} cells across"
 
 
-def _periodic_voronoi_level(relative, cells=2, samples_per_cell=12, seed=42):
-    """Voronoi foam of ``cells^3`` seeds tiled periodically, one per cell volume."""
-    from scipy.spatial import Voronoi
+def _voronoi_sample(cells: int = 3, samples_per_cell: int = 18, seed: int = 42) -> tuple[np.ndarray, float, str]:
+    """Voronoi foam of seeds that repeat, with a mean cell volume of 1."""
+    count, period = cells**3, float(cells)
+    seeds = np.random.default_rng(seed).random((count, 3)) * period
+    first = _CENTER * count
 
-    rng = np.random.default_rng(int(seed))
-    period = float(cells)
-    count = cells ** 3
-    seeds = rng.random((count, 3)) * period
-    shifts = np.array(list(itertools.product((-1, 0, 1), repeat=3)), dtype=float) * period
-    for _ in range(2):  # Lloyd steps on the periodic tessellation
-        tiled = np.vstack([seeds + shift for shift in shifts])
-        vor = Voronoi(tiled)
-        centre = 13 * count  # shift (0, 0, 0) is index 13
-        new = seeds.copy()
-        for i in range(count):
-            region = vor.regions[vor.point_region[centre + i]]
-            if region and -1 not in region:
-                new[i] = np.mod(vor.vertices[region].mean(axis=0), period)
-        seeds = new
-    tiled = np.vstack([seeds + shift for shift in shifts])
-    vor = Voronoi(tiled)
-    centre = 13 * count
-    edges = set()
-    for (p, q), ridge in zip(vor.ridge_points, vor.ridge_vertices):
-        if not (centre <= p < centre + count or centre <= q < centre + count) or -1 in ridge:
-            continue
-        for a, b in zip(ridge, ridge[1:] + ridge[:1]):
-            edges.add((min(a, b), max(a, b)))
-    beams = np.array(sorted(edges), dtype=np.int64)
-    n = samples_per_cell * cells
-    level = _periodic_segment_level(vor.vertices, beams, np.full(3, period), n, 0.6)
-    return level, period / n, f"periodic Voronoi foam, {count} seeds"
+    def tessellation() -> Voronoi:
+        return Voronoi(np.vstack([seeds + shift for shift in _NEIGHBORS * period]))
+
+    for _ in range(RELAXATION_STEPS):
+        diagram = tessellation()
+        corners = (diagram.vertices[diagram.regions[diagram.point_region[first + index]]] for index in range(count))
+        seeds = np.mod([cell_centroid(points) for points in corners], period)
+    diagram = tessellation()
+    network = StrutNetwork(diagram.vertices, cell_edges(diagram, first, count)).without_unused_nodes()
+    return *_repeating_struts(network, period, samples_per_cell * cells), f"Voronoi foam of {count} cells"
 
 
-def _periodic_bcc_tet_level(samples=24):
-    """The automatic mesh lattice's interior: body-centred cubic Delaunay edges."""
-    corner = np.zeros(3)
-    centre = np.full(3, 0.5)
-    nodes = [corner, centre]
-    segments = []
-    for axis in range(3):
-        step = np.zeros(3)
-        step[axis] = 1.0
-        segments += [(corner, corner + step), (centre, centre + step)]
-    for sign in itertools.product((-0.5, 0.5), repeat=3):
-        segments.append((centre, centre + np.array(sign)))
-    nodes = np.array([point for segment in segments for point in segment])
-    beams = np.arange(len(nodes)).reshape((-1, 2))
-    level = _periodic_segment_level(nodes, beams, np.ones(3), samples, 0.6)
-    return level, 1.0 / samples, "body-centred cubic tetrahedral cell"
+def _mesh_sample(samples: int = 48) -> tuple[np.ndarray, float, str]:
+    """Inside of the automatic mesh lattice: tetrahedra on a body-centered cubic grid."""
+    corner, center = np.zeros(3), np.full(3, 0.5)
+    ends = [(start, start + step) for start in (corner, center) for step in np.eye(3)]
+    ends += [(center, np.array(end, dtype=float)) for end in itertools.product((0, 1), repeat=3)]
+    network = StrutNetwork(np.vstack(ends), np.arange(2 * len(ends)).reshape((-1, 2)))
+    return *_repeating_struts(network, 1.0, samples), "body-centered cubic tetrahedra"
 
 
-def _periodic_family_level(options: ManufacturingStructureOptions, relative: float, samples: int):
-    """One period of a periodic family, sampled with cubic voxels."""
-    from .geometry_lattice import _lattice_level
-
-    family = options.family
+def _repeating_cell(options: ManufacturingStructureOptions, relative: float, samples: int
+                    ) -> tuple[np.ndarray, float, str]:
+    """One period of the cell, sampled with voxels that are close to cubes."""
+    family, proportions = options.family, np.array(options.proportions)
+    period = proportions.copy()
     if family.is_prismatic:
-        from .lattice_fields import _PRISMATIC_PERIODS
-
-        p1, p2 = _PRISMATIC_PERIODS[family.base]
-        axis = str(getattr(options, "extrusion_axis", "Z") or "Z").upper()
-        in_plane = {"Z": (0, 1), "X": (1, 2), "Y": (2, 0)}[axis]
-        period = np.ones(3)
-        period[in_plane[0]], period[in_plane[1]] = p1, p2
-        period[{"Z": 2, "X": 0, "Y": 1}[axis]] = 4.0 / samples
+        first, second = SECTION_AXES[options.extrusion_axis]
+        period[[first, second]] *= PERIODS[family.base]
+        voxel = math.sqrt(period[first] * period[second]) / samples
+        period[3 - first - second] = 4.0 * voxel  # the section is the same all along the extrusion
     else:
-        period = np.ones(3)
-    voxel = float(np.min(period[period > 4.0 / samples + 1e-12])) / samples
+        voxel = float(np.cbrt(np.prod(period))) / samples
     counts = np.maximum(np.rint(period / voxel).astype(int), 4)
-    axes = tuple((np.arange(counts[d]) + 0.5) / counts[d] * period[d] for d in range(3))
-    cell = ManufacturingStructureOptions(
-        mode=family.key, cell_size_voxels=1.0 / voxel, member_thickness_voxels=0.01,
-        target_relative_density=float(relative), variable_density=False,
-        extrusion_axis=getattr(options, "extrusion_axis", "Z"),
-    )
-    spacing = np.array([period[d] / counts[d] for d in range(3)])
-    level = _lattice_level(axes, np.zeros(3), 1.0, 1e-4, cell, float(relative), None, spacing,
-                           upper=period, spacing=spacing)
-    return np.asarray(level, dtype=float), float(np.mean(spacing)), "one period of the cell"
+    spacing = period / counts
+    # Even walls need the slope of the field, also at the border of the period.
+    border = 2
+    axes = tuple((np.arange(-border, counts[d] + border) + 0.5) * spacing[d] for d in range(3))
+    unit = replace(
+        options, cell_size_voxels=1.0, cell_size_y_voxels=proportions[1], cell_size_z_voxels=proportions[2],
+        member_thickness_voxels=0.0, cell_size_grading_mode="Uniform", rotation_x_deg=0.0, rotation_y_deg=0.0,
+        rotation_z_deg=0.0)
+    cells = lattice_cells(unit, LatticeGrid(axes, np.zeros(3), period))
+    level = cells.level(cells.half_thickness(relative))
+    return level[(slice(border, -border),) * 3].astype(float), voxel, "one period of the cell"
 
 
-def effective_stiffness(options: ManufacturingStructureOptions, relative: float, *, samples: int = 24) -> dict[str, Any]:
-    """Effective elastic constants of the infill's cell at ``relative``, as fractions of the solid."""
+def _refuse_cells_without_one_stiffness(options: ManufacturingStructureOptions) -> None:
+    """Stop when the infill has no unit cell that repeats."""
+    if str(options.hybrid_second_family or "").strip().lower() not in {"", "none"}:
+        raise ValueError("The infill changes from one cell type to another.")
+    if options.coordinate_system != "Cartesian":
+        raise ValueError(f"The cells change their shape in {options.coordinate_system.lower()} coordinates.")
+    if options.cell_size_grading_mode in {"Linear X", "Linear Y", "Linear Z"}:
+        raise ValueError("The cells are stretched by the cell-size grading.")
+    if options.family.is_mesh_lattice and str(options.mesh_lattice_file or "").strip():
+        raise ValueError("A lattice from a mesh file has no unit cell that repeats.")
+
+
+def _tabulated_stiffness(options: ManufacturingStructureOptions, relative: float) -> CubicElasticity | None:
+    """The law of the lattice optimization, if it describes the same cell."""
+    family = options.family
+    if options.normalize_tpms_thickness or options.proportions != (1.0, 1.0, 1.0):
+        return None
+    law = cell_material_law(family.key, SOLID_POISSON)
+    if law is None or not law.density_range[0] <= relative <= law.density_range[1]:
+        return None
+    c11, c12, c44 = (float(value[0]) for value in law.evaluate(np.array([relative]), young=1.0))
+    return cubic_elasticity(c11, c12, c44, relative)
+
+
+def effective_stiffness(options: ManufacturingStructureOptions, relative: float, *,
+                        samples: int = CELL_SAMPLES) -> dict[str, Any]:
+    """Effective elastic constants of the cell at ``relative`` density, as fractions of the solid."""
     family = options.family
     if family is None:
         raise ValueError("Choose a supported lattice family.")
     rho = float(relative)
     if not 0.0 < rho < 1.0:
         raise ValueError("Effective stiffness needs a relative density between 0 and 1.")
-    theta = tuple(float(getattr(options, f"spinodoid_theta_{a}", 90.0)) for a in "xyz")
-    key = (family.key, round(rho, 4), getattr(options, "extrusion_axis", "Z"), theta,
-           str(getattr(options, "mesh_lattice_file", "") or ""), int(samples))
+    _refuse_cells_without_one_stiffness(options)
+    theta = (options.spinodoid_theta_x, options.spinodoid_theta_y, options.spinodoid_theta_z)
+    proportions = options.proportions
+    normalized = bool(options.normalize_tpms_thickness) and family.is_tpms and family.wall_mode == "sheet"
+    key = (family.key, round(rho, 4), options.extrusion_axis, theta, normalized,
+           tuple(round(value, 6) for value in proportions), int(samples))
     if key in _CACHE:
         return dict(_CACHE[key])
-    if family.is_mesh_lattice and str(getattr(options, "mesh_lattice_file", "") or "").strip():
-        raise ValueError("A mesh lattice read from a file has no periodic cell to homogenize.")
-    if family.is_spinodoid:
-        level, voxel, cell = _periodic_spinodoid_level(theta, rho, 10)
-    elif family.is_voronoi:
-        level, voxel, cell = _periodic_voronoi_level(rho, samples_per_cell=max(8, samples // 2))
-    elif family.is_mesh_lattice:
-        level, voxel, cell = _periodic_bcc_tet_level(samples)
+    result = _tabulated_stiffness(options, rho)
+    if result is not None:
+        cell, voxels = "one period of the cell", [TABLE_RESOLUTION] * 3
     else:
-        level, voxel, cell = _periodic_family_level(options, rho, samples)
-    occupancy = _occupancy_for_density(level, voxel, rho)
-    result = homogenize_cell(occupancy, young=1.0, poisson=SOLID_POISSON)
+        if family.is_spinodoid:
+            level, voxel, cell = _spinodoid_sample(theta)
+        elif family.is_voronoi:
+            level, voxel, cell = _voronoi_sample()
+        elif family.is_mesh_lattice:
+            level, voxel, cell = _mesh_sample()
+        else:
+            level, voxel, cell = _repeating_cell(options, rho, samples)
+        occupancy = _share_of_material(level, voxel, rho)
+        cubic = family.homogenized and proportions == (1.0, 1.0, 1.0)
+        result = homogenize_cell(occupancy, young=1.0, poisson=SOLID_POISSON, cubic=cubic)
+        voxels = list(occupancy.shape)
     constants = result.engineering_constants()
     report = {
         "cell": cell,
-        "voxels": list(occupancy.shape),
-        "relative_density": float(np.mean(occupancy)),
+        "voxels": voxels,
+        "relative_density": rho,
         "solid_poisson": SOLID_POISSON,
         "ex_relative": float(constants.ex),
         "ey_relative": float(constants.ey),

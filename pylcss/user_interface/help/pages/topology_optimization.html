@@ -1,0 +1,40 @@
+<h1>Topology optimization</h1>
+<p>Topology optimization divides a design space into small cube elements and finds which of them need material. The geometry of the study is the design space: all the space that the part may take up. Then add its supports and loads.</p>
+<h2>Settings</h2>
+<table>
+<tr><th>Setting</th><th>Notes</th></tr>
+<tr><td>Objective</td><td><b>Maximize stiffness</b> for the given volume, with or without a stress limit, or <b>Minimize mass</b> within the stress limit. The limit is the yield strength divided by the required safety factor.</td></tr>
+<tr><td>Maximum volume fraction</td><td>The share of the design space that may be filled with material, including the non-design regions.</td></tr>
+<tr><td>Load cases</td><td><b>Weighted sum</b> adds up the compliances of the cases. <b>Worst case</b> improves the case with the highest compliance.</td></tr>
+<tr><td>Non-design regions</td><td>Faces that keep a solid layer of the given thickness, for example bolt holes.</td></tr>
+<tr><td>Manufacturing</td><td>Minimum member size, mirror symmetry, extrusion (a constant cross section along an axis), or a draw direction for casting.</td></tr>
+<tr><td>Mesh</td><td>Smaller elements resolve thinner members and take longer. The thinnest member has at least three elements across it.</td></tr>
+</table>
+<h2>Results</h2>
+<p><b>Density</b> shows the result of the optimization and <b>Recovered surface</b> the smoothed boundary. Where members are too thin or disconnected, lower the threshold under <b>Retained threshold</b> and click <b>Apply</b>. The surface is rebuilt without another optimization.</p>
+<p><b>Stop</b> ends the optimization and keeps the last design. Click it again to discard that design.</p>
+<ul>
+<li><b>Export</b> and then <b>Geometry&hellip;</b> saves the shape. The recovered surface can be saved as STL right away.</li>
+<li><b>Build CAD</b> converts the surface into a CAD body with smooth faces for STEP.</li>
+<li><b>Verify with FEA</b> meshes the CAD body and solves it in CalculiX. At a rigid support and at a sharp inner edge, the stress grows with every finer mesh. If the maximum is there, PyLCSS compares the stress away from the supports, or the stress that 99.9% of the volume does not exceed, with the limit.</li>
+</ul>
+<p>The optimization uses an interpolated material and a mesh with stepped surfaces, so its stresses are estimates. Use the results of the verification to assess the design.</p>
+<h2>Sources</h2>
+<table>
+<tr><td>Material</td><td>M. P. Bends&oslash;e and O. Sigmund, <a href="https://doi.org/10.1007/978-3-662-05086-6">Topology Optimization: Theory, Methods, and Applications</a>, Springer (2004)</td></tr>
+<tr><td>Gravity</td><td>M. Bruyneel and P. Duysinx, <a href="https://doi.org/10.1007/s00158-004-0484-y">Note on topology optimization of continuum structures including self-weight</a>, Structural and Multidisciplinary Optimization 29 (2005), 245&ndash;256</td></tr>
+<tr><td>Minimum member size</td><td>F. Wang, B. S. Lazarov and O. Sigmund, <a href="https://doi.org/10.1007/s00158-010-0602-y">On projection methods, convergence and robust formulations in topology optimization</a>, Structural and Multidisciplinary Optimization 43 (2011), 767&ndash;784</td></tr>
+<tr><td></td><td>S. Xu, Y. Cai and G. Cheng, <a href="https://doi.org/10.1007/s00158-009-0452-7">Volume preserving nonlinear density filter based on heaviside functions</a>, Structural and Multidisciplinary Optimization 41 (2010), 495&ndash;505</td></tr>
+<tr><td></td><td>A. Clausen and E. Andreassen, <a href="https://doi.org/10.1007/s00158-017-1709-1">On filter boundary conditions in topology optimization</a>, Structural and Multidisciplinary Optimization 56 (2017), 1147&ndash;1155</td></tr>
+<tr><td>Stress</td><td>C. Le, J. Norato, T. Bruns, C. Ha and D. Tortorelli, <a href="https://doi.org/10.1007/s00158-009-0440-y">Stress-based topology optimization for continua</a>, Structural and Multidisciplinary Optimization 41 (2010), 605&ndash;620</td></tr>
+<tr><td></td><td>M. Bruggi, <a href="https://doi.org/10.1007/s00158-007-0203-6">On an alternative approach to stress constraints relaxation in topology optimization</a>, Structural and Multidisciplinary Optimization 36 (2008), 125&ndash;141</td></tr>
+<tr><td>Draw direction</td><td>M. Langelaar, <a href="https://doi.org/10.1016/j.cma.2019.03.037">Topology optimization for multi-axis machining</a>, Computer Methods in Applied Mechanics and Engineering 351 (2019), 226&ndash;252</td></tr>
+<tr><td>Optimizer</td><td>K. Svanberg, <a href="https://doi.org/10.1002/nme.1620240207">The method of moving asymptotes &ndash; a new method for structural optimization</a>, International Journal for Numerical Methods in Engineering 24 (1987), 359&ndash;373</td></tr>
+<tr><td></td><td>K. Svanberg, <a href="https://doi.org/10.1137/S1052623499362822">A Class of Globally Convergent Optimization Methods Based on Conservative Convex Separable Approximations</a>, SIAM Journal on Optimization 12 (2002), 555&ndash;573</td></tr>
+<tr><td>Solver</td><td>O. Amir, N. Aage and B. S. Lazarov, <a href="https://doi.org/10.1007/s00158-013-1015-5">On multigrid-CG for efficient topology optimization</a>, Structural and Multidisciplinary Optimization 49 (2014), 815&ndash;829</td></tr>
+<tr><td></td><td>M. Kronbichler and K. Kormann, <a href="https://doi.org/10.1016/j.compfluid.2012.04.012">A generic interface for parallel cell-based finite element operator application</a>, Computers &amp; Fluids 63 (2012), 135&ndash;147</td></tr>
+<tr><td>Build CAD</td><td>G. M. Nielson, <a href="https://doi.org/10.1109/VISUAL.2004.28">Dual marching cubes</a>, IEEE Visualization (2004), 489&ndash;496</td></tr>
+<tr><td></td><td>D. Eppstein, M. T. Goodrich, E. Kim and R. Tamstorf, <a href="https://doi.org/10.1111/j.1467-8659.2008.01288.x">Motorcycle Graphs: Canonical Quad Mesh Partitioning</a>, Computer Graphics Forum 27 (2008), 1477&ndash;1486</td></tr>
+<tr><td></td><td>C. Loop and S. Schaefer, <a href="https://doi.org/10.1145/1330511.1330519">Approximating Catmull-Clark subdivision surfaces with bicubic patches</a>, ACM Transactions on Graphics 27 (2008), 1&ndash;11</td></tr>
+<tr><td></td><td>O. Gourmel, L. Barthe, M.-P. Cani, B. Wyvill, A. Bernhardt, M. Paulin and H. Grasberger, <a href="https://doi.org/10.1145/2451236.2451238">A gradient-based implicit blend</a>, ACM Transactions on Graphics 32 (2013), 1&ndash;12</td></tr>
+</table>

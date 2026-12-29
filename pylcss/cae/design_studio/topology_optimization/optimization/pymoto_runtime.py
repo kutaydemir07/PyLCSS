@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Thread-safe pyMOTO import without GUI backend side effects."""
+"""Import pyMOTO without changing the Matplotlib backend."""
 
 from __future__ import annotations
 
@@ -39,38 +39,42 @@ class PyMotoDomain(Protocol):
 
 
 def import_pymoto() -> ModuleType:
-    """Import pyMOTO without letting it replace PyLCSS's GUI backend.
-
-    pyMOTO imports all optional plotting modules from its package initializer,
-    and the installed release hard-codes ``matplotlib.use("TkAgg")`` there.
-    Switching a running Qt application to Tk raises an ImportError and makes
-    topology studies depend on which PyLCSS tab was opened first. PyLCSS does
-    not use pyMOTO's plotting modules, so retain the active backend.
+    """Import pyMOTO and keep the Matplotlib backend. pyMOTO calls ``matplotlib.use("TkAgg")`` when
+    it is imported, which raises an ImportError in a running Qt application. PyLCSS does not use its
+    plots.
     """
     with _PYMOTO_IMPORT_LOCK:
-        loaded = sys.modules.get("pymoto")
-        if loaded is not None:
-            return loaded
+        module = sys.modules.get("pymoto") or _import_without_backend()
+        module.core_objects.get_init_loc = _caller_of_pymoto
+        return module
 
-        import matplotlib
 
-        original_use = matplotlib.use
+def _import_without_backend() -> ModuleType:
+    import matplotlib
 
-        def guarded_use(
-            backend: object,
-            *args: object,
-            **kwargs: object,
-        ) -> object:
-            if str(backend or "").strip().lower() == "tkagg":
-                logger.debug(
-                    "Ignored pyMOTO TkAgg request; retaining Matplotlib %s.",
-                    matplotlib.get_backend(),
-                )
-                return None
-            return original_use(backend, *args, **kwargs)
+    original_use = matplotlib.use
 
-        matplotlib.use = guarded_use
-        try:
-            return importlib.import_module("pymoto")
-        finally:
-            matplotlib.use = original_use
+    def guarded_use(backend: object, *args: object, **kwargs: object) -> object:
+        if str(backend or "").strip().lower() == "tkagg":
+            logger.debug("Ignored pyMOTO TkAgg request; retaining Matplotlib %s.", matplotlib.get_backend())
+            return None
+        return original_use(backend, *args, **kwargs)
+
+    matplotlib.use = guarded_use
+    try:
+        return importlib.import_module("pymoto")
+    finally:
+        matplotlib.use = original_use
+
+
+def _caller_of_pymoto() -> tuple[str, int, str]:
+    """File, line and function of the first caller outside pyMOTO's core.
+
+    pyMOTO asks for it at every call of a module, for its error messages. Its own version reads the
+    source of the whole call stack from disk, which took a tenth of a run.
+    """
+    core = sys._getframe(1).f_code.co_filename
+    frame = sys._getframe(1)
+    while frame.f_back is not None and frame.f_code.co_filename == core:
+        frame = frame.f_back
+    return frame.f_code.co_filename, frame.f_lineno, frame.f_code.co_name

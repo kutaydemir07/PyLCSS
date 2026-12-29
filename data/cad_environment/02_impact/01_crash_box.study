@@ -1,0 +1,262 @@
+{
+  "format": "pylcss-study",
+  "version": 1,
+  "kind": "crash",
+  "name": "DP780 crash box, 300 kg at 8.25 m/s",
+  "description": "A 300 kg sled hits a spot-welded DP780 crash box at 8.25 m/s.",
+  "parts": [
+    {
+      "name": "Outer sheet",
+      "geometry": {
+        "description": "U profile, 2.1 mm",
+        "source": "CadQuery Script",
+        "code": "# Outer sheet of the crash box: a U profile open towards -Y.\n# The box is 200 mm long (X), 78 mm deep (Y) and 100 mm wide (Z).\nlength, depth, width = 200.0, 78.0, 100.0\noverlap = 20.0       # mm, the legs of both sheets overlap on two sides\nr_bend = 5.0         # mm, inner bend radius\ntrigger = 15.0       # mm, leg length of the corner holes\n\nleg = 0.5 * (depth + overlap)\ny_open = 0.5 * depth - leg\n\n\ndef block(leg_length, block_width, radius):\n    solid = cq.Workplane(\"XY\").box(length, leg_length, block_width, centered=(False, False, True))\n    return solid.edges(\"|X and >Y\").fillet(radius)\n\n\noutside = block(leg, width, r_bend + t_outer)\ncavity = block(leg - t_outer, width - 2 * t_outer, r_bend)\n# Trigger holes in both corners, 25 mm behind the struck edge. The folds start here.\nresult = outside.cut(cavity)\nfor side in (1, -1):\n    hole = cq.Workplane(\"XY\").box(12, 2 * trigger, 2 * trigger).translate((25, leg, side * width / 2))\n    result = result.cut(hole)\nresult = result.translate((0, y_open, 0))\n",
+        "parameters": "t_outer = 2.1"
+      },
+      "material": {
+        "name": "DP780 steel",
+        "settings": {
+          "preset": "Steel (High-Strength DP780)",
+          "youngs_modulus": 195000.0,
+          "poissons_ratio": 0.33,
+          "yield_strength": 495.0,
+          "hardening_law": "Flow curve",
+          "flow_curve": [
+            [
+              0.0,
+              495.0
+            ],
+            [
+              0.005,
+              569.7
+            ],
+            [
+              0.01,
+              623.6
+            ],
+            [
+              0.02,
+              693.5
+            ],
+            [
+              0.03,
+              735.0
+            ],
+            [
+              0.05,
+              782.3
+            ],
+            [
+              0.075,
+              817.3
+            ],
+            [
+              0.1,
+              842.2
+            ],
+            [
+              0.15,
+              876.0
+            ],
+            [
+              0.2,
+              896.5
+            ],
+            [
+              0.3,
+              916.4
+            ],
+            [
+              0.5,
+              926.4
+            ],
+            [
+              1.0,
+              928.0
+            ]
+          ],
+          "strain_rate_c": 269000.0,
+          "strain_rate_p": 5.4
+        }
+      },
+      "shell_section": {
+        "shell_thickness": 0.0
+      }
+    },
+    {
+      "name": "Inner sheet",
+      "geometry": {
+        "description": "U profile, 1.9 mm",
+        "source": "CadQuery Script",
+        "code": "# Inner sheet of the crash box: a U profile open towards +Y.\n# It fits between the legs of the outer sheet.\nlength, depth, width = 200.0, 78.0, 100.0\noverlap = 20.0       # mm, the legs of both sheets overlap on two sides\nr_bend = 5.0         # mm, inner bend radius\ntrigger = 15.0       # mm, leg length of the corner holes\n\nleg = 0.5 * (depth + overlap)\ny_open = 0.5 * depth - leg\ninner_width = width - 2 * t_outer\n\n\ndef block(leg_length, block_width, radius):\n    solid = cq.Workplane(\"XY\").box(length, leg_length, block_width, centered=(False, False, True))\n    return solid.edges(\"|X and >Y\").fillet(radius)\n\n\noutside = block(leg, inner_width, r_bend + t_inner)\ncavity = block(leg - t_inner, inner_width - 2 * t_inner, r_bend)\nresult = outside.cut(cavity)\nfor side in (1, -1):\n    hole = cq.Workplane(\"XY\").box(12, 2 * trigger, 2 * trigger).translate((25, leg, side * width / 2))\n    result = result.cut(hole)\nresult = result.translate((0, y_open, 0)).mirror(\"XZ\")\n",
+        "parameters": "t_outer = 2.1\nt_inner = 1.9"
+      },
+      "material": {
+        "name": "DP780 steel",
+        "settings": {
+          "preset": "Steel (High-Strength DP780)",
+          "youngs_modulus": 195000.0,
+          "poissons_ratio": 0.33,
+          "yield_strength": 495.0,
+          "hardening_law": "Flow curve",
+          "flow_curve": [
+            [
+              0.0,
+              495.0
+            ],
+            [
+              0.005,
+              569.7
+            ],
+            [
+              0.01,
+              623.6
+            ],
+            [
+              0.02,
+              693.5
+            ],
+            [
+              0.03,
+              735.0
+            ],
+            [
+              0.05,
+              782.3
+            ],
+            [
+              0.075,
+              817.3
+            ],
+            [
+              0.1,
+              842.2
+            ],
+            [
+              0.15,
+              876.0
+            ],
+            [
+              0.2,
+              896.5
+            ],
+            [
+              0.3,
+              916.4
+            ],
+            [
+              0.5,
+              926.4
+            ],
+            [
+              1.0,
+              928.0
+            ]
+          ],
+          "strain_rate_c": 269000.0,
+          "strain_rate_p": 5.4
+        }
+      },
+      "shell_section": {
+        "shell_thickness": 0.0
+      }
+    }
+  ],
+  "solver": {
+    "end_time": 25.0,
+    "n_frames": 40,
+    "external_timeout_s": 3600.0,
+    "spot_welds": [
+      {
+        "parts": [
+          "Outer sheet",
+          "Inner sheet"
+        ],
+        "pitch_mm": 35.0,
+        "diameter_mm": 6.0,
+        "normal_failure_kN": 0.0,
+        "shear_failure_kN": 0.0
+      }
+    ]
+  },
+  "mesh": {
+    "mesh_type": "Shell",
+    "element_size": 4.0
+  },
+  "supports": [
+    {
+      "name": "Rear edge of the outer sheet",
+      "settings": {},
+      "selection": {
+        "description": "Rear edge at x = 200 mm",
+        "part": "Outer sheet",
+        "selector_type": "Direction",
+        "direction": ">X"
+      }
+    },
+    {
+      "name": "Rear edge of the inner sheet",
+      "settings": {},
+      "selection": {
+        "description": "Rear edge at x = 200 mm",
+        "part": "Inner sheet",
+        "selector_type": "Direction",
+        "direction": ">X"
+      }
+    }
+  ],
+  "impact": {
+    "name": "Sled",
+    "settings": {
+      "velocity_x": 8.25,
+      "velocity_z": 0.0,
+      "impactor_mass_kg": 300.0,
+      "wall_friction": 0.3,
+      "self_contact_enabled": true,
+      "self_contact_friction": 0.1
+    },
+    "selection": {
+      "description": "Front edge at x = 0",
+      "part": "Outer sheet",
+      "selector_type": "Direction",
+      "direction": "<X"
+    }
+  },
+  "info": {
+    "copyright": "Copyright (c) 2026 Kutay Demir.",
+    "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+    "group": "Engineering",
+    "title": "Crash box with spot welds",
+    "problem": "The crash box sits behind the bumper beam and folds up in a frontal impact, so that the rails behind it stay straight. Calculate how far a sled crushes a box of two welded sheets, and which force reaches the rails.",
+    "loads": [
+      "300 kg sled at 8.25 m/s hits the free end: 10.2 kJ",
+      "Rear edges fixed, friction 0.3"
+    ],
+    "design_variables": [
+      "Outer sheet 2.1 mm and inner sheet 1.9 mm (thickness measured in the test)",
+      "Spot welds every 35 mm, 6 mm diameter"
+    ],
+    "limits": [
+      "Regular folding that stops well before the full length of 200 mm"
+    ],
+    "published": [
+      "Test of a box of this size with stamped beads: mean force 97 kN, peak force 179 kN, crush distance about 100 mm"
+    ],
+    "result": [
+      "Mean force 144 kN, peak force 313 kN, crush distance 71 mm",
+      "This box is stiffer than the tested one: the paper gives neither the depth of the beads nor the flow curve nor the weld strength. The square tube example is the one to compare with a test.",
+      "One run takes about 2.5 minutes on 4 cores"
+    ],
+    "simplifications": [
+      "Two trigger holes at the front corners replace the stamped beads",
+      "Flow curve and strain-rate effect of DP780 from other publications",
+      "No failure of the material or of the spot welds. The welds in the folds reach 18 kN normal force."
+    ],
+    "sources": [
+      {
+        "name": "Wellkamp and Meywerk, Reduction of epistemic uncertainty of a crash box model, Latin American Journal of Solids and Structures (2019)",
+        "url": "https://scielo.br/j/lajss/a/JCzGRRXvXpBK5gkb94jpPtc/?lang=en"
+      }
+    ]
+  }
+}

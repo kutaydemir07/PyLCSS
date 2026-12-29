@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE.
-"""Validate geometry, boundary definitions and settings for CAD verification."""
+"""Check the geometry, boundary conditions and settings before the FEA."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import numpy as np
 
 
 def finite_nonnegative(value, *, name, positive=False):
-    """Validate a setting without replacing explicit zero with defaults."""
+    """Check a setting; zero is not replaced by the default."""
     try:
         number = float(value)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -22,7 +22,7 @@ def finite_nonnegative(value, *, name, positive=False):
 
 
 def validation_integer(value, *, name, minimum=1):
-    """Require an exact integer with no arbitrary upper ceiling."""
+    """Require an integer."""
     number = finite_nonnegative(value, name=name)
     if not number.is_integer() or number < minimum:
         raise ValueError(f"{name} must be an integer of at least {minimum}.")
@@ -30,7 +30,7 @@ def validation_integer(value, *, name, minimum=1):
 
 
 def flatten_records(values):
-    """Flatten connected lists without unpacking boundary dictionaries."""
+    """Return one flat list; dictionaries stay as they are."""
     if values is None:
         return []
     if isinstance(values, (list, tuple)):
@@ -39,7 +39,7 @@ def flatten_records(values):
 
 
 def validate_boundary_definitions(material, supports, loads, *, context):
-    """Require study definitions that can be mapped onto a newly generated mesh."""
+    """Check that the loads and supports can be used on a new mesh."""
     from pylcss.cae.solver_backends.selection import dict_geometries
     from pylcss.cae.solver_backends.validation import record_list
 
@@ -57,33 +57,30 @@ def validate_boundary_definitions(material, supports, loads, *, context):
             visited.add(id(record))
             if record.get("node_ids") is not None:
                 raise ValueError(
-                    f"{context} requires geometric supports and loads or coordinate "
-                    "conditions; old mesh node IDs cannot be reused after remeshing."
+                    f"{context} needs supports and loads on geometry or coordinate conditions. "
+                    "Node numbers of an old mesh do not fit a new one."
                 )
             pending.extend(dict_geometries(record))
     return dict(material), supports, loads
 
 
 def validated_cad_shape(shape):
-    """Accept actual solid geometry, independently of reconstruction metadata.
+    """Check that a CAD body can be meshed.
 
-    Multiple disjoint solids are allowed. Overlapping members must be fused so
-    that a volume mesh cannot double-count material or omit their connectivity.
-    Bounding boxes discard disjoint pairs before computing exact intersections.
+    Multiple disjoint solids are allowed. Overlapping solids must be united first, because the mesh
+    would count their material twice.
     """
     shape = shape.val() if hasattr(shape, "val") else shape
     if shape is None or not shape.isValid() or not shape.Solids():
-        raise ValueError("CAD analysis requires a valid solid CAD body.")
+        raise ValueError("The CAD analysis needs a valid CAD solid.")
     volume = float(shape.Volume())
     if not np.isfinite(volume) or volume <= 0:
-        raise ValueError("CAD analysis requires finite positive material volume.")
-    solids = sorted(
-        (
-            (solid.BoundingBox(), solid, float(solid.Volume()))
-            for solid in shape.Solids()
-        ),
-        key=lambda entry: entry[0].xmin,
-    )
+        raise ValueError("The CAD analysis needs a body with a positive volume.")
+    solids = shape.Solids()
+    if len(solids) == 1:
+        return shape
+    solids = sorted(((solid.BoundingBox(), solid, float(solid.Volume())) for solid in solids),
+                    key=lambda entry: entry[0].xmin)
     for index, (bounds, solid, solid_volume) in enumerate(solids):
         for other_index in range(index + 1, len(solids)):
             other_bounds, other, other_volume = solids[other_index]
@@ -101,7 +98,6 @@ def validated_cad_shape(shape):
                 solid_volume, other_volume
             ):
                 raise ValueError(
-                    "CAD analysis requires non-overlapping material solids. "
-                    "Fuse overlapping members before analysis."
+                    "The CAD analysis needs solids that do not overlap. Fuse the members first."
                 )
     return shape

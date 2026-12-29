@@ -1,360 +1,159 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Pure validation for system-modeling graphs."""
+"""Check the systems of a model for mistakes."""
 
 from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Sequence
-from dataclasses import dataclass
+import math
 from typing import Any
 
 import networkx as nx
 
-from .types import SystemRecord
-from .units import UnitError, is_specified_unit, units_compatible
-from .codegen import (
-    INPUT_NODE as _INPUT_NODE,
-    OUTPUT_NODE as _OUTPUT_NODE,
-    INTERMEDIATE_NODE as _INTERMEDIATE_NODE,
-    BLOCK_NODE as _BLOCK_NODE,
+from .block_checks import check_blocks
+from .block_order import connection_graph
+from .block_properties import (
+    INPUT_NODE,
+    OUTPUT_NODE,
     GraphCompilationError,
-    block_function_source,
-    connection_graph as _connection_graph,
-    is_node as _is_node,
-    property_value as _property,
-    require_identifier,
-    surrogate_path,
-    unbound_outputs,
+    is_node,
+    property_value,
+    typed_limits,
 )
-from .model import resolve_surrogate_path
+from .compilation import ModelCompilationError, compile_systems
+from .connections import connect_systems
+from .findings import Findings, ValidationReport
+from .flow import Link, calculation_steps
+from .text_parser import text_errors
+from .types import SystemRecord
+from .unit_checks import compare_units, unit_of
 
-
-@dataclass(frozen=True)
-class ValidationReport:
-    """Errors and non-blocking warnings produced by graph validation."""
-
-    errors: tuple[str, ...] = ()
-    warnings: tuple[str, ...] = ()
-
-    @property
-    def is_valid(self) -> bool:
-        return not self.errors
-
-    def __bool__(self) -> bool:
-        return self.is_valid
+Variables = dict[str, dict[str, Any]]  # name -> system -> block
 
 
 def validate_systems(systems: Sequence[SystemRecord]) -> ValidationReport:
-    """Validate graph structure, code, names, units, and cross-system flow."""
+    """Check the wires, code, names and units, and the values that pass between systems."""
 
-    errors: list[str] = []
-    warnings: list[str] = []
+    findings = Findings()
     if not systems:
-        return ValidationReport(errors=("The product contains no systems.",))
+        findings.error("The model has no systems.")
+        return findings.report()
 
-    system_names = [str(system.get("name", "")).strip() for system in systems]
-    duplicate_systems = {
-        name for name, count in Counter(system_names).items() if name and count > 1
-    }
-    for name in sorted(duplicate_systems):
-        errors.append(f"Duplicate system name: {name!r}.")
+    names = [str(system.get("name", "")).strip() for system in systems]
+    for name, count in Counter(names).items():
+        if count > 1:
+            findings.error(f"{count} systems have the name {name!r}. Rename all but one.")
 
-    definitions: list[dict[str, Any]] = []
-    output_locations: dict[str, list[tuple[int, str, str]]] = defaultdict(list)
-    input_locations: dict[str, list[tuple[int, str, str]]] = defaultdict(list)
-
-    for index, system in enumerate(systems):
-        system_name = system_names[index] or f"System {index + 1}"
-        if not system_names[index]:
-            errors.append(f"System {index + 1} has an empty name.")
-        graph = system.get("graph")
-        if graph is None or not hasattr(graph, "all_nodes"):
-            errors.append(f"System {system_name!r} has no valid graph.")
-            definitions.append({"inputs": {}, "outputs": {}, "flow": nx.DiGraph()})
+    inputs: Variables = defaultdict(dict)
+    outputs: Variables = defaultdict(dict)
+    flows: dict[str, nx.DiGraph] = {}
+    for system, name in zip(systems, names):
+        findings.system = name if len(systems) > 1 else ""
+        nodes = _readable_blocks(system, findings)
+        if nodes is None:
             continue
-
-        nodes = list(graph.all_nodes())
-        try:
-            local_graph = _connection_graph(nodes)
-        except GraphCompilationError as exc:
-            errors.append(f"System {system_name!r}: {exc}")
-            definitions.append({"inputs": {}, "outputs": {}, "flow": nx.DiGraph()})
-            continue
-        if not nx.is_directed_acyclic_graph(local_graph):
-            errors.append(f"System {system_name!r} contains a circular dependency.")
-
-        named_nodes: list[tuple[str, str, str]] = []
-        inputs: dict[str, str] = {}
-        outputs: dict[str, str] = {}
+        flows[name] = connection_graph(nodes)
+        check_blocks(nodes, findings)
+        if (nodes or len(systems) > 1) and not any(is_node(node, OUTPUT_NODE) for node in nodes):
+            findings.error("There is no quantity of interest yet.")
         for node in nodes:
-            kind = _node_kind(node)
-            if kind in {"input", "output", "intermediate"}:
-                variable = _property(node, "var_name")
-                if not isinstance(variable, str) or not variable:
-                    errors.append(
-                        f"System {system_name!r}: {kind} node {node.name()!r} "
-                        "has no variable name."
-                    )
-                else:
-                    named_nodes.append((variable, kind, node.name()))
-                    try:
-                        require_identifier(variable, f"{kind} on {node.name()!r}")
-                    except GraphCompilationError as exc:
-                        errors.append(f"System {system_name!r}: {exc}")
-                    unit = str(_property(node, "unit", "-"))
-                    _validate_unit(unit, system_name, node.name(), errors)
-                    if kind == "input":
-                        inputs[variable] = unit
-                        input_locations[variable].append((index, system_name, unit))
-                    elif kind == "output":
-                        outputs[variable] = unit
-                        output_locations[variable].append((index, system_name, unit))
+            for kind, variables in ((INPUT_NODE, inputs), (OUTPUT_NODE, outputs)):
+                if is_node(node, kind):
+                    variables[str(property_value(node, "var_name"))].setdefault(name, node)
 
-            if kind == "block":
-                _validate_block(node, system_name, errors, warnings)
-
-            if kind != "input":
-                _validate_input_connections(node, system_name, errors)
-
-        for variable, count in Counter(name for name, _, _ in named_nodes).items():
-            if count <= 1:
-                continue
-            locations = [
-                f"{node_name} ({kind})"
-                for name, kind, node_name in named_nodes
-                if name == variable
-            ]
-            errors.append(
-                f"System {system_name!r}: duplicate variable {variable!r} in "
-                f"{', '.join(locations)}."
-            )
-
-        _validate_connection_units(nodes, system_name, errors, warnings)
-        definitions.append(
-            {
-                "inputs": inputs,
-                "outputs": outputs,
-                "flow": local_graph,
-                "nodes": nodes,
-            }
-        )
-
-    _validate_global_outputs(output_locations, errors)
-    _validate_cross_system_units(
-        input_locations,
-        output_locations,
-        errors,
-        warnings,
-    )
-    _validate_global_cycles(systems, definitions, errors)
-    return ValidationReport(
-        errors=tuple(dict.fromkeys(errors)),
-        warnings=tuple(dict.fromkeys(warnings)),
-    )
+    findings.system = ""
+    _check_ranges(inputs, outputs, findings)
+    if len(systems) > 1:
+        _check_shared_variables(inputs, outputs, findings)
+        _note_loops_of_systems(flows, inputs, outputs, findings)
+        if findings.report().is_valid:
+            _note_shared_ranges(systems, findings)
+    return findings.report()
 
 
-def _validate_block(
-    node: Any, system_name: str, errors: list[str], warnings: list[str]
-) -> None:
+def _readable_blocks(system: SystemRecord, findings: Findings) -> list[Any] | None:
+    """The blocks of a system, or None if they are not what the text or the wires say."""
+
+    problems = text_errors(system.get("text"))
+    if problems:  # the graph is what the text said before them
+        for problem in problems:
+            findings.error(f"Line {problem.line} of the text: {problem.message}")
+        return None
+    nodes = list(system["graph"].all_nodes())
     try:
-        path = surrogate_path(node)
-        block_function_source(node, "_check_block", "_surrogate" if path else None)
-        if path:
-            resolve_surrogate_path(path)
-        else:
-            missing = unbound_outputs(node)
-            if missing:
-                warnings.append(
-                    f"System {system_name!r}: block {node.name()!r} may leave "
-                    f"output(s) unbound: {', '.join(missing)}."
-                )
-    except (GraphCompilationError, OSError) as exc:
-        errors.append(f"System {system_name!r}: {exc}")
+        connection_graph(nodes)
+    except GraphCompilationError as exc:
+        findings.error(exc)
+        return None
+    return nodes
 
 
-def _validate_input_connections(
-    node: Any,
-    system_name: str,
-    errors: list[str],
-) -> None:
-    for port in node.input_ports():
-        connected = list(port.connected_ports())
-        if not connected:
-            errors.append(
-                f"System {system_name!r}: node {node.name()!r} has "
-                f"unconnected input {port.name()!r}."
-            )
-        elif len(connected) > 1:
-            errors.append(
-                f"System {system_name!r}: node {node.name()!r} input "
-                f"{port.name()!r} has multiple sources."
-            )
+def _check_ranges(inputs: Variables, outputs: Variables, findings: Findings) -> None:
+    """Require a finite range for every design variable that no system calculates."""
+
+    for name in sorted(inputs.keys() - outputs.keys()):
+        try:
+            limits = [tuple(map(float, typed_limits(node))) for node in inputs[name].values()]
+        except GraphCompilationError:
+            continue  # reported with the block
+        if math.isinf(max(lower for lower, _ in limits)) or math.isinf(min(upper for _, upper in limits)):
+            node = next(iter(inputs[name].values()))
+            findings.error(f"Design variable {name!r} needs a lower and an upper bound.", node)
 
 
-def _validate_connection_units(
-    nodes: list[Any],
-    system_name: str,
-    errors: list[str],
-    warnings: list[str],
-) -> None:
-    for target in nodes:
-        target_unit = str(_property(target, "unit", "-"))
-        if not is_specified_unit(target_unit):
-            continue
-        for port in target.input_ports():
-            for connected in port.connected_ports():
-                source = connected.node()
-                source_unit = str(_property(source, "unit", "-"))
-                if not is_specified_unit(source_unit):
-                    continue
-                _compare_units(
-                    source_unit,
-                    target_unit,
-                    (f"System {system_name!r}: {source.name()!r} to {target.name()!r}"),
-                    errors,
-                    warnings,
-                )
+def _check_shared_variables(inputs: Variables, outputs: Variables, findings: Findings) -> None:
+    """Compare the units of the variables that connect systems by their name."""
+
+    for name, providers in sorted(outputs.items()):
+        if len(providers) > 1:
+            findings.error(f"More than one system calculates {name!r}: {', '.join(providers)}.")
+    for name, users in sorted(inputs.items()):
+        source, first = next(iter(outputs.get(name, users).items()))
+        for target, node in users.items():
+            if target != source:
+                compare_units(unit_of(first), unit_of(node), f"{name!r} in {source} and {target}", findings)
 
 
-def _validate_global_outputs(
-    locations: dict[str, list[tuple[int, str, str]]],
-    errors: list[str],
-) -> None:
-    for variable, entries in sorted(locations.items()):
-        systems = {system_index for system_index, _, _ in entries}
-        if len(systems) > 1:
-            names = ", ".join(system_name for _, system_name, _ in entries)
-            errors.append(f"Output {variable!r} has multiple providers: {names}.")
+def _note_shared_ranges(systems: Sequence[SystemRecord], findings: Findings) -> None:
+    """Say which part of the ranges the analyses use if the systems do not agree."""
 
-
-def _validate_cross_system_units(
-    inputs: dict[str, list[tuple[int, str, str]]],
-    outputs: dict[str, list[tuple[int, str, str]]],
-    errors: list[str],
-    warnings: list[str],
-) -> None:
-    for variable in sorted(inputs.keys() & outputs.keys()):
-        for source_index, source_name, source_unit in outputs[variable]:
-            for target_index, target_name, target_unit in inputs[variable]:
-                if source_index == target_index:
-                    continue
-                _compare_units(
-                    source_unit,
-                    target_unit,
-                    (
-                        f"Cross-system variable {variable!r}: "
-                        f"{source_name!r} to {target_name!r}"
-                    ),
-                    errors,
-                    warnings,
-                )
-
-
-def _compare_units(
-    source: str,
-    target: str,
-    context: str,
-    errors: list[str],
-    warnings: list[str],
-) -> None:
-    if not is_specified_unit(source) or not is_specified_unit(target):
-        return
     try:
-        compatible = units_compatible(source, target)
-    except UnitError as exc:
-        errors.append(f"{context} uses an invalid unit: {exc}")
+        connections = connect_systems(compile_systems(systems))
+    except (ModelCompilationError, ValueError) as exc:
+        findings.error(exc)
         return
-    if not compatible:
-        errors.append(f"{context} has incompatible units {source!r} and {target!r}.")
-    elif source != target:
-        warnings.append(f"{context} converts {source!r} to {target!r}.")
+    for shared in connections.ranges:
+        unit = "" if shared.unit in ("", "-") else f" {shared.unit}"
+        ranges = ", ".join(f"{low:g} to {high:g} in {system}" for system, low, high in shared.declared)
+        findings.note(f"{shared.name!r} may be {ranges}. The analyses use the common part, "
+                      f"{shared.lower:g} to {shared.upper:g}{unit}.")
 
 
-def _validate_unit(
-    unit: str,
-    system_name: str,
-    node_name: str,
-    errors: list[str],
+def _note_loops_of_systems(
+    flows: dict[str, nx.DiGraph], inputs: Variables, outputs: Variables, findings: Findings
 ) -> None:
-    if not is_specified_unit(unit):
-        return
-    try:
-        units_compatible(unit, unit)
-    except UnitError as exc:
-        errors.append(
-            f"System {system_name!r}: node {node_name!r} has invalid unit "
-            f"{unit!r}: {exc}"
-        )
+    """Say which systems are coupled through their outputs."""
 
-
-def _validate_global_cycles(
-    systems: Sequence[SystemRecord],
-    definitions: list[dict[str, Any]],
-    errors: list[str],
-) -> None:
-    variable_graph = nx.DiGraph()
-    for system_index, definition in enumerate(definitions):
-        nodes = definition.get("nodes", [])
-        local_graph: nx.DiGraph = definition["flow"]
-        input_nodes = {
-            node.id: _property(node, "var_name")
-            for node in nodes
-            if _is_node(node, _INPUT_NODE) and _property(node, "var_name")
-        }
-        output_nodes = {
-            node.id: _property(node, "var_name")
-            for node in nodes
-            if _is_node(node, _OUTPUT_NODE) and _property(node, "var_name")
-        }
-        for input_id, input_name in input_nodes.items():
-            descendants = nx.descendants(local_graph, input_id)
-            for output_id, output_name in output_nodes.items():
-                if output_id in descendants:
-                    variable_graph.add_edge(
-                        (system_index, input_name, "input"),
-                        (system_index, output_name, "output"),
-                    )
-
-    providers: dict[str, list[int]] = defaultdict(list)
-    consumers: dict[str, list[int]] = defaultdict(list)
-    for index, definition in enumerate(definitions):
-        for name in definition["outputs"]:
-            providers[name].append(index)
-        for name in definition["inputs"]:
-            consumers[name].append(index)
-    for name in providers.keys() & consumers.keys():
-        for source in providers[name]:
-            for target in consumers[name]:
+    links = nx.DiGraph()
+    for name, users in inputs.items():
+        for target, node in users.items():
+            for source in outputs.get(name, {}):
                 if source != target:
-                    variable_graph.add_edge(
-                        (source, name, "output"),
-                        (target, name, "input"),
-                    )
+                    links.add_edge((source, name), (target, name))
+            reached = nx.descendants(flows[target], node.id)
+            for output, providers in outputs.items():
+                if target in providers and providers[target].id in reached:
+                    links.add_edge((target, name), (target, output))
 
-    try:
-        cycle = nx.find_cycle(variable_graph)
-    except nx.NetworkXNoCycle:
-        return
-    cycle_nodes = [edge[0] for edge in cycle]
-    readable = " -> ".join(
-        f"[{systems[index]['name']}] {variable}"
-        for index, variable, _direction in cycle_nodes
-    )
-    errors.append(f"Cross-system circular dependency: {readable}.")
+    for step in calculation_steps(
+        links.nodes, [Link(source, (source, target), target) for source, target in links.edges]
+    ):
+        if step.cuts:
+            coupled = " and ".join(system for system in flows if any(system == place for place, _ in step.nodes))
+            shared = ", ".join(dict.fromkeys(name for _, name in step.nodes))
+            findings.note(f"{coupled} form a loop through {shared}, which is solved by iteration.")
 
 
-def _node_kind(node: Any) -> str:
-    if _is_node(node, _INPUT_NODE):
-        return "input"
-    if _is_node(node, _OUTPUT_NODE):
-        return "output"
-    if _is_node(node, _INTERMEDIATE_NODE):
-        return "intermediate"
-    if _is_node(node, _BLOCK_NODE):
-        return "block"
-    return "unknown"
-
-
-__all__ = ["ValidationReport", "validate_systems"]
+__all__ = ["validate_systems"]

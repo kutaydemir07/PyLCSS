@@ -6,13 +6,15 @@ from __future__ import annotations
 
 from PySide6 import QtWidgets
 
+from pylcss.translation import tr, tr_message
+
 # Name in solver_paths.json and the program it locates.
 SOLVER_PROGRAMS = (
     ("PYLCSS_CALCULIX_CCX", "CalculiX"),
-    ("PYLCSS_OPENCOURANT_STARTER", "OpenCourant Starter"),
-    ("PYLCSS_OPENCOURANT_ENGINE", "OpenCourant Engine"),
+    ("PYLCSS_OPENCOURANT_STARTER", tr("OpenCourant starter")),
+    ("PYLCSS_OPENCOURANT_ENGINE", tr("OpenCourant engine")),
 )
-_PROGRAM_FILTER = "Programs (*.exe);;All Files (*)"
+_PROGRAM_FILTER = tr("Programs (*.exe);;All files (*)")
 
 
 def _resolved_programs() -> dict[str, str | None]:
@@ -34,12 +36,12 @@ class SolverProgramsDialog(QtWidgets.QDialog):
         from pylcss.cae.solver_backends.execution import configured_solver_path
 
         super().__init__(parent)
-        self.setWindowTitle("Solver Programs")
+        self.setWindowTitle(tr("Solver programs"))
         self.setMinimumWidth(620)
         layout = QtWidgets.QVBoxLayout(self)
         intro = QtWidgets.QLabel(
-            "These programs serve every study on this computer. An empty field uses "
-            "the environment variable of the same name, then the bundled solvers and PATH."
+            tr("These programs serve every study on this computer. An empty field uses "
+               "the environment variable of the same name, then the bundled solvers and PATH.")
         )
         intro.setWordWrap(True)
         layout.addWidget(intro)
@@ -49,9 +51,9 @@ class SolverProgramsDialog(QtWidgets.QDialog):
         self.found: dict[str, QtWidgets.QLabel] = {}
         for name, label in SOLVER_PROGRAMS:
             edit = QtWidgets.QLineEdit(configured_solver_path(name))
-            edit.setPlaceholderText("Automatic")
-            edit.setToolTip(f"Stored as {name}.")
-            browse = QtWidgets.QPushButton("Browse…")
+            edit.setPlaceholderText(tr("Automatic"))
+            edit.setToolTip(tr("Stored as {name}.", name=name))
+            browse = QtWidgets.QPushButton(tr("Browse…"))
             browse.clicked.connect(lambda _checked=False, e=edit, t=label: self._browse(e, t))
             row = QtWidgets.QHBoxLayout()
             row.addWidget(edit, 1)
@@ -72,7 +74,7 @@ class SolverProgramsDialog(QtWidgets.QDialog):
         layout.addWidget(buttons)
 
     def _browse(self, edit: QtWidgets.QLineEdit, title: str) -> None:
-        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, f"{title} Program", edit.text(), _PROGRAM_FILTER)
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, tr("{title} Program", title=title), edit.text(), _PROGRAM_FILTER)
         if path:
             edit.setText(path)
 
@@ -80,7 +82,7 @@ class SolverProgramsDialog(QtWidgets.QDialog):
         resolved = _resolved_programs()
         for name, label in self.found.items():
             path = resolved.get(name)
-            label.setText(f"In use: {path}" if path else "Not found.")
+            label.setText(tr("In use: {path}", path=path) if path else tr("Not found."))
 
     def _save(self) -> None:
         from pylcss.cae.solver_backends.execution import save_solver_paths
@@ -88,6 +90,7 @@ class SolverProgramsDialog(QtWidgets.QDialog):
         try:
             save_solver_paths({name: edit.text() for name, edit in self.edits.items()})
         except OSError as exc:
-            QtWidgets.QMessageBox.warning(self, "Solver Programs", f"The paths could not be saved:\n{exc}")
+            QtWidgets.QMessageBox.warning(self, tr("Solver programs"), tr("The paths could not be saved:\n{exc}",
+                exc=tr_message(exc)))
             return
         self.accept()

@@ -2,10 +2,7 @@
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
 """
-Main entry point for the PyLCSS application.
-
-This module provides the main function that initializes the Qt application,
-applies necessary patches, and launches the main application window.
+Start the PyLCSS application.
 """
 
 import os
@@ -13,63 +10,57 @@ import sys
 import logging
 import faulthandler
 from pathlib import Path
-import numpy as np
 
-# Install a fault handler as early as possible.  A native (C/C++) crash -- e.g.
-# a VTK / OpenCASCADE / solver access violation -- cannot be caught as a Python
-# exception and otherwise just shows the Windows "Fehler in Anwendung" dialog
-# with no diagnosable trace.  faulthandler dumps the Python stack that led into
-# the native call to pylcss_crash.log (and stderr) when the process faults.
+from pylcss.config import CRASH_LOG_PATH, LOG_DIR, open_log_file, setup_logging
+
+# Install the fault handler first. Python cannot catch a crash inside VTK, OpenCASCADE or another
+# C++ library; Windows only shows an error dialog. faulthandler then writes the Python stack that
+# led to the crash to pylcss_crash.log.
 try:
-    _crash_log_path = os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), "pylcss_crash.log"
-    )
-    _crash_log_file = open(_crash_log_path, "a", encoding="utf-8", buffering=1)
+    _crash_log_file = open_log_file(CRASH_LOG_PATH)
     faulthandler.enable(file=_crash_log_file, all_threads=True)
 except Exception:
-    # Never let crash-logging setup itself prevent startup.
+    # The application must start even if the crash log cannot be opened.
     try:
         faulthandler.enable()
     except Exception:
         pass
 
-# Suppress Qt DPI awareness warning on Windows
-# Must be done before any Qt imports
-if sys.platform == 'win32':
-    # Suppress Qt's DPI warning messages
-    os.environ['QT_LOGGING_RULES'] = 'qt.qpa.window=false'
-    try:
-        import ctypes
-        # Set DPI awareness using the newer Windows 8.1+ API
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_DPI_AWARE
-    except Exception:
-        try:
-            # Fallback to older API
-            ctypes.windll.user32.SetProcessDPIAware()
-        except Exception:
-            pass  # Ignore if it fails
+import numpy as np  # noqa: E402 - after the fault handler
 
 # Patch for NumPy 2.0 compatibility
 if not hasattr(np, 'float_'):
     np.float_ = np.float64
 
-from typing import NoReturn
+from typing import NoReturn  # noqa: E402
 
-# Set environment variables for PySide6
+# Read by QtPy, which NodeGraphQt imports.
 os.environ['QT_API'] = 'pyside6'
-# Suppress Qt DPI awareness warning on Windows
-os.environ['QT_AUTO_SCREEN_SCALE_FACTOR'] = '1'
 
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtWidgets  # noqa: E402
 
-# Initialize logging FIRST
-from pylcss.config import setup_logging
 setup_logging(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+# Many texts are created when a module is loaded, so the language comes before the interface.
+from pylcss.user_interface.common.language import apply_language, start_saved_language  # noqa: E402
+
+start_saved_language()
+
+
+def _announce_running() -> None:
+    """Tell the launcher and the setup program that PyLCSS files are in use.
+
+    Windows closes the mutex when this process ends, so nothing has to be kept.
+    """
+    if sys.platform == "win32":
+        import ctypes
+
+        ctypes.windll.kernel32.CreateMutexW(None, False, "PyLCSS-Running")
+
 
 def _signal_launcher_ready() -> None:
-    """Tell the Windows launcher that Qt has begun displaying the main window."""
+    """Tell the Windows launcher that the main window is on screen."""
     event_name = os.environ.pop("PYLCSS_STARTUP_EVENT", "")
     if sys.platform != "win32" or not event_name:
         return
@@ -100,66 +91,48 @@ def _signal_launcher_ready() -> None:
         finally:
             close_handle(event_handle)
     except OSError:
-        # The launcher has a bounded timeout, so a failed signal cannot leave
-        # the splash visible indefinitely or prevent the application starting.
+        # If this fails, the launcher hides the splash screen after its time limit.
         pass
 
-# Apply patches and import main window
-from pylcss.user_interface.common import qt_patches  # noqa: E402,F401 - startup patch
-from pylcss.user_interface.common import apply_professional_theme  # noqa: E402
-
-
-
+from pylcss.user_interface.common.theme_manager import apply_saved_theme  # noqa: E402
 
 
 def main() -> NoReturn:
     """
-    Main entry point function for PyLCSS application.
-
-    Initializes the Qt application, creates and shows the main window,
-    and starts the event loop. This function never returns as it enters
-    the Qt event loop.
-
-    Returns:
-        NoReturn: This function never returns due to Qt event loop
+    Create the Qt application, show the main window and run until it closes.
     """
+    _announce_running()
     app: QtWidgets.QApplication = QtWidgets.QApplication(sys.argv)
     from pylcss.user_interface.background_shutdown import (
         finish_background_shutdown,
         prepare_application_quit,
     )
 
+    from pylcss.user_interface.error_reporting import install_error_reporting
+    from pylcss.user_interface.garbage_collection import GuiThreadGarbageCollector
+
+    GuiThreadGarbageCollector(app)
+    error_reporter = install_error_reporting(LOG_DIR)
+    app.aboutToQuit.connect(error_reporter.stop)
     app.aboutToQuit.connect(prepare_application_quit)
-    # Establish the persisted palette before any widgets cache theme-derived
-    # colours.  Applying it from inside a half-constructed QMainWindow can
-    # also interfere with creation of its native menu bar.
-    apply_professional_theme()
+    apply_language(app)
+    # Set the saved theme before any widget reads its colors.
+    apply_saved_theme()
     import argparse
-    from pylcss.workspaces import installed_workspaces, create_window
-    from pylcss.user_interface.start_page import StartPage
+    from pylcss.workspaces import WORKSPACES, installed_workspaces
+    from pylcss.user_interface.app_window import AppWindow
 
     parser = argparse.ArgumentParser(description="PyLCSS engineering workspaces")
-    parser.add_argument("--workspace", choices=("mdao", "cae"))
-    parser.add_argument("file", nargs="?", type=Path, help="CAE study or project to open")
-    # Keep Python's Unicode arguments because Qt can narrow Windows paths.
+    parser.add_argument("--workspace", choices=WORKSPACES, help="page to open first")
+    parser.add_argument("file", nargs="?", type=Path, help="project or study to open")
+    # Use Python's arguments, because Qt can lose characters of Windows paths.
     arguments, _ = parser.parse_known_args()
-    workspace = "cae" if arguments.file is not None else arguments.workspace
-    available = installed_workspaces()
-    if workspace:
-        if workspace not in available:
-            QtWidgets.QMessageBox.information(
-                None, "Workspace not installed",
-                f"PyLCSS {workspace.upper()} is not installed. "
-                "Run setup again and select this workspace.",
-            )
-            sys.exit(2)
-        window = create_window(workspace)
-        window.showMaximized()
-        if arguments.file is not None:
-            QtCore.QTimer.singleShot(0, lambda: window.load_project(str(arguments.file)))
-    else:
-        window = StartPage(available)
-        window.show()
+    window = AppWindow(installed_workspaces())
+    window.show_as_left()
+    if arguments.file is not None:
+        QtCore.QTimer.singleShot(0, window, lambda: window.open_project(arguments.file))
+    elif arguments.workspace:
+        QtCore.QTimer.singleShot(0, window, lambda: window.open_page(arguments.workspace))
     window.raise_()
     window.activateWindow()
     # Let Qt process its initial show/paint events before dismissing the splash.

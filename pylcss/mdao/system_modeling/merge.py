@@ -1,51 +1,22 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Merge independently compiled system models by their named interfaces."""
+"""Write one model that runs several connected systems."""
 
 from __future__ import annotations
 
-from collections import defaultdict
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from typing import Literal
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
+import math
 
 import networkx as nx
 
-from .dependencies import output_dependencies
+from .connections import Connections, ModelMergeError, connect_systems, numeric_range
+from .dependencies import independent_steps, output_dependencies
+from .flow import Link, calculation_steps
+from .loop_solver import DEFAULT_START
 from .types import CompiledModel, InputSpec, OutputSpec
-from .units import (
-    UnitError,
-    conversion_expression,
-    conversion_parameters,
-    is_specified_unit,
-)
-
-
-class ModelMergeError(ValueError):
-    """Raised when model interfaces cannot be merged unambiguously."""
-
-
-@dataclass(frozen=True)
-class VariableEndpoint:
-    model_name: str
-    direction: Literal["input", "output"]
-    unit: str
-
-
-@dataclass(frozen=True)
-class VariableConnection:
-    name: str
-    providers: tuple[VariableEndpoint, ...]
-    consumers: tuple[VariableEndpoint, ...]
-    unit_issue: str | None = None
-
-
-@dataclass(frozen=True)
-class MergeSummary:
-    connections: tuple[VariableConnection, ...]
-    global_inputs: tuple[str, ...]
-    global_outputs: tuple[str, ...]
+from .units import UnitError, conversion_expression, convert_value
 
 
 @dataclass(frozen=True)
@@ -55,63 +26,48 @@ class _ExecutionStep:
     required_inputs: tuple[str, ...] | None = None
 
 
-def analyze_merge(models: Sequence[CompiledModel]) -> MergeSummary:
-    """Describe automatic name-based connections and unit concerns."""
+@dataclass(frozen=True)
+class _LoopStep:
+    """Outputs of coupled systems, solved together."""
 
-    _validate_models(models)
-    inputs, outputs = _collect_endpoints(models)
-    global_inputs = tuple(sorted(inputs.keys() - outputs.keys()))
-    global_outputs = tuple(sorted(outputs.keys() - inputs.keys()))
-    connections: list[VariableConnection] = []
-    for name in sorted(inputs.keys() & outputs.keys()):
-        providers = tuple(outputs[name])
-        consumers = tuple(inputs[name])
-        issue = _unit_issue((*providers, *consumers))
-        connections.append(VariableConnection(name, providers, consumers, issue))
-    return MergeSummary(tuple(connections), global_inputs, global_outputs)
+    steps: tuple[_ExecutionStep, ...]
+    cuts: tuple[str, ...]
+    starts: tuple[float, ...]
 
 
-def create_merged_model(models: Sequence[CompiledModel]) -> CompiledModel:
-    """Create one source model with isolated namespaces for every subsystem."""
+def create_merged_model(
+    models: Sequence[CompiledModel], *, every_output: bool = False
+) -> CompiledModel:
+    """Create one model in which every system has its own namespace.
 
-    _validate_models(models)
-    all_inputs, all_outputs, provider_by_name = _collect_specs(models)
-    input_names = set(all_inputs)
-    output_names = set(all_outputs)
-    global_input_names = sorted(input_names - output_names)
-    global_output_names = sorted(output_names - input_names)
-    if not global_output_names:
-        raise ModelMergeError("The merged model has no externally visible outputs.")
+    Outputs that only feed another system stay inside unless ``every_output`` is set.
+    """
 
-    schedule = _execution_schedule(models, provider_by_name, global_input_names)
-    source = _merged_source(
-        models,
-        schedule,
-        provider_by_name,
-        all_inputs,
-        all_outputs,
-        global_input_names,
-        global_output_names,
-    )
+    connections = connect_systems(models)
+    if every_output:
+        connections = replace(connections, outputs=tuple(connections.calculated.values()))
+    if not connections.outputs:
+        raise ModelMergeError("The merged model has no quantity of interest.")
     return {
         "name": "Merged",
-        "code": source,
-        "inputs": [all_inputs[name][0].copy() for name in global_input_names],
-        "outputs": [all_outputs[name].copy() for name in global_output_names],
+        "code": _merged_source(models, _execution_schedule(models, connections), connections),
+        "inputs": [spec.copy() for spec in connections.inputs],
+        "outputs": [spec.copy() for spec in connections.outputs],
     }
 
 
 def _execution_schedule(
-    models: Sequence[CompiledModel],
-    provider_by_name: Mapping[str, int],
-    global_inputs: Sequence[str],
-) -> list[_ExecutionStep]:
+    models: Sequence[CompiledModel], connections: Connections
+) -> list[_ExecutionStep | _LoopStep]:
+    """Put every system, or every output of coupled ones, behind the ones it needs."""
+
+    providers = connections.providers
     system_graph = nx.DiGraph()
     system_graph.add_nodes_from(range(len(models)))
     for consumer_index, model in enumerate(models):
         for item in model["inputs"]:
-            provider_index = provider_by_name.get(item["name"])
-            if provider_index is not None and provider_index != consumer_index:
+            provider_index = providers.get(item["name"])
+            if provider_index is not None:
                 system_graph.add_edge(provider_index, consumer_index)
 
     if nx.is_directed_acyclic_graph(system_graph):
@@ -123,78 +79,70 @@ def _execution_schedule(
             for index in nx.topological_sort(system_graph)
         ]
 
-    internal_dependencies: list[dict[str, tuple[str, ...]]] = []
-    variable_graph = nx.DiGraph()
-    for index, model in enumerate(models):
-        dependencies = output_dependencies(
+    # Coupled systems run output by output. Outputs that still depend on themselves
+    # then form a loop.
+    required: dict[str, tuple[str, ...]] = {}
+    for model in models:
+        if "_OUTPUT_FUNCTIONS" not in model["code"]:
+            raise ModelMergeError(
+                f"The systems are coupled, and {model['name']!r} was saved by an older version "
+                "of PyLCSS. Open and save the systems again."
+            )
+        required |= output_dependencies(
             model["code"],
             (item["name"] for item in model["inputs"]),
             (item["name"] for item in model["outputs"]),
         )
-        internal_dependencies.append(dependencies)
-        for output_name, required in dependencies.items():
-            for input_name in required:
-                variable_graph.add_edge(
-                    (index, "input", input_name),
-                    (index, "output", output_name),
-                )
-    for consumer_index, model in enumerate(models):
-        for item in model["inputs"]:
-            provider_index = provider_by_name.get(item["name"])
-            if provider_index is not None and provider_index != consumer_index:
-                variable_graph.add_edge(
-                    (provider_index, "output", item["name"]),
-                    (consumer_index, "input", item["name"]),
-                )
-    if not nx.is_directed_acyclic_graph(variable_graph):
-        raise ModelMergeError(
-            "Models contain a circular dependency or lack the explicit output "
-            "evaluators needed for staged execution. Rebuild the system graphs."
+    links = [
+        Link(name, name, output)
+        for output, names in required.items()
+        for name in names
+        if name in providers
+    ]
+    schedule: list[_ExecutionStep | _LoopStep] = []
+    for step in calculation_steps(required, links):
+        steps = tuple(
+            _ExecutionStep(providers[name], (name,), required[name]) for name in step.nodes
         )
-
-    available = set(global_inputs)
-    pending = {item["name"] for model in models for item in model["outputs"]}
-    schedule: list[_ExecutionStep] = []
-    while pending:
-        progress = False
-        for index, model in enumerate(models):
-            ready: list[str] = []
-            for output in model["outputs"]:
-                name = output["name"]
-                if name not in pending:
-                    continue
-                required = internal_dependencies[index][name]
-                if set(required).issubset(available):
-                    ready.append(name)
-            if not ready:
-                continue
-            for name in ready:
-                schedule.append(
-                    _ExecutionStep(index, (name,), internal_dependencies[index][name])
-                )
-            available.update(ready)
-            pending.difference_update(ready)
-            progress = True
-        if not progress:
-            unresolved = ", ".join(sorted(pending))
-            raise ModelMergeError(
-                f"Cannot find a valid execution order for outputs: {unresolved}."
+        if step.cuts:
+            starts = tuple(
+                _start_value(connections.calculated[name], connections.declared[name].values())
+                for name in step.cuts
             )
+            schedule.append(_LoopStep(steps, step.cuts, starts))
+        else:
+            schedule += steps
     return schedule
+
+
+def _start_value(output: OutputSpec, inputs: Iterable[InputSpec]) -> float:
+    """The middle of the range that a system declares for a value it receives."""
+
+    for item in inputs:
+        lower, upper = numeric_range(item, "min", "max")
+        if math.isfinite(lower) and math.isfinite(upper):
+            try:
+                return convert_value(
+                    (lower + upper) / 2, item.get("unit", "-"), output.get("unit", "-")
+                )
+            except UnitError as exc:
+                raise ModelMergeError(str(exc)) from exc
+    return DEFAULT_START
 
 
 def _merged_source(
     models: Sequence[CompiledModel],
-    schedule: Sequence[_ExecutionStep],
-    provider_by_name: Mapping[str, int],
-    all_inputs: Mapping[str, list[InputSpec]],
-    all_outputs: Mapping[str, OutputSpec],
-    global_inputs: Sequence[str],
-    global_outputs: Sequence[str],
+    schedule: Sequence[_ExecutionStep | _LoopStep],
+    connections: Connections,
 ) -> str:
     sources = [model["code"] for model in models]
     lines = [
         "# Generated by pylcss.mdao.system_modeling.merge.",
+        *(
+            ["from pylcss.mdao.system_modeling.loop_solver import solve_loop as _solve_loop"]
+            if any(isinstance(step, _LoopStep) for step in schedule)
+            else []
+        ),
         f"_MODEL_SOURCES = {sources!r}",
         "",
         "def _load_model(source, index):",
@@ -223,7 +171,7 @@ def _merged_source(
         "]",
         "",
         "def system_function(**kwargs):",
-        f"    _expected = {set(global_inputs)!r}",
+        f"    _expected = frozenset({[item['name'] for item in connections.inputs]!r})",
         "    _missing = _expected - kwargs.keys()",
         "    _unexpected = kwargs.keys() - _expected",
         "    if _missing or _unexpected:",
@@ -235,179 +183,90 @@ def _merged_source(
         f"    _caches = [{{}} for _ in range({len(models)})]",
     ]
 
-    available = set(global_inputs)
-    global_source_specs: dict[str, InputSpec | OutputSpec] = {
-        name: all_inputs[name][0] for name in global_inputs
-    }
-    for step_number, step in enumerate(schedule):
-        model = models[step.model_index]
-        arguments: list[str] = []
-        specs = model["inputs"]
-        if step.required_inputs is not None:
-            specs = [item for item in specs if item["name"] in step.required_inputs]
-        for input_spec in specs:
-            name = input_spec["name"]
-            if name not in available:
-                raise ModelMergeError(
-                    f"Input {name!r} is unavailable in the execution schedule."
-                )
-            source_spec = (
-                all_outputs[name]
-                if name in provider_by_name
-                else global_source_specs[name]
-            )
-            expression = f"_values[{name!r}]"
-            try:
-                expression = conversion_expression(
-                    expression,
-                    source_spec.get("unit", "-"),
-                    input_spec.get("unit", "-"),
-                )
-            except UnitError as exc:
-                raise ModelMergeError(str(exc)) from exc
-            arguments.append(f"{name!r}: {expression}")
-        argument_dict = "{" + ", ".join(arguments) + "}"
-        if step.required_inputs is None:
-            call = f"_MODEL_FUNCTIONS[{step.model_index}][0](**{argument_dict})"
+    units = {item["name"]: item.get("unit", "-") for item in connections.inputs}
+    units |= {name: spec.get("unit", "-") for name, spec in connections.calculated.items()}
+    for number, step in enumerate(schedule):
+        if isinstance(step, _LoopStep):
+            lines += _loop_lines(models, step, number, units)
         else:
-            output_name = step.valid_outputs[0]
-            call = (
-                f"_MODEL_FUNCTIONS[{step.model_index}][1][{output_name!r}]"
-                f"({argument_dict}, _caches[{step.model_index}])"
-            )
-        lines.append(f"    _result_{step_number} = {call}")
-        lines.append(f"    if not isinstance(_result_{step_number}, dict):")
-        lines.append(
-            f"        raise TypeError('Subsystem {step.model_index} did not return a dict.')"
-        )
-        for output_name in step.valid_outputs:
-            lines.append(
-                f"    _values[{output_name!r}] = _result_{step_number}[{output_name!r}]"
-            )
-            available.add(output_name)
+            lines += _step_lines(models, step, f"_result_{number}", units)
 
-    return_items = ", ".join(f"{name!r}: _values[{name!r}]" for name in global_outputs)
+    return_items = ", ".join(f"{item['name']!r}: _values[{item['name']!r}]" for item in connections.outputs)
     lines.append(f"    return {{{return_items}}}")
     source = "\n".join(lines).rstrip() + "\n"
     compile(source, "<merged system model>", "exec")
     return source
 
 
-def _collect_specs(
+def _step_lines(
     models: Sequence[CompiledModel],
-) -> tuple[
-    dict[str, list[InputSpec]],
-    dict[str, OutputSpec],
-    dict[str, int],
-]:
-    inputs: dict[str, list[InputSpec]] = defaultdict(list)
-    outputs: dict[str, OutputSpec] = {}
-    providers: dict[str, int] = {}
-    for index, model in enumerate(models):
-        for input_spec in model["inputs"]:
-            inputs[input_spec["name"]].append(input_spec)
-        for output_spec in model["outputs"]:
-            name = output_spec["name"]
-            if name in providers:
-                first = models[providers[name]]["name"]
-                raise ModelMergeError(
-                    f"Output {name!r} has multiple providers: "
-                    f"{first!r} and {model['name']!r}."
-                )
-            outputs[name] = output_spec
-            providers[name] = index
+    step: _ExecutionStep,
+    result: str,
+    units: Mapping[str, str],
+) -> list[str]:
+    """Write one call of a system, or of the evaluator of one of its outputs."""
 
-    for name, occurrences in inputs.items():
-        issue = _unit_issue(
-            tuple(
-                VariableEndpoint("", "input", str(item.get("unit", "-")))
-                for item in occurrences
-            )
-        )
-        if issue and issue.startswith("incompatible"):
-            raise ModelMergeError(f"Global input {name!r} has {issue}.")
-    return dict(inputs), outputs, providers
-
-
-def _collect_endpoints(
-    models: Sequence[CompiledModel],
-) -> tuple[
-    dict[str, list[VariableEndpoint]],
-    dict[str, list[VariableEndpoint]],
-]:
-    inputs: dict[str, list[VariableEndpoint]] = defaultdict(list)
-    outputs: dict[str, list[VariableEndpoint]] = defaultdict(list)
-    for model in models:
-        for input_spec in model["inputs"]:
-            inputs[input_spec["name"]].append(
-                VariableEndpoint(
-                    model["name"],
-                    "input",
-                    str(input_spec.get("unit", "-")),
-                )
-            )
-        for output_spec in model["outputs"]:
-            outputs[output_spec["name"]].append(
-                VariableEndpoint(
-                    model["name"],
-                    "output",
-                    str(output_spec.get("unit", "-")),
-                )
-            )
-    return dict(inputs), dict(outputs)
-
-
-def _unit_issue(endpoints: Sequence[VariableEndpoint]) -> str | None:
-    specified = [item.unit for item in endpoints if is_specified_unit(item.unit)]
-    if len(set(specified)) <= 1:
-        return None
-    reference = specified[0]
-    for unit in specified[1:]:
+    index = step.model_index
+    input_units = {item["name"]: item.get("unit", "-") for item in models[index]["inputs"]}
+    arguments: list[str] = []
+    for name in input_units:
+        if step.required_inputs is not None and name not in step.required_inputs:
+            continue
         try:
-            conversion_parameters(reference, unit)
-        except UnitError:
-            return f"incompatible units: {', '.join(sorted(set(specified)))}"
-    return f"unit conversion required: {', '.join(sorted(set(specified)))}"
-
-
-def _validate_models(models: Sequence[CompiledModel]) -> None:
-    if not models:
-        raise ModelMergeError("At least one model is required.")
-    model_names: set[str] = set()
-    for index, model in enumerate(models):
-        if not isinstance(model, Mapping):
-            raise TypeError(f"Model {index} must be a mapping.")
-        missing = {"name", "code", "inputs", "outputs"} - model.keys()
-        if missing:
-            raise ModelMergeError(
-                f"Model {index} is missing: {', '.join(sorted(missing))}."
+            expression = conversion_expression(
+                f"_values[{name!r}]", units[name], input_units[name]
             )
-        name = model["name"]
-        if not isinstance(name, str) or not name:
-            raise ModelMergeError(f"Model {index} has no valid name.")
-        if name in model_names:
-            raise ModelMergeError(f"Duplicate model name: {name!r}.")
-        model_names.add(name)
-        for direction in ("inputs", "outputs"):
-            variable_names: set[str] = set()
-            for item in model[direction]:
-                variable_name = item.get("name")
-                if not isinstance(variable_name, str) or not variable_name:
-                    raise ModelMergeError(
-                        f"Model {name!r} has an unnamed {direction[:-1]}."
-                    )
-                if variable_name in variable_names:
-                    raise ModelMergeError(
-                        f"Model {name!r} has duplicate {direction} {variable_name!r}."
-                    )
-                variable_names.add(variable_name)
+        except UnitError as exc:
+            raise ModelMergeError(str(exc)) from exc
+        arguments.append(f"{name!r}: {expression}")
+    argument_dict = "{" + ", ".join(arguments) + "}"
+    if step.required_inputs is None:
+        call = f"_MODEL_FUNCTIONS[{index}][0](**{argument_dict})"
+    else:
+        call = (
+            f"_MODEL_FUNCTIONS[{index}][1][{step.valid_outputs[0]!r}]"
+            f"({argument_dict}, _caches[{index}])"
+        )
+    return [
+        f"    {result} = {call}",
+        f"    if not isinstance({result}, dict):",
+        f"        raise TypeError('Subsystem {index} did not return a dict.')",
+        *(f"    _values[{name!r}] = {result}[{name!r}]" for name in step.valid_outputs),
+    ]
 
 
-__all__ = [
-    "MergeSummary",
-    "ModelMergeError",
-    "VariableConnection",
-    "VariableEndpoint",
-    "analyze_merge",
-    "create_merged_model",
-]
+def _loop_lines(
+    models: Sequence[CompiledModel],
+    loop: _LoopStep,
+    number: int,
+    units: Mapping[str, str],
+) -> list[str]:
+    """Write one iteration over the systems as a function and let the solver call it."""
+
+    systems = sorted({step.model_index for step in loop.steps})
+    names = [name for step in loop.steps for name in step.valid_outputs]
+    label = f"through {', '.join(names)} of {' and '.join(models[index]['name'] for index in systems)}"
+    # Blocks that were finished before the loop, or do not depend on it, run only once.
+    steady = [
+        independent_steps(model["code"], names) if index in systems else []
+        for index, model in enumerate(models)
+    ]
+    lines = [
+        f"    def _loop_{number}(*_guesses, _known=_values, _finished=_caches):",
+        f"        _values = {{**_known, **dict(zip({loop.cuts!r}, _guesses))}}",
+        "        _caches = [dict(cache) for cache in _finished]",
+    ]
+    for part, step in enumerate(loop.steps):
+        lines += [f"    {line}" for line in _step_lines(models, step, f"_result_{number}_{part}", units)]
+    new = "".join(f"_values[{name!r}], " for name in loop.cuts)
+    return [
+        *lines,
+        f"        for _cache, _new, _steady in zip(_finished, _caches, {steady!r}):",
+        "            _cache.update((key, _new[key]) for key in _steady if key in _new)",
+        f"        return ({new.rstrip()}), (_values, _caches)",
+        f"    _values, _caches = _solve_loop(_loop_{number}, {loop.starts!r}, "
+        f"{label!r}, tuple(kwargs.values()))",
+    ]
+
+
+__all__ = ["ModelMergeError", "create_merged_model"]

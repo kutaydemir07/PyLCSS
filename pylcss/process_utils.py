@@ -15,13 +15,10 @@ def headless_subprocess_kwargs(
     *,
     new_process_group: bool = False,
 ) -> dict[str, Any]:
-    """Return subprocess options that prevent console-window flashes.
-
-    PyLCSS is a windowed application, but Windows console executables such as
-    CalculiX, OpenCourant, ``anim_to_vtk``, and FreeCADCmd otherwise create a
-    short-lived black or white console window.  ``CREATE_NO_WINDOW`` is the
-    primary control; the hidden ``STARTUPINFO`` is included for executables
-    that inspect the show-window setting themselves.
+    """Return subprocess options that keep console windows hidden. On Windows, console programs such
+    as CalculiX, OpenCourant and FreeCADCmd would otherwise open a window for a
+    moment. ``CREATE_NO_WINDOW`` prevents that; the hidden ``STARTUPINFO`` is for programs that read
+    the show-window setting themselves.
     """
     if os.name != "nt":
         return {}
@@ -49,33 +46,6 @@ def windows_io_path(path: Path) -> Path:
     if value.startswith("\\\\"):
         return Path("\\\\?\\UNC\\" + value[2:])
     return Path("\\\\?\\" + value)
-
-
-# Worker processes a background job may start, set by the job's launcher.
-WORKER_PROCESS_BUDGET = "PYLCSS_WORKER_PROCESSES"
-_worker_budget = 1
-
-
-def claim_worker_budget() -> None:
-    """Take this job's worker budget from its environment.
-
-    The variable is removed, so no child process, worker or external tool
-    inherits it: only the job process itself starts workers.
-    """
-    global _worker_budget
-    try:
-        _worker_budget = max(1, int(os.environ.pop(WORKER_PROCESS_BUDGET, "") or 1))
-    except ValueError:
-        _worker_budget = 1
-
-
-def worker_process_count(tasks: int) -> int:
-    """Worker processes for ``tasks`` independent CPU-bound tasks.
-
-    Only a background job that claimed a core budget starts workers; anywhere
-    else, including the interface process, the work stays serial.
-    """
-    return max(1, min(int(tasks), _worker_budget))
 
 
 @contextmanager

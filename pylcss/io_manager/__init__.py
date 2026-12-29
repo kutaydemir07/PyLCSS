@@ -2,8 +2,7 @@
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE.
 """Shared file I/O for CAD, scientific data, reports, and project JSON.
 
-The package deliberately exposes a small facade. Format-specific parsing and
-atomic-write mechanics remain private so callers have one stable import point.
+Import from this package. The modules that parse formats and write files are private.
 """
 
 from pylcss.io_manager._mesh import MeshData

@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE.
-"""Map CAD selections without turning their bounding boxes into volumes."""
+"""Geometry of selected faces, edges and points for loads and supports."""
 
 from __future__ import annotations
 
@@ -9,47 +9,31 @@ from typing import Any
 import numpy as np
 
 from ..models.study import BoundaryMesh
-from .geometry_mapping import _bbox_tuple, _entry_bboxes, _fraction_box
+from .geometry_mapping import Bounds
 
 
-def selection_regions(entry: dict, bounds: tuple[np.ndarray, np.ndarray], *, exact_boxes: bool = True) -> list:
-    """Return exact axis-aligned boxes or tessellated selected boundaries.
-
-    A box is exact only for a rectangular axis-aligned face, straight
-    axis-aligned edge, or vertex. Trimmed, curved and angled selections use
-    their geometry. Bounding-box metadata alone cannot describe those shapes.
+def selection_regions(entry: dict, bounds: Bounds, label: str, *, exact_boxes: bool = True) -> list:
+    """Return a box or the triangles of every selected geometry. A box is used for a rectangular
+    face or straight edge along the axes and for a point. Other selections use triangles.
     """
     mins, maxs = (np.asarray(value, dtype=float)[:3] for value in bounds)
     span = np.maximum(maxs - mins, 1e-12)
     tolerance = float(np.max(span)) * 1e-7
 
-    def validate_bounds(bbox: tuple) -> None:
-        lower, upper = np.asarray(bbox[::2]), np.asarray(bbox[1::2])
-        if not np.all(np.isfinite(bbox)) or np.any(lower > upper):
-            raise ValueError("Selected boundary has invalid bounds.")
-        if np.any(lower < mins - tolerance) or np.any(upper > maxs + tolerance):
-            raise ValueError("Selected boundary lies outside the design domain.")
-
     geometries = [geometry for geometry in entry.get("geometries") or [] if geometry is not None]
     if not geometries and entry.get("geometry") is not None:
         geometries = [entry["geometry"]]
     if not geometries:
-        boxes = list(dict.fromkeys(_entry_bboxes(entry)))
-        for box in boxes:
-            validate_bounds(box)
-        if any(all(box[i + 1] - box[i] > 1e-9 for i in (0, 2, 4)) for box in boxes):
-            raise ValueError("A curved or angled selection needs its CAD geometry; its bounding box is a volume.")
-        return [_fraction_box(box, bounds) for box in boxes]
+        raise ValueError(f"{label} has no selected geometry.")
 
     regions = []
     for geometry in geometries:
         try:
-            bbox = _bbox_tuple(geometry.BoundingBox())
+            box = geometry.BoundingBox()
             kind = geometry.ShapeType()
         except AttributeError as exc:
             raise ValueError("Selected boundary needs a CAD face, edge or vertex.") from exc
-        if bbox is None:
-            raise ValueError("Selected boundary has no valid CAD bounds.")
+        bbox = (box.xmin, box.xmax, box.ymin, box.ymax, box.zmin, box.zmax)
         extents = np.asarray([bbox[1] - bbox[0], bbox[3] - bbox[2], bbox[5] - bbox[4]])
         dimension = int(np.count_nonzero(extents > tolerance))
         exact = kind == "Vertex"
@@ -59,8 +43,11 @@ def selection_regions(entry: dict, bounds: tuple[np.ndarray, np.ndarray], *, exa
             area = float(np.prod(extents[extents > tolerance]))
             exact = np.isclose(float(geometry.Area()), area, rtol=1e-7)
         if exact and exact_boxes:
-            validate_bounds(bbox)
-            regions.append(_fraction_box(bbox, bounds))
+            lower, upper = np.asarray(bbox[::2]), np.asarray(bbox[1::2])
+            if np.any(lower < mins - tolerance) or np.any(upper > maxs + tolerance):
+                raise ValueError("The selected geometry lies outside the design space.")
+            corners = np.clip((np.stack([lower, upper], axis=1) - mins[:, None]) / span[:, None], 0.0, 1.0)
+            regions.append(tuple(corners.ravel().tolist()))
             continue
 
         chord_tolerance = max(float(np.max(span)) * 1e-4, 1e-6)
@@ -76,7 +63,7 @@ def selection_regions(entry: dict, bounds: tuple[np.ndarray, np.ndarray], *, exa
         if not len(points) or not len(cells):
             raise ValueError("Selected CAD boundary could not be sampled.")
         if np.any(points < mins - tolerance) or np.any(points > maxs + tolerance):
-            raise ValueError("Selected boundary lies outside the design domain.")
+            raise ValueError("The selected geometry lies outside the design space.")
         physical_cells = points[cells]
         if cells.shape[1] == 3:
             area_vectors = 0.5 * np.cross(
@@ -89,7 +76,7 @@ def selection_regions(entry: dict, bounds: tuple[np.ndarray, np.ndarray], *, exa
             measures = np.linalg.norm(physical_cells[:, 1] - physical_cells[:, 0], axis=1)
         valid = measures > 1e-15
         if not np.any(valid):
-            raise ValueError("Selected CAD boundary has zero measure.")
+            raise ValueError("The selected CAD geometry has no area or length.")
         regions.append((
             BoundaryMesh(vertices=np.clip((points - mins) / span, 0.0, 1.0), cells=cells[valid]),
             measures[valid],
@@ -98,7 +85,7 @@ def selection_regions(entry: dict, bounds: tuple[np.ndarray, np.ndarray], *, exa
     return regions
 
 
-def region_measure(region: tuple, bounds: tuple[np.ndarray, np.ndarray]) -> float:
+def region_measure(region: tuple, bounds: Bounds) -> float:
     if isinstance(region[0], BoundaryMesh):
         return float(np.sum(region[1]))
     span = np.asarray(bounds[1])[:3] - np.asarray(bounds[0])[:3]
@@ -143,7 +130,7 @@ def _subdivided(boundary: BoundaryMesh, span: np.ndarray, target: float) -> Boun
 
 
 def boundaries_with_moment(
-    regions: list[tuple], moment: Any, bounds: tuple[np.ndarray, np.ndarray],
+    regions: list[tuple], moment: Any, bounds: Bounds,
 ) -> list[BoundaryMesh]:
     """Distribute a moment (N mm) over the selected faces with zero net force.
 
@@ -231,9 +218,8 @@ def boundaries_with_bearing_load(regions: list[tuple], vector: Any) -> list[Boun
     proj_total = float(np.sum(traction_vec @ force_hat))
     if proj_total <= max(1e-16, 1e-4 * total_area):
         raise ValueError(
-            "Bearing load force vector has no compressive component against "
-            "the selected boundary face(s). Reverse the force direction or "
-            "select the loaded bore surface."
+            "The bearing load does not press on the selected face(s). Reverse the force or select "
+            "the bore face that carries it."
         )
     cell_forces = traction_vec * (force_mag / proj_total)
 

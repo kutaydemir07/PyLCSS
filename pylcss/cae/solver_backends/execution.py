@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
-"""Executable discovery, work-directory management, and process supervision."""
+"""Find the solver programs, manage their run folders, and start and stop them."""
 
 from __future__ import annotations
 
@@ -14,10 +14,12 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from pylcss.config import USER_DATA_DIR
 from pylcss.process_utils import headless_subprocess_kwargs, windows_io_path
 from pylcss.cae.solver_backends.base import SolverBackendError
 
@@ -25,8 +27,12 @@ from pylcss.cae.solver_backends.base import SolverBackendError
 logger = logging.getLogger(__name__)
 
 _EXTERNAL_SOLVERS_ROOT = Path(__file__).resolve().parents[3] / "external_solvers"
-_RUNS_ROOT = _EXTERNAL_SOLVERS_ROOT / "runs"
+# Outside the program folder, which an update replaces and which may be read-only.
+_RUNS_ROOT = Path(USER_DATA_DIR) / "solver_runs"
 _DEFAULT_KEEP_RUNS = 6
+# A run folder is written before its solver starts and read after it ends.
+_RECENT_RUN_SECONDS = 120.0
+_RUNNING_MARKER = ".pylcss-running"
 _SOLVER_PATHS_CACHE: dict[str, str] | None = None
 
 
@@ -36,7 +42,7 @@ def _solver_paths_config_path() -> Path:
 
 
 def _load_solver_paths_config() -> dict[str, str]:
-    """Load configured executable paths once per Python process."""
+    """Read the saved program paths, once per process."""
     global _SOLVER_PATHS_CACHE
     if _SOLVER_PATHS_CACHE is not None:
         return _SOLVER_PATHS_CACHE
@@ -63,6 +69,15 @@ def save_solver_paths(updates: Mapping[str, str]) -> None:
     """Store program paths for this installation; an empty value removes the entry."""
     global _SOLVER_PATHS_CACHE
     path = _solver_paths_config_path()
+    _write_solver_paths(path, updates)
+    # An update that is ready brings its own copy of the file at the next start.
+    prepared = path.parents[2] / "update" / "next" / "app" / path.parent.name / path.name
+    if prepared.is_file():
+        _write_solver_paths(prepared, updates)
+    _SOLVER_PATHS_CACHE = None
+
+
+def _write_solver_paths(path: Path, updates: Mapping[str, str]) -> None:
     try:
         raw: Any = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -77,11 +92,10 @@ def save_solver_paths(updates: Mapping[str, str]) -> None:
             raw.pop(str(name), None)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
-    _SOLVER_PATHS_CACHE = None
 
 
 def _keep_runs_count() -> int:
-    """Return retained scratch runs per backend prefix."""
+    """Return how many run folders of each solver are kept."""
     try:
         return max(
             1,
@@ -91,6 +105,46 @@ def _keep_runs_count() -> int:
         return _DEFAULT_KEEP_RUNS
 
 
+@contextmanager
+def run_in_progress(work_dir: Path) -> Iterator[None]:
+    """Mark *work_dir* as in use, so that no PyLCSS process removes it."""
+    marker = Path(work_dir) / _RUNNING_MARKER
+    try:
+        with marker.open("x", encoding="ascii") as stream:
+            stream.write(str(os.getpid()))
+        created = True
+    except OSError:
+        # An outer call has marked it already, or the folder is read-only.
+        created = False
+    try:
+        yield
+    finally:
+        if created:
+            try:
+                marker.unlink()
+            except OSError:
+                logger.debug("Could not remove %s", marker, exc_info=True)
+
+
+def _run_is_live(run: Path) -> bool:
+    """Return whether another evaluation may still need this run folder."""
+    try:
+        if time.time() - run.stat().st_mtime < _RECENT_RUN_SECONDS:
+            return True
+        marker = run / _RUNNING_MARKER
+        if not marker.is_file():
+            return False
+        import psutil
+
+        owner = psutil.Process(int(marker.read_text(encoding="ascii")))
+        # Windows reuses process ids: the owner must be older than its marker.
+        return owner.create_time() <= marker.stat().st_mtime + 1.0
+    except (OSError, ValueError, ImportError):
+        return True
+    except psutil.Error:
+        return False
+
+
 def _prune_solver_runs(
     root: Path,
     prefix: str,
@@ -98,7 +152,7 @@ def _prune_solver_runs(
     *,
     protected: Path | None = None,
 ) -> None:
-    """Remove old managed scratch directories without touching explicit runs."""
+    """Remove old run folders that nobody uses any more."""
     if keep <= 0:
         return
     try:
@@ -119,11 +173,12 @@ def _prune_solver_runs(
 
     retained_other_runs = max(keep - (1 if protected_path is not None else 0), 0)
     for old_run in runs[: -retained_other_runs or None]:
-        shutil.rmtree(old_run, ignore_errors=True)
+        if not _run_is_live(old_run):
+            shutil.rmtree(old_run, ignore_errors=True)
 
 
 def make_work_dir(prefix: str, requested_dir: str | None, *, isolate: bool = False) -> Path:
-    """Create a managed scratch directory or reuse an explicit directory."""
+    """Create a run folder, or use the given one."""
     if requested_dir:
         path = Path(
             os.path.expandvars(os.path.expanduser(str(requested_dir)))
@@ -151,7 +206,7 @@ def make_work_dir(prefix: str, requested_dir: str | None, *, isolate: bool = Fal
         or any(char in prefix for char in ("/", "\\", "*", "?", "[", "]"))
         or prefix in {".", ".."}
     ):
-        raise SolverBackendError("Solver scratch-directory prefix is invalid.")
+        raise SolverBackendError("The prefix of the solver work folder is not valid.")
 
     try:
         _RUNS_ROOT.mkdir(parents=True, exist_ok=True)
@@ -175,7 +230,7 @@ def resolve_executable(
     env_vars: Sequence[str] = (),
     candidates: Sequence[str | Path] = (),
 ) -> str | None:
-    """Resolve an executable from an override, config, environment, or PATH."""
+    """Find a program: given path, saved path, environment variable, then PATH."""
     probes: list[str] = []
     if explicit:
         probes.append(str(explicit))
@@ -213,7 +268,7 @@ def _cancel_requested(callback: Callable[[], bool] | None) -> bool:
 
 
 def _terminate_process_tree(process: subprocess.Popen[str]) -> None:
-    """Stop a solver and its child processes without leaving an orphan."""
+    """Stop a solver and all processes it started."""
     if process.poll() is not None:
         return
     try:
@@ -227,8 +282,7 @@ def _terminate_process_tree(process: subprocess.Popen[str]) -> None:
                 **headless_subprocess_kwargs(),
             )
         else:
-            # These members are available on POSIX even though Windows
-            # typeshed intentionally omits them.
+            # Only on POSIX; the type stubs for Windows do not have them.
             getpgid = getattr(os, "getpgid")
             killpg = getattr(os, "killpg")
             killpg(getpgid(process.pid), signal.SIGTERM)
@@ -284,7 +338,7 @@ def _log_solver_progress(
     stop_event: threading.Event,
     on_cycle: Callable[[str], None] | None = None,
 ) -> None:
-    """Emit throttled progress records while a verbose solver writes its log."""
+    """Report the progress from the log of a running solver, at most every few seconds."""
     emit_interval_s = 30.0
     offset = 0
     last_emit = 0.0
@@ -356,7 +410,7 @@ def run_process(
     cancel_callback: Callable[[], bool] | None = None,
     on_cycle: Callable[[str], None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run an external solver with cancellation, timeout, and tree cleanup."""
+    """Run a solver; it can be stopped by the user or by the time limit."""
     command = [str(arg) for arg in args]
     if not command or not command[0].strip():
         raise SolverBackendError("Solver command is empty.")
@@ -375,98 +429,99 @@ def run_process(
 
     environment = _child_environment(extra_path_dirs, extra_env)
 
-    if stdout_file is not None:
-        log_path = Path(stdout_file).resolve()
+    with run_in_progress(cwd):
+        if stdout_file is not None:
+            log_path = Path(stdout_file).resolve()
+            try:
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                output_stream = log_path.open("w", encoding="utf-8", errors="replace")
+            except OSError as exc:
+                raise SolverBackendError(
+                    f"Could not open solver log file {log_path}: {exc}"
+                ) from exc
+
+            stop_event = threading.Event()
+            watcher = threading.Thread(
+                target=_log_solver_progress,
+                args=(log_path, stop_event, on_cycle),
+                daemon=True,
+                name="pylcss-solver-log",
+            )
+            watcher.start()
+            try:
+                with output_stream:
+                    try:
+                        child: subprocess.Popen[str] = subprocess.Popen(
+                            command,
+                            cwd=str(cwd),
+                            text=True,
+                            stdout=output_stream,
+                            stderr=subprocess.STDOUT,
+                            env=environment,
+                            **_popen_platform_options(),
+                        )
+                    except OSError as exc:
+                        raise SolverBackendError(
+                            f"Could not start solver executable {command[0]!r}: {exc}"
+                        ) from exc
+                    returncode = _wait_for_process(
+                        child,
+                        timeout_s=timeout,
+                        cancel_callback=cancel_callback,
+                    )
+            finally:
+                stop_event.set()
+                watcher.join(timeout=2.0)
+
+            try:
+                stdout = log_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                stdout = ""
+            return subprocess.CompletedProcess(command, returncode, stdout=stdout)
+
         try:
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            output_stream = log_path.open("w", encoding="utf-8", errors="replace")
+            child = subprocess.Popen(
+                command,
+                cwd=str(cwd),
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                env=environment,
+                **_popen_platform_options(),
+            )
         except OSError as exc:
             raise SolverBackendError(
-                f"Could not open solver log file {log_path}: {exc}"
+                f"Could not start solver executable {command[0]!r}: {exc}"
             ) from exc
 
-        stop_event = threading.Event()
-        watcher = threading.Thread(
-            target=_log_solver_progress,
-            args=(log_path, stop_event, on_cycle),
-            daemon=True,
-            name="pylcss-solver-log",
-        )
-        watcher.start()
-        try:
-            with output_stream:
-                try:
-                    child: subprocess.Popen[str] = subprocess.Popen(
-                        command,
-                        cwd=str(cwd),
-                        text=True,
-                        stdout=output_stream,
-                        stderr=subprocess.STDOUT,
-                        env=environment,
-                        **_popen_platform_options(),
-                    )
-                except OSError as exc:
-                    raise SolverBackendError(
-                        f"Could not start solver executable {command[0]!r}: {exc}"
-                    ) from exc
-                returncode = _wait_for_process(
-                    child,
-                    timeout_s=timeout,
-                    cancel_callback=cancel_callback,
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                cancelled = _cancel_requested(cancel_callback)
+            except SolverBackendError:
+                _terminate_process_tree(child)
+                child.communicate()
+                raise
+            if cancelled:
+                _terminate_process_tree(child)
+                child.communicate()
+                raise SolverBackendError("Solver run cancelled by the user.")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                _terminate_process_tree(child)
+                child.communicate()
+                raise SolverBackendError(
+                    f"Solver exceeded the configured timeout of {timeout:g} seconds."
                 )
-        finally:
-            stop_event.set()
-            watcher.join(timeout=2.0)
-
-        try:
-            stdout = log_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            stdout = ""
-        return subprocess.CompletedProcess(command, returncode, stdout=stdout)
-
-    try:
-        child = subprocess.Popen(
-            command,
-            cwd=str(cwd),
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            env=environment,
-            **_popen_platform_options(),
-        )
-    except OSError as exc:
-        raise SolverBackendError(
-            f"Could not start solver executable {command[0]!r}: {exc}"
-        ) from exc
-
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            cancelled = _cancel_requested(cancel_callback)
-        except SolverBackendError:
-            _terminate_process_tree(child)
-            child.communicate()
-            raise
-        if cancelled:
-            _terminate_process_tree(child)
-            child.communicate()
-            raise SolverBackendError("Solver run cancelled by the user.")
-        remaining = deadline - time.monotonic()
-        if remaining <= 0.0:
-            _terminate_process_tree(child)
-            child.communicate()
-            raise SolverBackendError(
-                f"Solver exceeded the configured timeout of {timeout:g} seconds."
-            )
-        try:
-            stdout, _ = child.communicate(timeout=min(0.2, remaining))
-            return subprocess.CompletedProcess(
-                command,
-                int(child.returncode or 0),
-                stdout=stdout,
-            )
-        except subprocess.TimeoutExpired:
-            continue
+            try:
+                stdout, _ = child.communicate(timeout=min(0.2, remaining))
+                return subprocess.CompletedProcess(
+                    command,
+                    int(child.returncode or 0),
+                    stdout=stdout,
+                )
+            except subprocess.TimeoutExpired:
+                continue
 
 
 def tail(text: str, limit: int = 4000) -> str:

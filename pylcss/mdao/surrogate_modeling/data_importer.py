@@ -1,284 +1,240 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Robust data import and preparation utilities for surrogate modeling."""
+"""Read tables with samples and pick the columns of a function from them."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import csv
-import logging
+from dataclasses import dataclass
+import io
+import json
 from pathlib import Path
-from typing import Any
+import re
 
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import train_test_split
 
-logger = logging.getLogger(__name__)
+from .contracts import FloatArray
 
-SUPPORTED_EXTENSIONS = [
-    ".csv",
-    ".tsv",
-    ".txt",
-    ".xlsx",
-    ".xls",
-    ".json",
-    ".parquet",
-    ".npy",
-    ".npz",
+# A comma comes last because it can also be a decimal sign.
+_SEPARATORS = ("\t", ";", "|", ",")
+_UNIT = re.compile(r"[\[(][^\])]*[\])]\s*$")
+_DECIMAL_COMMA = re.compile(r"[+-]?\d+,\d+(?:[eE][+-]?\d+)?")
+
+
+def _separator(text: str) -> str:
+    """Return the character that splits every line into the same number of columns."""
+    lines = [line for line in text.splitlines() if line.strip()][:200]
+    for separator in _SEPARATORS:
+        counts = {len(row) for row in csv.reader(lines, delimiter=separator)}
+        if len(counts) == 1 and counts.pop() > 1:
+            return separator
+    counts = {len(line.split()) for line in lines}
+    if len(counts) == 1 and counts.pop() > 1:
+        return r"\s+"
+    raise ValueError(
+        "The columns of this file could not be told apart. Separate them with the "
+        "same character in every line: tab, semicolon, vertical bar, comma, or spaces."
+    )
+
+
+def _uses_decimal_comma(frame: pd.DataFrame) -> bool:
+    return any(
+        frame[column].dropna().astype(str).str.fullmatch(_DECIMAL_COMMA).any()
+        for column in frame.select_dtypes(exclude="number")
+    )
+
+
+def _uses_header(names: Sequence[object]) -> bool:
+    """Tell a line of column names from the first sample."""
+    try:
+        [float(str(name).replace(",", ".")) for name in names]
+    except ValueError:
+        return True
+    return False
+
+
+def load_table(filepath: str | Path) -> pd.DataFrame:
+    """Load a table; the file extension decides the format."""
+    path = Path(filepath)
+    readers = {
+        ".csv": _read_text,
+        ".tsv": _read_text,
+        ".txt": _read_text,
+        ".xlsx": _read_excel,
+        ".json": _read_json,
+        ".npy": _read_array,
+        ".npz": _read_arrays,
+    }
+    if path.suffix.lower() not in readers:
+        raise ValueError(
+            f"Files of type '{path.suffix}' cannot be read. Use one of: {', '.join(readers)}"
+        )
+    table = readers[path.suffix.lower()](path)
+    table.columns = [str(name).strip() for name in table.columns]
+    twice = table.columns[table.columns.duplicated()]
+    if len(twice):
+        raise ValueError(f"The file has two columns with the name {twice[0]}.")
+    return table
+
+
+def _read_text(path: Path) -> pd.DataFrame:
+    """Read a text table; one rule finds its separator and decimal sign."""
+    content = path.read_bytes()
+    try:
+        text = content.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = content.decode("cp1252")  # what Excel writes on Windows
+    separator = _separator(text)
+
+    def read(**options: str) -> pd.DataFrame:
+        table = pd.read_csv(
+            io.StringIO(text), sep=separator, skipinitialspace=True, header=None, nrows=1, dtype=str
+        )
+        header = _uses_header(table.iloc[0])
+        table = pd.read_csv(
+            io.StringIO(text),
+            sep=separator,
+            skipinitialspace=True,
+            header=0 if header else None,
+            **options,
+        )
+        return table if header else _with_numbered_columns(table)
+
+    frame = read()
+    if separator != "," and _uses_decimal_comma(frame):
+        frame = read(decimal=",")
+    return frame
+
+
+def _read_excel(path: Path) -> pd.DataFrame:
+    table = pd.read_excel(path)
+    if _uses_header(table.columns):
+        return table
+    return _with_numbered_columns(pd.read_excel(path, header=None))
+
+
+def _read_json(path: Path) -> pd.DataFrame:
+    """Read records, columns, or an object with ``inputs`` and ``outputs``."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, (list, dict)):
+        raise ValueError("The JSON file has no table.")
+    if isinstance(raw, dict) and {"inputs", "outputs"} <= raw.keys():
+        return pd.concat([pd.DataFrame(raw["inputs"]), pd.DataFrame(raw["outputs"])], axis=1)
+    return pd.DataFrame(raw)
+
+
+def _read_array(path: Path) -> pd.DataFrame:
+    array = np.load(path)
+    if array.ndim != 2:
+        raise ValueError(f"The NumPy array has the wrong number of dimensions: {array.ndim}")
+    return _with_numbered_columns(pd.DataFrame(array))
+
+
+def _read_arrays(path: Path) -> pd.DataFrame:
+    columns: dict[str, np.ndarray] = {}
+    with np.load(path) as arrays:
+        for name, array in arrays.items():
+            if array.ndim == 1:
+                columns[name] = array
+            elif array.ndim == 2:
+                columns.update({f"{name}_{i + 1}": part for i, part in enumerate(array.T)})
+    if not columns:
+        raise ValueError("The file has no arrays with one or two dimensions.")
+    return pd.DataFrame(columns)
+
+
+def _with_numbered_columns(table: pd.DataFrame) -> pd.DataFrame:
+    return table.set_axis([f"Column {i + 1}" for i in range(table.shape[1])], axis=1)
+
+
+def numeric_columns(table: pd.DataFrame) -> list[str]:
+    """Return the columns that hold numbers in most rows."""
+    return [
+        name
+        for name, column in table.items()
+        if pd.to_numeric(column, errors="coerce").notna().mean() > 0.5
+    ]
+
+
+def assign_columns(
+    table: pd.DataFrame, inputs: Sequence[str], outputs: Sequence[str]
+) -> dict[str, str]:
+    """Return a column for every port of a function, as far as there are enough.
+
+    Columns with the name of a port come first. The other ports take the columns that
+    are left: the inputs from the first one on, and the outputs the last ones.
+    """
+    left = numeric_columns(table)
+    columns: dict[str, str] = {}
+    for port in (*outputs, *inputs):
+        fits = (
+            [name for name in left if name == port]
+            or [name for name in left if same_name(name, port)]
+            or [name for name in left if _plain(name).startswith(_plain(port))]
+        )
+        if fits:
+            columns[port] = fits[0]
+            left.remove(fits[0])
+    open_outputs = [port for port in outputs if port not in columns]
+    last = left[max(len(left) - len(open_outputs), 0) :]
+    columns.update(zip(open_outputs, last))
+    first = left[: len(left) - len(last)]
+    columns.update(zip([port for port in inputs if port not in columns], first))
+    return columns
+
+
+def same_name(column: str, port: str) -> bool:
+    """Compare without upper and lower case and without a unit in brackets."""
+    return _plain(column) == _plain(port)
+
+
+def _plain(name: str) -> str:
+    return _UNIT.sub("", name).strip().casefold()
+
+
+@dataclass(frozen=True)
+class TableSamples:
+    X: FloatArray
+    y: FloatArray
+    X_test: FloatArray
+    y_test: FloatArray
+    left_out: int  # rows without a number in every chosen column
+
+
+def take_samples(
+    table: pd.DataFrame,
+    input_columns: Sequence[str],
+    output_columns: Sequence[str],
+    test_share: float = 0.0,
+) -> TableSamples:
+    """Return the complete rows; ``test_share`` of them, chosen at random, to test."""
+    if not 0 <= test_share < 1:
+        raise ValueError("The share of rows for testing must be at least 0 and below 1.")
+    chosen = table[[*input_columns, *output_columns]]
+    rows = chosen.apply(pd.to_numeric, errors="coerce").to_numpy(dtype=float)
+    complete = rows[np.isfinite(rows).all(axis=1)]
+    test = round(test_share * len(complete))
+    if len(complete) - test < 2:
+        raise ValueError(
+            f"Only {len(complete)} rows have a number in every chosen column. At least 2 "
+            "are needed for training."
+        )
+    order = np.random.default_rng(0).permutation(len(complete))
+    X, y = np.hsplit(complete, [len(input_columns)])
+    tested, trained = np.sort(order[:test]), np.sort(order[test:])
+    return TableSamples(
+        X[trained], y[trained], X[tested], y[tested], len(rows) - len(complete)
+    )
+
+
+__all__ = [
+    "TableSamples",
+    "assign_columns",
+    "load_table",
+    "numeric_columns",
+    "same_name",
+    "take_samples",
 ]
-
-
-class DataImporter:
-    """Load, inspect, and prepare tabular datasets from various formats."""
-
-    @staticmethod
-    def load_file(filepath: str | Path) -> pd.DataFrame:
-        """Load tabular data from file, auto-detecting format and delimiters."""
-        path = Path(filepath)
-        if not path.is_file():
-            raise FileNotFoundError(f"File not found: {path}")
-
-        suffix = path.suffix.lower()
-
-        if suffix in (".csv", ".tsv", ".txt"):
-            return DataImporter._load_delimited(path)
-        elif suffix in (".xlsx", ".xls"):
-            return pd.read_excel(path)
-        elif suffix == ".json":
-            return DataImporter._load_json(path)
-        elif suffix == ".parquet":
-            return pd.read_parquet(path)
-        elif suffix == ".npy":
-            arr = np.load(path)
-            if arr.ndim == 1:
-                return pd.DataFrame(arr, columns=["y"])
-            elif arr.ndim == 2:
-                cols = [f"col_{i}" for i in range(arr.shape[1])]
-                return pd.DataFrame(arr, columns=cols)
-            else:
-                raise ValueError(f"Unsupported numpy array dimensions: {arr.ndim}")
-        elif suffix == ".npz":
-            npz = np.load(path)
-            data_dict = {}
-            for k in npz.files:
-                val = npz[k]
-                if val.ndim == 1:
-                    data_dict[k] = val
-                elif val.ndim == 2:
-                    for col_i in range(val.shape[1]):
-                        data_dict[f"{k}_{col_i}"] = val[:, col_i]
-            if not data_dict:
-                raise ValueError("NPZ file contains no array entries.")
-            return pd.DataFrame(data_dict)
-        else:
-            raise ValueError(
-                f"Unsupported file format '{suffix}'. "
-                f"Supported extensions: {', '.join(SUPPORTED_EXTENSIONS)}"
-            )
-
-    @staticmethod
-    def _load_delimited(path: Path) -> pd.DataFrame:
-        """Read CSV/TSV/TXT with delimiter autodetection."""
-        # Detect delimiter using sample text
-        try:
-            with open(path, "r", encoding="utf-8", errors="replace") as f:
-                sample = f.read(8192)
-            sniffer = csv.Sniffer()
-            dialect = sniffer.sniff(sample, delimiters=",\t; |")
-            delimiter = dialect.delimiter
-        except Exception:
-            delimiter = None
-
-        if delimiter:
-            try:
-                return pd.read_csv(path, sep=delimiter)
-            except Exception:
-                pass
-
-        # Fallback attempts: comma, semicolon, tab, whitespace
-        for sep in [",", ";", "\t", r"\s+"]:
-            try:
-                df = pd.read_csv(
-                    path, sep=sep, engine="python" if sep == r"\s+" else "c"
-                )
-                if len(df.columns) > 1:
-                    return df
-            except Exception:
-                continue
-
-        # Final default fallback
-        return pd.read_csv(path)
-
-    @staticmethod
-    def _load_json(path: Path) -> pd.DataFrame:
-        """Load JSON into DataFrame with orient fallback."""
-        try:
-            return pd.read_json(path)
-        except Exception:
-            import json
-
-            with open(path, "r", encoding="utf-8") as f:
-                raw = json.load(f)
-            if isinstance(raw, list):
-                return pd.DataFrame(raw)
-            elif isinstance(raw, dict):
-                # Check for inputs/outputs structure
-                if "inputs" in raw and "outputs" in raw:
-                    df_in = pd.DataFrame(raw["inputs"])
-                    df_out = pd.DataFrame(raw["outputs"])
-                    return pd.concat([df_in, df_out], axis=1)
-                return pd.DataFrame(raw)
-            raise ValueError("Unable to parse JSON format into tabular data.")
-
-    @staticmethod
-    def inspect_columns(df: pd.DataFrame) -> list[dict[str, Any]]:
-        """Return metadata for each column: name, dtype, null_count, sample_vals."""
-        info = []
-        for col in df.columns:
-            series = df[col]
-            # Test if column can be coerced to numeric
-            coerced = pd.to_numeric(series, errors="coerce")
-            is_numeric = coerced.notna().sum() > 0.5 * len(series)
-            null_count = int(series.isna().sum())
-            coerced_nulls = int(coerced.isna().sum()) if is_numeric else null_count
-            samples = [str(v) for v in series.dropna().head(3).tolist()]
-            info.append(
-                {
-                    "name": str(col),
-                    "dtype": str(series.dtype),
-                    "is_numeric": is_numeric,
-                    "null_count": null_count,
-                    "coerced_nulls": coerced_nulls,
-                    "sample_values": samples,
-                }
-            )
-        return info
-
-    @staticmethod
-    def guess_target_columns(
-        df: pd.DataFrame,
-        target_name_hint: str | None = None,
-    ) -> list[str]:
-        """Guess likely output/target columns based on naming or position."""
-        cols = [str(c) for c in df.columns]
-        if not cols:
-            return []
-
-        # If a hint is provided (e.g. from target node)
-        if target_name_hint:
-            hint_lower = target_name_hint.lower()
-            for c in cols:
-                if c.lower() == hint_lower:
-                    return [c]
-
-        # Common target names
-        candidates = [
-            "target",
-            "output",
-            "y",
-            "response",
-            "label",
-            "loss",
-            "stress",
-            "obj",
-        ]
-        for cand in candidates:
-            for c in cols:
-                if c.lower() == cand or cand in c.lower():
-                    return [c]
-
-        # Default: last numeric column
-        numeric_cols = [
-            c for c in cols if pd.to_numeric(df[c], errors="coerce").notna().sum() > 0
-        ]
-        if numeric_cols:
-            return [numeric_cols[-1]]
-
-        return [cols[-1]]
-
-    @staticmethod
-    def clean_and_prepare(
-        df: pd.DataFrame,
-        input_cols: list[str],
-        output_cols: list[str],
-        handle_missing: str = "drop",
-        test_size: float = 0.2,
-        random_state: int = 42,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
-        """Drop missing labels and fit feature imputation on training rows only."""
-        if not input_cols:
-            raise ValueError("At least one input feature column must be selected.")
-        if not output_cols:
-            raise ValueError("At least one target output column must be selected.")
-
-        selected_cols = list(dict.fromkeys(list(input_cols) + list(output_cols)))
-        working_df = df[selected_cols].copy()
-
-        # Coerce all selected columns to numeric
-        for col in selected_cols:
-            working_df[col] = pd.to_numeric(working_df[col], errors="coerce")
-
-        working_df = working_df.replace([np.inf, -np.inf], np.nan)
-        total_rows = len(working_df)
-        # Labels are measured responses; do not fabricate missing responses.
-        clean_df = working_df.dropna(subset=output_cols)
-        modes = {"drop", "mean", "impute_mean", "median", "impute_median"}
-        if handle_missing not in modes:
-            raise ValueError(f"Unknown missing-value mode {handle_missing!r}.")
-        if handle_missing == "drop":
-            clean_df = clean_df.dropna(subset=input_cols)
-        dropped_rows = total_rows - len(clean_df)
-
-        if len(clean_df) < 2:
-            raise ValueError(
-                f"Dataset contains too few valid samples ({len(clean_df)} remaining) "
-                f"after handling missing values. Need at least 2 samples."
-            )
-
-        X = clean_df[input_cols].values.astype(np.float64)
-        y = clean_df[output_cols].values.astype(np.float64)
-
-        if len(output_cols) == 1:
-            y = y.ravel()
-
-        if not np.isfinite(test_size) or not 0 <= test_size < 1:
-            raise ValueError("test_size must be finite and in [0, 1).")
-        if test_size > 0:
-            X_train, X_test, y_train, y_test = train_test_split(
-                X, y, test_size=test_size, random_state=random_state
-            )
-        else:
-            X_train, y_train = X, y
-            X_test, y_test = np.empty((0, X.shape[1])), np.empty((0, *y.shape[1:]))
-
-        if handle_missing != "drop":
-            training_frame = pd.DataFrame(X_train, columns=input_cols)
-            fill = (
-                training_frame.mean()
-                if handle_missing in {"mean", "impute_mean"}
-                else training_frame.median()
-            )
-            if fill.isna().any():
-                missing = ", ".join(str(name) for name in fill.index[fill.isna()])
-                raise ValueError(
-                    f"Training inputs have no observed values for: {missing}."
-                )
-            X_train = training_frame.fillna(fill).to_numpy(dtype=np.float64)
-            X_test = (
-                pd.DataFrame(X_test, columns=input_cols)
-                .fillna(fill)
-                .to_numpy(dtype=np.float64)
-            )
-
-        stats = {
-            "total_raw_rows": total_rows,
-            "valid_rows": len(clean_df),
-            "dropped_rows": dropped_rows,
-            "n_features": len(input_cols),
-            "n_targets": len(output_cols),
-            "n_train": len(X_train),
-            "n_test": len(X_test),
-        }
-
-        return X_train, X_test, y_train, y_test, stats

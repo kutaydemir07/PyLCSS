@@ -1,10 +1,8 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Optional, self-contained result section of a JSON study file.
-
-Only data is stored. In particular, never unpickle solver objects from a study.
-Arrays shared by cases, frames or the TopOpt solver are written just once.
+"""Results inside a JSON study file. Only data are stored, never pickled objects. An array that
+several cases or frames share is written once.
 """
 from __future__ import annotations
 
@@ -17,16 +15,16 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from .runner import StudyResult
 from .settings import StudyError
+from .study_result import StudyResult
 
 
 def _record_type(name):
-    # Keep optional solver dependencies lazy and the set of constructors fixed.
-    if name in {"CrashPart", "SpotWeldGroup"}:
-        from .crash_assembly import CrashPart, SpotWeldGroup
+    # Only these classes can be restored; their modules are imported when needed.
+    if name == "CrashPart":
+        from .crash_assembly import CrashPart
 
-        return CrashPart if name == "CrashPart" else SpotWeldGroup
+        return CrashPart
     if name == "TopologyOptVoxelResult":
         from ..design_studio.topology_optimization.optimization.results import TopologyOptVoxelResult
 
@@ -35,20 +33,19 @@ def _record_type(name):
         from ..design_studio.topology_optimization.manufacturing.structures import ManufacturingStructureOptions
 
         return ManufacturingStructureOptions
-    if name == "OptimizedMemberPlan":
-        from ..design_studio.topology_optimization.manufacturing.member_sizing import OptimizedMemberPlan
+    raise StudyError(f"Unknown entry in the saved results: {name}.")
 
-        return OptimizedMemberPlan
-    raise StudyError(f"Unknown result record {name}.")
+
+# Entries that only earlier versions wrote. A file opens without them.
+_REMOVED_RECORDS = frozenset({"OptimizedMemberPlan", "SpotWeldGroup"})
 
 
 def _mesh_data(mesh):
-    """Keep the viewer/probe mesh, including quadratic export connectivity, without runtime caches."""
+    """Store the mesh for display, probing and export, without its caches."""
     from ..solver_backends.mesh import tet10_connectivity
 
     data = {"p": np.asarray(mesh.p), "t": np.asarray(mesh.t)}
-    for key in ("cell_blocks", "crash_parts", "crash_spot_welds", "quality_report",
-                "element_quality_fields", "model_space", "node_sets", "element_sets", "surfaces",
+    for key in ("cell_blocks", "crash_parts", "quality_report", "model_space", "node_sets", "element_sets", "surfaces",
                 "shell_quad_triangles", "shell_triangles6", "shell_quads8", "shell_thickness", "shell_nip"):
         if hasattr(mesh, key):
             data[key] = getattr(mesh, key)
@@ -71,7 +68,7 @@ def _unpack(data, size):
     stream = zlib.decompressobj()
     raw = stream.decompress(base64.b64decode(data, validate=True), size + 1)
     if len(raw) != size or not stream.eof or stream.unused_data:
-        raise ValueError("Incomplete or oversized result block.")
+        raise ValueError("A block of the saved results is incomplete or too large.")
     return raw
 
 
@@ -93,10 +90,7 @@ def encode_result(result: StudyResult, active_case: str | None) -> dict:
         if isinstance(value, dict):
             if "$" in value or any(not isinstance(key, str) for key in value):
                 return {"$": "map", "items": [[encode(k), encode(v)] for k, v in value.items()]}
-            # Sampling certificates are private to a trusted CAD process. Recompute
-            # them from the stored BREP and triangles if the user exports again.
-            return {k: encode(v) for k, v in value.items()
-                    if k not in {"preserved_surface_sampling", "_beam_lattice_surface", "_geometry_fingerprint_cache"}}
+            return {k: encode(v) for k, v in value.items()}
         if id(value) in seen:
             return {"$": "ref", "index": seen[id(value)][0]}
         if isinstance(value, np.ndarray):
@@ -122,7 +116,7 @@ def encode_result(result: StudyResult, active_case: str | None) -> dict:
         else:
             raise StudyError(f"Unsupported result data {type(value).__name__}.")
         index = len(blocks)
-        seen[id(value)] = (index, value)  # retain temporary arrays until encoding finishes
+        seen[id(value)] = (index, value)  # temporary arrays must live until everything is encoded
         blocks.append(block)
         return {"$": "ref", "index": index}
 
@@ -133,7 +127,7 @@ def encode_result(result: StudyResult, active_case: str | None) -> dict:
 
 def decode_result(section: dict, kind: str) -> tuple[StudyResult, str]:
     if section["version"] != 1 or section["kind"] != kind:
-        raise StudyError("Incompatible saved results.")
+        raise StudyError("The saved results have a format this version cannot read.")
     blocks = []
 
     def decode(value):
@@ -179,12 +173,28 @@ def decode_result(section: dict, kind: str) -> tuple[StudyResult, str]:
                 obj = cq.Shape.importBrep(io.BytesIO(_unpack(data, block["size"])))
             else:
                 obj = cq.Workplane().newObject(decode(data))
+        elif tag in _REMOVED_RECORDS:
+            obj = None
         else:
-            obj = _record_type(tag)(**decode(data))
+            record = _record_type(tag)
+            # A file of an earlier version can have entries that no longer exist.
+            known = {field.name for field in fields(record)}
+            obj = record(**{name: value for name, value in decode(data).items() if name in known})
         blocks.append(obj)
     cases = {name: decode(case) for name, case in section["cases"].items()}
     if not cases or not all(isinstance(v, dict) for v in cases.values()):
-        raise StudyError("Invalid saved result cases.")
+        raise StudyError("The load cases of the saved results cannot be read.")
+    for case in cases.values():  # The check has other entries since the error is given for every result.
+        case.pop("mesh_comparison", None)
+        if "results" not in (case.get("mesh_convergence") or {}):
+            case.pop("mesh_convergence", None)
     active = section.get("active_case")
-    result = StudyResult(kind, cases, list(section["warnings"]), float(section["elapsed_s"]))
+    warnings = list(section["warnings"])
+    if kind == "crash":
+        from ..crash.evaluation import update_saved_crash_result
+
+        notes = [note for note in map(update_saved_crash_result, cases.values()) if note]
+        if notes:
+            warnings = [*dict.fromkeys(notes), *(text for case in cases.values() for text in case.get("warnings") or [])]
+    result = StudyResult(kind, cases, warnings, float(section["elapsed_s"]))
     return result, active if active in cases else next(iter(cases))

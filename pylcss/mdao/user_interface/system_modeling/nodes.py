@@ -4,535 +4,302 @@
 
 from __future__ import annotations
 
-import logging
+import math
 
 from NodeGraphQt import BaseNode
-from PySide6 import QtWidgets
 
-from pylcss.user_interface.common.theme_manager import (
-    LIGHT_SYSTEM_NODE_PALETTES,
-    current_theme,
-)
+from pylcss.mdao.system_modeling.block_properties import block_label
+from pylcss.translation import N_, stored, tr
+from pylcss.user_interface.common.choices import shown_value
+from pylcss.user_interface.common.language import listed
 
-from .editor import CodeEditorDialog, PortManagerDialog
+from .block_card import BlockCard
+from .ports import one_step, rename_variable
+from .value_text import number_text, read_number, unit_text
 
 __all__ = [
     "CustomBlockNode",
     "InputNode",
     "IntermediateNode",
     "OutputNode",
-    "apply_system_node_style",
 ]
 
+# The first one is stored for an output that is no objective.
+OBJECTIVE_MODES = ("Constraint only", N_("Minimize"), N_("Maximize"))
 
-class CustomBlockNode(BaseNode):
+# Properties of older files: those of the large blocks that had fields inside, and others.
+LARGE_BLOCK_PROPERTIES = (
+    "edit_function",
+    "execution_summary",
+    "func_name",
+    "interface_summary",
+    "manage_ports",
+    "train_surrogate",
+)
+OBSOLETE_PROPERTIES = (
+    *LARGE_BLOCK_PROPERTIES,
+    "num_inputs",
+    "num_outputs",
+    "surrogate_controls",
+    "surrogate_train_trigger",
+)
+
+
+class _Block(BaseNode):
+    """A block of the model; its card shows the kind, the name and one fact."""
+
+    KIND = ""
+
+    def __init__(self) -> None:
+        super().__init__(qgraphics_item=BlockCard)
+        self.set_port_deletion_allowed(True)
+
+    def fact(self) -> str:
+        """What the card says below the name."""
+        return ""
+
+    def refresh_card(self) -> None:
+        self.view.set_texts(self.KIND, self.fact())
+
+    def show_value(self, text: str = "", *, is_kept: bool = True) -> None:
+        """Print the value of the evaluated design on the card."""
+        self.view.set_value(text, is_kept)
+
+    def after_loading(self) -> None:
+        """Bring the block in line with the properties that a file set."""
+        self.refresh_card()
+
+    def set_property(self, name, value, push_undo=True):
+        super().set_property(name, value, push_undo)
+        self.refresh_card()
+
+    def set_name(self, name=""):
+        super().set_name(name)
+        self.refresh_card()
+
+    def add_input(self, *args, **kwargs):
+        port = super().add_input(*args, **kwargs)
+        self.refresh_card()
+        return port
+
+    def add_output(self, *args, **kwargs):
+        port = super().add_output(*args, **kwargs)
+        self.refresh_card()
+        return port
+
+    def variable_name(self) -> str:
+        """The name of the variable that this block is, or nothing for a function."""
+        return self._text("var_name")
+
+    def _text(self, name: str) -> str:
+        return str(self.get_property(name) or "").strip() if self.has_property(name) else ""
+
+
+class _Variable(_Block):
+    """A named value; its ports and the ports of the functions at its wires share the name."""
+
+    def refresh_card(self) -> None:
+        name = self.variable_name()
+        self.view.set_texts(f"{self.KIND}  {name}" if self.label() else self.KIND, self.fact())
+
+    def label(self) -> str:
+        """A title that says more than the name, or nothing."""
+        return block_label(self, self.variable_name())
+
+    def set_label(self, label: str) -> None:
+        self.set_name(label.strip() or self.variable_name())
+
+    def set_property(self, name, value, push_undo=True):
+        """Set a property; a new name also renames the ports."""
+        if name != "var_name" or not push_undo or self.graph is None:
+            super().set_property(name, value, push_undo)
+            return
+        label = self.label()
+        with one_step(self.graph, tr("Rename {name}", name=self.variable_name())):
+            rename_variable(self, value)
+            super().set_property(name, value)
+            self.set_label(label)
+
+
+class CustomBlockNode(_Block):
     """
-    Custom function block node for user-defined mathematical operations.
-
-    Represents a black box function where users can define custom Python code
-    to compute outputs from inputs. Supports dynamic port configuration and
-    includes a built-in code editor with syntax highlighting.
+    A function: Python code that turns inputs into outputs.
 
     Node Properties:
-        - num_inputs: Number of input ports (dynamically adjustable)
-        - num_outputs: Number of output ports (dynamically adjustable)
-        - code_content: Python code defining the function logic
+        - code_content: Python code defining the function
+        - use_surrogate, surrogate_model_path, surrogate_status: a trained stand-in
     """
 
     __identifier__ = "com.pfd.custom_block"
-    NODE_NAME = "Function / Discipline"
+    NODE_NAME = stored("Function")
+    KIND = tr("Function")
 
     def __init__(self) -> None:
-        """Initialize the custom block node with default ports and code editor."""
         super().__init__()
-        # Role colour — neutral gray body with violet border for
-        # compute/function blocks.
-        self.set_color(35, 35, 35)
-        self.set_property("border_color", (148, 107, 220, 255), push_undo=False)
-        self.set_property("text_color", (242, 238, 250, 255), push_undo=False)
-        self.set_port_deletion_allowed(True)
-        # Start with default ports
-        self.add_input("in_1")
-        self.add_output("out_1")
-        # Create properties for number of inputs/outputs
-        self.create_property("num_inputs", "1")
-        self.create_property("num_outputs", "1")
-
         self.create_property("surrogate_model_path", "")
         self.create_property("surrogate_status", "Not Trained")
-        self.create_property("surrogate_train_trigger", 0.0)
-        self.create_property("surrogate_controls", False)
-        self.create_property("code_content", "# out_1 = in_1 * 2\n")
+        self.create_property("use_surrogate", False)
+        self.create_property("code_content", "")
+        self.add_input("in_1")
+        self.add_output("out_1")
 
-        self.add_text_input("interface_summary", "Interface", text="1 input → 1 output")
-        self.add_text_input("execution_summary", "Execution", text="Python function")
-        for widget_name in ("interface_summary", "execution_summary"):
-            widget = self.get_widget(widget_name)
-            if widget:
-                widget.get_custom_widget().setReadOnly(True)
-
-        # NodeGraphQt button widgets do not create serializable model
-        # properties, although BaseNode.update_model expects them to exist.
-        self.create_property("edit_function", "Edit function...")
-        self.create_property("manage_ports", "Manage ports...")
-        self.create_property("train_surrogate", "Train surrogate")
-        self.add_button(
-            "edit_function",
-            text="Edit function…",
-            tooltip="Open the function editor, variables, and simulation coupling panel",
-        )
-        self.add_button(
-            "manage_ports",
-            text="Manage ports…",
-            tooltip="Add or remove named function inputs and outputs",
-        )
-        self.add_checkbox(
-            "use_surrogate",
-            "",
-            text="Use trained surrogate",
-            state=False,
-            tooltip="Replace direct evaluation with the trained surrogate model",
-        )
-        self.add_button(
-            "train_surrogate",
-            text="Train surrogate",
-            tooltip="Train a surrogate model for this function block",
-            tab="Surrogate",
-        )
-        self.get_widget("edit_function").get_custom_widget().clicked.connect(
-            self._open_code_editor
-        )
-        self.get_widget("manage_ports").get_custom_widget().clicked.connect(
-            self._open_port_manager
-        )
-        self.get_widget("train_surrogate").get_custom_widget().clicked.connect(
-            self._train_surrogate
-        )
-        self.get_widget("train_surrogate").setVisible(False)
-        self._refresh_function_summary()
-
-    def _open_code_editor(self):
-        parent = self.graph.widget if self.graph else None
-        dialog = CodeEditorDialog(
-            self.get_property("code_content") or "", node=self, parent=parent
-        )
-        if dialog.exec_() == QtWidgets.QDialog.Accepted:
-            self.set_property("code_content", dialog.get_code())
-
-    def _open_port_manager(self):
-        parent = self.graph.widget if self.graph else None
-        dialog = PortManagerDialog(self, parent)
-        dialog.exec_()
-        self._refresh_function_summary()
-
-    def _train_surrogate(self):
-        import time
-
-        self.set_property("surrogate_train_trigger", time.time())
-
-    def _refresh_function_summary(self):
-        if not self.has_property("interface_summary"):
-            return
-        num_inputs = len(self.input_ports())
-        num_outputs = len(self.output_ports())
-        input_word = "input" if num_inputs == 1 else "inputs"
-        output_word = "output" if num_outputs == 1 else "outputs"
-        summary = f"{num_inputs} {input_word} → {num_outputs} {output_word}"
-        super().set_property("interface_summary", summary, push_undo=False)
-
-        code = str(self.get_property("code_content") or "")
-        if "cad.impact(" in code or "cad.crash(" in code:
-            execution = "Design Studio · Impact"
-        elif "cad.fea(" in code:
-            execution = "Design Studio · Static FEA"
-        elif "cad.topopt(" in code:
-            execution = "Design Studio · Topology optimization"
-        else:
-            execution = "Python function"
+    def runs(self) -> str:
+        """What evaluates this block."""
         if self.get_property("use_surrogate"):
-            status = str(self.get_property("surrogate_status") or "Not trained")
-            execution = f"Surrogate · {status}"
-        super().set_property("execution_summary", execution, push_undo=False)
-        train_widget = self.get_widget("train_surrogate")
-        if train_widget is not None:
-            should_show = bool(self.get_property("use_surrogate"))
-            if train_widget.isVisible() != should_show:
-                train_widget.setVisible(should_show)
-                try:
-                    self.view.draw_node()
-                except Exception:
-                    logging.getLogger(__name__).debug(
-                        "Optional UI operation failed.", exc_info=True
-                    )
+            return tr("Surrogate")
+        code = self._text("code_content")
+        if "cad.impact(" in code or "cad.crash(" in code:
+            return tr("Crash study")
+        if "cad.fea(" in code:
+            return tr("FEA study")
+        if "cad.topopt(" in code:
+            return tr("Topology study")
+        if "cad.lattice(" in code:
+            return tr("Lattice study")
+        return tr("Python")
 
-    def set_property(self, name, value, push_undo=True):
-        """
-        Handle property changes with special logic for port management.
-
-        Dynamically adjusts input/output ports when num_inputs/num_outputs
-        properties change, and synchronizes code widget content.
-
-        Args:
-            name: Property name being changed
-            value: New property value
-            push_undo: Whether to push change to undo stack
-        """
-        self.get_property(name) if self.has_property(name) else None
-
-        if name == "num_inputs":
-            try:
-                num = max(1, int(value))  # Ensure at least 1
-                self._update_input_ports(num)
-                super().set_property(name, str(num), push_undo)
-            except (ValueError, TypeError):
-                pass  # Ignore invalid values
-        elif name == "num_outputs":
-            try:
-                num = max(1, int(value))  # Ensure at least 1
-                self._update_output_ports(num)
-                super().set_property(name, str(num), push_undo)
-            except (ValueError, TypeError):
-                pass  # Ignore invalid values
-        else:
-            super().set_property(name, value, push_undo)
-
-        if name in ("code_content", "use_surrogate", "surrogate_status"):
-            self._refresh_function_summary()
-
-    def _update_input_ports(self, num_inputs):
-        """
-        Dynamically adjust input ports to match specified count.
-
-        Intelligently adds or removes ports while preserving renamed ports
-        and avoiding conflicts with existing port names.
-
-        Args:
-            num_inputs: Target number of input ports
-        """
-        current_ports = self.input_ports()
-        current_count = len(current_ports)
-
-        if num_inputs > current_count:
-            # Add new ports
-            for i in range(current_count, num_inputs):
-                name = f"in_{i + 1}"
-                # Ensure unique name if in_{i+1} is already taken by a renamed port
-                existing_names = [p.name() for p in self.input_ports()]
-                idx = i + 1
-                while name in existing_names:
-                    idx += 1
-                    name = f"in_{idx}"
-                self.add_input(name)
-
-        elif num_inputs < current_count:
-            # Remove ports from the end
-            ports_to_remove = current_ports[num_inputs:]
-            for p in ports_to_remove:
-                for cp in p.connected_ports():
-                    p.disconnect_from(cp)
-                self.delete_input(p.name())
-        self._refresh_function_summary()
-
-    def _update_output_ports(self, num_outputs):
-        """
-        Dynamically adjust output ports to match specified count.
-
-        Intelligently adds or removes ports while preserving renamed ports
-        and avoiding conflicts with existing port names.
-
-        Args:
-            num_outputs: Target number of output ports
-        """
-        current_ports = self.output_ports()
-        current_count = len(current_ports)
-
-        if num_outputs > current_count:
-            # Add new ports
-            for i in range(current_count, num_outputs):
-                name = f"out_{i + 1}"
-                # Ensure unique name
-                existing_names = [p.name() for p in self.output_ports()]
-                idx = i + 1
-                while name in existing_names:
-                    idx += 1
-                    name = f"out_{idx}"
-                self.add_output(name)
-
-        elif num_outputs < current_count:
-            # Remove ports from the end
-            ports_to_remove = current_ports[num_outputs:]
-            for p in ports_to_remove:
-                for cp in p.connected_ports():
-                    p.disconnect_from(cp)
-                self.delete_output(p.name())
-        self._refresh_function_summary()
+    def fact(self) -> str:
+        return tr("{count} in, {count_2} out, {runs}",
+                  count=len(self.input_ports()), count_2=len(self.output_ports()), runs=self.runs())
 
 
-class InputNode(BaseNode):
+class InputNode(_Variable):
     """
-    Design variable input node for system models.
-
-    Represents an input parameter to the system with configurable bounds,
-    units, and variable naming. These nodes provide the interface between
-    design variables and the computational graph.
+    A design variable: an input of the system with a range.
 
     Node Properties:
         - var_name: Variable name used in generated code
         - unit: Physical unit of the variable
-        - min: Minimum allowed value in design space
-        - max: Maximum allowed value in design space
+        - min / max: Range that the analyses may use; equal ones fix the value
+        - step: Distance of the allowed values, counted from min; empty for any value
     """
 
     __identifier__ = "com.pfd.input"
-    NODE_NAME = "Design Variable"
+    NODE_NAME = stored("Design Variable")
+    KIND = tr("Design variable")
 
     def __init__(self) -> None:
-        """Initialize the input node with default design variable properties."""
         super().__init__()
-        # Role colour — neutral gray body with cyan border for
-        # design variables.
-        self.set_color(35, 35, 35)
-        self.set_property("border_color", (55, 177, 224, 255), push_undo=False)
-        self.set_property("text_color", (235, 247, 252, 255), push_undo=False)
-        self.set_port_deletion_allowed(True)
+        self.create_property("var_name", "x")
+        self.create_property("unit", "-")
+        self.create_property("min", "0.0")
+        self.create_property("max", "10.0")
+        self.create_property("step", "")
         self.add_output("x")
-        self.add_text_input(
-            "var_name",
-            "Name",
-            text="x",
-            tooltip="Variable name used in equations and function ports",
-        )
-        self.add_text_input(
-            "unit", "Unit", text="-", tooltip="Engineering unit displayed in results"
-        )
-        self.add_text_input(
-            "min",
-            "Lower bound",
-            text="0.0",
-            tooltip="Smallest value the optimizer may use",
-        )
-        self.add_text_input(
-            "max",
-            "Upper bound",
-            text="10.0",
-            tooltip="Largest value the optimizer may use",
-        )
         self.set_name("x")
 
-    def set_property(self, name, value, push_undo=True):
-        """
-        Handle property changes for input node configuration.
-
-        Args:
-            name: Property name being changed
-            value: New property value
-            push_undo: Whether to push change to undo stack
-        """
-        super().set_property(name, value, push_undo)
+    def fact(self) -> str:
+        lower, upper, unit = (self._text(name) for name in ("min", "max", "unit"))
+        if lower == upper:
+            return _with_unit(_number(lower), unit)
+        values = tr("{number} to {number_2}", number=_number(lower), number_2=_with_unit(_number(upper), unit))
+        step = self._text("step")
+        return tr("{values}, step {step}", values=values, step=_number(step)) if step else values
 
 
-class OutputNode(BaseNode):
+class OutputNode(_Variable):
     """
-    Quantity of interest output node for system models.
-
-    Represents an output parameter from the system with optimization objectives,
-    requirements bounds, and visualization settings. These nodes define the
-    system's objectives and constraints.
+    A quantity of interest: a result that is limited, minimized or maximized.
 
     Node Properties:
         - var_name: Variable name used in generated code
         - unit: Physical unit of the variable
-        - req_min: Required minimum value (constraint)
-        - req_max: Required maximum value (constraint)
-        - minimize: Whether this output should be minimized
-        - maximize: Whether this output should be maximized
+        - req_min / req_max: Limits a good design must keep
+        - objective_mode, minimize, maximize: its role in the optimization
     """
 
     __identifier__ = "com.pfd.output"
-    NODE_NAME = "Quantity of Interest"
+    NODE_NAME = stored("Quantity of Interest")
+    KIND = tr("Quantity of interest")
 
     def __init__(self) -> None:
-        """Initialize the output node with default objective properties."""
         super().__init__()
-        # Role colour — neutral gray body with teal-green border for
-        # quantities of interest (graph outputs).
-        self.set_color(35, 35, 35)
-        self.set_property("border_color", (63, 190, 143, 255), push_undo=False)
-        self.set_property("text_color", (235, 250, 244, 255), push_undo=False)
-        self.set_port_deletion_allowed(True)
-        self.add_input("y")
-        self.add_text_input(
-            "var_name",
-            "Name",
-            text="y",
-            tooltip="Result name used by downstream analysis and optimization",
-        )
-        self.add_text_input(
-            "unit", "Unit", text="-", tooltip="Engineering unit for this result"
-        )
-        self.add_text_input(
-            "req_min",
-            "Allowed min",
-            text="-1e9",
-            tooltip="Feasibility lower limit; use -inf for no lower limit",
-        )
-        self.add_text_input(
-            "req_max",
-            "Allowed max",
-            text="1e9",
-            tooltip="Feasibility upper limit; use inf for no upper limit",
-        )
+        self.create_property("var_name", "y")
+        self.create_property("unit", "-")
+        self.create_property("req_min", "-inf")
+        self.create_property("req_max", "inf")
         self.create_property("minimize", False)
         self.create_property("maximize", False)
         self.create_property("show_in_legend", True)
-        self.add_combo_menu(
-            "objective_mode",
-            "Optimization role",
-            items=["Constraint only", "Minimize", "Maximize"],
-            tooltip="Use as a feasibility constraint or as an optimization objective",
-        )
+        self.create_property("objective_mode", OBJECTIVE_MODES[0])
+        self.add_input("y")
         self.set_name("y")
 
+    def fact(self) -> str:
+        low, high = (_limit(self._text(name)) for name in ("req_min", "req_max"))
+        last = _with_unit(high or low, self._text("unit"))
+        if low and high:
+            limit = tr("{low} to {high}", low=low, high=last)
+        elif low or high:
+            limit = f"\u2265 {last}" if low else f"\u2264 {last}"
+        else:
+            limit = ""
+        role = self._text("objective_mode")
+        if role in OBJECTIVE_MODES[1:]:
+            return listed((shown_value(role), limit)) if limit else shown_value(role)
+        return limit or tr("No limit")
+
     def set_property(self, name, value, push_undo=True):
-        """
-        Handle property changes with optimization objective logic.
-
-        When minimize/maximize is enabled, automatically disables the other
-        and sets bounds to (-inf, inf) since objectives don't have constraints.
-
-        Args:
-            name: Property name being changed
-            value: New property value
-            push_undo: Whether to push change to undo stack
-        """
+        """Set a property; files hold the role as a choice and as two flags."""
         super().set_property(name, value, push_undo)
-
         if name == "objective_mode":
-            self.set_property("minimize", value == "Minimize", push_undo)
-            self.set_property("maximize", value == "Maximize", push_undo)
-        elif name == "minimize" and value:
-            # Uncheck maximize
-            self.set_property("maximize", False, push_undo)
-            # Set bounds to -inf inf
-            self.set_property("req_min", "-inf", push_undo)
-            self.set_property("req_max", "inf", push_undo)
-        elif name == "maximize" and value:
-            # Uncheck minimize
-            self.set_property("minimize", False, push_undo)
-            # Set bounds to -inf inf
-            self.set_property("req_min", "-inf", push_undo)
-            self.set_property("req_max", "inf", push_undo)
-        if name in ("minimize", "maximize") and hasattr(self, "view"):
-            objective = "Constraint only"
-            if self.get_property("minimize"):
-                objective = "Minimize"
-            elif self.get_property("maximize"):
-                objective = "Maximize"
-            if self.get_property("objective_mode") != objective:
-                super().set_property("objective_mode", objective, push_undo)
+            super().set_property("minimize", value == "Minimize", push_undo)
+            super().set_property("maximize", value == "Maximize", push_undo)
+        elif name in ("minimize", "maximize"):
+            if value:
+                super().set_property("maximize" if name == "minimize" else "minimize", False, push_undo)
+            super().set_property("objective_mode", self._stored_role(), push_undo)
+
+    def after_loading(self) -> None:
+        """Older files have the role only as flags."""
+        self.model.set_property("objective_mode", self._stored_role())
+        super().after_loading()
+
+    def _stored_role(self) -> str:
+        if self.get_property("minimize"):
+            return "Minimize"
+        return "Maximize" if self.get_property("maximize") else OBJECTIVE_MODES[0]
 
 
-class IntermediateNode(BaseNode):
+class IntermediateNode(_Variable):
     """
-    Intermediate variable node for signal routing and renaming.
-
-    Acts as a pass-through node that can rename variables and change units
-    between different parts of the system graph. Useful for organizing complex
-    graphs and providing semantic meaning to intermediate calculations.
+    An intermediate variable: passes a value on, under a name of its own.
 
     Node Properties:
         - var_name: Variable name for this intermediate value
         - unit: Physical unit of the intermediate variable
+        - start: Initial guess if the variable is part of a loop; empty for 1
     """
 
     __identifier__ = "com.pfd.intermediate"
-    NODE_NAME = "Intermediate Variable"
+    NODE_NAME = stored("Intermediate Variable")
+    KIND = tr("Intermediate variable")
 
     def __init__(self) -> None:
-        """Initialize the intermediate node with pass-through ports."""
         super().__init__()
-        # Role colour — neutral gray body with slate border for
-        # pass-through/intermediate variables.
-        self.set_color(35, 35, 35)
-        self.set_property("border_color", (118, 130, 150, 255), push_undo=False)
-        self.set_property("text_color", (238, 241, 246, 255), push_undo=False)
-        self.set_port_deletion_allowed(True)
+        self.create_property("var_name", "z")
+        self.create_property("unit", "-")
+        self.create_property("start", "")
         self.add_input("z")
         self.add_output("z")
-        self.add_text_input("var_name", "Name", text="z")
-        self.add_text_input("unit", "Unit", text="-")
+        self.set_name("z")
+
+    def fact(self) -> str:
+        return unit_text(self._text("unit"))
 
 
-_SYSTEM_NODE_STYLES = {
-    "com.pfd.input": ((35, 35, 35, 255), (55, 177, 224, 255), (235, 247, 252, 255)),
-    "com.pfd.custom_block": (
-        (35, 35, 35, 255),
-        (148, 107, 220, 255),
-        (242, 238, 250, 255),
-    ),
-    "com.pfd.output": ((35, 35, 35, 255), (63, 190, 143, 255), (235, 250, 244, 255)),
-    "com.pfd.intermediate": (
-        (35, 35, 35, 255),
-        (118, 130, 150, 255),
-        (238, 241, 246, 255),
-    ),
-}
-
-_SYSTEM_NODE_TOOLTIPS = {
-    "com.pfd.input": (
-        "<b>Design Variable</b><br/>An optimizer-controlled input. "
-        "Define its engineering unit and lower/upper design bounds."
-    ),
-    "com.pfd.custom_block": (
-        "<b>Function / Discipline</b><br/>Transforms inputs into outputs using Python "
-        "or a linked Design Studio FEA, impact, or TopOpt study. Double-click to edit."
-    ),
-    "com.pfd.output": (
-        "<b>Quantity of Interest</b><br/>A model result used as a feasibility "
-        "constraint, minimization objective, or maximization objective."
-    ),
-    "com.pfd.intermediate": (
-        "<b>Intermediate Variable</b><br/>Routes and renames a value between disciplines."
-    ),
-}
+def _number(text: str) -> str:
+    """The number as a card prints it, or the text if it is none."""
+    value = read_number(text)
+    return number_text(value) if value is not None else text or "?"
 
 
-def apply_system_node_style(node) -> None:
-    """Apply role colours and refresh compact widgets after deserialization."""
-    identifier = getattr(node, "__identifier__", "")
-    style = _SYSTEM_NODE_STYLES.get(identifier)
-    if not style:
-        return
-    color, border, text = style
-    node._pylcss_dark_node_palette = (color, border, text)
-    if current_theme() == "light":
-        color, border, text = LIGHT_SYSTEM_NODE_PALETTES.get(
-            identifier,
-            ((247, 248, 250, 255), border, (52, 64, 84, 255)),
-        )
-    node.set_property("color", color, push_undo=False)
-    node.set_property("border_color", border, push_undo=False)
-    node.set_property("text_color", text, push_undo=False)
-    if identifier == "com.pfd.output" and node.has_property("objective_mode"):
-        objective = "Constraint only"
-        if node.get_property("minimize"):
-            objective = "Minimize"
-        elif node.get_property("maximize"):
-            objective = "Maximize"
-        node.set_property("objective_mode", objective, push_undo=False)
-    controls = getattr(node, "controls_widget", None)
-    if controls is not None:
-        controls.sync_all()
-    code_widget = getattr(node, "code_widget", None)
-    if code_widget is not None:
-        code_widget.refresh_summary()
-    refresh_function = getattr(node, "_refresh_function_summary", None)
-    if callable(refresh_function):
-        refresh_function()
+def _limit(text: str) -> str:
     try:
-        node.view.draw_node()
-        node.view.setToolTip(_SYSTEM_NODE_TOOLTIPS.get(identifier, ""))
-    except Exception:
-        logging.getLogger(__name__).debug(
-            "Optional UI operation failed.", exc_info=True
-        )
+        return _number(text) if text and math.isfinite(float(text)) else ""
+    except ValueError:
+        return text
+
+
+def _with_unit(text: str, unit: str) -> str:
+    return f"{text} {unit_text(unit)}".rstrip()

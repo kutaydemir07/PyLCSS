@@ -1,0 +1,135 @@
+{
+  "format": "pylcss-study",
+  "version": 1,
+  "kind": "fea",
+  "name": "NAFEMS LE10: thick plate under pressure",
+  "description": "Elliptic plate, 600 mm thick, 1 MPa on the upper face.",
+  "parts": [
+    {
+      "name": "Thick plate",
+      "geometry": {
+        "description": "Quarter of an elliptic plate with an elliptic hole, 600 mm thick.",
+        "source": "CadQuery Script",
+        "code": "# Quarter of a thick elliptic plate, NAFEMS LE10. Units: mm.\nh = 600.0\n\n\ndef layer(z):\n    plane = cq.Workplane(\"XY\").workplane(offset=z)\n    outer = plane.ellipse(3250, 2750).extrude(h / 2)\n    inner = plane.ellipse(2000, 1000).extrude(h / 2)\n    quarter = plane.rect(4000, 4000, centered=False).extrude(h / 2)\n    return outer.cut(inner).intersect(quarter)\n\n\n# Two layers leave the mid-plane line of the outer face as an edge\nresult = layer(0).union(layer(h / 2), clean=False)\n",
+        "parameters": ""
+      },
+      "material": {
+        "name": "Steel",
+        "settings": {
+          "youngs_modulus": 210000.0,
+          "poissons_ratio": 0.3
+        }
+      }
+    }
+  ],
+  "solver": {
+    "visualization": "Von Mises Stress"
+  },
+  "mesh": {
+    "element_size": 120.0
+  },
+  "supports": [
+    {
+      "name": "Symmetry plane y = 0",
+      "settings": {
+        "support_type": "Displacement",
+        "displacement_x_enabled": false,
+        "displacement_y_enabled": true,
+        "displacement_z_enabled": false
+      },
+      "selection": {
+        "description": "Cut face at y = 0",
+        "part": "Thick plate",
+        "selector_type": "Coordinate Range",
+        "range_expr": "(y < 1) & (z > 0)"
+      }
+    },
+    {
+      "name": "Symmetry plane x = 0",
+      "settings": {
+        "support_type": "Displacement",
+        "displacement_x_enabled": true,
+        "displacement_y_enabled": false,
+        "displacement_z_enabled": false
+      },
+      "selection": {
+        "description": "Cut face at x = 0",
+        "part": "Thick plate",
+        "selector_type": "Coordinate Range",
+        "range_expr": "(x < 1) & (z > 0)"
+      }
+    },
+    {
+      "name": "Outer face",
+      "settings": {
+        "support_type": "Displacement",
+        "displacement_x_enabled": true,
+        "displacement_y_enabled": true,
+        "displacement_z_enabled": false
+      },
+      "selection": {
+        "description": "Outer elliptic face",
+        "part": "Thick plate",
+        "selector_type": "Coordinate Range",
+        "range_expr": "(x > 1) & (y > 1) & (x*x/3250/3250 + y*y/2750/2750 > 0.6)"
+      }
+    },
+    {
+      "name": "Middle line of the outer face",
+      "settings": {
+        "support_type": "Displacement",
+        "displacement_x_enabled": false,
+        "displacement_y_enabled": false,
+        "displacement_z_enabled": true
+      },
+      "selection": {
+        "description": "Line at half the thickness of the outer face",
+        "part": "Thick plate",
+        "selector_type": "Coordinate Range",
+        "range_expr": "(z > 299) & (z < 301) & (x > 1) & (y > 1) & (x*x/3250/3250 + y*y/2750/2750 > 0.6)",
+        "entity_type": "Edge"
+      }
+    }
+  ],
+  "loads": [
+    {
+      "name": "Pressure 1 MPa",
+      "settings": {
+        "load_type": "Pressure",
+        "pressure": 1.0
+      },
+      "selection": {
+        "description": "Upper face",
+        "part": "Thick plate",
+        "selector_type": "Coordinate Range",
+        "range_expr": "(z > 599)"
+      }
+    }
+  ],
+  "info": {
+    "copyright": "Copyright (c) 2026 Kutay Demir.",
+    "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+    "group": "Verification",
+    "title": "NAFEMS LE10: thick plate under pressure",
+    "problem": "A quarter of a 0.6 m thick elliptic plate with an elliptic hole carries a pressure of 1 MPa. The benchmark asks for the stress σyy at point D (x = 2000, y = 0) on the loaded face.",
+    "loads": [
+      "1 MPa on the upper face",
+      "Symmetry on both cut faces, outer face fixed in X and Y, its middle line in Z"
+    ],
+    "published": [
+      "σyy at D = -5.38 MPa"
+    ],
+    "result": [
+      "-5.36 MPa with 120 mm elements, -5.52 MPa with 200 mm elements"
+    ],
+    "simplifications": [
+      "Quadratic tetrahedra (10 nodes); the benchmark was defined for hexahedra"
+    ],
+    "sources": [
+      {
+        "name": "NAFEMS LE10, test definition and results",
+        "url": "https://www.seamplex.com/fino/cases/012-nafems-le10"
+      }
+    ]
+  }
+}

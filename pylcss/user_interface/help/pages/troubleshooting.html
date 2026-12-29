@@ -1,0 +1,27 @@
+<h1>Troubleshooting</h1>
+<h2>CAE or MDAO is not installed</h2>
+<p>Run setup again and select it. In a source installation, use <code>pip install -e ".[cae]"</code> or <code>pip install -e ".[mdao]"</code>.</p>
+<h2>The solver was not found</h2>
+<p>Open CAE, choose <b>Solver programs&hellip;</b> in the main menu and enter the path of the program. If it is not installed, run setup again and tick it, or use the script described under Installation.</p>
+<h2>The mesh fails</h2>
+<ul>
+<li>Check that the element size is smaller than the smallest feature you need, and set a local size on small faces.</li>
+<li>If a thin solid is refused as a shell, read the reason in the message. Ribs and tapered walls have no single midsurface.</li>
+<li>Click the part under <b>Geometry</b> to see whether the CAD itself can be built.</li>
+</ul>
+<h2>A load or support matches no element faces</h2>
+<p>The mesh is too coarse at the selected face, or the selection no longer fits the geometry. Set a smaller element size there with <b>Add local face sizing</b>, or select the face again.</p>
+<h2>An FEA run fails or the result is far too large</h2>
+<ul>
+<li>The part can still move as a rigid body. Add supports until it cannot slide or rotate.</li>
+<li>In an assembly, use <b>Preview connections</b> to see whether the parts are joined.</li>
+<li>If a truss is refused as a mechanism, one of its joints can move freely. Add a member or a support, or use beam elements.</li>
+<li>Check the units, especially density in kg/m<sup>3</sup> and force in N.</li>
+<li>For a nonlinear run that stops early, use a smaller first increment.</li>
+</ul>
+<h2>A crash run looks wrong</h2>
+<p>Click <b>Open checks and tables</b> in the Results step. If the impactor was still moving at the end, increase <b>End time</b>. If the energy balance is off, refine the mesh. If the added mass is high, set <b>Mass scaling</b> to Automatic or enter a smaller time step.</p>
+<h2>An MDAO analysis does not start</h2>
+<p>Look at <b>Checks</b> in the settings of the model. The usual causes are a block without a connection, a function output that the code never assigns, and two variables with the same name.</p>
+<h2>PyLCSS closes unexpectedly</h2>
+<p>Look in <code>pylcss.log</code> and <code>pylcss_crash.log</code>. On Windows they are in <code>%LOCALAPPDATA%\PyLCSS\logs</code>. Include both files when you report the problem.</p>

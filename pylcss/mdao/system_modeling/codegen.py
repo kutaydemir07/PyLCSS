@@ -1,36 +1,64 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Low-level helpers shared by system and surrogate source generation."""
+"""Helpers that generate the Python code of a model."""
 
 from __future__ import annotations
 
 from collections import Counter
-import keyword
-import re
-import symtable
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 import textwrap
 from typing import Any
 
-import networkx as nx
+from pylcss.mdao.trust import file_digest
 
+from .block_order import loop_label
+from .block_properties import (
+    BLOCK_NODE,
+    INTERMEDIATE_NODE,
+    GraphCompilationError,
+    block_code,
+    is_node,
+    only_port,
+    property_value,
+    require_identifier,
+    single_source,
+    surrogate_path,
+    typed_start,
+)
+from .flow import Step
+from .function_code import unassigned_outputs
+from .loop_solver import DEFAULT_START
+from .model import resolve_surrogate_path
 from .units import UnitError, conversion_expression
 
-INPUT_NODE = "com.pfd.input"
-OUTPUT_NODE = "com.pfd.output"
-INTERMEDIATE_NODE = "com.pfd.intermediate"
-BLOCK_NODE = "com.pfd.custom_block"
-RESERVED_NAMES = {
-    "BASE_DIR",
-    "cad",
-    "joblib",
-    "np",
-    "os",
-}
+__all__ = [
+    "BodyWriter",
+    "block_function_source",
+    "cache_key",
+    "connected_value",
+    "emit_surrogate_loaders",
+    "loop_import",
+    "module_header",
+    "unbound_outputs",
+]
 
 
-class GraphCompilationError(ValueError):
-    """Raised when a graph cannot be represented as a valid Python model."""
+def module_header(generator: str) -> list[str]:
+    """Return the imports that every generated module starts with."""
+
+    return [
+        "import math",
+        "import os",
+        "import numpy as np",
+        "from pylcss.cae.studies import runtime as cad",
+        "from pylcss.mdao.system_modeling.function_block import FunctionBlock as _FunctionBlock",
+        "",
+        f"# Written by {generator}.",
+        "BASE_DIR = os.path.dirname(os.path.abspath(__file__))",
+        "",
+    ]
 
 
 def block_function_source(
@@ -39,28 +67,28 @@ def block_function_source(
     surrogate_name: str | None,
 ) -> list[str]:
     input_names = [
-        require_identifier(port.name(), f"input port on {block.name()!r}")
+        require_identifier(port.name(), f"an input of {block.name()!r}")
         for port in block.input_ports()
     ]
     output_names = [
-        require_identifier(port.name(), f"output port on {block.name()!r}")
+        require_identifier(port.name(), f"an output of {block.name()!r}")
         for port in block.output_ports()
     ]
     for direction, names in (("input", input_names), ("output", output_names)):
         duplicates = sorted(name for name, count in Counter(names).items() if count > 1)
         if duplicates:
             raise GraphCompilationError(
-                f"Block {block.name()!r} has duplicate {direction} ports: "
-                f"{', '.join(duplicates)}."
+                f"{block.name()!r} has more than one {direction} with the name {', '.join(duplicates)}."
             )
 
     lines = [f"def {function_name}({', '.join(input_names)}):"]
-    if surrogate_name is not None:
-        if not input_names or not output_names:
-            raise GraphCompilationError(
-                f"Surrogate block {block.name()!r} needs inputs and outputs."
-            )
-        lines.extend(_surrogate_body(surrogate_name, input_names, output_names))
+    if surrogate_name is not None and not (input_names and output_names):
+        raise GraphCompilationError(
+            f"The surrogate of {block.name()!r} needs inputs and outputs."
+        )
+    if surrogate_name is not None and not _has_code(block):
+        # Trained on measured data, so there is no function behind it.
+        lines.append(f"    return {surrogate_name}.predict({', '.join(input_names)})")
     else:
         user_code = block_code(block)
         lines.extend(textwrap.indent(user_code or "pass", "    ").splitlines())
@@ -68,42 +96,137 @@ def block_function_source(
             lines.append(f"    return {', '.join(output_names)}")
         else:
             lines.append("    return None")
+        lines.append(f"{function_name} = _FunctionBlock({function_name}, {block.name()!r})")
+        if surrogate_name is not None:
+            lines.append(
+                f"{function_name} = {surrogate_name}.stand_in_for({function_name})"
+            )
     try:
         compile("\n".join(lines), f"<block {block.name()}>", "exec")
     except SyntaxError as exc:
+        # The first source line is the ``def`` added above the user's code.
         raise GraphCompilationError(
-            f"Invalid code in {block.name()!r}, line {exc.lineno}: {exc.msg}."
+            f"{block.name()!r}, line {(exc.lineno or 1) - 1} of the code: {exc.msg}."
         ) from exc
     lines.append("")
     return lines
 
 
-def connection_graph(nodes: list[Any]) -> nx.DiGraph:
-    """Represent graph connections and reject invalid node references."""
+@dataclass
+class BodyWriter:
+    """Writes the calls of the blocks and remembers the name of every value."""
 
-    graph = nx.DiGraph()
-    node_by_id = {node.id: node for node in nodes}
-    if len(node_by_id) != len(nodes):
-        raise GraphCompilationError("Graph contains duplicate node identifiers.")
-    graph.add_nodes_from(node_by_id)
-    for node in nodes:
+    block_names: Mapping[str, str]
+    unique_name: Callable[[str], str]
+    cache_name: str | None = None
+    values: dict[tuple[str, str], str] = field(default_factory=dict)
+
+    def lines(self, steps: Iterable[Step], inputs: Sequence[str] = ()) -> list[str]:
+        """Write the steps; ``inputs`` are the variables that may hold many designs."""
+
+        lines: list[str] = []
+        for step in steps:
+            if step.cuts:
+                lines += self._loop_lines(step, inputs)
+            else:
+                lines += self._node_lines(step.nodes[0], self.cache_name)
+        return lines
+
+    def _node_lines(self, node: Any, cache_name: str | None = None) -> list[str]:
+        if is_node(node, INTERMEDIATE_NODE):
+            source = single_source(only_port(node.input_ports(), node, "input"), node)
+            expression = connected_value(self.values, source, node)
+            variable = self.unique_name(
+                require_identifier(
+                    property_value(node, "var_name"), f"the intermediate variable {node.name()!r}"
+                )
+            )
+            output = only_port(node.output_ports(), node, "output")
+            self.values[(node.id, output.name())] = variable
+            return [f"    {variable} = {expression}"]
+
+        function = self.block_names[node.id]
+        call = f"{function}({', '.join(self.arguments(node))})"
+        results: list[str] = []
         for port in node.output_ports():
-            for connected in port.connected_ports():
-                if connected.node().id not in node_by_id:
-                    raise GraphCompilationError(
-                        "A connection references a missing node."
-                    )
-                graph.add_edge(node.id, connected.node().id)
-    return graph
+            require_identifier(port.name(), f"an output of {node.name()!r}")
+            result = self.unique_name(f"{function}_{port.name()}")
+            results.append(result)
+            self.values[(node.id, port.name())] = result
+        lines = []
+        if cache_name is not None:
+            lines.append(f"    if {function!r} not in {cache_name}:")
+            lines.append(f"        {cache_name}[{function!r}] = {call}")
+            call = f"{cache_name}[{function!r}]"
+        lines.append(f"    {', '.join(results)} = {call}" if results else f"    {call}")
+        return lines
+
+    def _loop_lines(self, step: Step, inputs: Sequence[str]) -> list[str]:
+        """Write one iteration of the loop as a function and let the solver call it."""
+
+        starts, guesses = [], []
+        for node_id, port in step.cuts:
+            node = next(node for node in step.nodes if node.id == node_id)
+            start = typed_start(node) if is_node(node, INTERMEDIATE_NODE) else None
+            starts.append(DEFAULT_START if start is None else start)
+            require_identifier(port, f"an output of {node.name()!r}")
+            guesses.append(self.unique_name(f"{port}_guess"))
+            self.values[(node_id, port)] = guesses[-1]
+        body = [line for node in step.nodes for line in self._node_lines(node)]
+        new = [self.values[cut] for cut in step.cuts]
+        members = {node.id for node in step.nodes}
+        results = [name for (node_id, _port), name in self.values.items() if node_id in members]
+
+        one_pass = self.unique_name("_loop_pass")
+        lines = [
+            f"    def {one_pass}({', '.join(guesses)}):",
+            *(f"    {line}" for line in body),
+            f"        return {_tuple_text(new)}, {_tuple_text(results)}",
+        ]
+        call = (
+            f"_solve_loop({one_pass}, {_tuple_text(map(repr, starts))}, "
+            f"{loop_label(step.nodes)!r}, {_tuple_text(inputs)})"
+        )
+        if self.cache_name is not None:
+            key = cache_key(step, self.block_names)
+            lines = [
+                f"    if {key!r} not in {self.cache_name}:",
+                *(f"    {line}" for line in lines),
+                f"        {self.cache_name}[{key!r}] = {call}",
+            ]
+            call = f"{self.cache_name}[{key!r}]"
+        return [*lines, f"    {_tuple_text(results)} = {call}"]
+
+    def arguments(self, block: Any) -> list[str]:
+        """The values that reach the inputs of a block."""
+
+        return [
+            connected_value(self.values, single_source(port, block), block)
+            for port in block.input_ports()
+        ]
 
 
-def topological_nodes(nodes: list[Any]) -> list[Any]:
-    graph = connection_graph(nodes)
-    node_by_id = {node.id: node for node in nodes}
-    try:
-        return [node_by_id[node_id] for node_id in nx.topological_sort(graph)]
-    except nx.NetworkXUnfeasible as exc:
-        raise GraphCompilationError("Graph contains a circular dependency.") from exc
+def cache_key(step: Step, block_names: Mapping[str, str]) -> str | None:
+    """The key under which the evaluators of single outputs share the results of a step."""
+
+    first = step.nodes[0]
+    name = block_names.get(first.id)
+    if step.cuts:
+        return f"loop {name or repr(property_value(first, 'var_name'))}"
+    return name
+
+
+def loop_import(steps: Iterable[Step]) -> list[str]:
+    """Return the import that a module with loops needs."""
+
+    if not any(step.cuts for step in steps):
+        return []
+    return ["from pylcss.mdao.system_modeling.loop_solver import solve_loop as _solve_loop", ""]
+
+
+def _tuple_text(names: Iterable[str]) -> str:
+    names = list(names)
+    return f"({', '.join(names)}{',' if len(names) == 1 else ''})"
 
 
 def connected_value(
@@ -117,7 +240,7 @@ def connected_value(
         expression = values[key]
     except KeyError as exc:
         raise GraphCompilationError(
-            f"No value is available from {source_node.name()!r}.{source_port.name()}."
+            f"There is no value from {source_node.name()!r}.{source_port.name()}."
         ) from exc
 
     source_unit = property_value(source_node, "unit", "-")
@@ -128,153 +251,33 @@ def connected_value(
         raise GraphCompilationError(str(exc)) from exc
 
 
-def single_source(port: Any, node: Any) -> Any:
-    connected = list(port.connected_ports())
-    if not connected:
-        raise GraphCompilationError(
-            f"Node {node.name()!r} has an unconnected input {port.name()!r}."
-        )
-    if len(connected) > 1:
-        raise GraphCompilationError(
-            f"Node {node.name()!r} input {port.name()!r} has multiple sources."
-        )
-    return connected[0]
-
-
-def only_port(ports: list[Any], node: Any, direction: str) -> Any:
-    ports = list(ports)
-    if len(ports) != 1:
-        raise GraphCompilationError(
-            f"Node {node.name()!r} must have exactly one {direction} port."
-        )
-    return ports[0]
-
-
-def property_value(node: Any, name: str, default: Any = None) -> Any:
+def _has_code(block: Any) -> bool:
+    """Whether the block computes its outputs by itself."""
     try:
-        if hasattr(node, "has_property") and not node.has_property(name):
-            return default
-        value = node.get_property(name)
-    except (AttributeError, KeyError, RuntimeError):
-        return default
-    return default if value is None else value
-
-
-def block_code(block: Any) -> str:
-    widget = block.get_widget("code_content")
-    code = (
-        widget.get_value()
-        if widget is not None
-        else property_value(block, "code_content", "")
-    )
-    if not code:
-        code = property_value(block, "code", "")
-    return str(code or "").strip("\n")
-
-
-def require_identifier(value: Any, context: str) -> str:
-    if not isinstance(value, str) or not value:
-        raise GraphCompilationError(f"Missing Python name for {context}.")
-    if not value.isidentifier() or keyword.iskeyword(value):
-        raise GraphCompilationError(
-            f"{value!r} is not a valid Python identifier for {context}."
-        )
-    if value in RESERVED_NAMES:
-        raise GraphCompilationError(f"{value!r} is reserved and cannot name {context}.")
-    return value
-
-
-def plot_color(node: Any) -> str | None:
-    color = property_value(node, "plot_color")
-    if not color:
-        return None
-    try:
-        red, green, blue = (int(channel) for channel in tuple(color)[:3])
-    except (TypeError, ValueError):
-        return None
-    if (red, green, blue) == (0, 0, 255):
-        return None
-    if any(channel < 0 or channel > 255 for channel in (red, green, blue)):
-        return None
-    return f"#{red:02x}{green:02x}{blue:02x}"
-
-
-def as_bool(value: Any) -> bool:
-    if isinstance(value, str):
-        return value.strip().lower() in {"1", "on", "true", "yes"}
-    return bool(value)
-
-
-def safe_node_id(node_id: Any) -> str:
-    return re.sub(r"\W+", "_", str(node_id))
-
-
-def is_node(node: Any, prefix: str) -> bool:
-    return str(getattr(node, "type_", "")).startswith(prefix)
-
-
-def _surrogate_body(
-    model_name: str,
-    input_names: list[str],
-    output_names: list[str],
-) -> list[str]:
-    joined = ", ".join(input_names)
-    lines = [
-        f"    _values = [{joined}]",
-        "    if any(np.ndim(value) > 0 for value in _values):",
-        "        _matrix = np.column_stack(_values)",
-        f"        _prediction = np.asarray({model_name}.predict(_matrix))",
-        "    else:",
-        "        _matrix = np.asarray(_values).reshape(1, -1)",
-        f"        _prediction = np.asarray({model_name}.predict(_matrix))",
-        "    if _prediction.ndim < 2:",
-        # Some estimators squeeze both sample and output axes. Use the known
-        # interface to distinguish one multi-output sample from a scalar batch.
-        f"        _prediction = _prediction.reshape(len(_matrix), {len(output_names)})",
-    ]
-    if len(output_names) == 1:
-        lines.append(
-            "    return _prediction[:, 0] if len(_prediction) > 1 "
-            "else _prediction[0, 0]"
-        )
-    else:
-        items = [
-            f"_prediction[:, {index}] if len(_prediction) > 1 else "
-            f"_prediction[0, {index}]"
-            for index in range(len(output_names))
-        ]
-        lines.append(f"    return {', '.join(items)}")
-    return lines
+        return not unbound_outputs(block)
+    except GraphCompilationError:
+        return False
 
 
 def unbound_outputs(block: Any) -> list[str]:
-    """Find obviously unbound outputs without rejecting dynamic Python code."""
+    """Find outputs that the code never assigns; code that assigns them dynamically is accepted."""
 
-    source = "\n".join(block_function_source(block, "_check_block", None))
-    symbols = symtable.symtable(source, "<block>", "exec").get_children()[0]
-    bound = {
-        symbol.get_name()
-        for symbol in symbols.get_symbols()
-        if symbol.is_assigned() or symbol.is_imported() or symbol.is_parameter()
-    }
-    return sorted({port.name() for port in block.output_ports()} - bound)
-
-
-def surrogate_path(block: Any) -> str | None:
-    if not as_bool(property_value(block, "use_surrogate", False)):
-        return None
-    path = property_value(block, "surrogate_model_path")
-    if not isinstance(path, str) or not path.strip():
-        raise GraphCompilationError(
-            f"Block {block.name()!r} enables a surrogate but has no model path."
-        )
-    return path
+    block_function_source(block, "_check_block", None)  # reports names and code that are not valid
+    return unassigned_outputs(
+        block_code(block),
+        [port.name() for port in block.input_ports()],
+        [port.name() for port in block.output_ports()],
+    )
 
 
 def emit_surrogate_loaders(
     lines: list[str], blocks: list[Any], *, exclude: set[str] | None = None
 ) -> dict[str, str]:
-    """Emit shared runtime loading calls for enabled surrogate blocks."""
+    """Write the calls that load the surrogates of the blocks.
+
+    The file digest makes a retrained file a new model and lets the loader refuse
+    a file that was exchanged after the build.
+    """
 
     selected = [
         (block, surrogate_path(block))
@@ -287,39 +290,27 @@ def emit_surrogate_loaders(
     lines.extend(
         [
             "from pylcss.mdao.system_modeling.model import load_surrogate",
+            "from pylcss.mdao.system_modeling.surrogate_block import SurrogateBlock",
             "",
         ]
     )
     names = {}
-    for block, path in selected:
-        name = f"_surrogate_{safe_node_id(block.id)}"
-        lines.append(f"{name} = load_surrogate({path!r}, BASE_DIR)")
+    for number, (block, path) in enumerate(selected, start=1):
+        name = f"_surrogate_{number}"
+        digest = file_digest(resolve_surrogate_path(path))
+        ports = (
+            [port.name() for port in block.input_ports()],
+            [port.name() for port in block.output_ports()],
+        )
+        lines.extend(
+            [
+                f"{name} = SurrogateBlock(",
+                f"    load_surrogate({path!r}, BASE_DIR, {digest!r}, {ports!r}),",
+                f"    {path!r},",
+                f"    {len(ports[1])},",
+                ")",
+            ]
+        )
         names[block.id] = name
     lines.append("")
     return names
-
-
-__all__ = [
-    "BLOCK_NODE",
-    "INPUT_NODE",
-    "INTERMEDIATE_NODE",
-    "OUTPUT_NODE",
-    "RESERVED_NAMES",
-    "GraphCompilationError",
-    "as_bool",
-    "block_code",
-    "block_function_source",
-    "connected_value",
-    "connection_graph",
-    "emit_surrogate_loaders",
-    "is_node",
-    "only_port",
-    "plot_color",
-    "property_value",
-    "require_identifier",
-    "safe_node_id",
-    "single_source",
-    "surrogate_path",
-    "topological_nodes",
-    "unbound_outputs",
-]

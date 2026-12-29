@@ -1,11 +1,14 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Shared design-problem definition for MDAO analysis and optimization."""
+"""The design problem that all MDAO analyses work on."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+import copy
+import hashlib
+import json
 import logging
 import math
 import keyword
@@ -13,39 +16,61 @@ from typing import Any
 
 import numpy as np
 
-from .system_modeling.units import (
-    is_specified_unit,
-    units_compatible,
-)
+from .batch import batch_evaluator_for
+from .steps import nearest_step
+from .system_modeling.model import SystemModel
+from .system_modeling.units import check_unit
 
 logger = logging.getLogger(__name__)
 
 
 class ModelEvaluationError(RuntimeError):
-    """Raised when every sampled model evaluation fails."""
+    """Raised when no design of a matrix can be calculated."""
 
 
 class DesignProblem:
-    """Design variables, requirements, samples, and an executable model."""
+    """Design variables, fixed inputs, requirements and the model that connects them."""
 
-    def __init__(self, name: str, sample_size: int = 300) -> None:
+    def __init__(self, name: str) -> None:
         if not isinstance(name, str) or not name.strip():
             raise ValueError("Problem name must be a non-empty string.")
-        if not isinstance(sample_size, int) or isinstance(sample_size, bool):
-            raise TypeError("sample_size must be an integer.")
-        if sample_size <= 0:
-            raise ValueError(f"sample_size must be positive, got {sample_size}.")
 
         self.name = name.strip()
-        self.sample_size = sample_size
         self.design_variables: list[dict[str, Any]] = []
-        self.parameters: list[dict[str, Any]] = []
+        self.parameters: list[dict[str, Any]] = []  # inputs with a fixed value
         self.quantities_of_interest: list[dict[str, Any]] = []
-        self.samples: dict[str, np.ndarray] = {}
-        self.results: dict[str, np.ndarray] = {}
         self.system_model: Callable[..., Mapping[str, Any]] | None = None
         self.system_code: str | None = None
         self.requirement_sets: dict[str, dict[str, dict[str, float]]] = {}
+
+    @classmethod
+    def from_model(cls, model: SystemModel) -> DesignProblem:
+        """The problem that the blocks describe. An input without a range has a fixed value."""
+        problem = cls(model.name)
+        problem.set_system_model(model.system_function)
+        if model.source_code:
+            problem.set_system_code(model.source_code)
+        for item in model.inputs:
+            name, unit = item["name"], item.get("unit", "-")
+            if float(item["min"]) == float(item["max"]):
+                problem.add_parameter(name, unit, item["min"])
+            else:
+                problem.add_design_variable(name, unit, item["min"], item["max"], item.get("step"),
+                                            label=item.get("label", ""))
+        for item in model.outputs:
+            problem.add_quantity_of_interest(
+                item["name"],
+                item.get("unit", "-"),
+                item["req_min"],
+                item["req_max"],
+                minimize=item.get("minimize", False),
+                maximize=item.get("maximize", False),
+                weight=item.get("weight", 1.0),
+                display_name=item.get("display_name"),
+                label=item.get("label", ""),
+                show_in_legend=item.get("show_in_legend", True),
+            )
+        return problem
 
     def add_design_variable(
         self,
@@ -53,20 +78,24 @@ class DesignProblem:
         unit: str,
         min_val: int | float | str,
         max_val: int | float | str,
+        step: float | None = None,
+        label: str = "",
     ) -> None:
+        """Add an input that the analyses may change; ``step`` see :mod:`pylcss.mdao.steps`.
+
+        ``label`` is what the block of the input is called, if that says more than its name.
+        """
         self._ensure_unique_input(name)
         lower, upper = _bounds(min_val, max_val, f"design variable {name!r}")
         _validate_unit(unit)
-        self.design_variables.append(
-            {
-                "name": name,
-                "unit": unit,
-                "min": lower,
-                "max": upper,
-                "type": "continuous",
-                "granularity": 1.0,
-            }
-        )
+        if step is not None and _finite_float(step, f"step of {name!r}") <= 0:
+            raise ValueError(f"The step of {name!r} must be positive, got {step!r}.")
+        variable = {"name": name, "unit": unit, "min": lower, "max": upper}
+        if step is not None:
+            variable["step"] = float(step)
+        if label:
+            variable["label"] = label
+        self.design_variables.append(variable)
 
     def add_parameter(
         self,
@@ -91,10 +120,11 @@ class DesignProblem:
         weight: float = 1.0,
         display_name: str | None = None,
         show_in_legend: bool = True,
+        label: str = "",
     ) -> None:
         _validate_name(name, "quantity of interest")
         if name in {item["name"] for item in self.quantities_of_interest}:
-            raise ValueError(f"Duplicate quantity of interest: {name!r}.")
+            raise ValueError(f"Two quantities of interest have the same name: {name!r}.")
         if minimize and maximize:
             raise ValueError(f"{name!r} cannot be minimized and maximized.")
         # Infinite requirement limits express one-sided or unconstrained
@@ -114,6 +144,7 @@ class DesignProblem:
             {
                 "name": name,
                 "display_name": display_name or name,
+                **({"label": label} if label else {}),
                 "unit": unit,
                 "min": lower,
                 "max": upper,
@@ -135,7 +166,7 @@ class DesignProblem:
         unknown = set(overrides) - known_outputs
         if unknown:
             raise ValueError(
-                f"Requirement set {name!r} references unknown outputs: "
+                f"Requirement set {name!r} uses unknown quantities of interest: "
                 f"{', '.join(sorted(unknown))}."
             )
         self.requirement_sets[name.strip()] = {
@@ -155,7 +186,7 @@ class DesignProblem:
         model: Callable[..., Mapping[str, Any]],
     ) -> None:
         if not callable(model):
-            raise TypeError("System model must be callable.")
+            raise TypeError("The system model must be callable.")
         self.system_model = model
 
     def set_system_code(self, code: str) -> None:
@@ -163,73 +194,18 @@ class DesignProblem:
             raise TypeError("System code must be a string.")
         self.system_code = code
 
-    def generate_samples(
-        self,
-        rng: np.random.Generator | None = None,
-    ) -> None:
-        """Generate independent uniform samples for all design variables."""
+    def allowed_values(self, x_matrix: np.ndarray) -> np.ndarray:
+        """Move the design variables that have a step to their nearest allowed values.
 
-        generator = rng or np.random.default_rng()
-        self.samples = {
-            variable["name"]: generator.uniform(
-                variable["min"],
-                variable["max"],
-                self.sample_size,
-            )
-            for variable in self.design_variables
-        }
-        for parameter in self.parameters:
-            self.samples[parameter["name"]] = np.full(
-                self.sample_size,
-                parameter["value"],
-                dtype=float,
-            )
-
-    def evaluate(self) -> None:
-        """Evaluate generated samples, retaining NaN for isolated bad rows."""
-
-        model = self._require_model()
-        expected_inputs = {
-            item["name"] for item in self.design_variables + self.parameters
-        }
-        missing = expected_inputs - self.samples.keys()
-        if missing:
-            raise ValueError(
-                f"Generate or provide samples for: {', '.join(sorted(missing))}."
-            )
-
-        rows: list[dict[str, Any]] = []
-        failures: list[tuple[int, Exception]] = []
-        for index in range(self.sample_size):
-            row_input = {name: values[index] for name, values in self.samples.items()}
-            try:
-                result = model(**row_input)
-                if not isinstance(result, Mapping):
-                    raise TypeError("Model result is not a mapping.")
-                rows.append(dict(result))
-            except Exception as exc:
-                failures.append((index, exc))
-                rows.append({})
-
-        if len(failures) == self.sample_size:
-            first_index, first_error = failures[0]
-            raise ModelEvaluationError(
-                f"All {self.sample_size} model evaluations failed; "
-                f"row {first_index}: {first_error}"
-            ) from first_error
-        if failures:
-            logger.warning(
-                "%d of %d model evaluations failed; failed rows contain NaN.",
-                len(failures),
-                self.sample_size,
-            )
-
-        output_names = {item["name"] for item in self.quantities_of_interest}
-        output_names.update(key for row in rows for key in row)
-        self.results = {
-            name: np.asarray([row.get(name, np.nan) for row in rows])
-            for name in sorted(output_names)
-        }
+        ``x_matrix`` has one row for each design variable, as in :meth:`evaluate_matrix`.
+        """
+        if not any(item.get("step") for item in self.design_variables):
+            return x_matrix
+        allowed = np.array(x_matrix, dtype=float)
+        for row, item in zip(allowed, self.design_variables, strict=True):
+            if item.get("step"):
+                row[...] = nearest_step(row, item["min"], item["max"], item["step"])
+        return allowed
 
     def evaluate_matrix(self, x_matrix: np.ndarray) -> np.ndarray:
         """Evaluate a ``(design_variables, samples)`` input matrix."""
@@ -259,72 +235,73 @@ class DesignProblem:
                 parameter["value"],
             )
 
-        try:
-            vector_result = model(**inputs)
-            return _result_matrix(vector_result, output_names, sample_count)
-        except Exception as vector_error:
-            logger.debug(
-                "Vectorized evaluation failed; using scalar fallback.",
-                exc_info=True,
+        result = batch_evaluator_for(model).evaluate(
+            inputs, output_names, sample_count
+        )
+        if len(result.errors) == sample_count:
+            raise ModelEvaluationError(
+                f"All {sample_count} model evaluations failed; "
+                f"first design: {result.errors[0]}"
             )
-            result = np.full((len(output_names), sample_count), np.nan)
-            failures = 0
-            for column in range(sample_count):
-                row_input = {name: values[column] for name, values in inputs.items()}
-                try:
-                    row = model(**row_input)
-                    if not isinstance(row, Mapping):
-                        raise TypeError("Model result is not a mapping.")
-                    result[:, column] = _result_matrix(row, output_names, 1)[:, 0]
-                except Exception:
-                    failures += 1
-            if failures == sample_count:
-                raise ModelEvaluationError(
-                    f"All {sample_count} model evaluations failed after "
-                    f"vectorized evaluation failed: {vector_error}"
-                ) from vector_error
-            if failures:
-                logger.warning(
-                    "%d of %d scalar fallback evaluations failed after: %s",
-                    failures,
-                    sample_count,
-                    vector_error,
-                )
-            return result
+        if result.errors:
+            first = min(result.errors)
+            logger.warning(
+                "%d of %d model evaluations failed; design %d: %s",
+                len(result.errors),
+                sample_count,
+                first,
+                result.errors[first],
+            )
+        return result.values
+
+    def fingerprint(self) -> str:
+        """Identify the model, bounds, and requirements a result was made from.
+
+        Two equal fingerprints mean that a stored result still belongs to this
+        problem. Plot settings and names shown to the user do not count.
+        """
+        state = {
+            "model": self.system_code or f"callable-{id(self.system_model)}",
+            "variables": [
+                [item["name"], item["unit"], repr(float(item["min"])), repr(float(item["max"]))]
+                + ([repr(item["step"])] if item.get("step") else [])
+                for item in self.design_variables
+            ],
+            "parameters": [
+                [item["name"], repr(item["value"])] for item in self.parameters
+            ],
+            "outputs": [
+                [
+                    item["name"],
+                    item["unit"],
+                    repr(float(item["min"])),
+                    repr(float(item["max"])),
+                    bool(item.get("minimize")),
+                    bool(item.get("maximize")),
+                ]
+                for item in self.quantities_of_interest
+            ],
+        }
+        return hashlib.sha256(
+            json.dumps(state, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+
+    def model_fingerprint(self) -> str:
+        """Identify only the model and its inputs, ignoring requirement limits."""
+        clone = copy.copy(self)
+        clone.quantities_of_interest = []
+        return clone.fingerprint()
 
     def _ensure_unique_input(self, name: str) -> None:
-        _validate_name(name, "model input")
+        _validate_name(name, "design variable")
         existing = {item["name"] for item in self.design_variables + self.parameters}
         if name in existing:
-            raise ValueError(f"Duplicate model input: {name!r}.")
+            raise ValueError(f"Two design variables have the same name: {name!r}.")
 
     def _require_model(self) -> Callable[..., Mapping[str, Any]]:
         if self.system_model is None:
-            raise ValueError("System model is not set.")
+            raise ValueError("The problem has no system model.")
         return self.system_model
-
-
-def _result_matrix(
-    result: Mapping[str, Any],
-    output_names: list[str],
-    sample_count: int,
-) -> np.ndarray:
-    if not isinstance(result, Mapping):
-        raise TypeError("Model result is not a mapping.")
-    matrix = np.full((len(output_names), sample_count), np.nan)
-    for index, name in enumerate(output_names):
-        if name not in result:
-            continue
-        values = np.asarray(result[name])
-        if values.ndim == 0:
-            matrix[index, :] = values.item()
-        elif values.size == sample_count:
-            matrix[index, :] = values.reshape(sample_count)
-        else:
-            raise ValueError(
-                f"Output {name!r} has {values.size} values; expected {sample_count}."
-            )
-    return matrix
 
 
 def _validate_name(name: str, kind: str) -> None:
@@ -376,8 +353,7 @@ def _bounds(
 def _validate_unit(unit: str) -> None:
     if not isinstance(unit, str):
         raise TypeError("Unit must be a string.")
-    if is_specified_unit(unit):
-        units_compatible(unit, unit)
+    check_unit(unit)
 
 
 __all__ = ["DesignProblem", "ModelEvaluationError"]

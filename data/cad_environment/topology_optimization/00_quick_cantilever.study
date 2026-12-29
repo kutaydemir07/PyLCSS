@@ -2,32 +2,37 @@
   "format": "pylcss-study",
   "version": 1,
   "kind": "topopt",
-  "name": "Quick Start: Cantilever Block",
-  "description": "Small, fast cantilever: a first check that topology optimisation works.",
+  "name": "Quick start: cantilever block",
+  "description": "Small cantilever block to learn the workflow of a topology optimization.",
   "parts": [
     {
       "name": "Block",
       "geometry": {
-        "description": "100 x 40 x 20 mm block."
+        "description": "100 x 20 x 40 mm block.",
+        "width_y": 20.0,
+        "height_z": 40.0
       },
       "material": {
-        "name": "Structural Steel",
-        "settings": {}
+        "name": "Structural steel",
+        "settings": {
+          "preset": "Steel (Structural)",
+          "yield_strength": 250.0
+        }
       }
     }
   ],
   "solver": {
     "cad_export_filename": "quick_cantilever_optimized.step",
     "non_design_enabled": true,
-    "non_design_regions": "[{\"name\": \"Clamp pad\", \"face_indices\": [0], \"thickness_mm\": 5.0, \"face_signatures\": [{\"type\": \"PLANE\", \"area\": 800.0, \"center\": [-50.0, 0.0, 0.0]}]}, {\"name\": \"Load pad\", \"face_indices\": [1], \"thickness_mm\": 5.0, \"face_signatures\": [{\"type\": \"PLANE\", \"area\": 800.0, \"center\": [50.0, 0.0, 0.0]}]}]",
+    "non_design_regions": "[{\"name\": \"Clamp pad\", \"face_indices\": [0], \"thickness_mm\": 6.0, \"face_signatures\": [{\"type\": \"PLANE\", \"area\": 800.0, \"center\": [-50.0, 0.0, 0.0]}]}, {\"name\": \"Load pad\", \"face_indices\": [1], \"thickness_mm\": 6.0, \"face_signatures\": [{\"type\": \"PLANE\", \"area\": 800.0, \"center\": [50.0, 0.0, 0.0]}]}]",
     "topology_minimum_solid_size_mm": 6.0,
-    "volfrac": 0.25,
-    "voxel_size": 1.5,
-    "symmetry_axes": "Z"
+    "volfrac": 0.3,
+    "voxel_size": 1.25,
+    "symmetry_axes": "Y"
   },
   "supports": [
     {
-      "name": "Clamped End",
+      "name": "Clamped end",
       "settings": {},
       "selection": {
         "description": "Face at x = -50 mm",
@@ -39,8 +44,11 @@
   ],
   "loads": [
     {
-      "name": "Tip Load 1 kN Down",
-      "settings": {},
+      "name": "Tip load 1 kN down",
+      "settings": {
+        "force_y": 0.0,
+        "force_z": -1000.0
+      },
       "selection": {
         "description": "Face at x = +50 mm",
         "part": "Block",
@@ -52,27 +60,26 @@
   "info": {
     "copyright": "Copyright (c) 2026 Kutay Demir.",
     "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
-    "title": "Quick Start: Cantilever Block",
-    "purpose": "A cantilever block clamped at one end and loaded at the other; the fastest TopOpt example.",
-    "engineering_decision": "Find the stiffest layout with 25 % of the material.",
-    "baseline": "One face is clamped, 1 kN acts on the opposite face, and both end pads are preserved. The volume limit is 40%.",
+    "group": "Getting started",
+    "title": "Quick start: cantilever block",
+    "problem": "A steel block of 100 x 20 x 40 mm is clamped at one end and loaded at the other. Find the stiffest shape with 30% of the material. Use this small example to learn the workflow.",
+    "loads": [
+      "Left end face fixed",
+      "1 kN downward on the right end face"
+    ],
     "design_variables": [
-      "Material fraction (25 %, pads included)",
-      "Minimum member size (6 mm on 1.5 mm voxels)",
-      "Mirror symmetry about the mid-plane (Z)"
+      "Volume fraction 30%, including the two 6 mm end pads that stay solid",
+      "Minimum member size 6 mm, elements of 1.25 mm"
     ],
-    "load_cases": [
-      "Left end face fixed; 1 kN downward on the right end face."
+    "limits": [
+      "Minimum compliance (highest stiffness) for the given material"
     ],
-    "fidelity": "Linear-elastic SIMP compliance optimisation on about 17,000 voxels of 1.67 mm.",
-    "visual_target": "A connected bending load path between the preserved end pads.",
-    "workflow": [
-      "Run the optimisation.",
-      "Review the recovered surface, build CAD, and run independent FEA before exporting STEP."
+    "result": [
+      "0.19 kg, converged after 43 iterations in about 10 seconds",
+      "Maximum displacement 0.07 mm"
     ],
-    "acceptance_criteria": [
-      "Branched 3D frame from the clamp to the load pad, no closed thin-walled box.",
-      "Final material fraction within 1 % of 25 %."
+    "simplifications": [
+      "Linear elastic, no stress limit"
     ]
   }
 }

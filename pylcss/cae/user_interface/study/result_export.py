@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Portable JSON/HDF5 payloads of solved FEA, crash and topology results."""
+"""Export of FEA, crash and topology results as JSON or HDF5."""
 
 from __future__ import annotations
 
@@ -15,30 +15,30 @@ __all__ = ["simulation_export_payload", "topopt_export_payload", "validate_expor
 
 
 def validate_exportable_result(result: dict) -> None:
-    """Fast O(1) check before opening a file dialog or starting export work."""
+    """Whether there is anything to export."""
     if not isinstance(result, dict):
-        raise ValueError("The study has no exportable result.")
+        raise ValueError("The study has no result to export.")
     if result.get("type") == "topopt_voxel":
         raw_density = result.get("density")
         density = np.asarray(raw_density) if raw_density is not None else np.empty(0)
         if density.ndim != 3 or density.size == 0:
-            raise ValueError("The topology result has no 3-D density field to export.")
+            raise ValueError("The topology result has no density field to export.")
         return
     mesh = result.get("mesh")
     if mesh is None:
-        raise ValueError("The result has no exportable simulation mesh.")
+        raise ValueError("The result has no mesh to export.")
     if not hasattr(mesh, "p") or not hasattr(mesh, "t"):
         raise ValueError(
-            "Only scikit-fem style simulation meshes are supported for export."
+            "This kind of mesh cannot be exported."
         )
 
 
 def topopt_export_payload(study_name: str, result: dict, *, include_json: bool = True):
-    """Create portable JSON/HDF5 data for a structured voxel result."""
+    """Return the data of a topology result for the export."""
 
     density = np.asarray(result.get("density"), dtype=float)
     if density.ndim != 3 or density.size == 0:
-        raise ValueError("The topology result has no 3-D density field to export.")
+        raise ValueError("The topology result has no density field to export.")
 
     node_name = study_name or "topology_optimization"
     metadata = {
@@ -65,9 +65,6 @@ def topopt_export_payload(study_name: str, result: dict, *, include_json: bool =
         "density_equivalent_mass",
         "recovered_design_volume",
         "recovered_design_mass",
-        "recovered_assembly_volume",
-        "recovered_assembly_mass",
-        "assembly_hardware_volume",
         "recovery_volume_delta_pct",
         "iterations",
         "max_iterations",
@@ -82,15 +79,11 @@ def topopt_export_payload(study_name: str, result: dict, *, include_json: bool =
 
     fields = {"density": density.tolist()} if include_json else {}
     hdf5_datasets = {"voxel/density": density}
-    for key in ("design_density", "design_domain"):
-        value = result.get(key)
-        if value is None:
-            continue
-        arr = np.asarray(value)
-        if arr.shape == density.shape:
-            if include_json:
-                fields[key] = arr.tolist()
-            hdf5_datasets[f"voxel/{key}"] = arr
+    design_domain = np.asarray(result.get("design_domain"))
+    if design_domain.shape == density.shape:
+        if include_json:
+            fields["design_domain"] = design_domain.tolist()
+        hdf5_datasets["voxel/design_domain"] = design_domain
 
     history = {}
     for key in (
@@ -140,24 +133,24 @@ def topopt_export_payload(study_name: str, result: dict, *, include_json: bool =
     return json_payload, hdf5_datasets, metadata
 
 def simulation_export_payload(study_name: str, result: dict, *, include_json: bool = True):
-    """Create portable JSON/HDF5 payloads from a cached simulation result."""
+    """Return the data of a result for the export."""
 
     if not isinstance(result, dict):
-        raise ValueError("The study has no exportable result.")
+        raise ValueError("The study has no result to export.")
     if result.get("type") == "topopt_voxel":
         return topopt_export_payload(study_name, result, include_json=include_json)
     if result.get("mesh") is None:
-        raise ValueError("The result has no exportable simulation mesh.")
+        raise ValueError("The result has no mesh to export.")
 
     mesh = result["mesh"]
     if not hasattr(mesh, "p") or not hasattr(mesh, "t"):
         raise ValueError(
-            "Only scikit-fem style simulation meshes are supported for export."
+            "This kind of mesh cannot be exported."
         )
 
     points = np.asarray(mesh.p.T, dtype=float)
     if points.ndim != 2:
-        raise ValueError("Invalid mesh point array.")
+        raise ValueError("The node coordinates of the mesh are not valid.")
     if points.shape[1] == 2:
         points = np.column_stack([points, np.zeros(len(points))])
 
@@ -169,7 +162,7 @@ def simulation_export_payload(study_name: str, result: dict, *, include_json: bo
     )
     cells = np.asarray(connectivity.T, dtype=int)
     if cells.ndim != 2:
-        raise ValueError("Invalid mesh connectivity array.")
+        raise ValueError("The element connectivity of the mesh is not valid.")
 
     n_points = points.shape[0]
     n_cells = cells.shape[0]
@@ -230,7 +223,8 @@ def simulation_export_payload(study_name: str, result: dict, *, include_json: bo
             displacement_vec = displacement[:, :3]
 
     if displacement_vec is not None:
-        field = "mode_shape" if result.get("type") == "modal" else "displacement"
+        mode_shape = result.get("type") == "modal" or result.get("active_mode") is not None
+        field = "mode_shape" if mode_shape else "displacement"
         point_data[field] = displacement_vec
         point_data[f"{field}_magnitude"] = np.linalg.norm(
             displacement_vec, axis=1
@@ -248,7 +242,7 @@ def simulation_export_payload(study_name: str, result: dict, *, include_json: bo
         elif stress.ndim == 1 and stress.size == n_cells:
             cell_data["stress"] = stress
     for key in ("stress_tensor", "strain_tensor", "nodal_force", "equiv_strain",
-                "stress_error_pct", "safety_factor", "ener_nodal", "contact_pressure_mpa", "contact_opening_mm"):
+                "stress_error_pct", "safety_factor", "ener_nodal", "contact_pressure_mpa", "contact_opening_mm", "beam_forces"):
         values = _as_numeric_array(result.get(key))
         if values is not None and values.ndim > 0 and values.shape[0] == n_points:
             point_data[key] = values
@@ -259,14 +253,6 @@ def simulation_export_payload(study_name: str, result: dict, *, include_json: bo
             cell_data["density"] = density
         elif density.ndim == 1 and density.size == n_points:
             point_data["density"] = density
-
-    design_density = _as_numeric_array(result.get("design_density"))
-    if (
-        design_density is not None
-        and design_density.ndim == 1
-        and design_density.size == n_cells
-    ):
-        cell_data["design_density"] = design_density
 
     element_stress = _as_numeric_array(result.get("element_stress"))
     if (
@@ -306,47 +292,13 @@ def simulation_export_payload(study_name: str, result: dict, *, include_json: bo
         if arr is not None:
             history[key] = arr
 
-    histories = result.get("histories")
-    if isinstance(histories, dict):
-        raw_hist = histories.get("raw")
-        proc_hist = histories.get("processed")
-        if isinstance(raw_hist, dict):
-            for ch_name, ch_val in raw_hist.items():
-                arr = _as_numeric_array(ch_val)
-                if arr is not None and arr.size:
-                    history[f"raw/{ch_name}"] = arr
-        if isinstance(proc_hist, dict):
-            for ch_name, ch_val in proc_hist.items():
-                arr = _as_numeric_array(ch_val)
-                if arr is not None and arr.size:
-                    history[f"processed/{ch_name}"] = arr
-            # Expose canonical top-level channels for spreadsheet/HDF5 users.
-            for top_key in (
-                "time_ms",
-                "crush_displacement_mm",
-                "rigid_wall_force_kN",
-                "acceleration_g",
-                "rigid_wall_velocity_m_s",
-                "moving_body_velocity_m_s",
-                "kinetic_energy_kj",
-                "internal_energy_kj",
-                "total_energy_kj",
-                "hourglass_energy_kj",
-                "contact_energy_kj",
-                "timestep_ms",
-                "mass_kg",
-                "added_mass_kg",
-                "added_mass_pct",
-                "plastic_work_kj",
-            ):
-                arr = _as_numeric_array(proc_hist.get(top_key))
-                if arr is not None and arr.size:
-                    history.setdefault(top_key, arr)
-    elif isinstance(result.get("time_history"), dict):
-        for ch_name, ch_val in result["time_history"].items():
-            arr = _as_numeric_array(ch_val)
-            if arr is not None and arr.size:
-                history.setdefault(str(ch_name), arr)
+    crash = result.get("histories") or {}
+    signals = {kind: crash.get(kind) or {} for kind in ("raw", "processed")}
+    for kind, channels in signals.items():
+        history.update({f"{kind}/{name}": np.asarray(values, dtype=float) for name, values in channels.items()})
+    # Each channel once more by its plain name: the filtered signal if there is one.
+    for name, values in {**signals["raw"], **signals["processed"]}.items():
+        history.setdefault(name, np.asarray(values, dtype=float))
 
     topopt_shape = result.get("recovered_shape")
     if isinstance(topopt_shape, dict):
@@ -372,6 +324,8 @@ def simulation_export_payload(study_name: str, result: dict, *, include_json: bo
     for key in ("load_case", "stress_location", "structural_elements", "peak_stress_case", "peak_displacement_case"):
         if result.get(key) is not None:
             metadata[key] = str(result[key])
+    for key, place in (result.get("peak_increments") or {}).items():
+        metadata[f"{key}_at"] = str(place.get("label") or "")
     if result.get("is_envelope"):
         metadata["envelope_cases"] = list(result["envelope_cases"])
     if result.get("type") == "modal":
@@ -436,10 +390,6 @@ def simulation_export_payload(study_name: str, result: dict, *, include_json: bo
     if isinstance(crash_quality, dict):
         if crash_quality.get("status"):
             metadata["quality_status"] = str(crash_quality["status"])
-        if crash_quality.get("numerical_status"):
-            metadata["numerical_quality_status"] = str(crash_quality["numerical_status"])
-        if crash_quality.get("physical_validation_status"):
-            metadata["physical_validation_status"] = str(crash_quality["physical_validation_status"])
 
     json_payload = {
         "metadata": metadata,
@@ -457,7 +407,7 @@ def simulation_export_payload(study_name: str, result: dict, *, include_json: bo
         json_payload["tie_diagnostics"] = diagnostics
     if "scoped_responses" in result:
         json_payload["scoped_responses"] = result["scoped_responses"]
-    for key in ("mesh_comparison", "mesh_convergence", "cad_verification"):
+    for key in ("mesh_convergence", "cad_verification"):
         if isinstance(result.get(key), dict):
             json_payload[key] = result[key]
     if include_json:
@@ -507,7 +457,7 @@ def simulation_export_payload(study_name: str, result: dict, *, include_json: bo
             json.dumps(json_payload["scoped_responses"], ensure_ascii=False, allow_nan=False).encode("utf-8"),
             dtype=np.uint8,
         )
-    for key in ("mesh_comparison", "mesh_convergence", "cad_verification"):
+    for key in ("mesh_convergence", "cad_verification"):
         if key in json_payload:
             hdf5_datasets[f"verification/{key}_json"] = np.frombuffer(
                 json.dumps(json_payload[key], ensure_ascii=False, allow_nan=False).encode("utf-8"),

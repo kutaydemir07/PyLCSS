@@ -2,3 +2,8 @@
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 # Auto detect text files and perform LF normalization
 * text=auto
+# Updates download the source archive of GitHub, which does not need the setup program.
+PyLCSS-*-Setup-x64.exe export-ignore
+PyLCSS-*.run binary export-ignore
+# Programs for Linux and macOS, also when they are checked out on Windows
+*.sh text eol=lf

@@ -1,0 +1,13 @@
+<h1>Selecting faces</h1>
+<p>Supports, loads and other conditions act on faces, edges or vertices listed under <b>Applies to</b>. There are two ways to choose them.</p>
+<h2>Picked</h2>
+<ol>
+<li>Click <b>Select in viewer</b>.</li>
+<li>Click a face. <kbd>Ctrl</kbd>+click adds or removes one, <kbd>Shift</kbd>+click removes one.</li>
+<li>Click <b>Done</b> in the bar over the 3D view.</li>
+</ol>
+<h2>Rule</h2>
+<p>A rule finds the faces again each time the geometry is rebuilt. It can select by direction, nearest point, box, coordinate range, index, tag, expression or mesh condition. Prefer a rule when dimensions will change in an optimization or in MDAO. A rule by index is less reliable, because the faces can be renumbered when the CAD is rebuilt.</p>
+<p>The panel shows how many faces are selected, so check that number after a geometry change.</p>
+<h2>Named selections</h2>
+<p>Under <b>Named selections</b> you can save a selection and use it for other supports, loads and mesh sizes, or to protect faces during shape optimization.</p>

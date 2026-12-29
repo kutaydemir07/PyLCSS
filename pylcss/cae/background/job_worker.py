@@ -1,0 +1,85 @@
+# Copyright (c) 2026 Kutay Demir.
+# Licensed under the PolyForm Shield License 1.0.0. See LICENSE.
+"""The program of a job process: ``python -m pylcss.cae.background.job_worker``.
+
+It reads the folder of each job from its standard input, one per line.
+"""
+
+from __future__ import annotations
+
+import gc
+import inspect
+import json
+import logging
+import os
+import sys
+import traceback
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+from .job_files import JobFolder
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    if "--prepare" in sys.argv[1:]:
+        _load_solvers()
+    for line in sys.stdin:
+        run_job_of(JobFolder(json.loads(line)))
+        gc.collect()
+
+
+def run_job_of(folder: JobFolder) -> None:
+    """Run one job and write its result or its error."""
+    with _output_to(folder.log):
+        try:
+            function, arguments = folder.read_job()
+            folder.write_result(function(*arguments, **_callbacks(function, folder)))
+        except Exception as error:
+            traceback.print_exc()
+            folder.write_error(error)
+    folder.mark_finished()
+
+
+def _callbacks(function: Callable[..., Any], folder: JobFolder) -> dict[str, Any]:
+    """The callbacks that the function takes."""
+    def report(payload: dict[str, Any], _density: Any, step: int, total: int) -> None:
+        folder.report(payload, step, total)
+
+    offered = {"progress_callback": report, "stop_callback": folder.stop_asked}
+    return {name: offered[name] for name in offered if name in inspect.signature(function).parameters}
+
+
+@contextmanager
+def _output_to(log: Path) -> Iterator[None]:
+    """Write the output of this process, also that of the CAD and solver libraries, to a file."""
+    def flush() -> None:
+        sys.stdout.flush()
+        sys.stderr.flush()
+
+    flush()
+    saved = os.dup(1), os.dup(2)
+    try:
+        with log.open("wb") as stream:
+            os.dup2(stream.fileno(), 1)
+            os.dup2(stream.fileno(), 2)
+        yield
+    finally:
+        flush()
+        for number, one in enumerate(saved, 1):
+            os.dup2(one, number)
+            os.close(one)
+
+
+def _load_solvers() -> None:
+    from pylcss.cae.background import cad_jobs, export_jobs, optimization_jobs  # noqa: F401
+    from pylcss.cae.design_studio.topology_optimization.integration import topology_settings  # noqa: F401
+    from pylcss.cae.design_studio.topology_optimization.optimization import matrix_free
+
+    matrix_free.prepare_kernels()
+
+
+if __name__ == "__main__":
+    main()

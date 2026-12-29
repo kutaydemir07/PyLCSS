@@ -1,0 +1,79 @@
+{
+  "format": "pylcss-study",
+  "version": 1,
+  "kind": "topopt",
+  "name": "Quick start: lattice cantilever",
+  "description": "Small cantilever block to learn the workflow of a lattice optimization.",
+  "parts": [
+    {
+      "name": "Block",
+      "geometry": {
+        "description": "100 x 40 x 20 mm block."
+      },
+      "material": {
+        "name": "Structural steel",
+        "settings": {
+          "yield_strength": 355.0
+        }
+      }
+    }
+  ],
+  "solver": {
+    "optimization_type": "Lattice",
+    "non_design_enabled": true,
+    "non_design_regions": "[{\"name\": \"Clamp pad\", \"face_indices\": [0], \"thickness_mm\": 6.0, \"face_signatures\": [{\"type\": \"PLANE\", \"area\": 800.0, \"center\": [-50.0, 0.0, 0.0]}]}, {\"name\": \"Load pad\", \"face_indices\": [1], \"thickness_mm\": 6.0, \"face_signatures\": [{\"type\": \"PLANE\", \"area\": 800.0, \"center\": [50.0, 0.0, 0.0]}]}]",
+    "volfrac": 0.35,
+    "voxel_size": 3.0
+  },
+  "supports": [
+    {
+      "name": "Clamped end",
+      "settings": {},
+      "selection": {
+        "description": "Face at x = -50 mm",
+        "part": "Block",
+        "selector_type": "Direction",
+        "direction": "<X"
+      }
+    }
+  ],
+  "loads": [
+    {
+      "name": "Tip load 1 kN down",
+      "settings": {},
+      "selection": {
+        "description": "Face at x = +50 mm",
+        "part": "Block",
+        "selector_type": "Direction",
+        "direction": ">X"
+      }
+    }
+  ],
+  "info": {
+    "copyright": "Copyright (c) 2026 Kutay Demir.",
+    "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+    "group": "Getting started",
+    "title": "Quick start: lattice cantilever",
+    "problem": "A steel block of 100 x 40 x 20 mm is clamped at one end and loaded at the other. Find the density of a gyroid lattice in every place of the block that gives the stiffest part with 35% of the material. Then generate the lattice and check it with FEA.",
+    "loads": [
+      "Left end face fixed",
+      "1 kN downward on the right end face"
+    ],
+    "design_variables": [
+      "Relative density of the lattice in every element of 3 mm",
+      "6 mm at both ends stays solid and counts toward the 35%"
+    ],
+    "limits": [
+      "Minimum compliance (highest stiffness) for the given material"
+    ],
+    "result": [
+      "Converged after 40 iterations in about 5 seconds, displacement 0.071 mm",
+      "Generated lattice with cells of 12.2 mm: 0.093 mm. The FEA gives the same.",
+      "Von Mises stress below 149 MPa in 99.9% of the volume, yield safety factor 2.4"
+    ],
+    "simplifications": [
+      "The optimization takes the cells as very small. The part is only two cells thick, so the generated lattice is less stiff.",
+      "Linear elastic, no stress limit"
+    ]
+  }
+}

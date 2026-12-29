@@ -1,159 +1,58 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Sampling helpers used to redraw single- and multi-box visualizations."""
+"""New samples for the plots of one or several boxes."""
 
 from __future__ import annotations
 
-from typing import Iterable, Optional, Sequence
+import math
+from collections.abc import Mapping, Sequence
 
 import numpy as np
 
-from .contracts import EvaluatableProblem, FloatArray, SampleBatch
-from .models import BoxSolutionSpace
+from .box_problem import BoxProblem
+from .contracts import FloatArray, SampleBatch
 from .samples import merge_samples
-from .sampling import sample_box_batch
 
-PlotAxes = tuple[int, ...]
-
-
-def resample_solution_space(
-    problem: EvaluatableProblem,
-    bounds: FloatArray,
-    design_lower: FloatArray,
-    design_upper: FloatArray,
-    requirement_upper: FloatArray,
-    requirement_lower: FloatArray,
-    parameters: Optional[FloatArray],
-    sample_size: int = 1000,
-    active_plots: Optional[Iterable[PlotAxes]] = None,
-    center_slice: bool = False,
-) -> list[SampleBatch]:
-    """Sample one solution box independently for each requested plot."""
-    bounds = np.asarray(bounds, dtype=float)
-    design_lower = np.asarray(design_lower, dtype=float)
-    design_upper = np.asarray(design_upper, dtype=float)
-    if bounds.ndim != 2 or bounds.shape[1] != 2:
-        raise ValueError("bounds must have shape (n_design_variables, 2)")
-    if (
-        design_lower.shape != (bounds.shape[0],)
-        or design_upper.shape != design_lower.shape
-    ):
-        raise ValueError("design bounds must match the solution-box dimensions")
-    if np.any(design_lower > design_upper):
-        raise ValueError("design bounds contain an inverted interval")
-    if sample_size <= 0:
-        raise ValueError("sample_size must be positive")
-
-    if parameters is None or np.asarray(parameters).size == 0:
-        dimension_count = bounds.shape[0]
-        parameter_indices = np.array([], dtype=int)
-        parameter_bounds = np.full((2, dimension_count), np.nan)
-    else:
-        parameter_bounds = np.asarray(parameters, dtype=float)
-        if parameter_bounds.ndim != 2 or parameter_bounds.shape[0] != 2:
-            raise ValueError("parameters must have shape (2, n_total_variables)")
-        is_design_variable = np.isnan(parameter_bounds[0])
-        active_dimension_count = int(np.sum(is_design_variable))
-        total_dimension_count = parameter_bounds.shape[1]
-        parameter_indices = np.flatnonzero(~is_design_variable)
-        if bounds.shape[0] not in {active_dimension_count, total_dimension_count}:
-            raise ValueError(
-                "bounds rows must match either the active design variables "
-                f"({active_dimension_count}) or all variables ({total_dimension_count})"
-            )
-        dimension_count = bounds.shape[0]
-
-    normalization = np.ones(dimension_count)
-    offset = np.zeros(dimension_count)
-    samples_by_plot: list[SampleBatch] = []
-
-    for axes in active_plots or ():
-        axes = tuple(int(axis) for axis in axes)
-        if not axes or any(axis < 0 for axis in axes):
-            raise ValueError("plot indices must not be negative")
-
-        # Axes beyond the design variables are outputs; they are never widened.
-        design_axes = [axis for axis in axes if axis < dimension_count]
-        sample_bounds = bounds.copy()
-        if len(design_axes) == len(axes):
-            if center_slice:
-                _fix_other_dimensions_at_center(
-                    sample_bounds, excluded=set(design_axes)
-                )
-            for axis in design_axes:
-                sample_bounds[axis] = (design_lower[axis], design_upper[axis])
-        elif center_slice and design_axes:
-            _fix_other_dimensions_at_center(sample_bounds, excluded=set(design_axes))
-
-        _, sampled = sample_box_batch(
-            problem,
-            sample_bounds,
-            parameter_bounds,
-            requirement_lower,
-            requirement_upper,
-            normalization,
-            offset,
-            parameter_indices,
-            sample_size,
-        )
-        samples_by_plot.append(sampled)
-
-    return samples_by_plot
+# The numbers of the variables and, after them, outputs that a plot shows, with the range of each axis
+PlotAxes = Mapping[int, tuple[float, float]]
 
 
-def resample_multimodal_solution_spaces(
-    problem: EvaluatableProblem,
-    boxes: Sequence[BoxSolutionSpace | FloatArray],
-    design_lower: FloatArray,
-    design_upper: FloatArray,
-    requirement_upper: FloatArray,
-    requirement_lower: FloatArray,
-    parameters: Optional[FloatArray],
-    sample_size: int = 1000,
-    active_plots: Optional[Iterable[PlotAxes]] = None,
-    center_slice: bool = False,
-) -> list[SampleBatch]:
-    """Resample several modes and merge their samples plot by plot."""
-    modes = list(boxes)
-    plots = list(active_plots or ())
-    if not modes or not plots:
-        return []
-    if sample_size <= 0:
-        raise ValueError("sample_size must be positive")
-
-    samples_per_box = max(1, int(np.ceil(sample_size / len(modes))))
-    samples_by_plot: list[list[SampleBatch]] = [[] for _ in plots]
-
-    for mode in modes:
-        mode_bounds = mode.bounds if isinstance(mode, BoxSolutionSpace) else mode
-        sampled = resample_solution_space(
-            problem,
-            np.asarray(mode_bounds, dtype=float),
-            design_lower,
-            design_upper,
-            requirement_upper,
-            requirement_lower,
-            parameters,
-            samples_per_box,
-            active_plots=plots,
-            center_slice=center_slice,
-        )
-        for plot_index, samples in enumerate(sampled):
-            samples_by_plot[plot_index].append(samples)
-
-    return [merge_samples(group, bad_first=True) for group in samples_by_plot]
-
-
-def _fix_other_dimensions_at_center(
-    bounds: FloatArray,
+def sample_for_plots(
+    problem: BoxProblem,
+    boxes: Sequence[FloatArray],
+    plots: Sequence[PlotAxes],
+    count: int,
+    rng: np.random.Generator,
     *,
-    excluded: set[int],
-) -> None:
-    for dimension in range(bounds.shape[0]):
-        if dimension not in excluded:
-            center = float(np.mean(bounds[dimension]))
-            bounds[dimension] = center
+    others_at_center: bool = False,
+) -> list[SampleBatch]:
+    """Return one batch of about ``count`` samples per plot, bad designs first.
+
+    ``boxes`` hold the range of every model input. In a plot of design variables, these
+    take values from the whole range of their axes, so that the limits of the good region
+    outside of the box are visible; the other variables stay in the box, or with
+    ``others_at_center`` at its center. A plot with an output shows designs from the box.
+    """
+    per_box = max(1, math.ceil(count / max(1, len(boxes))))
+    free_row = np.cumsum(problem.space.free) - 1
+    batches = []
+    for axes in plots:
+        inputs = [axis for axis in axes if axis < problem.space.free.size]
+        shown = [int(free_row[axis]) for axis in inputs if problem.space.free[axis]]
+        parts = []
+        for bounds in boxes:
+            region = problem.space.box(bounds)
+            if others_at_center and shown:
+                others = np.setdiff1d(np.arange(problem.dimension), shown)
+                region[others] = np.mean(region[others], axis=1, keepdims=True)
+            if len(inputs) == len(axes):
+                on_display = np.array(bounds, dtype=float)
+                on_display[inputs] = [axes[axis] for axis in inputs]
+                region[shown] = np.clip(problem.space.box(on_display)[shown], 0.0, 1.0)
+            parts.append(problem.sample(region, per_box, rng)[1])
+        batches.append(merge_samples(parts, bad_first=True))
+    return batches
 
 
-__all__ = ["resample_multimodal_solution_spaces", "resample_solution_space"]
+__all__ = ["PlotAxes", "sample_for_plots"]

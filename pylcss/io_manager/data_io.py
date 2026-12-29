@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE.
-"""Data export for optimization, sensitivity, and surrogate workflows."""
+"""Export of tables, arrays and models."""
 
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 from pylcss.io_manager._atomic import PathLike, atomic_output_path
-from pylcss.io_manager._reports import ReportFormat, ReportSection, write_report
 from pylcss.io_manager.project_io import atomic_json_dump
 
 __all__ = ["DataExporter"]
@@ -29,7 +28,7 @@ def _numpy_json_default(value: Any) -> Any:
 
 
 class DataExporter:
-    """Atomically export tabular, scientific, and report data."""
+    """Export tables and arrays; a file appears only once it is complete."""
 
     @staticmethod
     def to_csv(
@@ -86,37 +85,6 @@ class DataExporter:
         logger.info("Exported %d HDF5 datasets to %s", len(datasets), filepath)
 
     @staticmethod
-    def to_mat(filepath: PathLike, data: Mapping[str, Any]) -> None:
-        """Export values to a .mat file."""
-        from scipy.io import savemat
-
-        clean_data = {
-            key: np.asarray(value) if isinstance(value, (list, tuple)) else value
-            for key, value in data.items()
-        }
-        with atomic_output_path(filepath) as temporary:
-            savemat(temporary, clean_data, appendmat=False)
-        logger.info("Exported .mat data to %s", filepath)
-
-    @staticmethod
-    def to_excel(
-        filepath: PathLike,
-        sheets: Mapping[str, ArrayLike],
-        columns: Mapping[str, Sequence[str]] | None = None,
-    ) -> None:
-        """Export one or more worksheets to an Excel workbook."""
-        import pandas as pd
-
-        with atomic_output_path(filepath) as temporary:
-            with pd.ExcelWriter(temporary, engine="openpyxl") as writer:
-                for name, data in sheets.items():
-                    sheet_columns = columns.get(name) if columns is not None else None
-                    frame = pd.DataFrame(data, columns=sheet_columns)
-                    frame.to_excel(writer, sheet_name=name, index=False)
-
-        logger.info("Exported %d Excel sheets to %s", len(sheets), filepath)
-
-    @staticmethod
     def to_pickle(filepath: PathLike, data: Any, compress: int = 3) -> None:
         """Export Python-only data with joblib compression."""
         import joblib
@@ -124,14 +92,3 @@ class DataExporter:
         with atomic_output_path(filepath) as temporary:
             joblib.dump(data, temporary, compress=compress)
         logger.info("Exported joblib data to %s", filepath)
-
-    @staticmethod
-    def results_to_report(
-        filepath: PathLike,
-        title: str,
-        sections: Sequence[ReportSection],
-        format: ReportFormat = "html",
-    ) -> None:
-        """Export an escaped HTML or Markdown report."""
-        write_report(filepath, title, sections, format)
-        logger.info("Exported %s report to %s", format, filepath)

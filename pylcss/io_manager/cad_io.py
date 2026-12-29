@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE.
-"""Validated geometry import for CAD exchange and triangle-mesh formats."""
+"""Import of CAD files and triangle meshes."""
 
 from __future__ import annotations
 
@@ -32,12 +32,7 @@ CAD_IMPORT_FORMATS: Final = MappingProxyType(
 
 
 class CADImporter:
-    """Import exact CAD geometry or validated triangulated mesh data."""
-
-    @staticmethod
-    def get_supported_formats() -> dict[str, str]:
-        """Return a copy of the extension-to-description registry."""
-        return dict(CAD_IMPORT_FORMATS)
+    """Import a CAD file or a triangle mesh."""
 
     @staticmethod
     def get_filter_string() -> str:
@@ -110,12 +105,10 @@ class CADImporter:
     def _import_iges(filepath: Path) -> Any:
         """Import an IGES file and rebuild closed shells as CAD solids.
 
-        IGES commonly stores a solid as a collection of trimmed surfaces.  A
-        plain ``OneShape()`` therefore gives CadQuery loose faces: querying
-        its ``Volume`` can even return the surface area, which looks numeric
-        but is not a usable solid.  Sew the transferred roots first and turn
-        every closed shell into a solid while preserving genuinely open
-        surface models as shells.
+        IGES commonly stores a solid as a collection of trimmed surfaces.  A plain ``OneShape()``
+        therefore gives CadQuery loose faces: querying its ``Volume`` can even return the surface
+        area, although there is no solid. So the surfaces are sewn first and every closed shell
+        becomes a solid. Open surface models stay shells.
         """
         try:
             import cadquery as cq

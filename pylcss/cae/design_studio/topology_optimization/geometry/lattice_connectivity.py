@@ -1,126 +1,140 @@
-"""Conservative material connectivity for continuous, clipped lattice fields."""
+# Copyright (c) 2026 Kutay Demir.
+# Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
+"""Find, remove or join pieces of a lattice that are not attached.
+
+Two samples belong together when they share a face of the grid; an edge or a corner in common does
+not hold a part together.
+"""
+
 from __future__ import annotations
+
+from typing import Any
 
 import numpy as np
 from scipy import ndimage as ndi
 
+#: A separate piece below this share of the material in its body is a crumb of a cut cell.
+CRUMB_SHARE = 0.05
+#: Joining stops after this many rounds; each one attaches all pieces to the largest.
+JOINING_ROUNDS = 4
+
 
 class LatticeConnectivityError(ValueError):
-    """Prescribed material cannot be retained as a connected lattice body."""
-
-    def __init__(self, message, report):
-        super().__init__(message)
-        self.report = report
+    """The lattice does not connect the non-design regions of a body."""
 
 
-def filter_anchored_lattice_material(level, envelope, solid_level, void_level, *,
-                                    threshold, spacing, progress_callback=None):
-    """Remove only material fragments without a prescribed-solid attachment.
+def _pieces(level, fields):
+    """Labels of the pieces, their sizes, and the body of the part that each one lies in."""
+    pieces, count = ndi.label(level > 0.0)
+    sizes = np.bincount(pieces.ravel(), minlength=count + 1)
+    sizes[0] = 0
+    bodies, _ = ndi.label(fields.inside())
+    material = pieces > 0
+    body_of = np.zeros(count + 1, dtype=np.int64)
+    body_of[pieces[material]] = bodies[material]
+    return pieces, sizes, body_of
 
-    Six-neighbour adjacency excludes mere vertex/edge contacts. Prescribed
-    anchors must share one material component within each original envelope
-    body. Separate source bodies remain separate. Without anchors all material
-    is retained: neither size nor a surface-shell count identifies its intent.
-    The signed field is changed only at removed positive material samples;
-    negative void samples and hence existing cavities are never filled.
+
+def remove_loose_material(level: np.ndarray, fields, spacing) -> dict[str, Any]:
+    """Remove pieces that hold on to nothing, in place, and report them.
+
+    In a body with non-design regions one piece has to connect all of them, and only that piece
+    stays. In other bodies the crumbs of cut cells go; larger pieces stay and are counted.
     """
-    arrays = [np.asarray(value) for value in (level, envelope, solid_level, void_level)]
-    if len({value.shape for value in arrays}) != 1 or arrays[0].ndim != 3:
-        raise ValueError("Lattice material and prescribed-region fields must share a 3-D grid")
-    level, envelope, solid_level, void_level = arrays
-    threshold = float(threshold)
-    spacing = np.asarray(spacing, dtype=float)
-    if spacing.shape != (3,) or not np.isfinite(spacing).all() or np.any(spacing <= 0.):
-        raise ValueError("Lattice connectivity needs positive physical grid spacing")
-    if callable(progress_callback):
-        progress_callback("Checking lattice attachment to solid regions")
-    labels, count = ndi.label(level > threshold)
-    counts = np.bincount(labels.ravel())
-    counts[0] = 0
-    total = int(counts.sum())
-    prescribed = (solid_level > threshold) & (envelope > threshold) & (void_level < -threshold)
-    prescribed_count = int(np.count_nonzero(prescribed))
-    report = {
-        "method": "Six-neighbour positive material rooted in prescribed solid regions",
-        "adjacency": "shared grid face; point and edge contacts do not connect material",
-        "contour_threshold": threshold,
-        "material_components_before": int(count), "material_components_after": int(count),
-        "prescribed_sample_count": prescribed_count,
-        "removed_material_sample_count": 0, "removed_material_volume": 0.,
-        "removed_material_fraction": 0.,
-        "all_prescribed_regions_connected": None,
-    }
-    if not prescribed_count:
-        report.update(cleanup_applied=False, status="No prescribed anchors; all input material components retained")
-        return report
-    missing = prescribed & (labels == 0)
-    if np.any(missing):
-        report.update(status="Prescribed material missing", missing_prescribed_sample_count=int(missing.sum()),
-                      all_prescribed_regions_connected=False)
-        raise LatticeConnectivityError("Lattice generation would remove prescribed solid material. "
-            "Check overlapping void regions and increase sampling quality.", report)
-    # Original-envelope components distinguish intentional disjoint bodies
-    # from a broken lattice inside one body. This is not a largest-body rule.
-    domain_labels, domain_count = ndi.label((envelope > threshold) & (void_level < -threshold))
-    pairs = set()
-    for start in range(0, level.shape[0], 16):
-        if callable(progress_callback):
-            progress_callback("Checking kept solid regions")
-        selection = slice(start, min(start + 16, level.shape[0]))
-        mask = prescribed[selection]
-        local_pairs = np.unique(np.column_stack((domain_labels[selection][mask], labels[selection][mask])), axis=0)
-        pairs.update(map(tuple, local_pairs.tolist()))
-    anchor_pairs = np.asarray(sorted(pairs), dtype=np.int32)
-    groups = []
-    for domain in np.unique(anchor_pairs[:, 0]):
-        materials = anchor_pairs[anchor_pairs[:, 0] == domain, 1]
-        groups.append({"envelope_body": int(domain),
-                       "anchored_material_components": [int(value) for value in materials]})
-        if len(materials) != 1:
-            report.update(status="Prescribed regions are disconnected", anchor_groups=groups,
-                          original_envelope_components=int(domain_count),
-                          all_prescribed_regions_connected=False)
+    pieces, sizes, body_of = _pieces(level, fields)
+    total = int(sizes.sum())
+    if not total:
+        raise ValueError("The lattice has no material. Use smaller cells or a higher relative density.")
+    anchored = np.zeros(len(sizes), dtype=bool)
+    if fields.anchors is not None:
+        anchored[np.unique(pieces[fields.anchors & (level > 0.0)])] = True
+        anchored[0] = False
+    keep = np.zeros(len(sizes), dtype=bool)
+    for body in np.unique(body_of[sizes > 0]):
+        members = np.flatnonzero((body_of == body) & (sizes > 0))
+        holding = members[anchored[members]]
+        if len(holding) > 1:
             raise LatticeConnectivityError(
-                "The lattice does not connect all prescribed solid regions within one source body. "
-                "Use a smaller cell size, a thicker member, or an explicit boundary skin; "
-                "no mounting region was discarded and no connecting ligament was invented.", report)
-    keep_ids = np.unique(anchor_pairs[:, 1])
-    keep = np.zeros(len(counts), dtype=bool)
-    keep[keep_ids] = True
-    # Unanchored original bodies must not be silently erased when another
-    # independent source body happens to contain anchors.
-    anchored_domains = np.unique(anchor_pairs[:, 0])
-    preserve_domain = np.ones(domain_count + 1, dtype=bool)
-    preserve_domain[0] = False
-    preserve_domain[anchored_domains] = False
-    for start in range(0, level.shape[0], 16):
-        selection = slice(start, min(start + 16, level.shape[0]))
-        extra_ids = np.unique(labels[selection][preserve_domain[domain_labels[selection]]])
-        keep[extra_ids] = True
-    keep[0] = False
-    remove_ids = np.flatnonzero((counts > 0) & ~keep)
-    removed = int(counts[remove_ids].sum())
-    if removed:
-        if callable(progress_callback):
-            progress_callback("Removing loose fragments")
-        remove_lookup = np.zeros(len(counts), dtype=bool)
-        remove_lookup[remove_ids] = True
-        removed_mask = remove_lookup[labels]
-        level[removed_mask] = -np.maximum(np.abs(level[removed_mask]),
-                                         max(float(np.min(spacing)) * 1e-6, abs(threshold)))
-    # Check prescribed samples after the only permitted field mutation.
-    if np.any(level[prescribed] <= threshold):
-        raise RuntimeError("Lattice connectivity cleanup changed prescribed material")
-    report.update(cleanup_applied=bool(removed), status="Prescribed attachments connected",
-                  original_envelope_components=int(domain_count), anchor_groups=groups,
-                  material_components_after=int(np.count_nonzero((counts > 0) & keep)),
-                  removed_material_component_count=int(len(remove_ids)),
-                  removed_material_sample_count=removed,
-                  removed_material_volume=float(removed * np.prod(spacing)),
-                  removed_material_fraction=removed / max(total, 1),
-                  all_prescribed_regions_connected=True,
-                  unanchored_source_bodies_retained=int(np.count_nonzero(preserve_domain)))
-    return report
+                "The lattice does not connect all non-design regions of a body. Use smaller cells, a higher "
+                "relative density or a skin.")
+        if len(holding):
+            keep[holding] = True
+        else:
+            keep[members[sizes[members] >= CRUMB_SHARE * sizes[members].sum()]] = True
+            keep[members[np.argmax(sizes[members])]] = True
+    loose = np.flatnonzero((sizes > 0) & ~keep)
+    if len(loose):
+        lost = np.zeros(len(sizes), dtype=bool)
+        lost[loose] = True
+        removed = lost[pieces]
+        level[removed] = -np.maximum(np.abs(level[removed]), 0.5 * float(np.min(spacing)))
+    return {
+        "material_components_after": int(np.count_nonzero(keep)),
+        "removed_piece_count": len(loose),
+        "removed_material_volume": float(sizes[loose].sum() * np.prod(spacing)),
+        "removed_material_fraction": float(sizes[loose].sum() / total),
+    }
 
 
-__all__ = ["filter_anchored_lattice_material", "LatticeConnectivityError"]
+def close_small_pockets(level: np.ndarray, fields, most_volume: float, spacing) -> None:
+    """Fill closed pockets up to ``most_volume`` in mm³, in place.
+
+    They appear where walls or struts nearly touch, and are smaller than anything the cells define.
+    """
+    pockets, count = ndi.label(level <= 0.0)
+    if count <= 1:
+        return
+    sizes = np.bincount(pockets.ravel(), minlength=count + 1) * float(np.prod(spacing))
+    small = sizes <= most_volume
+    small[0] = False
+    small[np.unique(pockets[~fields.inside()])] = False
+    if np.any(small):
+        level[small[pockets]] = 0.5 * float(np.min(spacing))
+
+
+def _add_strut(level, start, end, radius, spacing) -> None:
+    """Add a round strut between two grid positions."""
+    margin = np.ceil(radius / spacing).astype(int) + 2
+    low = np.maximum(np.minimum(start, end) - margin, 0)
+    high = np.minimum(np.maximum(start, end) + margin + 1, level.shape)
+    axis = (np.asarray(end) - start) * spacing
+    offsets = [((np.arange(low[d], high[d]) - start[d]) * spacing[d]).reshape(
+        [-1 if i == d else 1 for i in range(3)]) for d in range(3)]
+    along = np.clip(sum(offsets[d] * axis[d] for d in range(3)) / max(float(axis @ axis), 1e-30), 0.0, 1.0)
+    distance = np.sqrt(sum((offsets[d] - along * axis[d]) ** 2 for d in range(3)))
+    region = tuple(slice(a, b) for a, b in zip(low, high))
+    np.maximum(level[region], radius - distance, out=level[region])
+
+
+def join_loose_pieces(level: np.ndarray, fields, diameter: float, spacing) -> int:
+    """Attach every piece to the largest one of its body with a strut, in place.
+
+    Return the number of samples that were added. A strut is cut at the part and at the bores, so
+    a piece can stay loose; :func:`remove_loose_material` then removes it.
+    """
+    spacing = np.asarray(spacing, dtype=float)
+    radius = max(0.5 * diameter, float(np.max(spacing)))
+    before = int(np.count_nonzero(level > 0.0))
+    for _ in range(JOINING_ROUNDS):
+        pieces, sizes, body_of = _pieces(level, fields)
+        joined = False
+        for body in np.unique(body_of[sizes > 0]):
+            members = np.flatnonzero((body_of == body) & (sizes > 0))
+            largest = members[np.argmax(sizes[members])]
+            others = members[members != largest]
+            if not len(others):
+                continue
+            distance, nearest = ndi.distance_transform_edt(pieces != largest, sampling=spacing, return_indices=True)
+            for start in ndi.minimum_position(distance, labels=pieces, index=others):
+                end = nearest[(slice(None), *start)]
+                _add_strut(level, np.asarray(start), end, radius, spacing)
+                joined = True
+        if not joined:
+            break
+        np.minimum(level, fields.part, out=level)
+        if fields.void is not None:
+            np.minimum(level, -fields.void, out=level)
+    return int(np.count_nonzero(level > 0.0)) - before
+
+
+__all__ = ["LatticeConnectivityError", "close_small_pockets", "join_loose_pieces", "remove_loose_material"]

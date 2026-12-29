@@ -1,0 +1,33 @@
+<h1>Shape and size optimization</h1>
+<p>Set up the part, mesh, supports and loads as for a static FEA study. Shape optimization moves surfaces, size optimization changes dimensions. Every trial is an FEA, so the number of trials decides how long a study takes. The search starts at the part as it is. It is local: a better design may exist elsewhere in the ranges.</p>
+<h2>Objective and limits</h2>
+<p>Choose what to minimize, and add limits with <b>Add limit</b>. Minimum mass needs a limit that a lighter part would break, such as the stress, the displacement, the natural frequency or the buckling load factor. <b>Limits on regions and load cases</b> apply to a named selection or to one load case.</p>
+<table>
+<tr><th>Stress is taken from</th><th>Use it when</th></tr>
+<tr><td>All nodes</td><td>The part has no sharp inner edges and no peaks at its supports.</td></tr>
+<tr><td>Nodes away from supports</td><td>The highest stress is at the edge of a rigid support, where it grows with every mesh refinement.</td></tr>
+<tr><td>99.5% or 99% of the volume</td><td>Single nodes have peaks, for example at the edge of a bonded contact.</td></tr>
+</table>
+<h2>Design variables</h2>
+<p><b>Suggest</b> adds variables that suit the part. Set the range of each one in the table. <b>Min</b>, <b>Baseline</b> and <b>Max</b> show the part at both ends of the range and as it is.</p>
+<table>
+<tr><th>Variable</th><th>Effect</th></tr>
+<tr><td>Dimension</td><td>Rebuilds the part with another value of a dimension or script parameter</td></tr>
+<tr><td>Section dimension</td><td>Changes the thickness of a shell or a dimension of a beam section</td></tr>
+<tr><td>Moved faces</td><td>Moves the picked faces and blends the change into the part</td></tr>
+<tr><td>Scale</td><td>Scales the part or the picked faces about their center</td></tr>
+<tr><td>Taper or bulge</td><td>Widens the part toward one side, or in the middle</td></tr>
+<tr><td>Offset by stress</td><td>Adds material where the stress is high and removes it where it is low</td></tr>
+<tr><td>Smooth pattern</td><td>Moves the surface in smooth waves</td></tr>
+</table>
+<p>Plan about 10 trials per variable. <b>Allowed values</b> restricts a dimension to sizes that you can buy or make.</p>
+<h2>Mesh morphing</h2>
+<p>All variables except the dimensions move the nodes of the mesh. Support and load faces, protected faces and a symmetry plane can stay in place. Trials with badly shaped elements are rejected.</p>
+<h2>Results</h2>
+<p>The tables compare the baseline with the selected design, and the chart shows every trial. <b>Stop</b> ends a run early and keeps the best design. <b>Apply the dimensions to the study</b> changes the part. Morphed designs are exported as STEP or STL.</p>
+<p>Before you use a design, run <b>Verify with FEA&hellip;</b>. It analyzes the exported STEP file with a new mesh.</p>
+<h2>Sources</h2>
+<table>
+<tr><td>Search</td><td>R. G. Regis and S. M. Wild, <a href="https://doi.org/10.1080/10556788.2016.1226305">CONORBIT: constrained optimization by radial basis function interpolation in trust regions</a>, Optimization Methods and Software 32 (2017), 552&ndash;580</td></tr>
+<tr><td>Limits</td><td>C. Le, J. Norato, T. Bruns, C. Ha and D. Tortorelli, <a href="https://doi.org/10.1007/s00158-009-0440-y">Stress-based topology optimization for continua</a>, Structural and Multidisciplinary Optimization 41 (2010), 605&ndash;620</td></tr>
+</table>

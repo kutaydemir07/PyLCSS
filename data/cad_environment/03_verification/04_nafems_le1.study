@@ -1,0 +1,106 @@
+{
+  "format": "pylcss-study",
+  "version": 1,
+  "kind": "fea",
+  "name": "NAFEMS LE1: elliptic membrane",
+  "description": "Plane stress model of a quarter of an elliptic plate, 100 mm thick, pulled by 10 MPa.",
+  "parts": [
+    {
+      "name": "Membrane",
+      "geometry": {
+        "description": "Quarter of an elliptic plate with an elliptic hole.",
+        "source": "CadQuery Script",
+        "code": "# Quarter of an elliptic membrane, NAFEMS LE1. Units: mm.\nquarter = cq.Workplane(\"XY\").rect(4000, 4000, centered=False).extrude(1)\nouter = cq.Workplane(\"XY\").ellipse(3250, 2750).extrude(1)\ninner = cq.Workplane(\"XY\").ellipse(2000, 1000).extrude(1)\n\n# A 2D model is a flat face in the XY plane\nresult = outer.cut(inner).intersect(quarter).faces(\"<Z\")\n",
+        "parameters": ""
+      },
+      "material": {
+        "name": "Steel",
+        "settings": {
+          "youngs_modulus": 210000.0,
+          "poissons_ratio": 0.3
+        }
+      },
+      "shell_section": {
+        "shell_thickness": 100.0
+      }
+    }
+  ],
+  "solver": {
+    "visualization": "Von Mises Stress"
+  },
+  "mesh": {
+    "mesh_type": "Plane Stress",
+    "element_size": 100.0
+  },
+  "supports": [
+    {
+      "name": "Symmetry line y = 0",
+      "settings": {
+        "support_type": "Symmetry Y"
+      },
+      "selection": {
+        "description": "Cut edge at y = 0",
+        "part": "Membrane",
+        "entity_type": "Edge",
+        "selector_type": "Coordinate Range",
+        "range_expr": "y < 1"
+      }
+    },
+    {
+      "name": "Symmetry line x = 0",
+      "settings": {
+        "support_type": "Symmetry X"
+      },
+      "selection": {
+        "description": "Cut edge at x = 0",
+        "part": "Membrane",
+        "entity_type": "Edge",
+        "selector_type": "Coordinate Range",
+        "range_expr": "x < 1"
+      }
+    }
+  ],
+  "loads": [
+    {
+      "name": "Pull 10 MPa",
+      "settings": {
+        "load_type": "Pressure",
+        "pressure": 10.0,
+        "direction": "Outward"
+      },
+      "selection": {
+        "description": "Outer elliptic edge",
+        "part": "Membrane",
+        "entity_type": "Edge",
+        "selector_type": "Coordinate Range",
+        "range_expr": "(x > 1) & (y > 1) & (x*x/3250/3250 + y*y/2750/2750 > 0.6)"
+      }
+    }
+  ],
+  "info": {
+    "copyright": "Copyright (c) 2026 Kutay Demir.",
+    "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+    "group": "Verification",
+    "title": "NAFEMS LE1: elliptic membrane",
+    "problem": "A quarter of a 0.1 m thick elliptic plate with an elliptic hole is pulled outward by 10 MPa on its outer edge. The benchmark asks for the stress σyy at point D (x = 2000, y = 0) on the edge of the hole.",
+    "loads": [
+      "10 MPa outward on the outer edge",
+      "Symmetry on both cut edges"
+    ],
+    "published": [
+      "σyy at D = 92.7 MPa"
+    ],
+    "result": [
+      "92.2 MPa with 100 mm elements, 92.6 MPa with 25 mm elements"
+    ],
+    "simplifications": [
+      "2D plane stress model"
+    ],
+    "sources": [
+      {
+        "name": "NAFEMS LE1 in the Abaqus Benchmarks Guide",
+        "url": "https://docs.software.vt.edu/abaqusv2024/English/SIMACAEBMKRefMap/simabmk-c-le1.htm"
+      }
+    ]
+  }
+}

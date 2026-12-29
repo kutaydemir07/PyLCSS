@@ -1,0 +1,37 @@
+<h1>Meshing</h1>
+<p>Gmsh creates the mesh. Set the element size in the step <b>Mesh</b> and click <b>Generate mesh</b>, or start the study, which generates the mesh if there is none. <b>Show worst elements</b> marks the elements with the lowest quality.</p>
+<table>
+<tr><th>Element type</th><th>Studies</th><th>Use for</th></tr>
+<tr><td>Quadratic tetrahedron</td><td>FEA, shape, size</td><td>Solid parts. This is the default. It is accurate in bending and for stresses.</td></tr>
+<tr><td>Linear tetrahedron</td><td>FEA, shape, size, crash</td><td>Quick checks, and solid parts in a crash. Linear tetrahedra are too stiff in bending.</td></tr>
+<tr><td>Linear and quadratic hexahedron</td><td>FEA</td><td>Parts that can be swept into hexahedra.</td></tr>
+<tr><td>Shell</td><td>FEA (quadratic), crash (linear)</td><td>Sheet metal and other thin walls.</td></tr>
+<tr><td>Beam</td><td>FEA</td><td>Frames built from beam centerlines. Beams carry bending.</td></tr>
+<tr><td>Truss</td><td>FEA</td><td>Frames whose members only carry a force along their axis.</td></tr>
+<tr><td>2D plane stress</td><td>FEA</td><td>Flat plates that are loaded in their plane.</td></tr>
+<tr><td>2D plane strain</td><td>FEA</td><td>The cross-section of a long part that cannot expand along its length, such as a pipe or a seal.</td></tr>
+<tr><td>2D axisymmetric</td><td>FEA</td><td>Bodies of revolution with the same supports and loads all around, such as a pressure vessel or a flywheel.</td></tr>
+</table>
+<p>Hexahedra form a regular grid in a part with six four-sided faces, like a box, and layers in a straight profile, such as a plate or a tube. With the <b>Sweep</b> mesher you can set the number of layers. For any other part use quadratic tetrahedra.</p>
+<p>A beam can have a rectangular, circular, pipe or box section. Use shell or solid elements for I, L and T sections.</p>
+<h2>2D models</h2>
+<p>The geometry of a 2D model is a flat face in the XY plane. Supports and loads act on its edges, and a pressure acts at right angles to the edge. For plane stress and plane strain, enter the thickness under <b>2D section</b>. A force is the total over this thickness.</p>
+<p>A body of revolution is drawn as one half of its cross-section, with X as the radius and Y as the axis. Forces, reactions and heat flows are those of the whole turn.</p>
+<h2>Refining the mesh</h2>
+<p><b>Add local face sizing</b> sets a smaller element size on chosen faces, such as a fillet or a hole. Under <b>Sizing and algorithm</b> you can also set the number of elements around a circle, the minimum size and the growth rate.</p>
+<p>Before you rely on a stress, find the error that comes from the mesh: click <b>Mesh convergence&hellip;</b> in the Results step of an FEA study. For crash parts that fold, use at least five elements per fold.</p>
+<h2>Shells of a solid</h2>
+<p>When a sheet part is modeled as a thin solid, <b>Shells of a solid</b> decides which surface carries the shell elements. A surface model is meshed as it is.</p>
+<table>
+<tr><th>Setting</th><th>Result</th></tr>
+<tr><td>On the midsurface</td><td>The solid must be one wall of constant thickness. Solids with ribs or T-joints, bars and tapered walls are refused with the reason.</td></tr>
+<tr><td>On every face</td><td>The part is a closed hollow shell.</td></tr>
+</table>
+<p>With the shell thickness set to <b>From geometry</b>, PyLCSS uses the measured wall and warns if a typed value differs from it by more than 2%. Faces selected on the solid carry over to the midsurface.</p>
+<p>Crash shells are <b>Quad-dominant</b> by default, with triangles only where quads do not fit. Triangles are too stiff in folds, so keep them below about 5% of the elements.</p>
+<h2>Sources</h2>
+<table>
+<tr><td>Gmsh</td><td>C. Geuzaine and J.-F. Remacle, <a href="https://doi.org/10.1002/nme.2579">Gmsh: A 3-D finite element mesh generator with built-in pre- and post-processing facilities</a>, International Journal for Numerical Methods in Engineering 79 (2009), 1309&ndash;1331</td></tr>
+<tr><td>Mesh quality</td><td>A. Liu and B. Joe, <a href="https://doi.org/10.1007/BF01955874">Relationship between tetrahedron shape measures</a>, BIT Numerical Mathematics 34 (1994), 268&ndash;287</td></tr>
+<tr><td></td><td>C. J. Stimpson, C. D. Ernst, P. Knupp, P. P. P&eacute;bay and D. Thompson, <a href="https://www.osti.gov/biblio/901967-verdict-geometric-quality-library">The Verdict Geometric Quality Library</a>, Sandia National Laboratories, Report SAND2007-1751 (2007)</td></tr>
+</table>

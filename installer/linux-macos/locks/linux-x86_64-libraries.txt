@@ -1,0 +1,17 @@
+# Libraries for Qt and Gmsh that a Linux system may lack, from conda-forge
+# Written by installer/linux-macos/update_locks.py.
+@EXPLICIT
+https://conda.anaconda.org/conda-forge/linux-64/libgomp-16.2.0-he0feb66_10.conda#sha256:8f10809bcc745bca927dabc57eac358045e22aa1382a07af40253d2c55b9dfd8
+https://conda.anaconda.org/conda-forge/linux-64/libopengl-1.7.1-ha4b6fd6_1.conda#sha256:985654b8aa8ab50ecb5fe503421f5d5d9e717141a10854cbc1b799bd376df2eb
+https://conda.anaconda.org/conda-forge/linux-64/libxcb-1.17.0-hb83e432_3.conda#sha256:38021f35547021762c04860d1c9f2d3186b83e090e5f1773216045de06cf10cc
+https://conda.anaconda.org/conda-forge/linux-64/libglu-9.0.3-hd2095e1_2.conda#sha256:38a8ba514cfe32edd0c547feaab095916336247603cd20e915d83212a1e60473
+https://conda.anaconda.org/conda-forge/linux-64/xcb-util-wm-0.4.2-hb83e432_1.conda#sha256:d84473603ff7d07219f93c3f79b166889e7356f703924ce8f1b240461d21b56f
+https://conda.anaconda.org/conda-forge/linux-64/xcb-util-renderutil-0.3.10-hb83e432_1.conda#sha256:3c93689b6420ea6442618bfb0711902947739858cfeb2bf6a76ab2aace9dc9c0
+https://conda.anaconda.org/conda-forge/linux-64/xcb-util-keysyms-0.4.1-hb83e432_1.conda#sha256:09e59b552cfd28caa2295b1f02f48ba179252380a3cfa3e1011e0d15bd6722b6
+https://conda.anaconda.org/conda-forge/linux-64/xcb-util-0.4.1-hb83e432_3.conda#sha256:e1e430be0cdecde63eb242c5342a17a37e5433db64a2ff07aeb6a55c8dcfa3c5
+https://conda.anaconda.org/conda-forge/linux-64/xcb-util-image-0.4.0-hb83e432_3.conda#sha256:ca6ef0d589c8508356bb19836c3b09fa1fd8a28073be22454e8b3707208a7ffc
+https://conda.anaconda.org/conda-forge/linux-64/xorg-libxinerama-1.1.6-hd2095e1_1.conda#sha256:4bd09fade2b2ca9f69cd6c5211f7fb172b81a43697aa1f009cab48eec5a233bf
+https://conda.anaconda.org/conda-forge/linux-64/xorg-libxcursor-1.2.3-h7cc23a3_1.conda#sha256:5a819cd8d06656559349175be63bab398947e9755fe54692fab1bfab5385211a
+https://conda.anaconda.org/conda-forge/linux-64/xcb-util-cursor-0.1.6-h7cc23a3_1.conda#sha256:3d3fda34fb401bacec8945739eb33086d4218f07bb3b981c39aa24dd8a5113c8
+https://conda.anaconda.org/conda-forge/linux-64/libxkbcommon-1.13.3-h59c2f34_0.conda#sha256:100f06f59923c2a532787c0bb1b4d5b732eb17673a75f64dd38e35e806636048
+https://conda.anaconda.org/conda-forge/linux-64/xorg-libxft-2.3.9-hc4b6b35_1.conda#sha256:593cfc291edb5665f0088f9a48f02ed2a25b4e2f836dcb7b13c00f20d33ff581

@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE.
-"""Small, safe text-formatting helpers used by Qt and pyqtgraph."""
+"""Format texts for Qt and pyqtgraph."""
 
 from __future__ import annotations
 

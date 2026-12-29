@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Small PEP 562 helpers for lightweight package public APIs."""
+"""Import the modules of a package only when they are used (PEP 562)."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ def load_attribute(
     exports: LazyExports,
     namespace: dict[str, object],
 ) -> object:
-    """Load and cache one attribute declared by a package facade."""
+    """Import one name of a package and remember it."""
     try:
         module_name, attribute_name = exports[name]
     except KeyError as exc:
@@ -37,5 +37,5 @@ def public_names(
     exports: LazyExports,
     namespace: dict[str, object],
 ) -> list[str]:
-    """Return stable names for interactive discovery and documentation tools."""
+    """Return the names for ``dir()``."""
     return sorted(set(namespace) | set(exports))

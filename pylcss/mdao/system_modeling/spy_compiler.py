@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Generate the focused probe used to train a block surrogate."""
+"""Generate the code that samples one block for a surrogate."""
 
 from __future__ import annotations
 
@@ -9,20 +9,10 @@ from typing import Any
 
 import networkx as nx
 
-from .codegen import (
-    BLOCK_NODE,
-    INTERMEDIATE_NODE,
-    GraphCompilationError,
-    block_function_source,
-    connected_value,
-    connection_graph,
-    emit_surrogate_loaders,
-    is_node,
-    only_port,
-    require_identifier,
-    safe_node_id,
-    single_source,
-)
+from .block_order import calculation_order, connection_graph, steps_for
+from .block_properties import BLOCK_NODE, GraphCompilationError, is_node, require_identifier
+from .codegen import BodyWriter, block_function_source, emit_surrogate_loaders, loop_import, module_header
+from .flow import Step
 
 
 def build_spy_model(
@@ -37,26 +27,22 @@ def build_spy_model(
     node_by_id = {node.id: node for node in nodes}
     target = node_by_id.get(target_node_id)
     if target is None:
-        raise GraphCompilationError(f"Target node {target_node_id!r} was not found.")
+        raise GraphCompilationError(f"The function block {target_node_id!r} was not found.")
     if not is_node(target, BLOCK_NODE):
-        raise GraphCompilationError("Only custom function blocks can be probed.")
+        raise GraphCompilationError("Only function blocks can have a surrogate.")
 
     input_ports = list(target.input_ports())
     output_ports = list(target.output_ports())
     if not input_ports or not output_ports:
-        raise GraphCompilationError("The target block needs inputs and outputs.")
+        raise GraphCompilationError("The function block needs inputs and outputs.")
     spy_inputs = [{"name": port.name()} for port in input_ports]
     spy_outputs = [{"name": port.name()} for port in output_ports]
 
-    ordered_blocks = _dependency_order(nodes, target_node_id)
-    lines = [
-        "import os",
-        "import numpy as np",
-        "from pylcss.cae.studies import runtime as cad",
-        "",
-        "BASE_DIR = os.path.dirname(os.path.abspath(__file__))",
-        "",
-    ]
+    needed = nx.ancestors(connection_graph(nodes), target_node_id) | {target_node_id}
+    steps = steps_for(calculation_order(nodes), needed)
+    ordered_blocks = [node for step in steps for node in step.nodes]
+    lines = module_header("pylcss.mdao.system_modeling.spy_compiler")
+    lines += loop_import(steps)
     surrogate_names = emit_surrogate_loaders(
         lines, ordered_blocks, exclude={target_node_id}
     )
@@ -64,7 +50,7 @@ def build_spy_model(
     for block in ordered_blocks:
         if not is_node(block, BLOCK_NODE):
             continue
-        block_name = f"_spy_block_{safe_node_id(block.id)}"
+        block_name = f"_spy_block_{len(function_names) + 1}"
         function_names[block.id] = block_name
         lines.extend(
             block_function_source(
@@ -77,7 +63,7 @@ def build_spy_model(
     lines.extend(
         _spy_function_source(
             function_name,
-            ordered_blocks,
+            steps,
             input_nodes,
             target,
             function_names,
@@ -88,35 +74,14 @@ def build_spy_model(
         compile(source, f"<generated {function_name}>", "exec")
     except SyntaxError as exc:
         raise GraphCompilationError(
-            f"Generated spy source is invalid at line {exc.lineno}: {exc.msg}."
+            f"The generated code is not valid at line {exc.lineno}: {exc.msg}."
         ) from exc
     return source, spy_inputs, spy_outputs
 
 
-def _dependency_order(nodes: list[Any], target_node_id: str) -> list[Any]:
-    graph = connection_graph(nodes)
-    node_by_id = {node.id: node for node in nodes}
-    if target_node_id not in graph:
-        raise GraphCompilationError(f"Target node {target_node_id!r} was not found.")
-
-    dependencies = nx.ancestors(graph, target_node_id)
-    dependencies.add(target_node_id)
-    relevant = graph.subgraph(dependencies)
-    try:
-        ordered_ids = list(nx.topological_sort(relevant))
-    except nx.NetworkXUnfeasible as exc:
-        raise GraphCompilationError("Graph contains a circular dependency.") from exc
-    return [
-        node_by_id[node_id]
-        for node_id in ordered_ids
-        if is_node(node_by_id[node_id], BLOCK_NODE)
-        or is_node(node_by_id[node_id], INTERMEDIATE_NODE)
-    ]
-
-
 def _spy_function_source(
     function_name: str,
-    blocks: list[Any],
+    steps: list[Step],
     input_nodes: list[Any],
     target: Any,
     function_names: dict[str, str],
@@ -128,57 +93,37 @@ def _spy_function_source(
         f"            'Expected {len(input_nodes)} system inputs, got ' + str(len(args))",
         "        )",
     ]
-    values: dict[tuple[str, str], str] = {}
+    inputs = [f"_system_input_{index}" for index in range(len(input_nodes))]
+    taken = {function_name, *inputs, *function_names.values()}
+
+    def unique_name(name: str) -> str:
+        unique, number = name, 2
+        while unique in taken:
+            unique, number = f"{name}_{number}", number + 1
+        taken.add(unique)
+        return unique
+
+    writer = BodyWriter(function_names, unique_name)
     for index, node in enumerate(input_nodes):
         outputs = list(node.output_ports())
         if not outputs:
             raise GraphCompilationError(
-                f"Input node {node.name()!r} has no output port."
+                f"Design variable {node.name()!r} has no port."
             )
-        variable = f"_system_input_{index}"
-        lines.append(f"    {variable} = args[{index}]")
-        values[(node.id, outputs[0].name())] = variable
+        lines.append(f"    {inputs[index]} = args[{index}]")
+        writer.values[(node.id, outputs[0].name())] = inputs[index]
 
-    for block in blocks:
-        if is_node(block, INTERMEDIATE_NODE):
-            source = single_source(
-                only_port(block.input_ports(), block, "input"),
-                block,
-            )
-            expression = connected_value(values, source, block)
-            output = only_port(block.output_ports(), block, "output")
-            values[(block.id, output.name())] = expression
-            continue
-
-        arguments = [
-            connected_value(values, single_source(port, block), block)
-            for port in block.input_ports()
-        ]
-        result_names: list[str] = []
-        for port in block.output_ports():
-            require_identifier(port.name(), f"output port on {block.name()!r}")
-            result = f"_spy_value_{safe_node_id(block.id)}_{port.name()}"
-            result_names.append(result)
-            values[(block.id, port.name())] = result
-        call = f"{function_names[block.id]}({', '.join(arguments)})"
-        if result_names:
-            lines.append(f"    {', '.join(result_names)} = {call}")
-        else:
-            lines.append(f"    {call}")
-
-        if block.id == target.id:
-            captured_inputs = ", ".join(
-                f"'input_{index}': {value}" for index, value in enumerate(arguments)
-            )
-            captured_outputs = ", ".join(
-                f"'output_{index}': {value}" for index, value in enumerate(result_names)
-            )
-            lines.append(f"    return {{{captured_inputs}}}, {{{captured_outputs}}}")
-            return lines
-
-    raise GraphCompilationError(
-        "The target block is not executable from system inputs."
+    # The target needs everything else, so it runs last, alone or as part of a loop.
+    lines += writer.lines(steps, inputs)
+    captured_inputs = ", ".join(
+        f"'input_{index}': {value}" for index, value in enumerate(writer.arguments(target))
     )
+    captured_outputs = ", ".join(
+        f"'output_{index}': {writer.values[(target.id, port.name())]}"
+        for index, port in enumerate(target.output_ports())
+    )
+    lines.append(f"    return {{{captured_inputs}}}, {{{captured_outputs}}}")
+    return lines
 
 
 __all__ = ["build_spy_model"]

@@ -66,22 +66,24 @@ class Midsurface:
     points: np.ndarray
     triangles: np.ndarray
     quads: np.ndarray
+    # The same elements with a node on every side; empty for a first-order skin mesh.
+    triangles6: np.ndarray
+    quads8: np.ndarray
     thickness: float
-    thickness_scatter: float
     sheet_count: int
     area: float
 
 
 def midsurface_from_meshio(data: Any) -> Midsurface:
     """Midsurface of a Gmsh skin mesh read by meshio, using its CAD face tags."""
-    triangles = data.cells_dict.get("triangle")
-    quads = data.cells_dict.get("quad")
-    triangles = np.empty((0, 3), dtype=int) if triangles is None else np.asarray(triangles)
-    quads = np.empty((0, 4), dtype=int) if quads is None else np.asarray(quads)
     tags = getattr(data, "cell_data_dict", {}).get("gmsh:geometrical", {})
-    triangle_faces = np.asarray(tags.get("triangle", np.zeros(len(triangles))), dtype=int)
-    quad_faces = np.asarray(tags.get("quad", np.zeros(len(quads))), dtype=int)
-    return extract_midsurface(data.points, triangles, quads, triangle_faces, quad_faces)
+    cells, faces = [], []
+    for corners, kinds in ((3, ("triangle", "triangle6")), (4, ("quad", "quad8"))):
+        kind = next((kind for kind in kinds if len(data.cells_dict.get(kind, ()))), kinds[0])
+        rows = np.asarray(data.cells_dict.get(kind, np.empty((0, corners))), dtype=int)
+        cells.append(rows)
+        faces.append(np.asarray(tags.get(kind, np.zeros(len(rows))), dtype=int))
+    return extract_midsurface(data.points, *cells, *faces)
 
 
 def extract_midsurface(
@@ -91,15 +93,16 @@ def extract_midsurface(
     triangle_faces: Any,
     quad_faces: Any,
 ) -> Midsurface:
-    """Midsurface of the closed skin mesh of a thin solid.
+    """Midsurface of the closed skin mesh of a thin solid, of first or second order.
 
     ``triangle_faces`` and ``quad_faces`` give the CAD face of each element, so
     that a face is kept or dropped as a whole. Equal tags fall back to a
     decision per element.
     """
     xyz = np.asarray(points, dtype=float)[:, :3]
-    tri = np.asarray(triangles, dtype=int).reshape(-1, 3)
-    quad = np.asarray(quads, dtype=int).reshape(-1, 4)
+    triangles, quads = np.asarray(triangles, dtype=int), np.asarray(quads, dtype=int)
+    tri = triangles[:, :3] if triangles.size else np.empty((0, 3), dtype=int)
+    quad = quads[:, :4] if quads.size else np.empty((0, 4), dtype=int)
     n_tri = len(tri)
     poly = np.full((n_tri + len(quad), 4), -1, dtype=int)
     poly[:n_tri, :3] = tri
@@ -189,25 +192,51 @@ def extract_midsurface(
                 "element size, or mesh the part with tetrahedra."
             )
     kept = np.sort(np.concatenate(kept_parts))
-    measured = distance[kept][wall_hit[kept]]
-    scatter = (float(np.ptp(np.percentile(measured, [5.0, 95.0]))) / thickness
-               if measured.size else 0.0)
 
     kept_poly = poly[kept]
     kept_quad = is_quad[kept]
     _, _, new_area = _element_geometry(moved, kept_poly, kept_quad)
-    used = np.unique(kept_poly[kept_poly >= 0])
+    corners = [kept_poly[~kept_quad, :3], kept_poly[kept_quad]]
+    # A middle node keeps its place on the curved face and moves like the two ends of its side.
+    side_keys, side_middles = _middle_nodes(triangles, quads, len(xyz))
+    curved = [np.empty((0, 6), dtype=int), np.empty((0, 8), dtype=int)]
+    if side_keys.size:
+        shift = moved - xyz
+        for row, cells in enumerate(corners):
+            ends = np.roll(cells, -1, axis=1)
+            middle = side_middles[np.searchsorted(side_keys, _side_keys(cells, ends, len(xyz)))]
+            moved[middle] = xyz[middle] + 0.5 * (shift[cells] + shift[ends])
+            curved[row] = np.hstack((cells, middle))
+    used = np.unique(np.concatenate([cells.ravel() for cells in (curved if side_keys.size else corners)]))
     renumber = np.full(len(xyz), -1, dtype=int)
     renumber[used] = np.arange(len(used))
     return Midsurface(
         points=moved[used],
-        triangles=renumber[kept_poly[~kept_quad, :3]],
-        quads=renumber[kept_poly[kept_quad]],
+        triangles=renumber[corners[0]],
+        quads=renumber[corners[1]],
+        triangles6=renumber[curved[0]],
+        quads8=renumber[curved[1]],
         thickness=float(thickness),
-        thickness_scatter=scatter,
         sheet_count=len(pairs),
         area=float(new_area.sum()),
     )
+
+
+def _side_keys(first: np.ndarray, second: np.ndarray, count: int) -> np.ndarray:
+    """One number for each element side, the same in both directions."""
+    return np.minimum(first, second).astype(np.int64) * count + np.maximum(first, second)
+
+
+def _middle_nodes(triangles: np.ndarray, quads: np.ndarray, count: int) -> tuple[np.ndarray, np.ndarray]:
+    """Sorted side keys and the middle node of each side; empty for first-order elements."""
+    keys, middles = [np.empty(0, dtype=np.int64)], [np.empty(0, dtype=int)]
+    for rows, corners in ((triangles, 3), (quads, 4)):
+        if rows.ndim == 2 and rows.shape[1] == 2 * corners:
+            cells = rows[:, :corners]
+            keys.append(_side_keys(cells, np.roll(cells, -1, axis=1), count).ravel())
+            middles.append(rows[:, corners:].ravel())
+    keys, first = np.unique(np.concatenate(keys), return_index=True)
+    return keys, np.concatenate(middles)[first]
 
 
 # -- skin orientation and geometry --------------------------------------------
@@ -237,7 +266,7 @@ def _orient_outward(xyz: np.ndarray, poly: np.ndarray,
     a, b = element[first], element[first + 1]
     same_way = start[first] == start[first + 1]
     n = len(poly)
-    # Two copies of every element: kept (i) and flipped (i + n). Neighbours that
+    # Two copies of every element: kept (i) and flipped (i + n). Neighbors that
     # run a shared edge the same way need opposite windings.
     rows = np.concatenate([a, a + n])
     cols = np.concatenate([np.where(same_way, b + n, b), np.where(same_way, b, b + n)])
@@ -341,7 +370,7 @@ class _RayCaster:
         element = np.full(len(origins), -1, dtype=int)
         if not len(origins):
             return distance, element
-        # A triangle the segment hits has its centre within its own size of the
+        # A triangle the segment hits has its center within its own size of the
         # segment, so search a ball around the segment midpoint.
         found = self.tree.query_ball_point(origins + 0.5 * reach * directions,
                                            0.5 * reach + self.radius)
@@ -482,7 +511,7 @@ def _bridge_folds(poly, face_index, side, hit, wall_hit, normal, distance, thick
         corners = poly[members]
         touched = np.unique(node_side[corners[corners >= 0]])
         touched = touched[touched >= 0]
-        if len(touched) < 2 or np.any(np.isin(partner[touched], touched)):
+        if not len(touched) or np.any(np.isin(partner[touched], touched)):
             continue
         found = hit[members] >= 0
         across = np.zeros(len(members), dtype=bool)

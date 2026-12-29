@@ -1,0 +1,115 @@
+{
+  "format": "pylcss-study",
+  "version": 1,
+  "kind": "topopt",
+  "name": "MBB floor beam",
+  "description": "Support beam of the passenger floor of an airliner. The web is 2400 x 400 mm, and one half of it is modeled.",
+  "parts": [
+    {
+      "name": "Beam",
+      "geometry": {
+        "description": "Right half of a 2400 x 400 mm web, 20 mm thick, with a 40 mm bearing pad.",
+        "source": "CadQuery Script",
+        "code": "# Right half of the floor support beam. Units: mm. X along the beam, Z up.\n# Midspan is at x = 0. The bottom split defines the bearing pad at the end.\nweb = cq.Workplane('XZ').box(L/2 - pad, H, T, centered=(False, True, True))\nend = cq.Workplane('XZ').box(pad, H, T, centered=(False, True, True)).translate((L/2 - pad, 0, 0))\nresult = web.union(end, clean=False)\nresult.faces('<X').tag('midspan')\nresult.faces('>Z').tag('top')\nbottom = result.faces('<Z').vals()\nresult.newObject([max(bottom, key=lambda f: f.Center().x)]).tag('bearing')\n",
+        "parameters": "L = 2400\nH = 400\nT = 20\npad = 40"
+      },
+      "material": {
+        "name": "Aluminum 7075-T6",
+        "settings": {
+          "preset": "Aluminum 7075-T6",
+          "youngs_modulus": 71700.0,
+          "poissons_ratio": 0.33,
+          "density": 2.81e-09,
+          "yield_strength": 503.0
+        }
+      }
+    }
+  ],
+  "solver": {
+    "non_design_regions": "[{\"name\": \"Top edge\", \"face_indices\": [3, 7], \"thickness_mm\": 10, \"face_signatures\": [{\"type\": \"PLANE\", \"area\": 23200.0, \"center\": [580.0, 0.0, 200.0]}, {\"type\": \"PLANE\", \"area\": 800.0, \"center\": [1180.0, 0.0, 200.0]}]}, {\"name\": \"Bottom edge\", \"face_indices\": [1, 5], \"thickness_mm\": 10, \"face_signatures\": [{\"type\": \"PLANE\", \"area\": 23200.0, \"center\": [580.0, 0.0, -200.0]}, {\"type\": \"PLANE\", \"area\": 800.0, \"center\": [1180.0, 0.0, -200.0]}]}]",
+    "cad_export_filename": "mbb_floor_beam.step",
+    "topology_minimum_solid_size_mm": 25.0,
+    "voxel_size": 5.0,
+    "volfrac": 0.325,
+    "extrusion_axis": "Y"
+  },
+  "supports": [
+    {
+      "name": "Symmetry at midspan",
+      "settings": {
+        "support_type": "Symmetry X"
+      },
+      "selection": {
+        "description": "Cut face at midspan",
+        "part": "Beam",
+        "selector_type": "Tag",
+        "tag": "midspan"
+      }
+    },
+    {
+      "name": "Bearing pad",
+      "settings": {
+        "description": "Free to slide along the beam (X).",
+        "support_type": "Constrained YZ"
+      },
+      "selection": {
+        "description": "Bearing pad at the lower end",
+        "part": "Beam",
+        "selector_type": "Tag",
+        "tag": "bearing"
+      }
+    }
+  ],
+  "loads": [
+    {
+      "name": "Floor load 100 kN",
+      "settings": {
+        "force_y": 0.0,
+        "force_z": -100000.0
+      },
+      "selection": {
+        "description": "Upper edge of the web",
+        "part": "Beam",
+        "selector_type": "Tag",
+        "tag": "top"
+      }
+    }
+  ],
+  "info": {
+    "copyright": "Copyright (c) 2026 Kutay Demir.",
+    "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+    "group": "Engineering",
+    "title": "MBB floor beam",
+    "problem": "This beam carries the passenger floor of an Airbus. It is the origin of the MBB beam problem in topology optimization. The web is 2400 mm long and 400 mm high, the upper and lower edges must stay straight, and openings are useful because cables pass through the web.",
+    "loads": [
+      "Half of the beam is modeled: 100 kN spread over the upper edge of a 20 mm web. The real web is 2 mm thick; ten times the load on ten times the thickness gives the same stress and deflection.",
+      "Symmetry at midspan, 40 mm bearing pad at the lower end"
+    ],
+    "design_variables": [
+      "Volume fraction 32.5% in the web, constant through the thickness",
+      "10 mm along the upper and lower edges stays solid"
+    ],
+    "limits": [
+      "Minimum compliance",
+      "Paper: deflection at most 9.4 mm, stress at most 385 MPa"
+    ],
+    "published": [
+      "Initial design with six round holes: 1.07 dm³, 10.1 mm deflection, 292 MPa",
+      "Design derived from topology optimization: 0.624 dm³ (32.5% of the full web), 9.4 mm, 305 MPa"
+    ],
+    "result": [
+      "10.0 mm deflection with 32.4% of the web, converged after 47 iterations in less than a minute",
+      "The initial design with six holes deflects 11.7 mm under the same load (separate 2D calculation). The new shape deflects 14% less with 42% less material; the paper reports 7% for the finished design."
+    ],
+    "simplifications": [
+      "The paper does not give load and material. 20 kN on the 2 mm web reproduces its 292 MPa, aluminum is assumed.",
+      "No buckling of the thin web"
+    ],
+    "sources": [
+      {
+        "name": "Olhoff, Bendsøe and Rasmussen, On CAD-integrated structural topology and design optimization (1991)",
+        "url": "https://www.academia.edu/18224933/On_CAD_integrated_structural_topology_and_design_optimization"
+      }
+    ]
+  }
+}

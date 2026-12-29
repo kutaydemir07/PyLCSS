@@ -1,10 +1,8 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Debounce document and export changes before notifying CAD graph consumers.
-
-Saved documents have companion BREP geometry and JSON metadata. Empty
-documents have metadata declaring no shapes and intentionally have no BREP.
+"""Watch a FreeCAD document and report when it was saved. Each document has a BREP and a JSON file
+beside it; an empty one has no BREP file.
 """
 
 from __future__ import annotations
@@ -19,14 +17,12 @@ from PySide6.QtCore import QFileSystemWatcher, QObject, QTimer, Signal
 logger = logging.getLogger(__name__)
 
 
-# How long to wait after the last mtime bump before declaring "save finished".
-# FreeCAD writes the three files (FCStd, brep, sidecar) in quick succession;
-# 250 ms is long enough to cover the gap, short enough to feel immediate.
+# FreeCAD writes the three files one after the other. After 250 ms without a change, saving is finished.
 _DEBOUNCE_MS = 250
 
 
 class FCStdWatcher(QObject):
-    """Debounced filesystem watcher for one node-owned ``.FCStd``.
+    """Watches one ``.FCStd`` file.
 
     Signals
     -------

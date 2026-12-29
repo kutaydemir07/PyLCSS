@@ -1,0 +1,47 @@
+<h1>Geometry and materials</h1>
+<h2>Geometry sources</h2>
+<table>
+<tr><th>Source</th><th>Notes</th></tr>
+<tr><td>Box, Cylinder, Tube</td><td>Solids defined by their dimensions. A crash study starts with a tube.</td></tr>
+<tr><td>Plate surface</td><td>A flat sheet for shell elements.</td></tr>
+<tr><td>Beam centerline</td><td>A line for beam and truss elements.</td></tr>
+<tr><td>CadQuery script</td><td>Python code that assigns the finished shape to <code>result</code>. List its dimensions in the field <b>Parameters</b>, one <code>name = value</code> per line, so that MDAO and size optimization can change them.</td></tr>
+<tr><td>CAD file</td><td>STEP, IGES or BREP. <b>Split bodies</b> turns a file with several bodies into separate parts.</td></tr>
+<tr><td>Surface mesh file</td><td>STL, OBJ, 3MF or PLY, for crash and lattice studies. A surface mesh has no CAD faces, so the other study types need a CAD source.</td></tr>
+<tr><td>FEA mesh file</td><td>An existing volume mesh, for example <code>.inp</code>, <code>.msh</code>, <code>.unv</code>, <code>.bdf</code> or <code>.vtu</code>. FEA studies only.</td></tr>
+<tr><td>Shell mesh (NPZ)</td><td>Shell nodes and elements stored as NumPy arrays.</td></tr>
+<tr><td>FreeCAD part</td><td><b>Open in FreeCAD</b> starts FreeCAD to edit the part. FreeCAD must be installed.</td></tr>
+</table>
+<p>CAD sources can be moved and rotated under <b>Placement</b>. Mesh sources keep the coordinates in the file.</p>
+<h2>Material</h2>
+<p>Choose a preset or enter the values yourself. Density is entered in kg/m<sup>3</sup> and stiffness in MPa. FEA studies also accept plastic hardening, failure criteria, thermal properties and tables of values against temperature.</p>
+<p><b>Elasticity</b> sets the stiffness in an FEA study:</p>
+<table>
+<tr><th>Elasticity</th><th>Notes</th></tr>
+<tr><td>Isotropic</td><td>Young's modulus and Poisson's ratio.</td></tr>
+<tr><td>Orthotropic, lamina, anisotropic</td><td><b>Directions 1, 2, 3</b> chooses the coordinate system that the material directions follow. Without one, they are X, Y and Z of the model.</td></tr>
+<tr><td>Hyperelastic</td><td>Rubber and other soft materials. <b>Fit to test data&hellip;</b> takes engineering strain and stress of a tensile test and calculates the constants. A tensile test does not measure the change of volume, so Poisson's ratio is entered as well.</td></tr>
+</table>
+<p>Crash materials use bilinear hardening or a flow curve. The page Crash describes them.</p>
+<h2>Laminates</h2>
+<p>A shell with a lamina, orthotropic or anisotropic material has the field <b>Layup</b>. It takes the ply angles from the bottom to the top.</p>
+<table>
+<tr><th>Layup</th><th>Plies</th></tr>
+<tr><td>[0/90/45]</td><td>0&deg;, 90&deg;, 45&deg;</td></tr>
+<tr><td>[0/45/-45/90]s</td><td>the four plies and their mirror image</td></tr>
+<tr><td>[0/90]2s</td><td>0&deg; and 90&deg; twice, and their mirror image</td></tr>
+<tr><td>[&plusmn;45/0_2]</td><td>45&deg;, -45&deg;, 0&deg;, 0&deg;</td></tr>
+</table>
+<p>0&deg; is direction 1 of the material, and a positive angle turns about the shell normal. In the results, <b>Stress 11</b>, <b>Stress 22</b> and <b>Stress 12</b> follow the directions of each ply, and the list <b>All plies</b> above the model shows a single ply.</p>
+<h2>Assemblies</h2>
+<p>With two or more parts, FEA, shape and size studies have <b>Connections</b> in the step Geometry. <b>Automatic bonded</b> joins faces that lie within the search tolerance (0.25 mm by default). You can choose frictionless or frictional contact instead, or no connection, and set single pairs differently. <b>Preview connections</b> marks the joined faces in the 3D view.</p>
+<h2>Sources</h2>
+<table>
+<tr><td>Mooney-Rivlin</td><td>M. Mooney, <a href="https://doi.org/10.1063/1.1712836">A Theory of Large Elastic Deformation</a>, Journal of Applied Physics 11 (1940), 582&ndash;592</td></tr>
+<tr><td>Yeoh</td><td>O. H. Yeoh, <a href="https://doi.org/10.5254/1.3538343">Some Forms of the Strain Energy Function for Rubber</a>, Rubber Chemistry and Technology 66 (1993), 754&ndash;771</td></tr>
+<tr><td>Ogden</td><td>R. W. Ogden, <a href="https://doi.org/10.1098/rspa.1972.0026">Large deformation isotropic elasticity &ndash; on the correlation of theory and experiment for incompressible rubberlike solids</a>, Proceedings of the Royal Society of London A 326 (1972), 565&ndash;584</td></tr>
+<tr><td>Arruda-Boyce</td><td>E. M. Arruda and M. C. Boyce, <a href="https://doi.org/10.1016/0022-5096(93)90013-6">A three-dimensional constitutive model for the large stretch behavior of rubber elastic materials</a>, Journal of the Mechanics and Physics of Solids 41 (1993), 389&ndash;412</td></tr>
+<tr><td>Tsai-Wu (composite)</td><td>S. W. Tsai and E. M. Wu, <a href="https://doi.org/10.1177/002199837100500106">A General Theory of Strength for Anisotropic Materials</a>, Journal of Composite Materials 5 (1971), 58&ndash;80</td></tr>
+<tr><td>Tsai-Hill (composite)</td><td>V. D. Azzi and S. W. Tsai, <a href="https://doi.org/10.1007/BF02326292">Anisotropic strength of composites</a>, Experimental Mechanics 5 (1965), 283&ndash;288</td></tr>
+<tr><td>Hashin (composite)</td><td>Z. Hashin, <a href="https://doi.org/10.1115/1.3153664">Failure Criteria for Unidirectional Fiber Composites</a>, Journal of Applied Mechanics 47 (1980), 329&ndash;334</td></tr>
+</table>

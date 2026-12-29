@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Launch FreeCAD with an export hook and track one GUI process per document."""
+"""Start FreeCAD, one process per document."""
 
 from __future__ import annotations
 
@@ -15,7 +15,10 @@ from typing import Dict, Optional
 
 from PySide6.QtCore import QObject, QProcess, QTimer, Signal
 
-from pylcss.cae.design_studio.freecad_bridge.mod_installer import install_pylcss_mod
+from pylcss.cae.design_studio.freecad_bridge.mod_installer import (
+    install_pylcss_mod,
+    pylcss_mod_arguments,
+)
 from pylcss.cae.design_studio.freecad_bridge.paths import (
     freecad_console_command,
     find_freecad_executable,
@@ -25,14 +28,12 @@ from pylcss.process_utils import headless_subprocess_kwargs
 logger = logging.getLogger(__name__)
 
 
-# Single per-process registry of running FreeCAD instances, keyed by the
-# absolute .FCStd path. Prevents the "user clicks twice and we open two
-# FreeCAD windows fighting over the same file" failure mode.
+# The running FreeCAD processes by document, so that two clicks do not open the same file twice.
 _RUNNING: Dict[str, QProcess] = {}
 
 
 class FreeCadLauncher(QObject):
-    """Spawn or reuse a tracked FreeCAD process for a specific ``.FCStd`` file.
+    """Start FreeCAD for a ``.FCStd`` file, or use the process that is already running.
 
     Signals
     -------
@@ -41,7 +42,7 @@ class FreeCadLauncher(QObject):
     process_exited : (str, int)
         FCStd path + the exit code reported by FreeCAD.
     error_occurred : (str, str)
-        FCStd path + a human-readable error message.
+        FCStd path + the error message for the user.
     """
 
     process_started = Signal(str)
@@ -51,14 +52,12 @@ class FreeCadLauncher(QObject):
     def __init__(self, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
         self._exe: Optional[str] = None
-        # When this launcher object is torn down (parent widget closed,
-        # test process ending, ...) disconnect everything we own from
-        # _RUNNING so stale QProcess.finished / errorOccurred signals
-        # don't try to call lambdas whose Python scope is already gone.
+        # When this object is deleted, its processes are disconnected, so that their signals do not
+        # call functions that no longer exist.
         self.destroyed.connect(self._cleanup_running)
 
     # ------------------------------------------------------------------
-    # Public API
+    # For other modules
     # ------------------------------------------------------------------
     def is_available(self) -> bool:
         if self._exe is None:
@@ -82,11 +81,6 @@ class FreeCadLauncher(QObject):
         off the GUI thread. When ``wait_for_started=False``, startup completes
         via ``QProcess`` signals without blocking the caller's event loop.
         """
-        if not prepared:
-            # Make sure the Mod-based observer is installed before we spawn
-            # FreeCAD -- safe to call every time, the installer only rewrites
-            # when contents change.
-            install_pylcss_mod()
         if not self.is_available():
             msg = (
                 "FreeCAD executable not found. Run "
@@ -103,22 +97,19 @@ class FreeCadLauncher(QObject):
         existing = _RUNNING.get(key)
         if existing is not None and existing.state() != QProcess.NotRunning:
             logger.info(
-                "FreeCAD already running on %s; re-emitting started signal.", key
+                "FreeCAD is already running on %s.", key
             )
             self.process_started.emit(key)
             return True
 
-        # Seed an empty .FCStd if the user has never opened this node before.
-        # FreeCAD refuses to open a path that doesn't exist (the GUI prints
-        # "File '...' does not exist!"), so we materialise a valid empty
-        # document via FreeCADCmd before launching the GUI.
+        # FreeCAD does not open a file that does not exist, so FreeCADCmd creates an empty document first.
         if not prepared and not fcstd_path.exists():
             ok = _seed_empty_fcstd(fcstd_path)
             if not ok:
                 msg = (
-                    f"Could not seed an empty FreeCAD document at {fcstd_path}.\n"
-                    "FreeCAD will open without a file -- use File > Save As and "
-                    "save to that exact path so PyLCSS can pick the geometry up."
+                    f"Could not create an empty FreeCAD document at {fcstd_path}.\n"
+                    "FreeCAD opens without a file. Save the document to this path with File > "
+                    "Save As, so that PyLCSS finds the geometry."
                 )
                 logger.warning(msg)
                 self.error_occurred.emit(key, msg)
@@ -126,9 +117,10 @@ class FreeCadLauncher(QObject):
         proc = QProcess(self)
         proc.setProgram(self._exe)
 
-        # Only the .FCStd as a positional arg now -- the observer is
-        # auto-loaded by the Mod/PyLCSS/InitGui.py we installed above.
-        args: list[str] = [str(fcstd_path)] if fcstd_path.exists() else []
+        # The observer is loaded by Mod/PyLCSS/InitGui.py.
+        args = pylcss_mod_arguments()
+        if fcstd_path.exists():
+            args.append(str(fcstd_path))
         proc.setArguments(args)
 
         proc.finished.connect(lambda code, _status, k=key: self._on_finished(k, code))
@@ -175,10 +167,7 @@ class FreeCadLauncher(QObject):
         return proc is not None and proc.state() != QProcess.NotRunning
 
     def close(self, fcstd_path: Path | str, force: bool = False) -> None:
-        """Ask the FreeCAD instance owning this file to terminate.
-
-        Without ``force`` we send a polite terminate (Qt-translated SIGTERM
-        on POSIX, WM_CLOSE on Windows); with ``force`` we kill.
+        """Close the FreeCAD process of this file. With ``force`` the process is killed.
         """
         key = str(Path(fcstd_path).resolve())
         proc = _RUNNING.get(key)
@@ -190,7 +179,7 @@ class FreeCadLauncher(QObject):
             proc.terminate()
 
     # ------------------------------------------------------------------
-    # Internals
+    # For this module
     # ------------------------------------------------------------------
     def _on_error(self, key: str, proc: QProcess, err: QProcess.ProcessError) -> None:
         if proc.state() == QProcess.NotRunning and _RUNNING.get(key) is proc:
@@ -205,13 +194,11 @@ class FreeCadLauncher(QObject):
         try:
             self.process_exited.emit(key, int(code))
         except RuntimeError:
-            # Signal owner already gone -- normal during app teardown.
+            # Already deleted, which is normal when the application closes.
             pass
 
     def _cleanup_running(self, *_args) -> None:
-        """Drop QProcess entries this launcher started. Connected to
-        ``self.destroyed`` so global ``_RUNNING`` never holds dangling
-        references to processes whose parent launcher is gone."""
+        """Remove the processes of this object from ``_RUNNING`` when it is deleted."""
         for key, proc in list(_RUNNING.items()):
             if proc.parent() is self:
                 try:
@@ -226,7 +213,7 @@ class FreeCadLauncher(QObject):
 
 
 def prepare_document(fcstd_path: Path | str) -> str | None:
-    """Install the FreeCAD export Mod and seed a missing ``.FCStd`` off the GUI thread.
+    """Install the export macro and create a missing ``.FCStd`` file.
 
     Returns a warning message if seeding failed (FreeCAD can still open empty),
     or ``None`` on success. Safe to run in a worker thread.
@@ -238,9 +225,9 @@ def prepare_document(fcstd_path: Path | str) -> str | None:
     if _seed_empty_fcstd(resolved):
         return None
     msg = (
-        f"Could not seed an empty FreeCAD document at {resolved}.\n"
-        "FreeCAD will open without a file -- use File > Save As and "
-        "save to that exact path so PyLCSS can pick the geometry up."
+        f"Could not create an empty FreeCAD document at {resolved}.\n"
+        "FreeCAD opens without a file. Save the document to this path with File > Save As, so "
+        "that PyLCSS finds the geometry."
     )
     logger.warning(msg)
     return msg
@@ -253,9 +240,8 @@ def _seed_empty_fcstd(target: Path) -> bool:
     if not cmd:
         return False
 
-    # Write a one-shot macro that creates + saves an empty doc, then
-    # exits.  We pass it to FreeCADCmd as a positional argument because
-    # the ``-c`` flag is not a stable Python entry on all FreeCAD builds.
+    # A macro that saves an empty document. It is passed as a file, because the ``-c`` option does
+    # not work in every FreeCAD version.
     script = (
         "import FreeCAD\n"
         "import sys\n"
@@ -282,14 +268,14 @@ def _seed_empty_fcstd(target: Path) -> bool:
         )
         if proc.returncode != 0 or not target.exists():
             logger.warning(
-                "FreeCADCmd seed failed (rc=%s): %s",
+                "FreeCADCmd could not create the document (rc=%s): %s",
                 proc.returncode,
                 (proc.stderr or proc.stdout or "").strip()[:300],
             )
             return False
         return True
     except Exception as exc:
-        logger.warning("FreeCADCmd seed exception: %s", exc)
+        logger.warning("FreeCADCmd error while creating the document: %s", exc)
         return False
     finally:
         if script_handle:
@@ -300,20 +286,17 @@ def _seed_empty_fcstd(target: Path) -> bool:
 
 
 def _qprocess_error_text(err: QProcess.ProcessError) -> str:
-    """Translate a QProcess error enum into something a user can act on."""
+    """Return the message for a QProcess error."""
     mapping = {
         QProcess.FailedToStart: "FreeCAD failed to start (executable missing or not runnable).",
         QProcess.Crashed: "FreeCAD crashed.",
-        QProcess.Timedout: "FreeCAD start-up timed out.",
-        QProcess.ReadError: "FreeCAD stdio read error.",
-        QProcess.WriteError: "FreeCAD stdio write error.",
+        QProcess.Timedout: "FreeCAD took too long to start.",
+        QProcess.ReadError: "Error while reading the output of FreeCAD.",
+        QProcess.WriteError: "Error while writing to FreeCAD.",
         QProcess.UnknownError: "FreeCAD reported an unknown error.",
     }
     if err in mapping:
         return mapping[err]
-    # PySide6's ProcessError enum is not directly int()-castable on all
-    # versions -- use .value when available, fall back to the repr so the
-    # message is at least readable rather than throwing a TypeError that
-    # would explode inside the signal-lambda.
+    # Not every version of PySide6 can convert ProcessError with int().
     code = getattr(err, "value", err)
     return f"QProcess error #{code}"

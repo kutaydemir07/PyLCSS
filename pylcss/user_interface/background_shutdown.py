@@ -1,4 +1,4 @@
-"""Close immediately, then give background workers a bounded time to stop."""
+"""Close the window at once, then give background work a limited time to stop."""
 
 from __future__ import annotations
 
@@ -23,14 +23,22 @@ def _running_threads(window):
     """Include parentless workers stored on widgets as well as Qt children."""
     threads = {}
     for obj in (window, *window.findChildren(QtCore.QObject)):
-        for value in (obj, *vars(obj).values()):
+        candidates = [obj]
+        for value in vars(obj).values():
+            # Plots, for example, keep the workers they replaced in a list.
+            if isinstance(value, dict):
+                candidates.extend(value.values())
+            elif isinstance(value, (list, tuple, set)):
+                candidates.extend(value)
+            else:
+                candidates.append(value)
+        for value in candidates:
             if isinstance(value, QtCore.QThread):
                 try:
                     if value.isRunning():
                         threads[id(value)] = value
                 except RuntimeError:
-                    # A finished worker's Python attribute may outlive Qt's
-                    # deleteLater() of the underlying object.
+                    # The Python object of a finished worker can exist after Qt deleted the C++ object.
                     continue
     return list(threads.values())
 
@@ -49,7 +57,7 @@ def _stop_threads(threads):
         if thread in _stopping_threads:
             continue
         _stopping_threads.append(thread)
-        # Completion/error dialogs must not interrupt an explicit exit.
+        # No message about the end of a run may open while the application closes.
         thread.blockSignals(True)
         thread.requestInterruption()
         thread.quit()
@@ -68,8 +76,7 @@ def _stop_threads(threads):
 def stop_widget_workers(widget):
     """Cancel workers before a replaceable widget destroys its Qt children.
 
-    Keep detached QThreads alive until they finish. Application shutdown's
-    bounded cleanup handles any native process still stopping at exit.
+    The QThreads are kept until they finish. Closing the application waits a limited time for them.
     """
     stop_detached_workers(_running_threads(widget))
 
@@ -96,8 +103,8 @@ def stop_detached_workers(threads):
 
 
 def _release_stopped_widget_workers():
-    # Signals are blocked during close, including QThread.finished. Reap only
-    # after the native thread actually ends, without waiting on the GUI thread.
+    # Signals are blocked during close, including QThread.finished. Release a thread only after it
+    # ended, without waiting on the GUI thread.
     for thread in list(_detached_widget_threads):
         if thread.isRunning():
             continue
@@ -134,9 +141,9 @@ def finish_background_shutdown(exit_code=0, timeout_seconds=1.0):
     if not any(thread.isRunning() for thread in _stopping_threads):
         return
 
-    # Native meshing/solver calls may not reach a cancellation checkpoint. Do
-    # not destroy their live QThreads or let them hold the application open.
-    # On Windows also end solver/CAD descendants, including venv launchers.
+    # A call into a mesher or solver library cannot be interrupted. Do not delete its running
+    # QThread, and do not let it keep the application open. On Windows, end the solver and CAD child
+    # processes too, including venv launchers.
     if os.name == "nt":
         try:
             subprocess.run(

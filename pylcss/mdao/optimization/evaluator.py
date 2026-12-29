@@ -1,561 +1,412 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Model execution, coordinate scaling, caching, and scalarization."""
+"""Evaluate and judge designs for the solvers, and remember them."""
 
 from __future__ import annotations
 
-from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any, Final, TypeAlias
 
 import numpy as np
-from numpy.typing import ArrayLike
+from numpy.typing import ArrayLike, NDArray
 
-from .models import Constraint, FloatArray, Objective, Variable
+from pylcss.mdao.batch import EvaluationCancelled, batch_evaluator_for
 
-EvaluationOutputs: TypeAlias = dict[str, Any]
-EvaluationResult: TypeAlias = tuple[float, EvaluationOutputs, float]
+from .design_space import DesignSpace
+from .models import Constraint, FloatArray, Problem
+from .settings import Settings
+
 ModelFunction: TypeAlias = Callable[..., Mapping[str, Any]]
 
-EVALUATION_FAILURE: Final = 1e15
-EVALUATION_ERROR_KEY: Final = "__pylcss_evaluation_error__"
-FEASIBILITY_TOLERANCE: Final = 1e-6
-LOG_SCALING_RATIO: Final = 1e3
-SCALING_MODES: Final = ("auto", "linear", "log")
+# How many designs show the typical size of the outputs.
+REFERENCE_DESIGN_COUNT: Final = 5
+_MIN_SCALE_RATIO: Final = 1e-3
+# In scaled units. It ends a search when the optimum itself is zero.
+_MIN_OBJECTIVE_SIZE: Final = 1e-4
+# With this many designs a model shows whether it accepts arrays.
+_ARRAY_TRIAL_SIZE: Final = 8
 
 
-def constraint_scale(lower: float, upper: float) -> float:
-    """Choose a relative-violation scale without imposing physical-unit cutoffs."""
-    if np.isfinite(lower) and np.isfinite(upper):
-        width = abs(upper - lower)
-        if width > 0.0:
-            return width
-    magnitudes = [
-        abs(bound) for bound in (lower, upper) if np.isfinite(bound) and bound != 0.0
-    ]
-    return min(magnitudes) if magnitudes else 1.0
+class SearchEnded(Exception):
+    """The user stopped the search."""
 
 
-def uses_log_scaling(
-    lower: float,
-    upper: float,
-    mode: str = "auto",
-) -> bool:
-    """Return whether a bounded variable should use logarithmic coordinates."""
-    normalized_mode = str(mode).strip().lower()
-    if normalized_mode not in SCALING_MODES:
-        raise ValueError(
-            "Scaling mode must be one of: " + ", ".join(SCALING_MODES) + "."
-        )
-    lower_value = float(lower)
-    upper_value = float(upper)
-    if (
-        not np.isfinite(lower_value)
-        or not np.isfinite(upper_value)
-        or lower_value <= 0.0
-        or upper_value <= lower_value
-    ):
-        return False
-    return normalized_mode == "log" or (
-        normalized_mode == "auto"
-        and np.log(upper_value) - np.log(lower_value) >= np.log(LOG_SCALING_RATIO)
-    )
+class LimitReached(SearchEnded):
+    """The search has used its evaluations."""
 
 
-def default_initial_value(
-    lower: float,
-    upper: float,
-    *,
-    scaling: bool = True,
-    scaling_mode: str = "auto",
-) -> float:
-    """Choose the center of a variable's active solver coordinate interval."""
-    minimum = float(lower)
-    maximum = float(upper)
-    if np.isfinite(minimum) and np.isfinite(maximum):
-        if scaling and uses_log_scaling(minimum, maximum, scaling_mode):
-            return float(np.exp(0.5 * (np.log(minimum) + np.log(maximum))))
-        return 0.5 * (minimum + maximum)
-    if np.isfinite(minimum):
-        return minimum + 1.0
-    if np.isfinite(maximum):
-        return maximum - 1.0
-    return 0.0
+@dataclass(frozen=True)
+class Scales:
+    """What makes objectives and limits comparable; the same for a whole run."""
+
+    objectives: FloatArray
+    limits: FloatArray  # one row per constraint: lower, upper; infinite without a limit
 
 
-class ModelEvaluator:
-    """Evaluate a named-output model for optimization solvers.
+@dataclass(frozen=True)
+class Designs:
+    """Evaluated designs, one per row, in unit coordinates.
 
-    Solver coordinates may be normalized to the unit box while the wrapped
-    model always receives physical values. Successful model responses are held
-    in a bounded least-recently-used cache; objective and penalty scores are
-    recomputed on every access so changing scalarization weights cannot return
-    stale costs.
+    ``objective`` is the scaled weighted sum, ``violation`` the largest violation of a
+    limit relative to its size. Both are infinite for designs that failed.
     """
+
+    x: FloatArray
+    outputs: FloatArray
+    objective: FloatArray
+    violation: FloatArray
+
+    def __len__(self) -> int:
+        return len(self.x)
+
+    def __getitem__(self, rows: Any) -> Designs:
+        return Designs(
+            self.x[rows], self.outputs[rows], self.objective[rows], self.violation[rows]
+        )
+
+    @property
+    def valid(self) -> NDArray[np.bool_]:
+        return np.isfinite(self.objective)
+
+    @classmethod
+    def join(cls, parts: Sequence[Designs]) -> Designs:
+        return cls(
+            np.vstack([part.x for part in parts]),
+            np.vstack([part.outputs for part in parts]),
+            np.concatenate([part.objective for part in parts]),
+            np.concatenate([part.violation for part in parts]),
+        )
+
+
+class Evaluator:
+    """Runs a model for points of the unit box. Known designs are not run again."""
 
     def __init__(
         self,
-        system_model: ModelFunction,
-        variables: Sequence[Variable],
-        objectives: Sequence[Objective],
-        constraints: Sequence[Constraint],
-        parameters: Mapping[str, Any] | None = None,
-        scaling: bool = True,
-        scaling_mode: str = "auto",
-        penalty_weight: float = 1e6,
-        objective_scale: float = 1.0,
-        constraint_margin: float = 0.0,
-        feasibility_tolerance: float = FEASIBILITY_TOLERANCE,
-        cache_size: int = 5000,
+        model: ModelFunction,
+        problem: Problem,
+        settings: Settings,
+        *,
+        limit: int | None = None,
+        scales: Scales | None = None,
+        should_stop: Callable[[], bool] = lambda: False,
+        on_design: Callable[[Designs, Designs | None], None] | None = None,
     ) -> None:
-        if not callable(system_model):
-            raise TypeError("System model must be callable.")
-
-        self.model = system_model
-        self.variables = tuple(variables)
-        self.objectives = tuple(objectives)
-        self.constraints = tuple(constraints)
-
-        self.parameters = dict(parameters or {})
-        self.scaling = bool(scaling)
-        self.scaling_mode = str(scaling_mode).strip().lower()
-        if self.scaling_mode not in SCALING_MODES:
-            raise ValueError(
-                "Scaling mode must be one of: " + ", ".join(SCALING_MODES) + "."
-            )
-        self.penalty_weight = _positive_finite(
-            penalty_weight,
-            "Penalty weight",
+        self.problem = problem
+        self.space = DesignSpace(problem.variables, settings.scaling_mode)
+        self.tolerance = settings.feasibility_tol
+        self.output_names = tuple(
+            dict.fromkeys(item.name for item in (*problem.objectives, *problem.constraints))
         )
-        self.objective_scale = _positive_finite(
-            objective_scale,
-            "Objective scale",
-        )
-        self.constraint_margin = float(constraint_margin)
-        if (
-            not np.isfinite(self.constraint_margin)
-            or not 0.0 <= self.constraint_margin < 1.0
-        ):
-            raise ValueError("Constraint margin must be finite and in [0, 1).")
-        if int(cache_size) < 0:
-            raise ValueError("Evaluation cache size cannot be negative.")
-        self._cache_size = int(cache_size)
-        self.set_feasibility_tolerance(feasibility_tolerance)
+        self.evaluations = 0
+        self.failures = 0
+        self.error = ""  # of the first design that failed
+        self.scales = scales
+        self._model = model
+        self._limit = limit
+        self._should_stop = should_stop
+        self._on_design = on_design
+        self._known: dict[bytes, FloatArray] = {}
+        self._best: Designs | None = None
 
-        self._validate_problem()
-        self._objective_scales: FloatArray | None = None
-        self._cache: OrderedDict[tuple[float, ...], EvaluationOutputs] = OrderedDict()
-        self.last_error: str | None = None
-        self.failure_count = 0
-        self.evaluation_count = 0
+        places = {name: index for index, name in enumerate(self.output_names)}
+        self._objective_places = [places[item.name] for item in problem.objectives]
+        self._constraint_places = [places[item.name] for item in problem.constraints]
+        self._bounds = _limits_with_margin(problem.constraints, settings.constraint_margin)
+        # Constraint and side (0 lower, 1 upper) of every limit that is not open.
+        self._limited, self._side = np.nonzero(np.isfinite(self._bounds))
+        prescribed = self._bounds[self._limited, 0] == self._bounds[self._limited, 1]
+        self._inequalities = np.flatnonzero(~prescribed)
+        self._equalities = np.flatnonzero(prescribed & (self._side == 0))
+        self.directions = np.array(
+            [1.0 if item.minimize else -1.0 for item in problem.objectives]
+        )
+        self._weights = self.directions * [item.weight for item in problem.objectives]
 
-        self._lower = np.asarray(
-            [variable.min_val for variable in self.variables],
-            dtype=float,
-        )
-        self._upper = np.asarray(
-            [variable.max_val for variable in self.variables],
-            dtype=float,
-        )
-        self._fixed = self._lower == self._upper
-        if self.scaling and self.scaling_mode == "log":
-            invalid_log_bounds = ~self._fixed & (
-                ~np.isfinite(self._lower)
-                | ~np.isfinite(self._upper)
-                | (self._lower <= 0.0)
-            )
-            if np.any(invalid_log_bounds):
-                names = ", ".join(
-                    self.variables[index].name
-                    for index in np.flatnonzero(invalid_log_bounds)
-                )
-                raise ValueError(
-                    "Logarithmic scaling requires finite positive bounds for: "
-                    + names
-                    + "."
-                )
-        self._log_scaled = np.asarray(
-            [
-                not self._fixed[index]
-                and uses_log_scaling(
-                    variable.min_val,
-                    variable.max_val,
-                    self.scaling_mode,
-                )
-                for index, variable in enumerate(self.variables)
-            ],
-            dtype=bool,
-        )
-        self._coordinate_lower = self._lower.copy()
-        self._coordinate_upper = self._upper.copy()
-        self._coordinate_lower[self._log_scaled] = np.log(self._lower[self._log_scaled])
-        self._coordinate_upper[self._log_scaled] = np.log(self._upper[self._log_scaled])
-        raw_ranges = self._coordinate_upper - self._coordinate_lower
-        self._ranges = raw_ranges.copy()
-        self._ranges[self._fixed] = 1.0
-        if self.scaling and (
-            not np.all(np.isfinite(self._lower)) or not np.all(np.isfinite(self._upper))
-        ):
-            raise ValueError("Variable scaling requires finite lower and upper bounds.")
-
-        self._constraint_scales = np.asarray(
-            [constraint_scale(item.min_val, item.max_val) for item in self.constraints],
-            dtype=float,
-        )
-        self._solve_lower = np.asarray(
-            [item.min_val for item in self.constraints],
-            dtype=float,
-        )
-        self._solve_upper = np.asarray(
-            [item.max_val for item in self.constraints],
-            dtype=float,
-        )
-        self._tighten_constraint_bounds()
-
-    def _validate_problem(self) -> None:
-        _validate_unique_names(self.variables, "Variable")
-        _validate_unique_names(self.objectives, "Objective")
-        _validate_unique_names(self.constraints, "Constraint")
-        collisions = sorted(
-            set(self.parameters).intersection(
-                variable.name for variable in self.variables
-            )
-        )
-        if collisions:
-            raise ValueError(
-                "Parameters cannot reuse design-variable names: "
-                + ", ".join(collisions)
-                + "."
-            )
-
-    def _tighten_constraint_bounds(self) -> None:
-        if not self.constraints or self.constraint_margin == 0.0:
-            return
-
-        # Equality targets have no interior to reserve; margins apply to inequalities.
-        equality = self._solve_lower == self._solve_upper
-        backoff = np.where(
-            equality, 0.0, self.constraint_margin * self._constraint_scales
-        )
-        finite_lower = np.isfinite(self._solve_lower)
-        finite_upper = np.isfinite(self._solve_upper)
-        self._solve_lower[finite_lower] += backoff[finite_lower]
-        self._solve_upper[finite_upper] -= backoff[finite_upper]
-        inverted = finite_lower & finite_upper & (self._solve_lower > self._solve_upper)
-        if np.any(inverted):
-            names = ", ".join(
-                self.constraints[index].name for index in np.flatnonzero(inverted)
-            )
-            raise ValueError(
-                f"Constraint margin is too large for the admissible band of: {names}."
-            )
-
-    def to_normalized(self, x_physical: ArrayLike) -> FloatArray:
-        """Convert physical variables to solver coordinates."""
-        values = np.asarray(x_physical, dtype=float)
-        if not self.scaling:
-            return values.copy()
-        coordinates = values.copy()
-        if np.any(self._log_scaled):
-            selected = coordinates[..., self._log_scaled]
-            if np.any(selected <= 0.0):
-                raise ValueError(
-                    "Log-scaled design variables must be greater than zero."
-                )
-            coordinates[..., self._log_scaled] = np.log(selected)
-        normalized = (coordinates - self._coordinate_lower) / self._ranges
-        normalized[..., self._fixed] = 0.0
-        return normalized
-
-    def to_physical(self, x_solver: ArrayLike) -> FloatArray:
-        """Convert current solver coordinates to physical variables."""
-        values = np.asarray(x_solver, dtype=float)
-        if not self.scaling:
-            return values.copy()
-        physical = values * self._ranges + self._coordinate_lower
-        if np.any(self._log_scaled):
-            physical[..., self._log_scaled] = np.exp(physical[..., self._log_scaled])
-        physical[..., self._fixed] = self._lower[self._fixed]
-        return physical
+    # -- running the model ---------------------------------------------------------
+    @property
+    def remaining(self) -> float:
+        """Evaluations left before the limit."""
+        return np.inf if self._limit is None else self._limit - self.evaluations
 
     @property
-    def log_scaled_variables(self) -> tuple[str, ...]:
-        """Names of variables currently represented in logarithmic coordinates."""
-        return tuple(
-            self.variables[index].name for index in np.flatnonzero(self._log_scaled)
-        )
+    def stopped(self) -> bool:
+        return self._should_stop()
 
-    def set_feasibility_tolerance(self, value: float) -> None:
-        """Set the relative feasibility tolerance shared by solver strategies."""
-        self.feasibility_tolerance = _positive_finite(
-            value,
-            "Feasibility tolerance",
-        )
+    def outputs(self, x: ArrayLike) -> FloatArray:
+        """Outputs of one design per row; NaN where the model failed.
 
-    def is_feasible(self, violation: float) -> bool:
-        return bool(float(violation) <= self.feasibility_tolerance)
+        Raises :class:`SearchEnded` when the user stops the search, and
+        :class:`LimitReached` when a design is left after the last evaluation.
+        """
+        physical = self.space.to_physical(np.atleast_2d(np.asarray(x, dtype=float)))
+        keys = [row.tobytes() for row in physical]
+        missing = {
+            key: index for index, key in enumerate(keys) if key not in self._known
+        }
+        waiting, size = list(missing.values()), _ARRAY_TRIAL_SIZE
+        while waiting:
+            if self._should_stop():
+                raise SearchEnded
+            if self.remaining <= 0:
+                raise LimitReached
+            size = int(min(size, self.remaining))
+            rows, waiting = waiting[:size], waiting[size:]
+            arrays_work = self._run([keys[row] for row in rows], physical[rows])
+            # Single designs keep every finished evaluation when a run is stopped.
+            size = max(1, len(waiting)) if arrays_work else 1
+        return np.array([self._known[key] for key in keys])
 
-    def constraint_solve_bounds(self, index: int) -> tuple[float, float]:
-        """Return safety-tightened bounds used to construct constraints."""
-        return (
-            float(self._solve_lower[index]),
-            float(self._solve_upper[index]),
-        )
-
-    def constraint_solver_scale(self, index: int) -> float:
-        """Return the characteristic scale used by numerical constraints."""
-        return float(self._constraint_scales[index])
-
-    def _ensure_objective_scales(
-        self,
-        raw_results: Mapping[str, Any],
-    ) -> None:
-        if self._objective_scales is not None:
-            return
-        scales = []
-        for objective in self.objectives:
-            if objective.scale is not None:
-                scale = objective.scale
-            else:
-                scale = abs(float(raw_results[objective.name]))
-                if scale == 0.0:
-                    scale = 1.0
-            scales.append(scale * self.objective_scale)
-        self._objective_scales = np.asarray(scales, dtype=float)
-
-    def normalized_objective(
-        self,
-        raw_results: Mapping[str, Any],
-    ) -> float:
-        """Return the signed weighted objective in scaled units."""
-        self._ensure_objective_scales(raw_results)
-        assert self._objective_scales is not None
-        return float(
-            sum(
-                (1.0 if objective.minimize else -1.0)
-                * objective.weight
-                * float(raw_results[objective.name])
-                / self._objective_scales[index]
-                for index, objective in enumerate(self.objectives)
+    def _run(self, keys: Sequence[bytes], physical: FloatArray) -> bool:
+        """Evaluate new designs; returns whether the model accepted arrays."""
+        inputs = {**dict(zip(self.space.names, physical.T)), **self.problem.parameters}
+        try:
+            result = batch_evaluator_for(self._model).evaluate(
+                inputs, self.output_names, len(keys), should_stop=self._should_stop
             )
+        except EvaluationCancelled:
+            raise SearchEnded from None
+        for index, (key, values) in enumerate(zip(keys, result.values.T)):
+            self.evaluations += 1
+            self._known[key] = np.array(values)
+            if not np.isfinite(values).all():
+                self._known[key][:] = np.nan
+                self.failures += 1
+                self.error = self.error or self._reason(result.errors.get(index), values)
+        return result.vectorized
+
+    def _reason(self, error: str | None, values: FloatArray) -> str:
+        if error:
+            return f"The model stopped with {error}"
+        names = [
+            name for name, value in zip(self.output_names, values) if not np.isfinite(value)
+        ]
+        return f"These quantities of interest are not finite numbers: {', '.join(names)}"
+
+    # -- judging designs -----------------------------------------------------------
+    def evaluate(self, x: ArrayLike) -> Designs:
+        """Run and judge one design per row, and remember the best one."""
+        points = np.atleast_2d(np.asarray(x, dtype=float))
+        designs = self.judge(points, self.outputs(points))
+        found = designs if self._best is None else Designs.join([self._best, designs])
+        self._best = found[[self.best_row(found)]]
+        return designs
+
+    def judge(self, x: FloatArray, outputs: FloatArray) -> Designs:
+        """Score outputs that are known already."""
+        failed = ~np.isfinite(outputs).all(axis=1)
+        scales = self.scales or self._scales_from(outputs)
+        if not failed.all():
+            self.scales = scales
+        objective = outputs[:, self._objective_places] @ (self._weights / scales.objectives)
+        distances = self._distances(outputs) / scales.limits[self._limited, self._side]
+        violation = np.max(-distances, axis=1, initial=0.0)
+        return Designs(
+            x,
+            outputs,
+            np.where(failed, np.inf, objective),
+            np.where(failed, np.inf, violation),
         )
 
-    def displayed_objective(
-        self,
-        raw_results: Mapping[str, Any],
-    ) -> float:
-        """Return the signed weighted objective in original output units."""
-        return float(
-            sum(
-                (1.0 if objective.minimize else -1.0)
-                * objective.weight
-                * float(raw_results[objective.name])
-                for objective in self.objectives
-            )
-        )
+    def best_row(self, designs: Designs) -> int:
+        """Prefer a feasible design, then the lower violation, then the objective."""
+        return int(np.lexsort((designs.objective, self.excess(designs.violation)))[0])
+
+    def excess(self, violation: FloatArray) -> FloatArray:
+        """Violations, but zero within the constraint tolerance."""
+        return np.where(violation > self.tolerance, violation, 0.0)
 
     @property
+    def best(self) -> Designs | None:
+        """The best design so far as a single row; ``None`` if every design failed."""
+        return self._best if self._best is not None and self._best.valid[0] else None
+
+    @property
+    def feasible(self) -> bool:
+        """Whether a design that meets all limits was found."""
+        return self.best is not None and self.best.violation[0] <= self.tolerance
+
+    def known(self, x: FloatArray) -> Designs:
+        """Those of the designs that were run already, for a search that was stopped."""
+        keys = [row.tobytes() for row in self.space.to_physical(x)]
+        rows = [index for index, key in enumerate(keys) if key in self._known]
+        outputs = np.array([self._known[keys[row]] for row in rows])
+        return self.judge(x[rows], outputs.reshape(-1, len(self.output_names)))
+
+    def report(self, design: Designs, front: Designs | None = None) -> None:
+        """Show a design, and the Pareto front so far, while the search goes on."""
+        if self._on_design is not None and design.valid[0]:
+            self._on_design(design, front)
+
+    def _distances(self, outputs: FloatArray) -> FloatArray:
+        """Distance to every limit in output units; negative beyond it."""
+        values = outputs[:, self._constraint_places][:, self._limited]
+        bounds = self._bounds[self._limited, self._side]
+        return np.where(self._side == 0, values - bounds, bounds - values)
+
+    # -- residuals for gradient-based solvers --------------------------------------
+    def limit_residuals(self, outputs: FloatArray) -> tuple[FloatArray, FloatArray]:
+        """Scaled distances to the limits, one column per limit.
+
+        The first matrix belongs to inequalities, which must not be negative. The second
+        belongs to outputs with a prescribed value and must be zero.
+        """
+        distances = self._distances(outputs)
+        distances = distances / self.scales.limits[self._limited, self._side]
+        return distances[:, self._inequalities], distances[:, self._equalities]
+
+    def objective_size(self, design: Designs) -> float:
+        """What a change of the weighted sum is measured by: its terms, which can cancel out."""
+        terms = design.outputs[0, self._objective_places] * self._weights
+        return max(float(np.abs(terms / self.scales.objectives).sum()), _MIN_OBJECTIVE_SIZE)
+
+    # -- scales --------------------------------------------------------------------
+    def find_scales(self, start: FloatArray) -> None:
+        """Fix the scales before the search.
+
+        A limit is judged by its own size. Several objectives, and limits that are zero
+        or negligible, also need the size of the outputs, which a few designs spread over
+        the ranges show. They do not depend on ``start``, so that a weighted sum means the
+        same in every run.
+        """
+        if self.scales is not None:
+            return
+        known = self.outputs(start)
+        if self._needs_samples(known[0]):
+            known = self.outputs(self.space.sample(REFERENCE_DESIGN_COUNT, seed=0))
+        if np.isfinite(known).all(axis=1).any():
+            self.scales = self._scales_from(known)
+
+    def _needs_samples(self, outputs: FloatArray) -> bool:
+        objectives = self.problem.objectives
+        if len(objectives) > 1 and any(item.scale is None for item in objectives):
+            return True
+        if not np.isfinite(outputs).all():
+            return True
+        negligible = _MIN_SCALE_RATIO * np.abs(outputs[self._constraint_places])
+        return bool((np.abs(self._bounds) <= negligible[:, None]).any())
+
+    def _scales_from(self, outputs: FloatArray) -> Scales:
+        valid = outputs[np.isfinite(outputs).all(axis=1)]
+        single = len(self.problem.objectives) == 1
+        objectives = []
+        for item, place in zip(self.problem.objectives, self._objective_places):
+            values = valid[:, place]
+            automatic = _typical_size(values) if single else _typical_range(values)
+            objectives.append(automatic if single or item.scale is None else item.scale)
+        limits = [
+            limit_sizes(*bounds, _typical_size(valid[:, place]))
+            for bounds, place in zip(self._bounds.tolist(), self._constraint_places)
+        ]
+        return Scales(np.array(objectives, dtype=float), np.reshape(limits, (-1, 2)))
+
     def objective_scales(self) -> dict[str, float]:
-        if self._objective_scales is None:
-            return {}
+        names = (item.name for item in self.problem.objectives)
+        return dict(zip(names, self.scales.objectives.tolist()))
+
+    # -- values for people ---------------------------------------------------------
+    def describe(self, designs: Designs) -> list[dict[str, Any]]:
+        """Designs with the names and units of the problem, as in ``OptimizationResult``.
+
+        ``cost`` is the weighted sum that is minimized, or the value of a single objective.
+        """
+        objectives = [item.name for item in self.problem.objectives]
+        constraints = [item.name for item in self.problem.constraints]
+        single = self._objective_places[0] if len(objectives) == 1 else None
+        costs = designs.objective if single is None else designs.outputs[:, single]
+        broken = designs.violation > self.tolerance
+        described = []
+        for row, (x, cost, values, violation) in enumerate(
+            zip(
+                self.space.to_physical(designs.x).tolist(),
+                costs.tolist(),
+                designs.outputs.tolist(),
+                designs.violation.tolist(),
+            )
+        ):
+            outputs = dict(zip(self.output_names, values))
+            described.append(
+                {
+                    "x": x,
+                    "cost": cost,
+                    "objectives": {name: outputs[name] for name in objectives},
+                    "constraints": {name: outputs[name] for name in constraints},
+                    "max_violation": violation,
+                    "violations": self._violation_amounts(designs[[row]]) if broken[row] else {},
+                }
+            )
+        return described
+
+    def _violation_amounts(self, design: Designs) -> dict[str, float]:
+        """How far outputs are beyond their limits, if more than the tolerance."""
+        beyond = -self._distances(design.outputs)[0]
+        relative = beyond / self.scales.limits[self._limited, self._side]
         return {
-            objective.name: float(self._objective_scales[index])
-            for index, objective in enumerate(self.objectives)
+            self.problem.constraints[index].name: float(amount)
+            for index, amount, share in zip(self._limited, beyond, relative)
+            if share > self.tolerance
         }
 
-    def solve_violation(self, raw_results: Mapping[str, Any]) -> float:
-        """Return maximum relative violation of the active constraint bounds."""
-        if not self.is_valid_result(raw_results):
-            return EVALUATION_FAILURE
-
-        worst = 0.0
-        for index, constraint in enumerate(self.constraints):
-            value = float(raw_results[constraint.name])
-            lower = self._solve_lower[index]
-            upper = self._solve_upper[index]
-            violation = 0.0
-            if value < lower:
-                violation = lower - value
-            elif value > upper:
-                violation = value - upper
-            if violation > 0.0:
-                worst = max(
-                    worst,
-                    violation / self._constraint_scales[index],
-                )
-        return worst
-
-    @staticmethod
-    def is_valid_result(raw_results: Mapping[str, Any]) -> bool:
-        """Return whether a model response passed output validation."""
-        return (
-            isinstance(raw_results, Mapping) and EVALUATION_ERROR_KEY not in raw_results
-        )
-
-    @staticmethod
-    def evaluation_error(raw_results: Mapping[str, Any]) -> str | None:
-        if isinstance(raw_results, Mapping):
-            error = raw_results.get(EVALUATION_ERROR_KEY)
-            return str(error) if error else None
-        return "System model did not return a mapping of named outputs."
-
-    def _invalid_result(self, message: str) -> EvaluationResult:
-        self.last_error = str(message)
-        self.failure_count += 1
-        return (
-            EVALUATION_FAILURE,
-            {EVALUATION_ERROR_KEY: self.last_error},
-            EVALUATION_FAILURE,
-        )
-
-    def evaluate(self, x_solver: ArrayLike) -> EvaluationResult:
-        """Evaluate one solver-coordinate design.
-
-        Returns ``(penalized_cost, model_outputs, max_relative_violation)``.
-        Model failures are converted into a finite failure result so numerical
-        backends can continue exploring other candidates.
-        """
-        values = np.asarray(x_solver, dtype=float)
-        if values.shape != (len(self.variables),) or not np.all(np.isfinite(values)):
-            return self._invalid_result(
-                "Design variables must be a finite one-dimensional vector "
-                f"with {len(self.variables)} values."
-            )
-
-        physical = self.to_physical(values)
-        cache_key = tuple(float(value) for value in physical)
-        raw_results = self._cache_get(cache_key)
-        if raw_results is None:
-            inputs = {
-                variable.name: value
-                for variable, value in zip(self.variables, physical)
-            }
-            inputs.update(self.parameters)
-            try:
-                self.evaluation_count += 1
-                model_result = self.model(**inputs)
-            except Exception as exc:
-                return self._invalid_result(
-                    f"System model raised {type(exc).__name__}: {exc}"
-                )
-            validated = self._validate_model_result(model_result)
-            if isinstance(validated, str):
-                return self._invalid_result(validated)
-            raw_results = validated
-            self._cache_put(cache_key, raw_results)
-
-        self.last_error = None
-        return self._score(raw_results)
-
-    def _validate_model_result(
-        self,
-        raw_results: Any,
-    ) -> EvaluationOutputs | str:
-        if not isinstance(raw_results, Mapping):
-            return (
-                "System model must return a dictionary-like mapping of named outputs."
-            )
-
-        result = dict(raw_results)
-        required_names = tuple(
-            dict.fromkeys(
-                [item.name for item in self.objectives]
-                + [item.name for item in self.constraints]
-            )
-        )
-        missing = [name for name in required_names if name not in result]
-        if missing:
-            return "System model omitted required output(s): " + ", ".join(missing)
-
-        for name in required_names:
-            value = result[name]
-            if isinstance(value, np.ndarray) and value.ndim != 0:
-                return f"System model output {name!r} must be a scalar number."
-            try:
-                scalar = float(value)
-            except (TypeError, ValueError, OverflowError) as exc:
-                return f"System model output {name!r} must be a scalar number: {exc}"
-            if not np.isfinite(scalar):
-                return f"System model output {name!r} must be finite, got {scalar!r}."
-            result[name] = scalar
-        return result
-
-    def _score(self, raw_results: EvaluationOutputs) -> EvaluationResult:
-        objective = self.normalized_objective(raw_results)
-        max_violation = 0.0
-        penalty = 0.0
-        for index, constraint in enumerate(self.constraints):
-            value = float(raw_results[constraint.name])
-            raw_violation = max(
-                self._solve_lower[index] - value,
-                value - self._solve_upper[index],
-                0.0,
-            )
-            if raw_violation > 0.0:
-                relative = raw_violation / self._constraint_scales[index]
-                max_violation = max(max_violation, relative)
-                penalty += self.penalty_weight * relative
-
-        cost = float(
-            np.clip(objective + penalty, -EVALUATION_FAILURE, EVALUATION_FAILURE)
-        )
-        if not np.isfinite(cost):
-            cost = EVALUATION_FAILURE
-        return cost, dict(raw_results), max_violation
-
-    def clear_cache(self) -> None:
-        """Discard cached model outputs without resetting objective scales."""
-        self._cache.clear()
-
-    def _cache_get(
-        self,
-        key: tuple[float, ...],
-    ) -> EvaluationOutputs | None:
-        result = self._cache.get(key)
-        if result is None:
-            return None
-        self._cache.move_to_end(key)
-        return dict(result)
-
-    def _cache_put(
-        self,
-        key: tuple[float, ...],
-        result: EvaluationOutputs,
-    ) -> None:
-        if self._cache_size == 0:
-            return
-        self._cache[key] = dict(result)
-        self._cache.move_to_end(key)
-        while len(self._cache) > self._cache_size:
-            self._cache.popitem(last=False)
+    def limit_sizes(self) -> dict[str, tuple[float, float]]:
+        names = (item.name for item in self.problem.constraints)
+        return dict(zip(names, map(tuple, self.scales.limits.tolist())))
 
 
-def _validate_unique_names(items: Sequence[Any], kind: str) -> None:
-    names = [item.name for item in items]
-    duplicates = sorted({name for name in names if names.count(name) > 1})
-    if duplicates:
-        raise ValueError(f"{kind} names must be unique: {', '.join(duplicates)}.")
+def limit_sizes(lower: float, upper: float, reference: float) -> tuple[float, float]:
+    """What violations of the lower and the upper limit are divided by.
+
+    A limit counts by its own size, so an open or far-away opposite limit does not loosen
+    it. ``reference``, the typical size of the output, stands in for limits that are zero
+    or negligible. A narrow band counts by its width.
+    """
+    smallest = _MIN_SCALE_RATIO * reference
+    sizes = [max(abs(limit), smallest) if limit else reference for limit in (lower, upper)]
+    width = upper - lower
+    if 0.0 < width < np.inf:
+        sizes = [min(size, width) for size in sizes]
+    return sizes[0], sizes[1]
 
 
-def _positive_finite(value: float, label: str) -> float:
-    result = float(value)
-    if not np.isfinite(result) or result <= 0.0:
-        raise ValueError(f"{label} must be finite and greater than zero.")
-    return result
+def _typical_size(values: FloatArray) -> float:
+    sizes = np.abs(values[values != 0.0])
+    return float(np.median(sizes)) if len(sizes) else 1.0
+
+
+def _typical_range(values: FloatArray) -> float:
+    """How much an output changes over the ranges, without the extreme designs."""
+    if len(values) > 1:
+        low, high = np.percentile(values, [25, 75])
+        if high - low > 1e-9 * np.abs(values).max():
+            return float(high - low)
+    return _typical_size(values)
+
+
+def _limits_with_margin(constraints: Sequence[Constraint], margin: float) -> FloatArray:
+    """Lower and upper limits, moved inward by a fraction of their size.
+
+    A prescribed value and a limit of zero stay where they are.
+    """
+    bounds = np.array([(item.min_val, item.max_val) for item in constraints], dtype=float)
+    bounds = bounds.reshape(-1, 2)
+    width = bounds[:, 1:] - bounds[:, :1]
+    if margin:
+        size = np.where(np.isfinite(bounds), np.minimum(np.abs(bounds), width), 0.0)
+        bounds = bounds + margin * size * [1.0, -1.0]
+    crossed = bounds[:, 0] > bounds[:, 1]
+    if crossed.any():
+        names = ", ".join(item.name for item, wrong in zip(constraints, crossed) if wrong)
+        raise ValueError(f"The safety margin is larger than the allowed range of: {names}.")
+    return bounds
 
 
 __all__ = [
-    "EVALUATION_ERROR_KEY",
-    "EVALUATION_FAILURE",
-    "EvaluationOutputs",
-    "EvaluationResult",
-    "FEASIBILITY_TOLERANCE",
-    "LOG_SCALING_RATIO",
-    "ModelEvaluator",
+    "Designs",
+    "Evaluator",
+    "LimitReached",
     "ModelFunction",
-    "SCALING_MODES",
-    "constraint_scale",
-    "default_initial_value",
-    "uses_log_scaling",
+    "Scales",
+    "SearchEnded",
+    "limit_sizes",
 ]

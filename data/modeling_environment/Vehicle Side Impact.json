@@ -1,0 +1,1286 @@
+{
+  "_copyright": "Copyright (c) 2026 Kutay Demir.",
+  "_license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+  "_group": "Engineering",
+  "_title": "Vehicle side impact: lightest body structure",
+  "_problem": "A barrier hits the side of a car. Choose the thickness of seven sheet-metal parts so that the dummy stays within its injury limits and the structure is as light as possible.",
+  "_loads": [
+    "Side impact with a moving barrier, already contained in the fitted response surfaces"
+  ],
+  "_design_variables": [
+    "Seven sheet thicknesses: B-pillar inner and reinforcement, floor side inner, cross members, door beam, beltline reinforcement, roof rail"
+  ],
+  "_limits": [
+    "Abdomen load at most 1 kN",
+    "Viscous criterion at most 0.32 m/s at three ribs",
+    "Rib deflection at most 32 mm at three ribs",
+    "Pubic symphysis force at most 4 kN",
+    "Velocity at most 9.9 mm/ms at the B-pillar and 15.7 mm/ms at the front door",
+    "Minimum mass"
+  ],
+  "_published": [
+    "The paper uses the problem as a many-objective benchmark and lists the equations, not one best design."
+  ],
+  "_result": [
+    "Lightest design: 23.59 kg at x = 0.5, 1.226, 0.5, 1.207, 0.875, 0.885, 0.4 mm. Lower rib deflection, pubic force and front door velocity are at their limits."
+  ],
+  "_simplifications": [
+    "Response surfaces, valid only inside the thickness ranges",
+    "Material and barrier variables of the original 11-variable problem are fixed"
+  ],
+  "_sources": [
+    {
+      "name": "Jain and Deb, IEEE Transactions on Evolutionary Computation 18(4), 602-622 (2014)",
+      "url": "https://doi.org/10.1109/TEVC.2013.2281534"
+    },
+    {
+      "name": "Equations in the DESDEO documentation",
+      "url": "https://desdeo-problem.readthedocs.io/en/latest/problems/car_side_impact.html"
+    }
+  ],
+  "product_name": "Vehicle side impact",
+  "systems": [
+    {
+      "name": "Side impact",
+      "graph": {
+        "graph": {
+          "layout_direction": 0,
+          "acyclic": true,
+          "pipe_collision": false,
+          "pipe_slicing": true,
+          "pipe_style": 1,
+          "accept_connection_types": "{}",
+          "reject_connection_types": "{}"
+        },
+        "nodes": {
+          "0x1000000002": {
+            "type_": "com.pfd.input.InputNode",
+            "icon": null,
+            "name": "B-pillar inner",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 205.0,
+            "height": 250.0,
+            "pos": [
+              0.0,
+              -315.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [],
+            "output_ports": [
+              {
+                "name": "x_1",
+                "multi_connection": true,
+                "display_name": true
+              }
+            ],
+            "custom": {
+              "var_name": "x_1",
+              "unit": "mm",
+              "min": "0.5",
+              "max": "1.5"
+            }
+          },
+          "0x1000000003": {
+            "type_": "com.pfd.input.InputNode",
+            "icon": null,
+            "name": "B-pillar reinforcement",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 205.0,
+            "height": 250.0,
+            "pos": [
+              0.0,
+              -221.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [],
+            "output_ports": [
+              {
+                "name": "x_2",
+                "multi_connection": true,
+                "display_name": true
+              }
+            ],
+            "custom": {
+              "var_name": "x_2",
+              "unit": "mm",
+              "min": "0.45",
+              "max": "1.35"
+            }
+          },
+          "0x1000000004": {
+            "type_": "com.pfd.input.InputNode",
+            "icon": null,
+            "name": "Floor side inner",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 205.0,
+            "height": 250.0,
+            "pos": [
+              0.0,
+              -127.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [],
+            "output_ports": [
+              {
+                "name": "x_3",
+                "multi_connection": true,
+                "display_name": true
+              }
+            ],
+            "custom": {
+              "var_name": "x_3",
+              "unit": "mm",
+              "min": "0.5",
+              "max": "1.5"
+            }
+          },
+          "0x1000000005": {
+            "type_": "com.pfd.input.InputNode",
+            "icon": null,
+            "name": "Cross members",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 205.0,
+            "height": 250.0,
+            "pos": [
+              0.0,
+              -33.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [],
+            "output_ports": [
+              {
+                "name": "x_4",
+                "multi_connection": true,
+                "display_name": true
+              }
+            ],
+            "custom": {
+              "var_name": "x_4",
+              "unit": "mm",
+              "min": "0.5",
+              "max": "1.5"
+            }
+          },
+          "0x1000000006": {
+            "type_": "com.pfd.input.InputNode",
+            "icon": null,
+            "name": "Door beam",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 205.0,
+            "height": 250.0,
+            "pos": [
+              0.0,
+              61.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [],
+            "output_ports": [
+              {
+                "name": "x_5",
+                "multi_connection": true,
+                "display_name": true
+              }
+            ],
+            "custom": {
+              "var_name": "x_5",
+              "unit": "mm",
+              "min": "0.875",
+              "max": "2.625"
+            }
+          },
+          "0x1000000007": {
+            "type_": "com.pfd.input.InputNode",
+            "icon": null,
+            "name": "Door beltline reinforcement",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 205.0,
+            "height": 250.0,
+            "pos": [
+              0.0,
+              155.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [],
+            "output_ports": [
+              {
+                "name": "x_6",
+                "multi_connection": true,
+                "display_name": true
+              }
+            ],
+            "custom": {
+              "var_name": "x_6",
+              "unit": "mm",
+              "min": "0.4",
+              "max": "1.2"
+            }
+          },
+          "0x1000000008": {
+            "type_": "com.pfd.input.InputNode",
+            "icon": null,
+            "name": "Roof rail",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 205.0,
+            "height": 250.0,
+            "pos": [
+              0.0,
+              249.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [],
+            "output_ports": [
+              {
+                "name": "x_7",
+                "multi_connection": true,
+                "display_name": true
+              }
+            ],
+            "custom": {
+              "var_name": "x_7",
+              "unit": "mm",
+              "min": "0.4",
+              "max": "1.2"
+            }
+          },
+          "0x1000000009": {
+            "type_": "com.pfd.custom_block.CustomBlockNode",
+            "icon": null,
+            "name": "Side impact response surfaces",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 445.0,
+            "height": 960.0,
+            "pos": [
+              309.8,
+              -117.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [
+              {
+                "name": "x_1",
+                "multi_connection": false,
+                "display_name": true
+              },
+              {
+                "name": "x_2",
+                "multi_connection": false,
+                "display_name": true
+              },
+              {
+                "name": "x_3",
+                "multi_connection": false,
+                "display_name": true
+              },
+              {
+                "name": "x_4",
+                "multi_connection": false,
+                "display_name": true
+              },
+              {
+                "name": "x_5",
+                "multi_connection": false,
+                "display_name": true
+              },
+              {
+                "name": "x_6",
+                "multi_connection": false,
+                "display_name": true
+              },
+              {
+                "name": "x_7",
+                "multi_connection": false,
+                "display_name": true
+              }
+            ],
+            "output_ports": [
+              {
+                "name": "mass",
+                "multi_connection": true,
+                "display_name": true
+              },
+              {
+                "name": "abdomen_load",
+                "multi_connection": true,
+                "display_name": true
+              },
+              {
+                "name": "vc_upper",
+                "multi_connection": true,
+                "display_name": true
+              },
+              {
+                "name": "vc_middle",
+                "multi_connection": true,
+                "display_name": true
+              },
+              {
+                "name": "vc_lower",
+                "multi_connection": true,
+                "display_name": true
+              },
+              {
+                "name": "rib_upper",
+                "multi_connection": true,
+                "display_name": true
+              },
+              {
+                "name": "rib_middle",
+                "multi_connection": true,
+                "display_name": true
+              },
+              {
+                "name": "rib_lower",
+                "multi_connection": true,
+                "display_name": true
+              },
+              {
+                "name": "pubic_force",
+                "multi_connection": true,
+                "display_name": true
+              },
+              {
+                "name": "v_b_pillar",
+                "multi_connection": true,
+                "display_name": true
+              },
+              {
+                "name": "v_front_door",
+                "multi_connection": true,
+                "display_name": true
+              }
+            ],
+            "custom": {
+              "func_name": "Side_Impact",
+              "num_inputs": "7",
+              "num_outputs": "11",
+              "surrogate_controls": false,
+              "surrogate_model_path": "",
+              "use_surrogate": false,
+              "surrogate_status": "Not Trained",
+              "surrogate_train_trigger": 0.0,
+              "code_content": "# Response surfaces fitted to side-impact simulations of a full vehicle.\n# x_1 ... x_7 are sheet thicknesses in mm; the B-pillar and floor materials,\n# the barrier height and the barrier position keep their reference values.\nmass = (\n    1.98 + 4.9 * x_1 + 6.67 * x_2 + 6.98 * x_3 + 4.01 * x_4 + 1.78 * x_5\n    + 0.00001 * x_6 + 2.73 * x_7\n)\nabdomen_load = 1.16 - 0.3717 * x_2 * x_4 - 0.0092928 * x_3\nvc_upper = (\n    0.261 - 0.0159 * x_1 * x_2 - 0.06486 * x_1 - 0.019 * x_2 * x_7\n    + 0.0144 * x_3 * x_5 + 0.0154464 * x_6\n)\nvc_middle = (\n    0.214 + 0.00817 * x_5 - 0.045195 * x_1 - 0.0135168 * x_1\n    + 0.03099 * x_2 * x_6 - 0.018 * x_2 * x_7 + 0.007176 * x_3\n    + 0.023232 * x_3 - 0.00364 * x_5 * x_6 - 0.018 * x_2**2\n)\nvc_lower = 0.74 - 0.61 * x_2 - 0.031296 * x_3 - 0.031872 * x_7 + 0.227 * x_2**2\nrib_upper = 28.98 + 3.818 * x_3 - 4.2 * x_1 * x_2 + 1.27296 * x_6 - 2.68065 * x_7\nrib_middle = (\n    33.86 + 2.95 * x_3 - 5.057 * x_1 * x_2 - 3.795 * x_2 - 3.4431 * x_7 + 1.45728\n)\nrib_lower = 46.36 - 9.9 * x_2 - 4.4505 * x_1\npubic_force = 4.72 - 0.5 * x_4 - 0.19 * x_2 * x_3\nv_b_pillar = 10.58 - 0.674 * x_1 * x_2 - 0.67275 * x_2\nv_front_door = 16.45 - 0.489 * x_3 * x_7 - 0.843 * x_5 * x_6\n"
+            }
+          },
+          "0x100000000a": {
+            "type_": "com.pfd.output.OutputNode",
+            "icon": null,
+            "name": "Mass",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 221.0,
+            "height": 332.0,
+            "pos": [
+              641.7,
+              -423.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [
+              {
+                "name": "mass",
+                "multi_connection": false,
+                "display_name": true
+              }
+            ],
+            "output_ports": [],
+            "custom": {
+              "var_name": "mass",
+              "unit": "kg",
+              "req_min": "-inf",
+              "req_max": "inf",
+              "minimize": true,
+              "maximize": false
+            }
+          },
+          "0x100000000b": {
+            "type_": "com.pfd.output.OutputNode",
+            "icon": null,
+            "name": "Abdomen load",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 221.0,
+            "height": 332.0,
+            "pos": [
+              641.7,
+              -345.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [
+              {
+                "name": "abdomen_load",
+                "multi_connection": false,
+                "display_name": true
+              }
+            ],
+            "output_ports": [],
+            "custom": {
+              "var_name": "abdomen_load",
+              "unit": "kN",
+              "req_min": "-inf",
+              "req_max": "1.0",
+              "minimize": false,
+              "maximize": false
+            }
+          },
+          "0x100000000c": {
+            "type_": "com.pfd.output.OutputNode",
+            "icon": null,
+            "name": "Upper rib viscous criterion",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 221.0,
+            "height": 332.0,
+            "pos": [
+              641.7,
+              -267.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [
+              {
+                "name": "vc_upper",
+                "multi_connection": false,
+                "display_name": true
+              }
+            ],
+            "output_ports": [],
+            "custom": {
+              "var_name": "vc_upper",
+              "unit": "m/s",
+              "req_min": "-inf",
+              "req_max": "0.32",
+              "minimize": false,
+              "maximize": false
+            }
+          },
+          "0x100000000d": {
+            "type_": "com.pfd.output.OutputNode",
+            "icon": null,
+            "name": "Middle rib viscous criterion",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 221.0,
+            "height": 332.0,
+            "pos": [
+              641.7,
+              -189.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [
+              {
+                "name": "vc_middle",
+                "multi_connection": false,
+                "display_name": true
+              }
+            ],
+            "output_ports": [],
+            "custom": {
+              "var_name": "vc_middle",
+              "unit": "m/s",
+              "req_min": "-inf",
+              "req_max": "0.32",
+              "minimize": false,
+              "maximize": false
+            }
+          },
+          "0x100000000e": {
+            "type_": "com.pfd.output.OutputNode",
+            "icon": null,
+            "name": "Lower rib viscous criterion",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 221.0,
+            "height": 332.0,
+            "pos": [
+              641.7,
+              -111.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [
+              {
+                "name": "vc_lower",
+                "multi_connection": false,
+                "display_name": true
+              }
+            ],
+            "output_ports": [],
+            "custom": {
+              "var_name": "vc_lower",
+              "unit": "m/s",
+              "req_min": "-inf",
+              "req_max": "0.32",
+              "minimize": false,
+              "maximize": false
+            }
+          },
+          "0x100000000f": {
+            "type_": "com.pfd.output.OutputNode",
+            "icon": null,
+            "name": "Upper rib deflection",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 221.0,
+            "height": 332.0,
+            "pos": [
+              641.7,
+              -33.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [
+              {
+                "name": "rib_upper",
+                "multi_connection": false,
+                "display_name": true
+              }
+            ],
+            "output_ports": [],
+            "custom": {
+              "var_name": "rib_upper",
+              "unit": "mm",
+              "req_min": "-inf",
+              "req_max": "32.0",
+              "minimize": false,
+              "maximize": false
+            }
+          },
+          "0x1000000010": {
+            "type_": "com.pfd.output.OutputNode",
+            "icon": null,
+            "name": "Middle rib deflection",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 221.0,
+            "height": 332.0,
+            "pos": [
+              641.7,
+              45.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [
+              {
+                "name": "rib_middle",
+                "multi_connection": false,
+                "display_name": true
+              }
+            ],
+            "output_ports": [],
+            "custom": {
+              "var_name": "rib_middle",
+              "unit": "mm",
+              "req_min": "-inf",
+              "req_max": "32.0",
+              "minimize": false,
+              "maximize": false
+            }
+          },
+          "0x1000000011": {
+            "type_": "com.pfd.output.OutputNode",
+            "icon": null,
+            "name": "Lower rib deflection",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 221.0,
+            "height": 332.0,
+            "pos": [
+              641.7,
+              123.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [
+              {
+                "name": "rib_lower",
+                "multi_connection": false,
+                "display_name": true
+              }
+            ],
+            "output_ports": [],
+            "custom": {
+              "var_name": "rib_lower",
+              "unit": "mm",
+              "req_min": "-inf",
+              "req_max": "32.0",
+              "minimize": false,
+              "maximize": false
+            }
+          },
+          "0x1000000012": {
+            "type_": "com.pfd.output.OutputNode",
+            "icon": null,
+            "name": "Pubic symphysis force",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 221.0,
+            "height": 332.0,
+            "pos": [
+              641.7,
+              201.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [
+              {
+                "name": "pubic_force",
+                "multi_connection": false,
+                "display_name": true
+              }
+            ],
+            "output_ports": [],
+            "custom": {
+              "var_name": "pubic_force",
+              "unit": "kN",
+              "req_min": "-inf",
+              "req_max": "4.0",
+              "minimize": false,
+              "maximize": false
+            }
+          },
+          "0x1000000013": {
+            "type_": "com.pfd.output.OutputNode",
+            "icon": null,
+            "name": "B-pillar velocity",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 221.0,
+            "height": 332.0,
+            "pos": [
+              641.7,
+              279.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [
+              {
+                "name": "v_b_pillar",
+                "multi_connection": false,
+                "display_name": true
+              }
+            ],
+            "output_ports": [],
+            "custom": {
+              "var_name": "v_b_pillar",
+              "unit": "mm/ms",
+              "req_min": "-inf",
+              "req_max": "9.9",
+              "minimize": false,
+              "maximize": false
+            }
+          },
+          "0x1000000014": {
+            "type_": "com.pfd.output.OutputNode",
+            "icon": null,
+            "name": "Front door velocity",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 221.0,
+            "height": 332.0,
+            "pos": [
+              641.7,
+              357.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [
+              {
+                "name": "v_front_door",
+                "multi_connection": false,
+                "display_name": true
+              }
+            ],
+            "output_ports": [],
+            "custom": {
+              "var_name": "v_front_door",
+              "unit": "mm/ms",
+              "req_min": "-inf",
+              "req_max": "15.7",
+              "minimize": false,
+              "maximize": false
+            }
+          }
+        },
+        "connections": [
+          {
+            "out": [
+              "0x1000000002",
+              "x_1"
+            ],
+            "in": [
+              "0x1000000009",
+              "x_1"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000003",
+              "x_2"
+            ],
+            "in": [
+              "0x1000000009",
+              "x_2"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000004",
+              "x_3"
+            ],
+            "in": [
+              "0x1000000009",
+              "x_3"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000005",
+              "x_4"
+            ],
+            "in": [
+              "0x1000000009",
+              "x_4"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000006",
+              "x_5"
+            ],
+            "in": [
+              "0x1000000009",
+              "x_5"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000007",
+              "x_6"
+            ],
+            "in": [
+              "0x1000000009",
+              "x_6"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000008",
+              "x_7"
+            ],
+            "in": [
+              "0x1000000009",
+              "x_7"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000009",
+              "mass"
+            ],
+            "in": [
+              "0x100000000a",
+              "mass"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000009",
+              "abdomen_load"
+            ],
+            "in": [
+              "0x100000000b",
+              "abdomen_load"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000009",
+              "vc_upper"
+            ],
+            "in": [
+              "0x100000000c",
+              "vc_upper"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000009",
+              "vc_middle"
+            ],
+            "in": [
+              "0x100000000d",
+              "vc_middle"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000009",
+              "vc_lower"
+            ],
+            "in": [
+              "0x100000000e",
+              "vc_lower"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000009",
+              "rib_upper"
+            ],
+            "in": [
+              "0x100000000f",
+              "rib_upper"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000009",
+              "rib_middle"
+            ],
+            "in": [
+              "0x1000000010",
+              "rib_middle"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000009",
+              "rib_lower"
+            ],
+            "in": [
+              "0x1000000011",
+              "rib_lower"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000009",
+              "pubic_force"
+            ],
+            "in": [
+              "0x1000000012",
+              "pubic_force"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000009",
+              "v_b_pillar"
+            ],
+            "in": [
+              "0x1000000013",
+              "v_b_pillar"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000009",
+              "v_front_door"
+            ],
+            "in": [
+              "0x1000000014",
+              "v_front_door"
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

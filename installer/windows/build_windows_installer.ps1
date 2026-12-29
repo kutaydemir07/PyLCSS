@@ -5,9 +5,10 @@
 param(
     [string]$PythonVersion = "3.12.10",
     [string]$PythonArchiveSha256 = "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3",
+    [string]$PipVersion = "26.2.1",
     [string]$PipZipAppSha256 = "91D5FD9F6F25549FD839C60536C6F1B945316CE3588D34A605635B6071C91526",
     [string]$InnoCompiler = "",
-    [string]$OutputBaseFilename = "PyLCSS-3.0.0-Setup-x64",
+    [string]$OutputBaseFilename = "",
     [string]$SigningCertificateThumbprint = $env:PYLCSS_SIGNING_CERT_SHA1,
     [string]$TimestampServer = "http://timestamp.digicert.com",
     [switch]$RequireSignature
@@ -124,7 +125,7 @@ function Find-InnoCompiler {
     }
     throw (
         "Inno Setup 6 is required to compile PyLCSS-Setup.exe. " +
-        "Install JRSoftware.InnoSetup with winget, then rerun this script."
+        "Install JRSoftware.InnoSetup with winget, then run this script again."
     )
 }
 
@@ -168,6 +169,19 @@ function Invoke-CodeSign {
 
 $scriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $scriptRoot "..\.."))
+$versionLine = Select-String -LiteralPath (Join-Path $repoRoot "pyproject.toml") `
+    -Pattern '^version\s*=\s*"(\d+\.\d+\.\d+)"' | Select-Object -First 1
+if ($null -eq $versionLine) {
+    throw "The PyLCSS version was not found in pyproject.toml."
+}
+$appVersion = $versionLine.Matches[0].Groups[1].Value
+if (-not $OutputBaseFilename) {
+    $OutputBaseFilename = "PyLCSS-$appVersion-Setup-x64"
+}
+$versionInfo = Get-Content -LiteralPath (Join-Path $scriptRoot "launcher_version_info.txt") -Raw
+if (-not $versionInfo.Contains($appVersion)) {
+    throw "Update the version in launcher_version_info.txt to $appVersion before building."
+}
 $buildRoot = Join-Path $repoRoot "build\windows-installer"
 $stagingRoot = Join-Path $buildRoot "staging"
 $cacheRoot = Join-Path $buildRoot "cache"
@@ -192,7 +206,7 @@ if ($SigningCertificateThumbprint) {
     )
 } else {
     Write-Warning (
-        "Building unsigned artifacts. Public releases must use -RequireSignature " +
+        "The files are built without a signature. Public releases must use -RequireSignature " +
         "with a trusted Authenticode certificate."
     )
 }
@@ -216,50 +230,20 @@ New-Item -ItemType Directory -Path $bundledLicenseStage -Force | Out-Null
 New-Item -ItemType Directory -Path $commonLicenseStage -Force | Out-Null
 New-Item -ItemType Directory -Path $licenseCacheRoot -Force | Out-Null
 
-foreach ($fileName in @(
-    "LICENSE",
-    "NOTICE",
-    "README.md",
-    "pyproject.toml",
-    "requirements.txt",
-    "requirements-core.txt",
-    "requirements-mdao.txt",
-    "requirements-cae.txt",
-    "requirements-mdao-windows-py312.lock",
-    "requirements-cae-windows-py312.lock",
-    "requirements-windows-py312.lock"
-)) {
-    Copy-Item -LiteralPath (Join-Path $repoRoot $fileName) -Destination $appStage
+# The updater of installed copies replaces the same files.
+$appFiles = Get-Content -LiteralPath (Join-Path $scriptRoot "app-files.json") -Raw | ConvertFrom-Json
+foreach ($fileName in $appFiles.files) {
+    $target = Join-Path $appStage $fileName
+    New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $repoRoot $fileName) -Destination $target
 }
-Copy-Item -LiteralPath (Join-Path $repoRoot "LICENSE") `
-    -Destination (Join-Path $appStage "LICENSE.txt")
-Copy-Item -LiteralPath (Join-Path $repoRoot "NOTICE") `
-    -Destination (Join-Path $appStage "THIRD_PARTY_NOTICES.txt")
-foreach ($directoryName in @("pylcss", "data")) {
-    $source = Join-Path $repoRoot $directoryName
-    if (Test-Path -LiteralPath $source -PathType Container) {
-        Copy-Item -LiteralPath $source -Destination $appStage -Recurse
-    }
+foreach ($copy in $appFiles.copies.PSObject.Properties) {
+    Copy-Item -LiteralPath (Join-Path $repoRoot $copy.Value) `
+        -Destination (Join-Path $appStage $copy.Name)
 }
-$scriptStage = Join-Path $appStage "scripts"
-$reconstructionManifest = Get-Content -LiteralPath (Join-Path $PSScriptRoot "reconstruction-tools.json") -Raw | ConvertFrom-Json
-$reconstructionSource = Join-Path $repoRoot $reconstructionManifest.source_directory
-$reconstructionStage = Join-Path $appStage "external_solvers\amrto"
-New-Item -ItemType Directory -Path $reconstructionStage -Force | Out-Null
-foreach ($artifact in $reconstructionManifest.files) {
-    $source = Join-Path $reconstructionSource $artifact.file
-    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
-        throw "Required reconstruction tool is missing: $source"
-    }
-    if ((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -ne $artifact.sha256) {
-        throw "Reconstruction tool checksum mismatch: $source"
-    }
-    Copy-Item -LiteralPath $source -Destination $reconstructionStage
+foreach ($directoryName in $appFiles.directories) {
+    Copy-Item -LiteralPath (Join-Path $repoRoot $directoryName) -Destination $appStage -Recurse
 }
-foreach ($notice in $reconstructionManifest.notices) {
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $notice) -Destination $reconstructionStage
-}
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot "reconstruction-tools.json") -Destination $reconstructionStage
 
 # The CAD mesher is an unmodified external command-line program. Ship its
 # license, credits and complete corresponding source beside the executable.
@@ -299,17 +283,8 @@ New-Item -ItemType Directory -Path $gmshLicenseStage -Force | Out-Null
 foreach ($notice in @("LICENSE.txt", "CREDITS.txt", "Gmsh-NOTICE.txt")) {
     Copy-Item -LiteralPath (Join-Path $gmshStage $notice) -Destination $gmshLicenseStage
 }
-New-Item -ItemType Directory -Path $scriptStage -Force | Out-Null
-foreach ($scriptName in @(
-    "install_solvers.py",
-    "export_third_party_licenses.py"
-)) {
-    Copy-Item `
-        -LiteralPath (Join-Path $repoRoot "scripts\$scriptName") `
-        -Destination $scriptStage
-}
 
-# Never ship local bytecode, logs, credentials, settings, or generated
+# Never ship local bytecode, logs, credentials, settings, documents, or generated
 # runtime data. These can exist in a developer checkout even when ignored.
 foreach ($directoryName in @("generated_models", "data_surrogate")) {
     $generatedDirectory = Join-Path $appStage "pylcss\$directoryName"
@@ -326,7 +301,7 @@ foreach ($directory in $cacheDirectories) {
 }
 $generatedFiles = Get-ChildItem -LiteralPath $appStage -Recurse -File |
     Where-Object {
-        $_.Extension -in @(".pyc", ".pyo", ".log", ".h5", ".hdf5", ".tmp", ".temp") -or
+        $_.Extension -in @(".pyc", ".pyo", ".log", ".h5", ".hdf5", ".pdf", ".tmp", ".temp") -or
         $_.Name -like "*.cad.0x*" -or
         $_.Name -in @("settings.json")
     }
@@ -347,12 +322,12 @@ Copy-ZipNotices `
     -Destination (Join-Path $bundledLicenseStage "CPython-$PythonVersion") `
     -ExactEntry "LICENSE.txt"
 
-$pipZipApp = Join-Path $cacheRoot "pip.pyz"
+$pipZipApp = Join-Path $cacheRoot "pip-$PipVersion.pyz"
 Get-VerifiedDownload `
-    -Uri "https://bootstrap.pypa.io/pip/pip.pyz" `
+    -Uri "https://raw.githubusercontent.com/pypa/get-pip/$PipVersion/public/zipapp/pip-$PipVersion.pyz" `
     -Destination $pipZipApp `
     -Sha256 $PipZipAppSha256
-Copy-Item -LiteralPath $pipZipApp -Destination $runtimeStage
+Copy-Item -LiteralPath $pipZipApp -Destination (Join-Path $runtimeStage "pip.pyz")
 Copy-ZipNotices `
     -Archive $pipZipApp `
     -Destination (Join-Path $bundledLicenseStage "pip-zipapp")
@@ -474,6 +449,7 @@ $isccSuccess = $false
 
 for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
     & $compiler "/DPythonArchiveName=$pythonArchiveName" `
+        "/DAppVersion=$appVersion" `
         "/DOutputBaseFilename=$OutputBaseFilename" `
         "/O$installerOutputDir" `
         (Join-Path $scriptRoot "PyLCSS.iss")

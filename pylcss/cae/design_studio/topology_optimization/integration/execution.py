@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Execution workflow of a topology optimization study."""
+"""Run a topology optimization study."""
 
 from __future__ import annotations
 
@@ -12,189 +12,60 @@ from typing import Any
 
 import numpy as np
 
-from ..configuration.voxel_meshing import estimated_voxel_memory_bytes
-
 from ..optimization.results import TopologyOptVoxelResult
 from ..optimization.voxel_solver import TopologyOptVoxelSolver
-from .boundary_mapping import _bounds_payload
-from .execution_output import build_topology_output, finalize_topology_output
+from .execution_output import course_of_run, topology_output
 from .execution_setup import PreparedTopologyStudy, prepare_topology_study
-from .voxelization import (
-    _effective_density_cutoff,
-    _source_material_fraction,
-)
+from .geometry_mapping import bounds_payload
+from .live_outline import design_outline
 
 logger = logging.getLogger(__name__)
 
-ProgressCallback = Callable[
-    [dict[str, object], np.ndarray | None, int, int],
-    None,
-]
+# progress(result or state, field, step, number of steps)
+ProgressCallback = Callable[[dict[str, Any], np.ndarray | None, int, int], None]
 CancelCallback = Callable[[], bool]
 
-
-def _preview_payload(
-    node: Any,
-    study: PreparedTopologyStudy,
-    density: np.ndarray,
-    stage: str | None = None,
-) -> dict[str, Any]:
-    """Build the lightweight payload emitted during solver progress."""
-    density_cutoff = _effective_density_cutoff(
-        node.get_property("density_cutoff") or 0.30
-    )
-    if study.problem.material_model == "lattice":
-        density_cutoff = study.problem.lattice_existence_cutoff
-    payload = {
-        "type": "topopt_voxel",
-        "density": density,
-        "design_domain": study.design_domain,
-        "grid_shape": density.shape,
-        "bounds": _bounds_payload(study.bounds),
-        "density_cutoff": density_cutoff,
-        # A lattice preview is its material fraction; see execution_output.
-        "display_density_cutoff": (
-            density_cutoff * float(study.problem.lattice_min_density)
-            if study.problem.material_model == "lattice"
-            else density_cutoff
-        ),
-        "visualization_mode": "Density",
-        "target_vol_frac": study.problem.volfrac,
-        "final_vol_frac": _source_material_fraction(
-            density,
-            study.design_domain,
-        ),
-        "bounding_vol_frac": float(np.mean(density)) if density.size else 0.0,
-        "_preview": True,
-        "preview_kind": "design_domain" if stage else "density",
-    }
-    if stage:
-        payload["stage"] = stage
-    return payload
+# Shortest time in seconds between two pictures of the design while a study runs
+OUTLINE_INTERVAL = 1.0
 
 
-def _emit_preview(
-    node: Any,
-    study: PreparedTopologyStudy,
-    progress_callback: ProgressCallback | None,
-    density: np.ndarray,
-    step: int,
-    total: int,
-    stage: str | None = None,
-) -> None:
-    """Notify a UI callback without allowing preview failures to stop a solve."""
-    if progress_callback is None:
-        return
-    try:
-        progress_callback(
-            _preview_payload(node, study, density, stage=stage),
-            None,
-            max(0, int(step)),
-            max(1, int(total)),
-        )
-    except Exception:
-        logger.debug("Topology preview callback failed.", exc_info=True)
+class _Progress:
+    """Sends the state of a run to the interface. An error there does not stop the run."""
 
+    def __init__(self, study: PreparedTopologyStudy,
+                 callback: ProgressCallback | None) -> None:
+        self.study, self.callback = study, callback
+        self.steps = study.problem.max_iter
+        self.next_outline = 0.0
 
-def _emit_recovery_preview(
-    study: PreparedTopologyStudy,
-    output_context: Any,
-    progress_callback: ProgressCallback | None,
-) -> None:
-    """Publish the actual recovered geometry without starting CAD conversion."""
-    if progress_callback is None:
-        return
-    try:
-        surface_preview = dict(output_context.payload)
-        surface_preview["_preview"] = True
-        recovered = surface_preview.get("recovered_shape")
-        if recovered is None:
-            surface_preview["stage"] = "Surface recovery failed — showing solved density"
-            surface_preview["visualization_mode"] = "Density"
-        else:
-            surface_preview["stage"] = "Surface ready"
-            surface_preview["visualization_mode"] = "Surface"
-        progress_callback(surface_preview, None, 1, 1)
-    except Exception:
-        logger.debug(
-            "Recovered topology preview notification failed.",
-            exc_info=True,
-        )
+    def _send(self, content: dict[str, Any], step: int, steps: int) -> None:
+        if self.callback is None:
+            return
+        try:
+            self.callback(content, None, step, steps)
+        except Exception:
+            logger.debug("The progress of the topology optimization could not be shown.", exc_info=True)
 
+    def iteration(self, step: int, result: TopologyOptVoxelResult, field: np.ndarray, share: float) -> None:
+        """Send the course of the run after an iteration, and now and then the design."""
+        self._send({"status_only": True, "topology_run": course_of_run(self.study.problem, result)},
+                   step - 1, self.steps)
+        started = time.perf_counter()
+        if self.callback is None or started < self.next_outline:
+            return
+        vertices, faces = design_outline(field, self.study.problem.design_domain, share, self.study.bounds)
+        self._send({"type": "topopt_voxel", "_preview": True, "visualization_mode": "Surface",
+                    "recovered_shape": {"vertices": vertices, "faces": faces},
+                    "bounds": bounds_payload(self.study.bounds)}, step - 1, self.steps)
+        finished = time.perf_counter()
+        self.next_outline = finished + max(OUTLINE_INTERVAL, 10.0 * (finished - started))
 
-def _solve_study(
-    node: Any,
-    study: PreparedTopologyStudy,
-    progress_callback: ProgressCallback | None,
-    cancel_callback: CancelCallback | None,
-    *,
-    progress_offset: int = 0,
-    progress_total: int | None = None,
-    preview_stage: str = "Design domain preview",
-) -> TopologyOptVoxelResult | None:
-    """Execute one prepared topology study and maintain cancellation state."""
-    problem = study.problem
-    _emit_preview(
-        node,
-        study,
-        progress_callback,
-        np.asarray(study.design_domain, dtype=float),
-        progress_offset,
-        progress_total or problem.max_iter,
-        stage=preview_stage,
-    )
-
-    solver = TopologyOptVoxelSolver(problem)
-    node._active_solver = solver
-
-    def _callback(
-        iteration: int,
-        compliance: float,
-        change: float,
-        _density: np.ndarray,
-    ) -> None:
-        if cancel_callback is not None and cancel_callback():
-            solver.stop()
-        # Do not send the 3-D field to VTK on every iteration. Queued density
-        # arrays, contour extraction, smoothing, and rendering compete with the
-        # optimizer and can make the main window appear locked. A tiny status
-        # payload preserves progress feedback; the viewer renders once before
-        # the solve and again from the final result.
-        if progress_callback is not None:
-            try:
-                progress_callback(
-                    {
-                        "type": "topopt_progress",
-                        "status_only": True,
-                        "objective": float(compliance),
-                        "design_change": float(change),
-                    },
-                    None,
-                    max(0, int(progress_offset) + int(iteration) - 1),
-                    max(1, int(progress_total or problem.max_iter)),
-                )
-            except Exception:
-                logger.debug(
-                    "Topology progress-status callback failed.",
-                    exc_info=True,
-                )
-
-    try:
-        return solver.run(callback=_callback)
-    except InterruptedError:
-        logger.info("Topology optimization cancelled during linear solve.")
-        return None
-    except Exception as exc:
-        logger.exception("Topology optimization: solver error")
-        node.set_error(str(exc))
-        return None
-    finally:
-        if getattr(node, "_active_solver", None) is solver:
-            node._active_solver = None
+    def stage(self, label: str) -> None:
+        self._send({"status_only": True, "stage": label}, 0, 0)
 
 
 class _TopologyExecutionMixin:
-    """Run the validated topology workflow."""
+    """Run the topology study."""
 
     def run(
         self,
@@ -202,91 +73,60 @@ class _TopologyExecutionMixin:
         cancel_callback: CancelCallback | None = None,
         *,
         solved_result: TopologyOptVoxelResult | None = None,
+        stop_callback: CancelCallback | None = None,
     ) -> dict[str, Any] | None:
-        """Optimize and recover the result geometry.
+        """Optimize the part and recover its geometry; None after an error or a cancellation.
 
-        *solved_result*, the ``solver_result`` of an earlier output of these
-        same settings, skips the optimization: only the result geometry is
-        rebuilt, for example at a new retained threshold.
+        *solved_result*, the ``solver_result`` of an earlier output of these same settings, skips
+        the optimization: only the geometry is made again, for example at a new retained threshold.
+
+        *cancel_callback* ends the run without a result. *stop_callback* ends only the optimization:
+        its last design is recovered and the output is marked as stopped.
         """
         self.clear_error()
         study = prepare_topology_study(self)
         if study is None:
             return None
+        progress = _Progress(study, progress_callback)
 
-        if solved_result is not None:
-            if tuple(np.shape(solved_result.density)) != tuple(np.shape(study.design_domain)):
-                self.set_error("The solved densities do not match these settings. Run the study again.")
-                return None
-            result = solved_result
-        else:
-            solve_started = time.perf_counter()
-            result = _solve_study(
-                self,
-                study,
-                progress_callback,
-                cancel_callback,
-                progress_offset=0,
-                progress_total=max(1, int(study.problem.max_iter)),
-                preview_stage="Design domain preview",
-            )
-            if result is None:
-                return None
-            if (cancel_callback is not None and cancel_callback()) or result.message == "Stopped by user":
-                logger.info("Topology optimization stopped by user; skipping surface recovery.")
-                return None
-            result.solve_time_s = time.perf_counter() - solve_started
+        def cancelled() -> bool:
+            return cancel_callback is not None and cancel_callback()
 
-        # Publish the useful engineering result before geometry recovery. The
-        # worker remains in the background and replaces this density preview
-        # with the recovered surface.
-        if progress_callback is not None:
-            try:
-                density_preview = _preview_payload(
-                    self,
-                    study,
-                    np.asarray(result.density, dtype=float),
-                )
-                density_preview["stage"] = (
-                    "Optimization finished. Building the result geometry"
-                )
-                progress_callback(
-                    density_preview,
-                    None,
-                    1,
-                    1,
-                )
-            except Exception:
-                logger.debug(
-                    "Final topology density preview failed.",
-                    exc_info=True,
-                )
-
-        logger.info("Topology optimization: %s", result.message)
-        recovery_started = time.perf_counter()
-        output_context = build_topology_output(self, result, study)
-        if output_context is None:
+        result = solved_result
+        if result is None:
+            result = self._optimize(study, progress, cancelled, stop_callback)
+            if result is None or cancelled():
+                return None
+        elif np.shape(result.density) != study.problem.shape:
+            self.set_error("The solved densities do not match these settings. Run the study again.")
             return None
-        recovery_time_s = time.perf_counter() - recovery_started
-        _emit_recovery_preview(study, output_context, progress_callback)
-        finalization_started = time.perf_counter()
-        output = finalize_topology_output(self, output_context)
-        output["voxel_meshing"] = dict(getattr(self, "_resolved_voxel_meshing", {}))
-        output["voxel_meshing"].update(
-            target_grid=output["voxel_meshing"].get("grid"),
-            grid=list(result.density.shape),
-            elements=int(np.prod(result.density.shape)),
-            voxel_size=study.voxel_pitch,
-            estimated_memory_bytes=estimated_voxel_memory_bytes(result.density.shape),
-            voxel_edges=(
-                (study.bounds[1] - study.bounds[0]) / np.asarray(result.density.shape)
-            ).tolist(),
-        )
-        output["timing"] = {
-            "optimization_s": float(result.solve_time_s),
-            "recovery_s": float(recovery_time_s),
-            "validation_and_cad_s": float(time.perf_counter() - finalization_started),
-        }
-        # Lets the result geometry be rebuilt later without optimizing again.
-        output["solver_result"] = result
+        logger.info("Topology optimization: %s", result.message)
+
+        progress.stage("Building the geometry of the last design" if result.stopped else "Building the geometry")
+        started = time.perf_counter()
+        output = topology_output(self, study, result, progress.stage)
+        output["timing"] = {"optimization_s": result.solve_time_s,
+                            "recovery_s": time.perf_counter() - started}
         return output
+
+    def _optimize(self, study: PreparedTopologyStudy, progress: _Progress, cancelled: CancelCallback,
+                  stop_callback: CancelCallback | None) -> TopologyOptVoxelResult | None:
+        problem = study.problem
+
+        def stop_requested() -> bool:
+            return cancelled() or (stop_callback is not None and stop_callback())
+
+        solver = TopologyOptVoxelSolver(problem, stop_callback=stop_requested)
+        started = time.perf_counter()
+        try:
+            result = solver.run(callback=progress.iteration)
+        except InterruptedError:
+            return None
+        except Exception as exc:
+            logger.exception("Topology optimization: solver error")
+            self.set_error(str(exc))
+            return None
+        if result.stopped and (stop_callback is None or result.n_iter == 0):
+            return None
+        result.solve_time_s = time.perf_counter() - started
+        return result

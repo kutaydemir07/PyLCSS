@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE.
-"""Content identities for mutable CAD geometry, excluding display meshes."""
+"""Hash of a CAD body, without its display mesh."""
 from __future__ import annotations
 
 from hashlib import sha256
@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 
 
 def cad_shape_fingerprint(shape: cq.Shape | cq.Workplane) -> str:
-    """Hash current geometry, topology, placement, orientation, and tolerances.
+    """Return a hash of the geometry, topology, position and tolerances.
 
     OCC's shape hash identifies its TShape and location, so an in-place pole
     or tolerance edit can leave that hash unchanged. Serialize on each request

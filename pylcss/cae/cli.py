@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
-"""Headless batch CLI for PyLCSS CAE studies (run, check, export-inp, info)."""
+"""Command line for CAE studies: run, check, export-inp, info."""
 
 from __future__ import annotations
 
@@ -20,6 +20,12 @@ def _summary_payload(study_result: Any) -> dict[str, Any]:
     for cname, data in study_result.results.items():
         if not isinstance(data, dict):
             continue
+        if data.get("type") == "crash":
+            from pylcss.cae.crash.evaluation import crash_values
+
+            out["cases"][cname] = {"status": data["external_status"], **crash_values(data),
+                                   "work_dir": data["work_dir"], "warnings": data["warnings"]}
+            continue
         out["cases"][cname] = {
             "status": data.get("external_status"),
             "peak_displacement": data.get("peak_displacement"),
@@ -27,7 +33,7 @@ def _summary_payload(study_result: Any) -> dict[str, Any]:
             "min_safety_factor": data.get("min_safety_factor"),
             "min_temperature": data.get("min_temperature"),
             "max_temperature": data.get("max_temperature"),
-            "modal_frequencies_hz": data.get("modal_frequencies_hz"),
+            "modal_frequencies_hz": data.get("modal_frequencies_hz") or data.get("frequencies_hz"),
             "buckling_factors": data.get("buckling_factors"),
             "input_file": data.get("input_file"),
             "frd_file": data.get("frd_file"),
@@ -59,22 +65,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_info.add_argument("study", help="Path to .study file")
 
     args = parser.parse_args(argv)
+    from pylcss.cae.solver_backends.base import SolverBackendError
+    from pylcss.cae.studies import StudyError
+
+    try:
+        return _run_command(args)
+    except (OSError, StudyError, SolverBackendError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
+def _run_command(args: argparse.Namespace) -> int:
     from pylcss.cae.studies import Study, run_study
 
     study_path = Path(args.study)
     study = Study.load(study_path)
+    for note in study.load_notes:
+        print(note, file=sys.stderr)
 
     if args.command == "info":
         info = {
             "name": study.name,
             "kind": study.kind,
-            "model_space": study.model_space,
-            "unit_system": study.unit_system,
+            "elements": study.mesh.get_property("mesh_type"),
             "parts": [p.name for p in study.parts],
             "supports": [s.name() for s in study.supports],
             "loads": [l.name() for l in study.loads],
             "steps": len(study.steps),
-            "constraints": len(study.constraints),
             "analysis_type": study.solver.get_property("analysis_type") if study.solver.has_property("analysis_type") else None,
             "issues": study.issues(),
         }
@@ -89,8 +106,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "export-inp":
         out_dir = Path(args.out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
-        study.solver.input_file_dir = str(out_dir)
-        res = run_study(study)
+        res = run_study(study, input_file_dir=str(out_dir))
         summary = _summary_payload(res)
         print(json.dumps(summary, indent=2, default=str))
         return 0

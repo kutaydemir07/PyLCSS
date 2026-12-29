@@ -1,0 +1,35 @@
+<h1>Installation</h1>
+<p>Windows setup asks whether you want MDAO, CAE or both. It installs its own Python and downloads the Python packages, which usually takes 10 to 20 minutes. You can run setup again later to add the other part or a solver.</p>
+<h2>External programs</h2>
+<table>
+<tr><th>Program</th><th>Needed for</th><th>Windows setup</th></tr>
+<tr><td>Gmsh</td><td>Meshing CAD geometry</td><td>Included</td></tr>
+<tr><td>CalculiX</td><td>FEA, shape and size optimization, and checking optimized designs with FEA</td><td>Optional, with CAE</td></tr>
+<tr><td>OpenCourant</td><td>Crash studies</td><td>Optional, with CAE</td></tr>
+<tr><td>FreeCAD</td><td>Parts modeled in FreeCAD</td><td>Optional, with CAE</td></tr>
+</table>
+<p>If a solver is already on the computer, open CAE, choose <b>Solver programs&hellip;</b> in the main menu and enter its path. An empty field makes PyLCSS look for an environment variable, then its own <code>external_solvers</code> folder, then the system <code>PATH</code>.</p>
+<p>With a source installation, download the programs with the script in the repository:</p>
+<pre>python scripts/install_solvers.py
+python scripts/install_solvers.py --only ccx
+python scripts/install_solvers.py --only opencourant
+python scripts/install_solvers.py --only freecad
+python scripts/install_solvers.py --only gmsh</pre>
+<div class="note">An MDAO function block that runs a CAE study needs CAE, MDAO and the solver that the study uses.</div>
+<h2>Opening a page or a file directly</h2>
+<p>The Start menu has shortcuts for PyLCSS, CAE and MDAO. From a command prompt:</p>
+<pre>PyLCSS.exe --workspace mdao
+PyLCSS.exe --workspace cae
+PyLCSS.exe Bracket.pylcss</pre>
+<p>From a source installation, use <code>python -m pylcss.main</code> with the same options.</p>
+<h2>Running studies without the interface</h2>
+<p>A study of a project, or one saved with <b>Export study&hellip;</b>, can be checked, solved or written as CalculiX input from the command line:</p>
+<pre>python -m pylcss.cae.cli info bracket.study
+python -m pylcss.cae.cli check bracket.study
+python -m pylcss.cae.cli run bracket.study --out-json summary.json
+python -m pylcss.cae.cli export-inp bracket.study --out-dir decks</pre>
+<h2>Updates</h2>
+<p>The Windows program looks for a new version on GitHub at most once a day and shows a row above the page when there is one. <b>Check for updates</b> in the main menu looks right away. Nothing is downloaded before you click <b>Update</b>.</p>
+<p>PyLCSS prepares and tests the new version while you go on working, and installs it the next time it starts. If the new version does not start, the old one is put back. If you saved over an example, your version of it is copied to <code>PyLCSS</code> in your documents. Solvers, projects and settings stay as they are.</p>
+<p>Updates come from the main branch of the PyLCSS repository over an encrypted connection, and Python packages are compared with checksums in that repository. The files are not signed, so PyLCSS trusts whoever can write to the repository.</p>
+<p>Set the environment variable <code>PYLCSS_DISABLE_UPDATE_CHECK</code> to <code>1</code> to stop the daily check. A copy that runs from source is updated with <code>git pull</code>.</p>

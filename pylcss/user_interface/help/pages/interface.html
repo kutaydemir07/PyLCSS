@@ -1,0 +1,58 @@
+<h1>Interface</h1>
+<h2>The window</h2>
+<table>
+<tr><th>Area</th><th>Contents</th></tr>
+<tr><td>Bar on the left</td><td>Home, CAE and MDAO, and below them the language, the theme and this guide</td></tr>
+<tr><td>Top bar</td><td>Main menu, name of the study or model, state of the project, search, undo and redo, and the run button</td></tr>
+<tr><td>Steps</td><td>The steps of the study or model from top to bottom. The symbol shows whether a step is ready, not done yet, or needs attention.</td></tr>
+<tr><td>Middle</td><td>The 3D view, the model or the plots</td></tr>
+<tr><td>Settings on the right</td><td>The settings of the selected step or item</td></tr>
+</table>
+<p><b>Hide steps</b> and <b>Hide settings</b> at the bottom make more room for the middle.</p>
+<p>To find a setting or command, press <kbd>Ctrl</kbd>+<kbd>K</kbd> and type a part of its name.</p>
+<p>Right-click a part, support or load in the steps to rename, duplicate, suppress or delete it. A suppressed support or load stays in the study but is left out of the run.</p>
+<h2>3D view</h2>
+<p>The row below the 3D view has these tools:</p>
+<table>
+<tr><th>Tool</th><th>What it does</th></tr>
+<tr><td>Fit</td><td>Shows the whole model</td></tr>
+<tr><td>Views</td><td>Looks at the model from one side</td></tr>
+<tr><td>Section</td><td>Cuts the model open in the view. The model does not change. <b>Flip</b> shows the other half.</td></tr>
+<tr><td>Measure</td><td>Shows the size of a face, edge or point, and the distance and angle between two of them</td></tr>
+<tr><td>Probe</td><td>Reads a result at a point or along a line</td></tr>
+<tr><td>Animate</td><td>Animates the deformed shape or a mode shape</td></tr>
+<tr><td>Display</td><td>Shows or hides edges, supports and loads, the undeformed outline, the lowest and highest value, and single parts. <b>Contour bands</b> and <b>Contour colors</b> change the color scale of a result; one of the scales is suited to color-blind users. The menu also switches between parallel and perspective projection.</td></tr>
+</table>
+<table>
+<tr><th>Mouse</th><th>What it does</th></tr>
+<tr><td>Drag</td><td>Orbit. A blue dot marks the point that stays in place: the center of the model, or of the detail in view after zooming in.</td></tr>
+<tr><td><kbd>Shift</kbd> + drag, or drag with the middle button</td><td>Pan</td></tr>
+<tr><td>Wheel, or drag with the right button</td><td>Zoom</td></tr>
+<tr><td><kbd>Ctrl</kbd> + drag</td><td>Roll the picture</td></tr>
+<tr><td>Middle click</td><td>Orbit about the clicked point; beside the model, about its center again</td></tr>
+<tr><td>Middle double-click</td><td>Fit</td></tr>
+<tr><td>Right click</td><td>Menu with these commands</td></tr>
+</table>
+<p>When you pick faces, <b>Box</b> selects several at once: drag to the right for faces that are completely inside the box, or to the left for all faces that it touches. <b>Add tangent faces</b> adds the faces that continue the picked ones without a sharp edge, such as a fillet.</p>
+<h2>Entering numbers</h2>
+<p>Number fields accept a decimal point or a decimal comma. Do not use thousands separators. If an entry is not clear, has the wrong unit or is out of range, a line below the field gives the reason.</p>
+<h2>Keyboard shortcuts</h2>
+<table>
+<tr><th>Keys</th><th>Action</th></tr>
+<tr><td><kbd>F5</kbd></td><td>Run the study or the analysis of the page. On the page <b>Model</b>, choose an analysis from the menu.</td></tr>
+<tr><td><kbd>Shift</kbd>+<kbd>F5</kbd></td><td>Stop the run</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>K</kbd></td><td>Find a command or setting</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>Z</kbd>, <kbd>Ctrl</kbd>+<kbd>Y</kbd></td><td>Undo, redo</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>S</kbd>, <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd></td><td>Save the project, save it as another one</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>N</kbd>, <kbd>Ctrl</kbd>+<kbd>O</kbd></td><td>New project, open a project</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>1</kbd>, <kbd>2</kbd>, <kbd>3</kbd></td><td>Home, CAE, MDAO</td></tr>
+<tr><td><kbd>F</kbd></td><td>Fit the 3D view or the model</td></tr>
+<tr><td><kbd>1</kbd> to <kbd>7</kbd></td><td>Front, back, left, right, top, bottom and isometric view</td></tr>
+<tr><td>Arrow keys</td><td>Orbit in steps of 15°, with <kbd>Shift</kbd> 90°; with <kbd>Ctrl</kbd> pan</td></tr>
+<tr><td><kbd>+</kbd>, <kbd>-</kbd></td><td>Zoom in, zoom out</td></tr>
+<tr><td><kbd>Space</kbd></td><td>Play or pause the crash animation</td></tr>
+<tr><td><kbd>Left</kbd>, <kbd>Right</kbd></td><td>Previous frame, next frame of the crash animation</td></tr>
+<tr><td><kbd>Home</kbd>, <kbd>End</kbd></td><td>First frame, last frame of the crash animation</td></tr>
+<tr><td><kbd>Esc</kbd></td><td>Stop picking, placing supports or loads, or measuring</td></tr>
+<tr><td><kbd>F1</kbd></td><td>Open this guide</td></tr>
+</table>

@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE.
-"""CadQuery code-editor dialog used by the Design Studio inspector."""
+"""Editor for the CadQuery script of a part."""
 
 from __future__ import annotations
 
@@ -8,9 +8,8 @@ import logging
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from pylcss.mdao.user_interface.system_modeling.system_node_types import (
-    CodeEditor as _CodeEditor,
-)
+from pylcss.translation import tr
+from pylcss.user_interface.common.code_editor import CodeEditor as _CodeEditor
 
 logger = logging.getLogger(__name__)
 
@@ -18,110 +17,105 @@ __all__ = ["CadCodeEditorDialog"]
 
 
 class CadCodeEditorDialog(QtWidgets.QDialog):
-    """Full-screen CadQuery script editor for ``CadQueryCodeNode``.
-
-    Same UX as the function-block editor in the system-modeling tab:
-    Python syntax highlighting, line numbers, double-click-to-insert sidebar.
-    Sidebar lists the node's exposed parameter names (so the user can drop
-    them into the script without retyping) plus a small CadQuery cheat-sheet
-    of the most common building blocks.
+    """Dialog to edit the CadQuery script of a part. It works like the function editor of the Model
+    page: the list at the right holds the parameters of the part and the most common CadQuery
+    commands, and a double click inserts one.
     """
 
     # (display, snippet, tooltip).  Snippet is inserted at cursor on double-click.
     _CHEATSHEET = (
-        ("— Primitives —", None, None),
+        (tr("Primitives"), None, None),
         (
             "cq.Workplane('XY')",
             "cq.Workplane('XY')",
-            "Start a workplane on the XY plane (X-right, Y-up, Z-out).",
+            tr("Start on the XY plane (X right, Y up, Z out)."),
         ),
         (
             ".box(L, W, H)",
             ".box(L, W, H)",
-            "Centered rectangular block — L along X, W along Y, H along Z.",
+            tr("Centered box with L along X, W along Y, H along Z."),
         ),
         (
             ".circle(R).extrude(H)",
             ".circle(R).extrude(H)",
-            "Circle of radius R, extruded by H along the workplane normal.",
+            tr("Circle of radius R, extruded by H along the normal of the workplane."),
         ),
         (
             ".sphere(R)",
             ".sphere(R)",
-            "Sphere of radius R centred at the workplane origin.",
+            tr("Sphere of radius R at the origin of the workplane."),
         ),
         (
             ".cylinder(H, R)",
             ".cylinder(H, R)",
-            "Cylinder along Z with height H and radius R, centred at origin.",
+            tr("Cylinder along Z with height H and radius R, centered at the origin."),
         ),
-        ("— Sketch & extrude —", None, None),
+        (tr("Sketch and extrude"), None, None),
         (
             ".polyline([(x,y),…]).close().extrude(H)",
             ".polyline([(0,0),(1,0),(1,1),(0,1)]).close().extrude(H)",
-            "Sketch a closed polygon from 2-D points, then extrude by H.",
+            tr("Closed polygon from 2D points, extruded by H."),
         ),
         (
             ".workplane(offset=z)",
             ".workplane(offset=z)",
-            "Move the workplane along its normal by `z` (useful for stacking layers).",
+            tr("Move the workplane by `z` along its normal."),
         ),
-        ("— Modifications —", None, None),
+        (tr("Modifications"), None, None),
         (
             ".faces('>Z').workplane().hole(d)",
             ".faces('>Z').workplane().hole(d)",
-            "Drill a through-hole of diameter `d` from the top face.",
+            tr("Through hole of diameter `d` from the top face."),
         ),
         (
             ".edges('|Z').fillet(r)",
             ".edges('|Z').fillet(r)",
-            "Round vertical edges with radius `r`.",
+            tr("Round vertical edges with radius `r`."),
         ),
         (
             ".edges('|Z').chamfer(c)",
             ".edges('|Z').chamfer(c)",
-            "Chamfer vertical edges by `c`.",
+            tr("Chamfer vertical edges by `c`."),
         ),
         (
             ".shell(-t)",
             ".faces('>Z').shell(-t)",
-            "Hollow the solid leaving wall thickness `t` (negative = inward).",
+            tr("Hollow the solid with wall thickness `t` (negative: inward)."),
         ),
-        (".translate((x,y,z))", ".translate((x, y, z))", "Move by (x, y, z)."),
+        (".translate((x,y,z))", ".translate((x, y, z))", tr("Move by (x, y, z).")),
         (
             ".rotate((0,0,0),(0,0,1), deg)",
             ".rotate((0,0,0), (0,0,1), deg)",
-            "Rotate `deg` degrees about the Z-axis through the origin.",
+            tr("Rotate by `deg` degrees about the Z axis."),
         ),
-        ("— Boolean / Compose —", None, None),
-        (".union(other)", ".union(other)", "Boolean union with another shape."),
-        (".cut(other)", ".cut(other)", "Boolean subtract."),
-        (".intersect(other)", ".intersect(other)", "Boolean intersection."),
+        (tr("Booleans and assemblies"), None, None),
+        (".union(other)", ".union(other)", tr("Boolean union with another shape.")),
+        (".cut(other)", ".cut(other)", tr("Subtract another shape.")),
+        (".intersect(other)", ".intersect(other)", tr("Boolean intersection.")),
         (
             "cq.Assembly()",
             "asm = cq.Assembly()\nasm.add(part, name='name')\nresult = asm",
-            "Build a multi-part assembly — no boolean unions, every child is\n"
-            "addressable downstream.",
+            tr("Build an assembly. The parts stay separate and keep their names."),
         ),
-        ("— Result —", None, None),
+        (tr("Result"), None, None),
         (
             "result = …",
             "result = ",
-            "The node looks for `result`, then `shape`, then `assembly` in the\n"
-            "evaluated namespace.  Assign a CadQuery Workplane, Shape, or Assembly.",
+            tr("PyLCSS uses `result`, then `shape`, then `assembly`.\n"
+               "Assign a CadQuery Workplane, Shape or Assembly."),
         ),
     )
 
     def __init__(self, code: str, node=None, parent: QtWidgets.QWidget | None = None):
         super().__init__(parent)
         self.node = node
-        self.setWindowTitle("CAD Code Editor")
+        self.setWindowTitle(tr("Edit script"))
         self.resize(1200, 720)
         self.showMaximized()
 
         main_layout = QtWidgets.QHBoxLayout(self)
 
-        # ── Left: editor + buttons ─────────────────────────────────────
+        # -- left: editor and buttons -----------------------------------
         editor_panel = QtWidgets.QWidget()
         ev = QtWidgets.QVBoxLayout(editor_panel)
         self.editor = _CodeEditor([])
@@ -129,12 +123,11 @@ class CadCodeEditorDialog(QtWidgets.QDialog):
         ev.addWidget(self.editor)
 
         btn_row = QtWidgets.QHBoxLayout()
-        help_btn = QtWidgets.QPushButton("?")
-        help_btn.setFixedSize(30, 30)
-        help_btn.setToolTip("Open the CadQuery cheat-sheet")
+        help_btn = QtWidgets.QPushButton(tr("Help"))
+        help_btn.setToolTip(tr("What a script can use"))
         help_btn.clicked.connect(self._show_help)
         btn_row.addWidget(help_btn)
-        find_btn = QtWidgets.QPushButton("Find / Replace")
+        find_btn = QtWidgets.QPushButton(tr("Find and replace\u2026"))
         find_btn.clicked.connect(self._show_find_replace)
         btn_row.addWidget(find_btn)
         btn_row.addStretch()
@@ -146,20 +139,25 @@ class CadCodeEditorDialog(QtWidgets.QDialog):
         btn_row.addWidget(ok_cancel)
         ev.addLayout(btn_row)
 
-        # ── Right: sidebar ─────────────────────────────────────────────
+        # -- right: parameters and commands -----------------------------
         sidebar = QtWidgets.QWidget()
         sidebar.setFixedWidth(320)
         sv = QtWidgets.QVBoxLayout(sidebar)
 
-        sv.addWidget(QtWidgets.QLabel("<b>Available Parameters:</b>"))
+        sv.setContentsMargins(10, 0, 0, 0)
+        parameters = QtWidgets.QLabel(tr("Parameters"))
+        parameters.setObjectName("GroupTitle")
+        sv.addWidget(parameters)
         self.params_list = QtWidgets.QListWidget()
-        self.params_list.setToolTip("Double-click to insert a parameter name")
+        self.params_list.setToolTip(tr("Double-click to insert a parameter name"))
         sv.addWidget(self.params_list)
         self.params_list.itemDoubleClicked.connect(self._insert_param)
 
-        sv.addWidget(QtWidgets.QLabel("<b>CadQuery cheat-sheet:</b>"))
+        snippets = QtWidgets.QLabel(tr("CadQuery snippets"))
+        snippets.setObjectName("GroupTitle")
+        sv.addWidget(snippets)
         self.cheat_list = QtWidgets.QListWidget()
-        self.cheat_list.setToolTip("Double-click to insert a snippet")
+        self.cheat_list.setToolTip(tr("Double-click to insert a snippet"))
         self._populate_cheat_sheet(self.cheat_list)
         sv.addWidget(self.cheat_list)
         self.cheat_list.itemDoubleClicked.connect(self._insert_cheat)
@@ -211,57 +209,43 @@ class CadCodeEditorDialog(QtWidgets.QDialog):
     def _show_help(self) -> None:
         QtWidgets.QMessageBox.information(
             self,
-            "CadQuery quick reference",
-            "# CAD CODE EDITOR\n"
-            "# ===============\n"
-            "# \n"
-            "# Set `result = <CadQuery shape or Assembly>` somewhere in the\n"
-            "# script.  The node then exposes that on its 'shape' output.\n"
-            "# \n"
-            "# Available in the namespace:\n"
-            "#   cq, math, np, params\n"
-            "#   plus your 6 parameter names (e.g. L, W, H, …)\n"
-            "# \n"
-            "# Inside helper functions, capture parameters as default args:\n"
-            "#     def make_part(L=L, W=W):   # <-- default-arg capture\n"
-            "#         return cq.Workplane('XY').box(L, W, 5)\n"
-            "# Top-level free-variable lookup is not visible to inner\n"
-            "# functions because the node runs under exec() with separate\n"
-            "# locals/globals dicts.\n"
-            "# \n"
-            "# Assembly approach (recommended for multi-part models):\n"
-            "#     asm = cq.Assembly()\n"
-            "#     asm.add(part_a, name='a')\n"
-            "#     asm.add(part_b, name='b')\n"
-            "#     result = asm\n"
-            "# \n"
-            "# Sidebar:\n"
-            "#   - 'Available Parameters' — double-click to insert a param name.\n"
-            "#   - 'CadQuery cheat-sheet' — double-click to insert a snippet.\n",
+            tr("Edit script"),
+            tr("Assign the finished shape or assembly to `result`.\n\n"
+               "The script can use cq (CadQuery), math, np (NumPy) and every parameter "
+               "of the part by its name, for example L, W and H.\n\n"
+               "Inside a function, pass the parameters as default arguments:\n"
+               "    def make_part(L=L, W=W):\n"
+               "        return cq.Workplane('XY').box(L, W, 5)\n\n"
+               "Use an assembly for several parts:\n"
+               "    asm = cq.Assembly()\n"
+               "    asm.add(part_a, name='a')\n"
+               "    asm.add(part_b, name='b')\n"
+               "    result = asm\n\n"
+               "Double-click a parameter or a snippet in the sidebar to insert it."),
         )
 
     def _show_find_replace(self) -> None:
         dlg = QtWidgets.QDialog(self)
-        dlg.setWindowTitle("Find & Replace")
+        dlg.setWindowTitle(tr("Find and replace"))
         dlg.resize(400, 150)
         layout = QtWidgets.QVBoxLayout(dlg)
 
         find_row = QtWidgets.QHBoxLayout()
-        find_row.addWidget(QtWidgets.QLabel("Find:"))
+        find_row.addWidget(QtWidgets.QLabel(tr("Find:")))
         find_edit = QtWidgets.QLineEdit()
         find_row.addWidget(find_edit)
         layout.addLayout(find_row)
 
         repl_row = QtWidgets.QHBoxLayout()
-        repl_row.addWidget(QtWidgets.QLabel("Replace:"))
+        repl_row.addWidget(QtWidgets.QLabel(tr("Replace:")))
         repl_edit = QtWidgets.QLineEdit()
         repl_row.addWidget(repl_edit)
         layout.addLayout(repl_row)
 
         btns = QtWidgets.QHBoxLayout()
-        find_btn = QtWidgets.QPushButton("Find")
-        replace_btn = QtWidgets.QPushButton("Replace")
-        replace_all_btn = QtWidgets.QPushButton("Replace All")
+        find_btn = QtWidgets.QPushButton(tr("Find"))
+        replace_btn = QtWidgets.QPushButton(tr("Replace"))
+        replace_all_btn = QtWidgets.QPushButton(tr("Replace all"))
         btns.addWidget(find_btn)
         btns.addWidget(replace_btn)
         btns.addWidget(replace_all_btn)

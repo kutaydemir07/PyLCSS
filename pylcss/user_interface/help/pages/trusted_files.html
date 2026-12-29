@@ -1,0 +1,11 @@
+<h1>Trusted files</h1>
+<p>Some files contain Python code, which has the same access to your computer as you. Open only files from people you trust.</p>
+<table>
+<tr><th>File</th><th>What can run</th></tr>
+<tr><td>Project</td><td>CadQuery scripts of the studies and the code of the function blocks. PyLCSS asks before it opens a project with code that was not saved on this computer.</td></tr>
+<tr><td>Study file with a CadQuery script</td><td>The script. PyLCSS asks before it opens the file, except for the examples.</td></tr>
+<tr><td>Systems file (JSON)</td><td>The code of the function blocks. PyLCSS asks before it opens a file that was not saved on this computer.</td></tr>
+<tr><td>Trained surrogate</td><td>Opening the file can run code. PyLCSS asks once for each file that was not made on this computer.</td></tr>
+</table>
+<p>To look at a project from someone else first, choose <b>Open without running</b>. You can then read the MDAO model, its code and its results. Studies with a script are not opened.</p>
+<div class="warn">In such a project, starting an MDAO analysis runs the code. Read the functions before you do.</div>

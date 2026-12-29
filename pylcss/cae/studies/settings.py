@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Declared settings for one item of a study (material, mesh, load, solver...).
+"""The settings of one item of a study, such as material, mesh, load or solver.
 
 A :class:`SettingsBlock` stores named values with declared defaults, choice
 lists and editor types. The study runner hands it the inputs it needs (the
@@ -25,7 +25,7 @@ class StudyError(ValueError):
 
 @dataclass(frozen=True)
 class PropertySpec:
-    """Declared default and editor metadata of one setting."""
+    """Default value, unit and editor type of one setting."""
 
     name: str
     default: Any
@@ -39,8 +39,6 @@ NON_EXECUTION_PROPERTIES = frozenset(
     {
         "visualization",
         "deformation_scale",
-        "disp_scale",
-        "advanced_overrides",
         "cad_export_filename",
         "cad_export_format",
         "description",
@@ -50,7 +48,7 @@ NON_EXECUTION_PROPERTIES = frozenset(
 
 
 class SettingsBlock:
-    """Named, typed settings with error state and injected solver inputs."""
+    """The settings of an item, its error, and the inputs from the runner."""
 
     KIND = "settings"
     TITLE = "Settings"
@@ -60,7 +58,6 @@ class SettingsBlock:
         self._values: dict[str, Any] = {}
         self._name = str(name or self.TITLE)
         self._error_message: str | None = None
-        self._pending_message: str | None = None
         # Inputs resolved by the study runner, e.g. ``design_domain``.
         self.inputs: dict[str, Any] = {}
         self._last_result: Any = None
@@ -166,7 +163,6 @@ class SettingsBlock:
 
     # -- state ---------------------------------------------------------
     def set_error(self, message: object) -> None:
-        self._pending_message = None
         self._error_message = str(message)
 
     def clear_error(self) -> None:
@@ -174,26 +170,6 @@ class SettingsBlock:
 
     def get_error(self) -> str | None:
         return self._error_message
-
-    def has_error(self) -> bool:
-        return self._error_message is not None
-
-    def set_pending(self, message: object) -> None:
-        self._error_message = None
-        self._pending_message = str(message)
-
-    def clear_pending(self) -> None:
-        self._pending_message = None
-
-    def get_pending(self) -> str | None:
-        return self._pending_message
-
-    def has_pending(self) -> bool:
-        return bool(self._pending_message)
-
-    def raise_if_error(self) -> None:
-        if self._error_message:
-            raise StudyError(self._error_message)
 
     # -- inputs injected by the runner -----------------------------------
     def get_input_value(self, name: str, prop_name: str | None = None) -> Any:
@@ -211,7 +187,6 @@ class SettingsBlock:
         return [value]
 
     get_cached_input_value = get_input_value
-    get_cached_input_list = get_input_list
 
 
 def require_number(

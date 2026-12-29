@@ -1,0 +1,30 @@
+# Copyright (c) 2026 Kutay Demir.
+# Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
+
+"""A quick surface of the present design, to follow a run."""
+
+from __future__ import annotations
+
+import numpy as np
+from skimage.measure import marching_cubes
+
+
+def design_outline(field: np.ndarray, part: np.ndarray, share: float,
+                   bounds: tuple[np.ndarray, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+    """Triangles around the densest voxels, which fill *share* of the *part*.
+
+    The surface always has the volume of the design, also while all densities are still between 0
+    and 1.
+    """
+    lower, upper = (np.asarray(value, dtype=float) for value in bounds)
+    inside = np.sort(field[part])
+    position = int(np.clip(round((1.0 - share) * len(inside)), 1, len(inside) - 1))
+    level = 0.5 * float(inside[position - 1] + inside[position])
+    if level >= inside[-1]:
+        level = 0.5 * float(inside[-1])
+    values = np.pad(np.where(part, field, 0.0), 1, mode="edge")
+    vertices, faces, _, _ = marching_cubes(np.pad(values, 1).astype(np.float32), level)
+    spacing = (upper - lower) / np.asarray(field.shape)
+    # The first two samples lie outside. Moving their surface back makes the sides of the part flat.
+    vertices = np.clip(lower + (vertices - 1.5) * spacing, lower, upper)
+    return vertices.astype(np.float32), faces[:, ::-1].astype(np.int32)

@@ -2,52 +2,42 @@
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 """Numerical homogenization of a periodic lattice unit cell.
 
-Resolving every wall can be expensive for parts containing many small cells.
-This module supplies a periodic effective continuum for preliminary sizing.
-Resolved material analysis is still needed for individual-cell boundaries,
-junction stresses and the final generated geometry.
-
-This module computes that effective continuum. For a periodic voxel cell it
-solves the six unit-macroscopic-strain boundary-value problems and assembles
-the homogenized elasticity tensor
+An FEA that resolves every wall is expensive for a part with many small cells. The homogenized
+stiffness replaces the cells by a uniform material. Stresses at the joints and at the part surface
+still need an FEA of the cells. For a periodic voxel cell this module solves the six
+unit-macroscopic-strain boundary-value problems and assembles the homogenized elasticity tensor
 
     C^H_ij = 1/|V| * sum_e (u0_i - chi_i)_e^T k_e (u0_j - chi_j)_e
 
 following the standard energy-based formulation (Andreassen & Andreasen,
 *How to determine composite material properties using numerical
 homogenization*, Comput. Mater. Sci. 83, 2014).
-
-The cells themselves come from :mod:`.structures`, so the properties describe
-exactly the geometry PyLCSS goes on to generate rather than an idealized
-textbook cell.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Callable
 
 import numpy as np
-import scipy.sparse as sps
 import scipy.sparse.linalg as spla
 
 __all__ = [
     "CubicElasticity",
     "OrthotropicElasticity",
-    "ThermalConductivityResult",
-    "directional_youngs_modulus",
     "extract_orthotropic_constants",
     "homogenize_cell",
-    "homogenize_cell_orthotropic",
-    "homogenize_thermal_conductivity",
-    "hex8_conductivity_matrix",
     "hex8_stiffness_matrix",
     "isotropic_elasticity_matrix",
 ]
 
-# Void is given a small but finite stiffness. A true zero makes the periodic
-# system singular whenever the solid phase is disconnected by rasterization,
-# which happens at the low-density end of every cell family.
+# Void has a small stiffness. With zero the system would be singular if the cell breaks into pieces
+# on the grid, which happens at low density.
 VOID_STIFFNESS_RATIO = 1e-6
+
+# Relative residual of the cell solves. The constants are energies, so their
+# error is about its square.
+CELL_SOLVE_TOLERANCE = 1e-6
 
 _GAUSS_POINTS = (-1.0 / np.sqrt(3.0), 1.0 / np.sqrt(3.0))
 
@@ -86,27 +76,14 @@ class CubicElasticity:
     c44: float
     young_isotropic: float
     poisson_isotropic: float
-    # The full tensor before the cubic reduction. Kept so callers can measure
-    # how far a cell actually is from cubic symmetry instead of assuming it.
+    # The full tensor, to measure how far the cell is from cubic symmetry
     tensor: np.ndarray = field(default_factory=lambda: np.zeros((6, 6), dtype=float))
 
     @property
-    def zener_ratio(self) -> float:
-        """Anisotropy measure; 1.0 is perfectly isotropic."""
-        denominator = self.c11 - self.c12
-        if abs(denominator) < 1e-30:
-            return float("inf")
-        return float(2.0 * self.c44 / denominator)
-
-    @property
     def cubic_symmetry_residual(self) -> float:
-        """Relative norm of everything the cubic reduction discards.
-
-        A voxelized cell is only cubic to within its rasterization, and a
-        clipped or badly resolved cell may not be cubic at all. This is the
-        number that says whether the three-constant law is trustworthy: it is
-        the Frobenius norm of ``tensor`` minus its best cubic fit, divided by
-        the norm of ``tensor``.
+        """Deviation from cubic symmetry: the Frobenius norm of ``tensor`` minus its best cubic fit,
+        divided by the norm of ``tensor``. It is large for a cell that is clipped or poorly
+        resolved.
         """
         tensor = np.asarray(self.tensor, dtype=float)
         norm = float(np.linalg.norm(tensor))
@@ -141,22 +118,6 @@ class OrthotropicElasticity:
     universal_anisotropy: float
     tensor: np.ndarray = field(default_factory=lambda: np.zeros((6, 6), dtype=float))
     compliance: np.ndarray = field(default_factory=lambda: np.zeros((6, 6), dtype=float))
-
-    def youngs_modulus_along(self, directions: np.ndarray) -> np.ndarray:
-        """Evaluate effective uniaxial Young's modulus along one or more 3-D direction vectors."""
-        return directional_youngs_modulus(self.tensor, directions)
-
-
-@dataclass(frozen=True)
-class ThermalConductivityResult:
-    """Effective 3x3 thermal conductivity tensor from periodic heat-conduction homogenization."""
-
-    relative_density: float
-    kxx: float
-    kyy: float
-    kzz: float
-    k_isotropic: float
-    tensor: np.ndarray = field(default_factory=lambda: np.zeros((3, 3), dtype=float))
 
 
 def isotropic_elasticity_matrix(young: float, poisson: float) -> np.ndarray:
@@ -206,8 +167,7 @@ def hex8_stiffness_matrix(
 ) -> np.ndarray:
     """Return the 24x24 stiffness of a cubic trilinear hexahedron.
 
-    Every voxel in a structured grid is the same cube, so this is built once
-    and reused for the whole cell.
+    All voxels are the same cube, so it is calculated once.
     """
     constitutive = isotropic_elasticity_matrix(young, poisson)
     # A cube of edge `size` maps from natural coordinates with a constant
@@ -227,15 +187,13 @@ def hex8_stiffness_matrix(
 def _periodic_node_ids(shape: tuple[int, int, int]) -> np.ndarray:
     """Return element connectivity for a fully periodic voxel grid.
 
-    Wrapping the corner indices makes the opposite faces share nodes, which
-    imposes periodicity directly instead of through constraint equations.
+    Opposite faces share their nodes, so no constraint equations are needed.
     """
     nx, ny, nz = shape
     i, j, k = np.meshgrid(np.arange(nx), np.arange(ny), np.arange(nz), indexing="ij")
     # Element fields elsewhere in the homogenizer use Fortran ordering
-    # (x-index fastest), matching the node-number formula below. Keeping the
-    # coordinate enumeration in that same order is essential for asymmetric
-    # or directionally graded custom cells.
+    # (x-index fastest), matching the node-number formula below. The coordinates need the same
+    # order, which matters for asymmetric cells.
     i, j, k = (
         i.ravel(order="F"),
         j.ravel(order="F"),
@@ -249,33 +207,11 @@ def _periodic_node_ids(shape: tuple[int, int, int]) -> np.ndarray:
     return connectivity
 
 
-def _macroscopic_displacements(
-    shape: tuple[int, int, int],
-    connectivity: np.ndarray,
-    size: float,
-) -> np.ndarray:
-    """Nodal displacement fields u0 = eps0 . x for the six unit strains.
+def _unit_strain_displacements(size: float) -> np.ndarray:
+    """Corner displacements u0 = eps0 . x of one element, one row per unit strain.
 
-    Returned per element, shape (6, n_elements, 24), because the periodic
-    wrap makes a node's position ambiguous — an element's own corner offsets
-    give the unambiguous local coordinates.
+    Elements differ by a rigid translation only, which their stiffness annihilates.
     """
-    nx, ny, nz = shape
-    i, j, k = np.meshgrid(np.arange(nx), np.arange(ny), np.arange(nz), indexing="ij")
-    base = np.column_stack(
-        [
-            i.ravel(order="F"),
-            j.ravel(order="F"),
-            k.ravel(order="F"),
-        ]
-    ).astype(float)
-    n_elements = base.shape[0]
-
-    # Absolute corner coordinates, ignoring the wrap (local element frame).
-    corner_coords = (base[:, None, :] + _HEX_CORNERS[None, :, :].astype(float)) * float(
-        size
-    )
-
     strains = np.zeros((6, 3, 3), dtype=float)
     strains[0, 0, 0] = 1.0
     strains[1, 1, 1] = 1.0
@@ -284,64 +220,8 @@ def _macroscopic_displacements(
     strains[3, 0, 1] = strains[3, 1, 0] = 0.5
     strains[4, 1, 2] = strains[4, 2, 1] = 0.5
     strains[5, 0, 2] = strains[5, 2, 0] = 0.5
-
-    fields = np.zeros((6, n_elements, 24), dtype=float)
-    for case in range(6):
-        displacement = corner_coords @ strains[case].T  # (nel, 8, 3)
-        fields[case] = displacement.reshape(n_elements, 24)
-    _ = connectivity
-    return fields
-
-
-#: Largest periodic system solved directly: a 32^3 cell has 98,304 DOF.
-DIRECT_SOLVE_MAX_DOFS = 100_000
-
-
-def _solve_periodic_cases(stiffness, forces: np.ndarray) -> np.ndarray:
-    """Solve the unit-strain load cases at once.
-
-    Up to about a 32^3 cell a direct sparse solve (PARDISO, when installed)
-    is 1.6-2.4x faster than Jacobi-preconditioned CG, whose convergence the
-    near-void voxels slow down; measured on a 20 % gyroid sheet: 9 s against
-    15 s at 24^3, 29 s against 70 s at 32^3. At 40^3 the periodic fill-in
-    makes it 3x slower, so larger cells keep CG. A direct solution whose
-    residual is not small also falls back to CG.
-    """
-    try:
-        import pypardiso
-    except ImportError:
-        pypardiso = None
-    if pypardiso is not None and stiffness.shape[0] <= DIRECT_SOLVE_MAX_DOFS:
-        try:
-            solution = np.asarray(pypardiso.spsolve(stiffness.tocsr(), np.asfortranarray(forces)), dtype=float)
-            solution = solution.reshape(forces.shape)
-            residual = np.linalg.norm(stiffness @ solution - forces) / max(np.linalg.norm(forces), 1e-300)
-            if np.isfinite(residual) and residual < 1e-6:
-                return solution
-        except Exception:  # fall back to the iterative solver
-            pass
-    inverse_diagonal = 1.0 / stiffness.diagonal()
-    n_dofs = stiffness.shape[0]
-    preconditioner = spla.LinearOperator(
-        (n_dofs, n_dofs),
-        matvec=lambda vector: vector * inverse_diagonal,
-    )
-    fluctuation = np.zeros(forces.shape, dtype=float)
-    for case in range(forces.shape[1]):
-        solution, info = spla.cg(
-            stiffness,
-            forces[:, case],
-            rtol=1e-10,
-            maxiter=20_000,
-            M=preconditioner,
-        )
-        if info != 0:
-            raise RuntimeError(
-                f"Unit-cell homogenization did not converge (case {case}, "
-                f"info={info}). The cell may be disconnected at this density."
-            )
-        fluctuation[:, case] = solution
-    return fluctuation
+    corners = _HEX_CORNERS.astype(float) * float(size)
+    return np.stack([(corners @ strain).ravel() for strain in strains])
 
 
 def homogenize_cell(
@@ -350,16 +230,24 @@ def homogenize_cell(
     young: float = 1.0,
     poisson: float = 0.3,
     void_ratio: float = VOID_STIFFNESS_RATIO,
+    cubic: bool = False,
+    cancel_callback: Callable[[], bool] | None = None,
 ) -> CubicElasticity:
     """Return the effective elasticity of one periodic voxel cell.
 
-    ``occupancy`` is a 3-D array in [0, 1]; 1 is solid, 0 is void. It is used
+    ``occupancy`` is a 3D array in [0, 1]; 1 is solid, 0 is void. It is used
     directly as a stiffness scale, so a partially filled voxel contributes
-    proportionally.
+    proportionally. That is an upper bound: a member only a few voxels thick
+    comes out too stiff.
+
+    ``cubic`` solves one axial and one shear strain and fills the tensor by
+    symmetry, for cells whose geometry is known to be cubic.
     """
+    from ..optimization.grid_kernels import kernel_threads, reflection_blocks, stiffness_product
+
     field = np.clip(np.asarray(occupancy, dtype=float), 0.0, 1.0)
     if field.ndim != 3:
-        raise ValueError("A unit cell must be a 3-D occupancy array.")
+        raise ValueError("A unit cell must be a 3D occupancy array.")
     shape = tuple(int(n) for n in field.shape)
     if min(shape) < 2:
         raise ValueError("A unit cell must span at least two voxels per axis.")
@@ -369,53 +257,96 @@ def homogenize_cell(
     connectivity = _periodic_node_ids(shape)
     n_nodes = int(np.prod(shape))
     n_dofs = 3 * n_nodes
-
-    dofs = np.repeat(connectivity, 3, axis=1) * 3
-    dofs[:, 0::3] += 0
-    dofs[:, 1::3] += 1
-    dofs[:, 2::3] += 2
+    adjacent = np.empty((n_nodes, 8), dtype=np.int64)
+    for corner in range(8):
+        adjacent[connectivity[:, corner], corner] = np.arange(n_nodes)
 
     scale = np.maximum(field.ravel(order="F"), float(void_ratio))
-    # Assemble sum_e scale_e * k_e into one sparse operator.
-    rows = np.repeat(dofs, 24, axis=1).ravel()
-    cols = np.tile(dofs, (1, 24)).ravel()
-    values = (scale[:, None] * element_stiffness.ravel()[None, :]).ravel()
+    blocks = reflection_blocks(element_stiffness[None], _HEX_CORNERS)
 
-    # Periodicity leaves a rigid-translation nullspace. A soft diagonal pin on
-    # one node removes it without any sparse fancy-indexing, which dominated
-    # the runtime. The pin cannot bias the result: the energy form below is
-    # built from element stiffnesses, which annihilate rigid translation.
-    penalty = float(np.abs(element_stiffness).max()) * 1e3
-    rows = np.concatenate([rows, np.arange(3)])
-    cols = np.concatenate([cols, np.arange(3)])
-    values = np.concatenate([values, np.full(3, penalty)])
-    stiffness = sps.coo_matrix((values, (rows, cols)), shape=(n_dofs, n_dofs)).tocsc()
+    def multiply(vector: np.ndarray) -> np.ndarray:
+        # The grid with its last nodes on every axis, which are the first ones again
+        by_component = np.reshape(vector, (*shape[::-1], 3)).transpose(3, 0, 1, 2)
+        full = np.pad(by_component, ((0, 0), (0, 1), (0, 1), (0, 1)), mode="wrap")
+        forces = np.empty(full.size)
+        stiffness_product(shape, blocks, scale[None], full.ravel(), forces)
+        forces = forces.reshape(full.shape)
+        forces[:, 0] += forces[:, -1]
+        forces[:, :, 0] += forces[:, :, -1]
+        forces[:, :, :, 0] += forces[:, :, :, -1]
+        return forces[:, :-1, :-1, :-1].transpose(1, 2, 3, 0).ravel()
 
-    macro = _macroscopic_displacements(shape, connectivity, size)
+    def gather(element_vector: np.ndarray) -> np.ndarray:
+        """Assemble one element vector, scaled by each element's stiffness."""
+        result = np.zeros((n_nodes, 3), dtype=float)
+        for corner in range(8):
+            result += scale[adjacent[:, corner], None] * element_vector[3 * corner : 3 * corner + 3]
+        return result.ravel()
 
-    forces = np.zeros((n_dofs, 6), dtype=float)
-    flat_dofs = dofs.ravel()
-    for case in range(6):
-        element_forces = scale[:, None] * (macro[case] @ element_stiffness.T)
-        # bincount scatter-adds an order of magnitude faster than np.add.at.
-        forces[:, case] = np.bincount(
-            flat_dofs, weights=element_forces.ravel(), minlength=n_dofs
-        )
+    # Periodicity leaves rigid translation free. The loads have no component
+    # along it, so conjugate gradients solve the singular system as it is.
+    inverse_diagonal = 1.0 / gather(np.diag(element_stiffness))
+    operator = spla.LinearOperator((n_dofs, n_dofs), matvec=multiply, dtype=float)
+    preconditioner = spla.LinearOperator(
+        (n_dofs, n_dofs), matvec=lambda vector: np.ravel(vector) * inverse_diagonal, dtype=float
+    )
 
-    fluctuation = _solve_periodic_cases(stiffness, forces)
+    def check_cancelled(_solution: np.ndarray) -> None:
+        if cancel_callback is not None and cancel_callback():
+            raise InterruptedError("Unit-cell homogenization cancelled.")
 
+    macro = _unit_strain_displacements(size)
+    macro_forces = macro @ element_stiffness
+    cases = (0, 3) if cubic else range(6)
+    loads: dict[int, np.ndarray] = {}
+    solutions: dict[int, np.ndarray] = {}
+    reactions: dict[int, np.ndarray] = {}
+    with kernel_threads():
+        for case in cases:
+            loads[case] = gather(macro_forces[case])
+            # A cell that is uniform along the strain has no load but round-off.
+            roundoff = 1e-12 * float(np.linalg.norm(gather(np.abs(macro_forces[case]))))
+            solution, info = spla.cg(
+                operator,
+                loads[case],
+                rtol=CELL_SOLVE_TOLERANCE,
+                atol=roundoff,
+                maxiter=20_000,
+                M=preconditioner,
+                callback=check_cancelled,
+            )
+            if info != 0 or not np.isfinite(solution).all():
+                raise RuntimeError(
+                    f"Unit-cell homogenization did not converge (case {case}, "
+                    f"info={info}). The cell may be disconnected at this density."
+                )
+            solutions[case] = solution
+            reactions[case] = multiply(solution)
+        if cubic:
+            loads[1] = gather(macro_forces[1])
+
+    # sum_e scale_e (u0_a - chi_a)^T k_e (u0_b - chi_b), expanded.
     volume = float(np.prod(np.asarray(shape, dtype=float) * size))
+    uniform = float(scale.sum()) * (macro_forces @ macro.T)
     tensor = np.zeros((6, 6), dtype=float)
-    difference = np.empty((6, dofs.shape[0], 24), dtype=float)
-    for case in range(6):
-        difference[case] = macro[case] - fluctuation[:, case][dofs]
-    for a in range(6):
-        weighted = (difference[a] @ element_stiffness) * scale[:, None]
-        for b in range(a, 6):
-            value = float(np.einsum("ij,ij->", weighted, difference[b]))
-            tensor[a, b] = tensor[b, a] = value / volume
+    for a in cases:
+        for b in cases:
+            if b >= a:
+                value = uniform[a, b] - loads[a] @ solutions[b] - loads[b] @ solutions[a]
+                tensor[a, b] = tensor[b, a] = (value + solutions[a] @ reactions[b]) / volume
+    if cubic:
+        axial, shear = tensor[0, 0], tensor[3, 3]
+        tensor[:3, :3] = (uniform[0, 1] - loads[1] @ solutions[0]) / volume
+        tensor[np.arange(6), np.arange(6)] = [axial] * 3 + [shear] * 3
 
     return _cubic_constants(tensor, float(field.mean()))
+
+
+def cubic_elasticity(c11: float, c12: float, c44: float, relative_density: float) -> CubicElasticity:
+    """Return the elasticity of a cubic cell from its three constants."""
+    tensor = np.diag([c11 - c12] * 3 + [c44] * 3)
+    tensor[:3, :3] += c12
+    return _cubic_constants(tensor, relative_density)
 
 
 def _cubic_constants(
@@ -451,6 +382,17 @@ def _cubic_constants(
     )
 
 
+def _compliance(stiffness: np.ndarray) -> np.ndarray:
+    """Invert a homogenized stiffness; engineering constants need all six modes stiff."""
+    values = np.linalg.eigvalsh(stiffness)
+    if not np.all(np.isfinite(values)) or values[0] <= 1e-12 * values[-1]:
+        raise ValueError(
+            "The homogenized cell has no stiffness in at least one loading direction, "
+            "so its engineering constants do not exist. Use a denser or connected cell."
+        )
+    return np.linalg.inv(stiffness)
+
+
 def extract_orthotropic_constants(
     tensor: np.ndarray,
     relative_density: float,
@@ -461,10 +403,7 @@ def extract_orthotropic_constants(
     anisotropy index ``A^U = 5*(G_V/G_R) + (K_V/K_R) - 6`` (0 for isotropic).
     """
     c = 0.5 * (np.asarray(tensor, dtype=float) + np.asarray(tensor, dtype=float).T)
-    try:
-        s = np.linalg.inv(c)
-    except np.linalg.LinAlgError:
-        s = np.linalg.pinv(c)
+    s = _compliance(c)
 
     def _inv(val: float) -> float:
         return float(1.0 / val) if val > 1e-30 else 0.0
@@ -511,139 +450,4 @@ def extract_orthotropic_constants(
         universal_anisotropy=float(a_u),
         tensor=c,
         compliance=s,
-    )
-
-
-def directional_youngs_modulus(
-    tensor: np.ndarray,
-    directions: np.ndarray,
-) -> np.ndarray:
-    """Compute uniaxial Young's modulus ``E(n) = 1 / (q(n)^T S q(n))`` along unit vectors ``n``."""
-    c = 0.5 * (np.asarray(tensor, dtype=float) + np.asarray(tensor, dtype=float).T)
-    try:
-        s = np.linalg.inv(c)
-    except np.linalg.LinAlgError:
-        s = np.linalg.pinv(c)
-    d = np.asarray(directions, dtype=float)
-    single = d.ndim == 1
-    d = d.reshape((-1, 3))
-    norms = np.maximum(np.linalg.norm(d, axis=1, keepdims=True), 1e-30)
-    n = d / norms
-    # Voigt stress vector q for uniaxial stress along n (consistent with [xx, yy, zz, xy, yz, xz])
-    q = np.column_stack(
-        [
-            n[:, 0] ** 2,
-            n[:, 1] ** 2,
-            n[:, 2] ** 2,
-            n[:, 0] * n[:, 1],
-            n[:, 1] * n[:, 2],
-            n[:, 0] * n[:, 2],
-        ]
-    )
-    denom = np.einsum("ij,jk,ik->i", q, s, q)
-    moduli = np.where(denom > 1e-30, 1.0 / np.maximum(denom, 1e-30), 0.0)
-    return float(moduli[0]) if single else moduli
-
-
-def homogenize_cell_orthotropic(
-    occupancy: np.ndarray,
-    *,
-    young: float = 1.0,
-    poisson: float = 0.3,
-    void_ratio: float = VOID_STIFFNESS_RATIO,
-) -> OrthotropicElasticity:
-    """Homogenize any periodic cell (cubic, orthotropic, prismatic, spinodoid) into 9 engineering constants."""
-    cubic = homogenize_cell(occupancy, young=young, poisson=poisson, void_ratio=void_ratio)
-    return extract_orthotropic_constants(cubic.tensor, cubic.relative_density)
-
-
-def hex8_conductivity_matrix(
-    conductivity: float = 1.0,
-    size: float = 1.0,
-) -> np.ndarray:
-    """Return the 8x8 steady-state thermal conductivity matrix of a cubic hex8 element."""
-    jacobian = 0.5 * float(size)
-    det_jacobian = jacobian**3
-    k_mat = np.zeros((8, 8), dtype=float)
-    for xi in _GAUSS_POINTS:
-        for eta in _GAUSS_POINTS:
-            for zeta in _GAUSS_POINTS:
-                grads = _shape_derivatives(xi, eta, zeta) / jacobian  # (8, 3)
-                k_mat += float(conductivity) * (grads @ grads.T) * det_jacobian
-    return k_mat
-
-
-def homogenize_thermal_conductivity(
-    occupancy: np.ndarray,
-    *,
-    conductivity: float = 1.0,
-    void_ratio: float = VOID_STIFFNESS_RATIO,
-) -> ThermalConductivityResult:
-    """Compute the effective 3x3 thermal conductivity tensor of one periodic voxel cell.
-
-    Solves the three periodic unit-temperature-gradient steady-state conduction
-    problems ``K chi_m = f_m`` (1 DOF per node) and evaluates:
-    ``k^H_ab = (1/|V|) * sum_e scale_e * (T0_a - chi_a)_e^T k_e (T0_b - chi_b)_e``.
-    """
-    field = np.clip(np.asarray(occupancy, dtype=float), 0.0, 1.0)
-    if field.ndim != 3:
-        raise ValueError("Thermal homogenization requires a 3-D occupancy array.")
-    shape = tuple(int(n) for n in field.shape)
-    if min(shape) < 2:
-        raise ValueError("Thermal homogenization requires at least 2 voxels per axis.")
-
-    size = 1.0 / float(max(shape))
-    k_elem = hex8_conductivity_matrix(float(conductivity), size)
-    conn = _periodic_node_ids(shape)
-    n_nodes = int(np.prod(shape))
-    scale = np.maximum(field.ravel(order="F"), float(void_ratio))
-
-    rows = np.repeat(conn, 8, axis=1).ravel()
-    cols = np.tile(conn, (1, 8)).ravel()
-    vals = (scale[:, None] * k_elem.ravel()[None, :]).ravel()
-
-    penalty = float(np.abs(k_elem).max()) * 1e3
-    rows = np.concatenate([rows, np.array([0], dtype=np.int64)])
-    cols = np.concatenate([cols, np.array([0], dtype=np.int64)])
-    vals = np.concatenate([vals, np.array([penalty], dtype=float)])
-    k_global = sps.coo_matrix((vals, (rows, cols)), shape=(n_nodes, n_nodes)).tocsc()
-
-    # Macroscopic linear temperature fields T0_m = x_m at element corners
-    nx, ny, nz = shape
-    ii, jj, kk = np.meshgrid(np.arange(nx), np.arange(ny), np.arange(nz), indexing="ij")
-    base = np.column_stack([ii.ravel(order="F"), jj.ravel(order="F"), kk.ravel(order="F")]).astype(float)
-    corner_coords = (base[:, None, :] + _HEX_CORNERS[None, :, :].astype(float)) * float(size)  # (nel, 8, 3)
-
-    forces = np.zeros((n_nodes, 3), dtype=float)
-    flat_conn = conn.ravel()
-    for axis in range(3):
-        t0 = corner_coords[:, :, axis]  # (nel, 8)
-        ef = scale[:, None] * (t0 @ k_elem.T)
-        forces[:, axis] = np.bincount(flat_conn, weights=ef.ravel(), minlength=n_nodes)
-
-    inv_diag = 1.0 / np.maximum(k_global.diagonal(), 1e-30)
-    precond = spla.LinearOperator((n_nodes, n_nodes), matvec=lambda v: v * inv_diag)
-    chi = np.zeros((n_nodes, 3), dtype=float)
-    for axis in range(3):
-        sol, info = spla.cg(k_global, forces[:, axis], rtol=1e-10, maxiter=15_000, M=precond)
-        if info != 0:
-            raise RuntimeError(f"Thermal homogenization failed to converge along axis {axis} (info={info}).")
-        chi[:, axis] = sol
-
-    volume = float(np.prod(np.asarray(shape, dtype=float) * size))
-    k_eff = np.zeros((3, 3), dtype=float)
-    diffs = [corner_coords[:, :, axis] - chi[:, axis][conn] for axis in range(3)]
-    for a in range(3):
-        weighted = (diffs[a] @ k_elem) * scale[:, None]
-        for b in range(a, 3):
-            val = float(np.einsum("ij,ij->", weighted, diffs[b])) / volume
-            k_eff[a, b] = k_eff[b, a] = val
-
-    return ThermalConductivityResult(
-        relative_density=float(field.mean()),
-        kxx=float(k_eff[0, 0]),
-        kyy=float(k_eff[1, 1]),
-        kzz=float(k_eff[2, 2]),
-        k_isotropic=float(np.trace(k_eff) / 3.0),
-        tensor=k_eff,
     )

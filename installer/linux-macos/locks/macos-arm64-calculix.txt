@@ -1,0 +1,14 @@
+# CalculiX and the libraries that it needs for macos-arm64, from conda-forge
+# Written by installer/linux-macos/update_locks.py.
+@EXPLICIT
+https://conda.anaconda.org/conda-forge/osx-arm64/llvm-openmp-23.1.7-ha11b98b_0.conda#sha256:dab8d391ac3e5f1fcc4ed03fa6a15a44063a578a0fc8f6c8b914a506e987239b
+https://conda.anaconda.org/conda-forge/osx-arm64/libcxx-23.1.7-hc645fd0_0.conda#sha256:16f8f5fff8f2c67b46309dff79388bcb0967790dca51204cf4e862bad80e0964
+https://conda.anaconda.org/conda-forge/osx-arm64/_openmp_mutex-4.5-8_kmp_llvm.conda#sha256:c7c98ce74f6a7ff25aaa4706d06fa41d63a333add4d697b73aa4d8d2d7ad7651
+https://conda.anaconda.org/conda-forge/osx-arm64/libgcc-16.2.0-h3cf6597_10.conda#sha256:4a15858d292c3393d9283b179d0ff20173f17c3a32b128a606c3dbca76c529fe
+https://conda.anaconda.org/conda-forge/osx-arm64/libgfortran5-16.2.0-hdb7a957_10.conda#sha256:c9f13acc5ba61fc16c54def3c44357e8d9cca356a8dbcf1fdeb721ae49c4c452
+https://conda.anaconda.org/conda-forge/osx-arm64/libgfortran-16.2.0-h07b0088_10.conda#sha256:06f08c3931bcbb0a2d09d4839f739625ce65e546586fc970f8e7ce3f31673157
+https://conda.anaconda.org/conda-forge/osx-arm64/libopenblas-0.3.34-openmp_h5e6e99c_1.conda#sha256:18f167fdaa26f67a123c59766f4730b41866d2c0920b5c29d74a93d3a2e92a96
+https://conda.anaconda.org/conda-forge/osx-arm64/libblas-3.11.0-12_h51639a9_openblas.conda#sha256:7eb4c80f9a4c16ac056b8f3f9f2b594190fe80ab5f124dc8f7663bc03bd47ff3
+https://conda.anaconda.org/conda-forge/osx-arm64/liblapack-3.11.0-12_hd9741b5_openblas.conda#sha256:fbbba6adc589aa1101579f6eb45d41500a384a58602de8593c15a76a77abea12
+https://conda.anaconda.org/conda-forge/osx-arm64/arpack-3.9.1-nompi_h1f29f7c_102.conda#sha256:314fb780a811d1bcd31b34266016d1d49e754e37a476f8b18d8ea81599865444
+https://conda.anaconda.org/conda-forge/osx-arm64/calculix-2.23-pl5321hd17ca8b_8.conda#sha256:fc117d68514422cb38c65fd977aaf53a2f0a3f439336e93b61e7c417711d1c40

@@ -1,0 +1,89 @@
+{
+  "format": "pylcss-study",
+  "version": 1,
+  "kind": "fea",
+  "name": "NAFEMS T4: heat transfer with convection",
+  "description": "Steady-state heat transfer in a 0.6 m x 1.0 m plate with convection on two edges.",
+  "parts": [
+    {
+      "name": "Plate",
+      "geometry": {
+        "description": "600 x 1000 mm plate, 50 mm thick.",
+        "source": "CadQuery Script",
+        "code": "result = cq.Workplane(\"XY\").box(600, 1000, 50, centered=False)\n",
+        "parameters": ""
+      },
+      "material": {
+        "name": "NAFEMS T4 material",
+        "settings": {
+          "thermal_conductivity": 52.0,
+          "youngs_modulus": 210000.0
+        }
+      }
+    }
+  ],
+  "solver": {
+    "analysis_type": "Heat Transfer"
+  },
+  "mesh": {
+    "element_size": 50.0
+  },
+  "supports": [
+    {
+      "name": "Lower edge 100 °C",
+      "settings": {
+        "support_type": "Fixed Temperature",
+        "temperature_c": 100.0
+      },
+      "selection": {
+        "description": "Edge AB at y = 0",
+        "part": "Plate",
+        "selector_type": "Coordinate Range",
+        "range_expr": "(y < 1)"
+      }
+    }
+  ],
+  "loads": [
+    {
+      "name": "Convection to 0 °C",
+      "settings": {
+        "load_type": "Convection",
+        "film_coefficient": 0.75,
+        "sink_temperature_c": 0.0
+      },
+      "selection": {
+        "description": "Edges BC and CD",
+        "part": "Plate",
+        "selector_type": "Coordinate Range",
+        "range_expr": "(x > 599) | (y > 999)"
+      }
+    }
+  ],
+  "info": {
+    "copyright": "Copyright (c) 2026 Kutay Demir.",
+    "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+    "group": "Verification",
+    "title": "NAFEMS T4: heat transfer with convection",
+    "problem": "A plate of 0.6 x 1.0 m is held at 100 °C on its lower edge and cooled by air at 0 °C on two edges. The benchmark asks for the temperature on the right edge, 0.2 m above the lower edge.",
+    "loads": [
+      "100 °C on the lower edge, left edge insulated",
+      "Convection with 750 W/(m²·K) to 0 °C on the right and upper edges",
+      "Conductivity 52 W/(m·K)"
+    ],
+    "published": [
+      "18.3 °C"
+    ],
+    "result": [
+      "18.24 °C"
+    ],
+    "simplifications": [
+      "Modeled as a thin solid plate with insulated front and back faces"
+    ],
+    "sources": [
+      {
+        "name": "NAFEMS T4 in the Abaqus Benchmarks Guide",
+        "url": "https://docs.software.vt.edu/abaqusv2023/English/SIMACAEBMKRefMap/simabmk-c-t4.htm"
+      }
+    ]
+  }
+}

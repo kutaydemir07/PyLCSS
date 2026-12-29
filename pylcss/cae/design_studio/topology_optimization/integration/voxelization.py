@@ -1,17 +1,19 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Grid sizing, voxelization, and recovered-volume helpers."""
+"""Voxels of CAD bodies and closed surfaces."""
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from typing import Any, Optional
 
-import numba
 import numpy as np
 
-from .geometry_mapping import _surface_mesh_arrays
+from pylcss.cae.studies.settings import require_number
+
+from .geometry_mapping import Bounds, _surface_mesh_arrays
 
 logger = logging.getLogger(__name__)
 
@@ -33,285 +35,14 @@ def voxel_size_from_bounds(
     return size if np.isfinite(size) and size > 0.0 else None
 
 
-def lattice_voxels_from_length(
-    length: Any,
-    voxel_size: Optional[float],
-    fallback_voxels: float,
-    allow_zero: bool = False,
-) -> float:
-    """Convert a physical lattice length to voxels.
-
-    Missing or nonpositive lengths use fallback_voxels. With allow_zero,
-    zero disables the feature when the voxel size is known.
-    """
-    try:
-        if length is None or str(length).strip() == "":
-            physical = -1.0
-        else:
-            physical = float(length)
-    except (TypeError, ValueError):
-        physical = -1.0
-
-    if physical < 0.0 or (physical == 0.0 and not allow_zero) or voxel_size is None or voxel_size <= 0.0:
-        return float(fallback_voxels)
-    return float(physical / voxel_size)
-
-
-def _source_material_fraction(
-    density: np.ndarray,
-    design_domain: Optional[np.ndarray],
-) -> float:
-    rho = np.asarray(density, dtype=float)
-    if design_domain is not None:
-        mask = np.asarray(design_domain, dtype=bool)
-        if mask.shape == rho.shape and np.any(mask):
-            return float(np.mean(rho[mask]))
-    return float(np.mean(rho)) if rho.size else 0.0
-
-
-def _source_volume_fraction(
-    density: np.ndarray,
-    design_domain: Optional[np.ndarray],
-) -> float:
-    rho = np.asarray(density, dtype=float)
-    if design_domain is not None:
-        mask = np.asarray(design_domain, dtype=bool)
-        if mask.shape == rho.shape and mask.size:
-            return float(np.mean(mask))
-    return 1.0 if rho.size else 0.0
-
-
-def _recovered_shape_volume(recovered: Any) -> Optional[float]:
-    """Return the actual watertight recovered-mesh volume in model units."""
-    if not isinstance(recovered, dict):
+def density_cutoff_value(cutoff: Any) -> float | None:
+    """The retained threshold of a study; 0 leaves it open, so that the volume is kept."""
+    value = require_number(cutoff, "Retained threshold")
+    if value == 0.0:
         return None
-    try:
-        vertices = np.asarray(recovered.get("vertices"), dtype=float)
-        faces = np.asarray(recovered.get("faces"), dtype=np.int64)
-        if (
-            vertices.ndim != 2
-            or vertices.shape[1] < 3
-            or faces.ndim != 2
-            or faces.shape[1] < 3
-        ):
-            return None
-        import trimesh
-
-        mesh = trimesh.Trimesh(
-            vertices=vertices[:, :3],
-            faces=faces[:, :3],
-            process=False,
-        )
-        # An inward-oriented cavity shell subtracts from the material volume.
-        # Take the absolute value only after integrating the whole boundary.
-        volume = abs(float(mesh.volume))
-        return volume if np.isfinite(volume) and volume > 0.0 else None
-    except Exception:
-        logger.debug("Could not measure recovered topology volume", exc_info=True)
-        return None
-
-
-def _fractional_cylinder_volume(
-    cylinder: tuple[Any, ...],
-    bounds: Optional[tuple[np.ndarray, np.ndarray]],
-) -> float:
-    """Return one fractional elliptic-cylinder volume in physical units."""
-    if bounds is None or len(cylinder) < 6:
-        return 0.0
-    try:
-        axis = str(cylinder[0] or "z").strip().lower()
-        lo, hi = sorted((float(cylinder[3]), float(cylinder[4])))
-        r0 = float(cylinder[5])
-        r1 = float(cylinder[6]) if len(cylinder) > 6 else r0
-        span = np.maximum(
-            np.asarray(bounds[1], dtype=float)[:3]
-            - np.asarray(bounds[0], dtype=float)[:3],
-            0.0,
-        )
-        axis_idx = {"x": 0, "y": 1, "z": 2}.get(axis, 2)
-        radial = [idx for idx in range(3) if idx != axis_idx]
-        length = (hi - lo) * float(span[axis_idx])
-        radius_a = r0 * float(span[radial[0]])
-        radius_b = r1 * float(span[radial[1]])
-        volume = float(np.pi * radius_a * radius_b * length)
-        return volume if np.isfinite(volume) and volume > 0.0 else 0.0
-    except Exception:
-        return 0.0
-
-
-def _meaningful_material_components(
-    density: np.ndarray,
-    cutoff: float,
-    design_domain: Optional[np.ndarray],
-) -> tuple[int, list[int]]:
-    """Count materially significant 3-D components in a recovered voxel field."""
-    from scipy import ndimage
-
-    rho = np.asarray(density, dtype=float)
-    if rho.ndim != 3 or rho.size == 0:
-        return 0, []
-    solid = rho >= float(cutoff)
-    if design_domain is not None:
-        source = np.asarray(design_domain, dtype=bool)
-        if source.shape == solid.shape:
-            solid &= source
-    solid_count = int(np.count_nonzero(solid))
-    if solid_count == 0:
-        return 0, []
-    labels, count = ndimage.label(
-        solid,
-        # The validation tet mesh joins face-adjacent voxels only. Corner- or
-        # edge-touching cells are not a load path and must be reported as
-        # disconnected before the CalculiX handoff.
-        structure=ndimage.generate_binary_structure(3, 1),
-    )
-    sizes = np.bincount(labels.ravel())[1:]
-    minimum = max(3, int(np.ceil(0.002 * solid_count)))
-    meaningful = sorted(
-        (int(value) for value in sizes if int(value) >= minimum),
-        reverse=True,
-    )
-    return len(meaningful), meaningful
-
-
-def _effective_density_cutoff(cutoff: Any, density: Optional[np.ndarray] = None, target_volfrac: Optional[float] = None) -> float:
-    """Choose a volume-matching order statistic or use the saved numeric threshold."""
-    if density is not None and target_volfrac is not None and (cutoff is None or str(cutoff).strip().lower() in ("auto", "automatic", "")):
-        try:
-            flat = np.ascontiguousarray(density.ravel())
-            target_count = int(round(float(target_volfrac) * flat.size))
-            target_count = min(max(target_count, 1), flat.size - 1)
-            kth = flat.size - target_count
-            cutoff_val = float(np.partition(flat, kth)[kth])
-            return float(np.clip(cutoff_val, 0.05, 0.95))
-        except Exception:
-            pass
-    try:
-        cutoff_value = float(cutoff)
-    except Exception:
-        cutoff_value = 0.30
-    return float(np.clip(cutoff_value, 0.01, 0.95))
-
-
-@numba.njit(cache=True, nogil=True)
-def _numba_voxelize_tets(
-    pts: np.ndarray,
-    tets: np.ndarray,
-    mins: np.ndarray,
-    sub_step: np.ndarray,
-    nelx: int,
-    nely: int,
-    nelz: int,
-    samples: int,
-    xs: np.ndarray,
-    ys: np.ndarray,
-    zs: np.ndarray,
-    active_samples: np.ndarray,
-) -> None:
-    tol = 1e-9
-    nx = nelx * samples
-    ny = nely * samples
-    nz = nelz * samples
-
-    for i in range(len(tets)):
-        tet = tets[i]
-        if tet[0] < 0 or tet[1] < 0 or tet[2] < 0 or tet[3] < 0:
-            continue
-        if (
-            tet[0] >= len(pts)
-            or tet[1] >= len(pts)
-            or tet[2] >= len(pts)
-            or tet[3] >= len(pts)
-        ):
-            continue
-        v0 = pts[tet[0]]
-        v1 = pts[tet[1]]
-        v2 = pts[tet[2]]
-        v3 = pts[tet[3]]
-
-        lo_x = min(v0[0], v1[0], v2[0], v3[0]) - tol
-        lo_y = min(v0[1], v1[1], v2[1], v3[1]) - tol
-        lo_z = min(v0[2], v1[2], v2[2], v3[2]) - tol
-
-        hi_x = max(v0[0], v1[0], v2[0], v3[0]) + tol
-        hi_y = max(v0[1], v1[1], v2[1], v3[1]) + tol
-        hi_z = max(v0[2], v1[2], v2[2], v3[2]) + tol
-
-        sx_start = int(np.ceil((lo_x - mins[0]) / sub_step[0] - 0.5))
-        sx_stop = int(np.floor((hi_x - mins[0]) / sub_step[0] - 0.5)) + 1
-        sy_start = int(np.ceil((lo_y - mins[1]) / sub_step[1] - 0.5))
-        sy_stop = int(np.floor((hi_y - mins[1]) / sub_step[1] - 0.5)) + 1
-        sz_start = int(np.ceil((lo_z - mins[2]) / sub_step[2] - 0.5))
-        sz_stop = int(np.floor((hi_z - mins[2]) / sub_step[2] - 0.5)) + 1
-
-        sx_start = max(sx_start, 0)
-        sy_start = max(sy_start, 0)
-        sz_start = max(sz_start, 0)
-        sx_stop = min(sx_stop, nx)
-        sy_stop = min(sy_stop, ny)
-        sz_stop = min(sz_stop, nz)
-
-        if sx_stop <= sx_start or sy_stop <= sy_start or sz_stop <= sz_start:
-            continue
-
-        mat = np.empty((3, 3), dtype=np.float64)
-        mat[0, 0] = v1[0] - v0[0]
-        mat[0, 1] = v2[0] - v0[0]
-        mat[0, 2] = v3[0] - v0[0]
-        mat[1, 0] = v1[1] - v0[1]
-        mat[1, 1] = v2[1] - v0[1]
-        mat[1, 2] = v3[1] - v0[1]
-        mat[2, 0] = v1[2] - v0[2]
-        mat[2, 1] = v2[2] - v0[2]
-        mat[2, 2] = v3[2] - v0[2]
-
-        # Skip degenerate tets explicitly. Numba nopython try/except only
-        # catches user-raised exceptions; np.linalg.inv on a singular matrix
-        # can return inf/nan rather than raising, so the determinant check is
-        # the only reliable guard.
-        det = (
-            mat[0, 0] * (mat[1, 1] * mat[2, 2] - mat[1, 2] * mat[2, 1])
-            - mat[0, 1] * (mat[1, 0] * mat[2, 2] - mat[1, 2] * mat[2, 0])
-            + mat[0, 2] * (mat[1, 0] * mat[2, 1] - mat[1, 1] * mat[2, 0])
-        )
-        if abs(det) < 1e-18:
-            continue
-
-        try:
-            inv = np.linalg.inv(mat)
-        except Exception:
-            continue
-
-        for ix in range(sx_start, sx_stop):
-            qx = xs[ix] - v0[0]
-            vx = ix // samples
-            lx = ix % samples
-            for iy in range(sy_start, sy_stop):
-                qy = ys[iy] - v0[1]
-                vy = iy // samples
-                ly = iy % samples
-                for iz in range(sz_start, sz_stop):
-                    qz = zs[iz] - v0[2]
-                    vz = iz // samples
-                    lz = iz % samples
-
-                    b1 = inv[0, 0] * qx + inv[0, 1] * qy + inv[0, 2] * qz
-                    b2 = inv[1, 0] * qx + inv[1, 1] * qy + inv[1, 2] * qz
-                    b3 = inv[2, 0] * qx + inv[2, 1] * qy + inv[2, 2] * qz
-                    b0 = 1.0 - b1 - b2 - b3
-
-                    if (
-                        b0 >= -1e-8
-                        and b1 >= -1e-8
-                        and b2 >= -1e-8
-                        and b3 >= -1e-8
-                        and b0 <= 1.0 + 1e-8
-                        and b1 <= 1.0 + 1e-8
-                        and b2 <= 1.0 + 1e-8
-                        and b3 <= 1.0 + 1e-8
-                    ):
-                        sub = (lx * samples + ly) * samples + lz
-                        active_samples[vx, vy, vz, sub] = True
+    if not 0.01 <= value <= 0.95:
+        raise ValueError(f"Retained threshold must be between 0.01 and 0.95, got {value:g}.")
+    return value
 
 
 def _stencil_voxel_grid(
@@ -320,91 +51,71 @@ def _stencil_voxel_grid(
     mins: np.ndarray,
     maxs: np.ndarray,
     dims: np.ndarray,
-) -> Optional[np.ndarray]:
-    """Rasterize a closed triangle surface onto the cell-centre grid with VTK.
+) -> np.ndarray:
+    """Rasterize a closed triangle surface onto the cell-center grid with VTK.
 
-    The same question as :meth:`trimesh.Trimesh.contains` — is this cell centre
-    inside the body — answered by ``vtkPolyDataToImageStencil`` in one C++ pass
-    over the whole image instead of one Python ray cast per point.
-
-    Not an approximation of the ray test: both classify a point by the parity of
-    a ray crossing the same closed surface. Verified voxel-identical on a box, a
-    sphere, a torus, an annulus and a two-body assembly (0 of 115,200 voxels
-    disagreeing on each), which covers the genus, through-hole and multibody
-    cases a design domain is allowed to have.
-
-    What changes is the cost, and it is the difference between a usable node and
-    an unusable one: 20.3 s to 0.01 s on the sphere above, and on the grid a
-    lattice infill actually builds (1.96M voxels) 93 s of ray casting became
-    0.01 s. Returns ``None`` if VTK is unavailable so the caller keeps the ray
-    path.
+    The result is the same as with :meth:`trimesh.Trimesh.contains`, but
+    ``vtkPolyDataToImageStencil`` does the whole grid in C++ and needs no ray per point in Python.
+    Both gave the same voxels for a box, a sphere, a torus, a ring and two bodies. For 1.96 million
+    voxels the time went from 93 s to 0.01 s.
     """
-    try:
-        import vtk
-        from vtkmodules.util import numpy_support
-    except ImportError:
-        return None
-    try:
-        points = vtk.vtkPoints()
-        points.SetData(
-            numpy_support.numpy_to_vtk(
-                np.ascontiguousarray(vertices, dtype=np.float64), deep=1
-            )
-        )
-        triangles = np.ascontiguousarray(faces, dtype=np.int64)
-        # VTK cell arrays are (count, i, j, k) per polygon.
-        flattened = np.hstack(
-            (np.full((len(triangles), 1), 3, dtype=np.int64), triangles)
-        ).ravel()
-        cells = vtk.vtkCellArray()
-        cells.SetCells(
-            len(triangles),
-            numpy_support.numpy_to_vtkIdTypeArray(flattened, deep=1),
-        )
-        polydata = vtk.vtkPolyData()
-        polydata.SetPoints(points)
-        polydata.SetPolys(cells)
+    import vtk
+    from vtkmodules.util import numpy_support
 
-        step = np.maximum((maxs - mins) / np.maximum(dims, 1), 1e-12)
-        origin = mins + 0.5 * step
-
-        image = vtk.vtkImageData()
-        image.SetOrigin(*(float(value) for value in origin))
-        image.SetSpacing(*(float(value) for value in step))
-        image.SetDimensions(*(int(value) for value in dims))
-        image.AllocateScalars(vtk.VTK_UNSIGNED_CHAR, 1)
-        numpy_support.vtk_to_numpy(image.GetPointData().GetScalars())[:] = 1
-
-        stencil = vtk.vtkPolyDataToImageStencil()
-        stencil.SetInputData(polydata)
-        stencil.SetOutputOrigin(*(float(value) for value in origin))
-        stencil.SetOutputSpacing(*(float(value) for value in step))
-        stencil.SetOutputWholeExtent(image.GetExtent())
-        stencil.SetTolerance(0.0)
-        stencil.Update()
-
-        painter = vtk.vtkImageStencil()
-        painter.SetInputData(image)
-        painter.SetStencilConnection(stencil.GetOutputPort())
-        painter.ReverseStencilOff()
-        painter.SetBackgroundValue(0)
-        painter.Update()
-
-        scalars = numpy_support.vtk_to_numpy(
-            painter.GetOutput().GetPointData().GetScalars()
+    points = vtk.vtkPoints()
+    points.SetData(
+        numpy_support.numpy_to_vtk(
+            np.ascontiguousarray(vertices, dtype=np.float64), deep=1
         )
-        # VTK images run X fastest; the design domain is indexed (x, y, z).
-        return (
-            scalars.reshape(int(dims[2]), int(dims[1]), int(dims[0]))
-            .transpose(2, 1, 0)
-            > 0
-        )
-    except Exception:
-        logger.debug(
-            "VTK stencil voxelization unavailable; using the ray test.",
-            exc_info=True,
-        )
-        return None
+    )
+    triangles = np.ascontiguousarray(faces, dtype=np.int64)
+    # VTK cell arrays are (count, i, j, k) per polygon.
+    flattened = np.hstack(
+        (np.full((len(triangles), 1), 3, dtype=np.int64), triangles)
+    ).ravel()
+    cells = vtk.vtkCellArray()
+    cells.SetCells(
+        len(triangles),
+        numpy_support.numpy_to_vtkIdTypeArray(flattened, deep=1),
+    )
+    polydata = vtk.vtkPolyData()
+    polydata.SetPoints(points)
+    polydata.SetPolys(cells)
+
+    step = np.maximum((maxs - mins) / np.maximum(dims, 1), 1e-12)
+    origin = mins + 0.5 * step
+
+    image = vtk.vtkImageData()
+    image.SetOrigin(*(float(value) for value in origin))
+    image.SetSpacing(*(float(value) for value in step))
+    image.SetDimensions(*(int(value) for value in dims))
+    image.AllocateScalars(vtk.VTK_UNSIGNED_CHAR, 1)
+    numpy_support.vtk_to_numpy(image.GetPointData().GetScalars())[:] = 1
+
+    stencil = vtk.vtkPolyDataToImageStencil()
+    stencil.SetInputData(polydata)
+    stencil.SetOutputOrigin(*(float(value) for value in origin))
+    stencil.SetOutputSpacing(*(float(value) for value in step))
+    stencil.SetOutputWholeExtent(image.GetExtent())
+    stencil.SetTolerance(0.0)
+    stencil.Update()
+
+    painter = vtk.vtkImageStencil()
+    painter.SetInputData(image)
+    painter.SetStencilConnection(stencil.GetOutputPort())
+    painter.ReverseStencilOff()
+    painter.SetBackgroundValue(0)
+    painter.Update()
+
+    scalars = numpy_support.vtk_to_numpy(
+        painter.GetOutput().GetPointData().GetScalars()
+    )
+    # VTK images run X fastest; the design domain is indexed (x, y, z).
+    return (
+        scalars.reshape(int(dims[2]), int(dims[1]), int(dims[0]))
+        .transpose(2, 1, 0)
+        > 0
+    )
 
 
 def _surface_design_domain_grid(
@@ -414,62 +125,33 @@ def _surface_design_domain_grid(
     nely: int,
     nelz: int,
 ) -> Optional[np.ndarray]:
-    """Voxelize a watertight imported/CAD triangle surface at cell centres."""
+    """Voxelize a closed triangle surface at cell centers.
+
+    Returns ``None`` for a surface that is not closed: it has no inside. The
+    caller classifies the CAD solid itself, or reports the open surface.
+    """
     arrays = _surface_mesh_arrays(mesh)
     if arrays is None:
         return None
-    try:
-        import trimesh
+    import trimesh
 
-        vertices, faces = arrays
-        surface = trimesh.Trimesh(
-            vertices=np.asarray(vertices, dtype=float),
-            faces=np.asarray(faces, dtype=int),
-            process=True,
-            validate=True,
-        )
-        if surface.is_empty or len(surface.faces) < 4:
-            return None
-        if not surface.is_watertight:
-            try:
-                trimesh.repair.fill_holes(surface)
-                trimesh.repair.fix_normals(surface)
-            except Exception:
-                pass
-        if not surface.is_watertight:
-            logger.warning(
-                "Topology optimization: imported/CAD surface is not watertight; "
-                "it cannot define a reliable design volume."
-            )
-            return None
-
-        mins, maxs = bounds
-        mins = np.asarray(mins[:3], dtype=float)
-        maxs = np.asarray(maxs[:3], dtype=float)
-        dims = np.asarray([nelx, nely, nelz], dtype=int)
-        stencilled = _stencil_voxel_grid(
-            np.asarray(surface.vertices, dtype=float),
-            np.asarray(surface.faces, dtype=np.int64),
-            mins,
-            maxs,
-            dims,
-        )
-        if stencilled is not None:
-            return stencilled
-        step = np.maximum((maxs - mins) / np.maximum(dims, 1), 1e-12)
-        axes = [mins[i] + (np.arange(int(dims[i])) + 0.5) * step[i] for i in range(3)]
-        xx, yy, zz = np.meshgrid(*axes, indexing="ij")
-        points = np.column_stack((xx.ravel(), yy.ravel(), zz.ravel()))
-        inside = np.zeros(len(points), dtype=bool)
-        for start in range(0, len(points), 20_000):
-            stop = min(start + 20_000, len(points))
-            inside[start:stop] = surface.contains(points[start:stop])
-        return inside.reshape((nelx, nely, nelz))
-    except Exception:
-        logger.exception(
-            "Topology optimization: failed to voxelize surface design domain"
-        )
+    vertices, faces = arrays
+    surface = trimesh.Trimesh(
+        vertices=np.asarray(vertices, dtype=float),
+        faces=np.asarray(faces, dtype=int),
+        process=True,
+        validate=True,
+    )
+    if surface.is_empty or len(surface.faces) < 4 or not surface.is_watertight:
         return None
+    mins, maxs = (np.asarray(value, dtype=float)[:3] for value in bounds)
+    return _stencil_voxel_grid(
+        np.asarray(surface.vertices, dtype=float),
+        np.asarray(surface.faces, dtype=np.int64),
+        mins,
+        maxs,
+        np.asarray([nelx, nely, nelz], dtype=int),
+    )
 
 
 def _cad_design_domain_grid(
@@ -479,7 +161,7 @@ def _cad_design_domain_grid(
     nely: int,
     nelz: int,
 ) -> Optional[np.ndarray]:
-    """Classify cell centres against valid CAD when tessellation has gaps."""
+    """Test the voxel centers against the CAD body if its mesh has gaps."""
     from ..geometry.non_design import design_domain_shape
     try:
         shape = design_domain_shape(geometry)
@@ -511,128 +193,27 @@ def _cad_design_domain_grid(
                         continue
                     classifier.Perform(gp_Pnt(axes[0][ix], axes[1][iy], axes[2][iz]), tolerance)
                     mask[ix, iy, iz] = classifier.State() in (TopAbs_IN, TopAbs_ON)
-    logger.info("Topology optimization: classified CAD cell centres after tessellation rejection.")
+    logger.info("Topology optimization: the CAD surface mesh could not be used, so the voxel "
+                "centers were tested against the CAD body.")
     return mask
 
 
-def _mesh_design_domain_grid(
-    mesh: Any,
-    bounds: Optional[tuple[np.ndarray, np.ndarray]],
-    nelx: int,
-    nely: int,
-    nelz: int,
+def design_domain_grid(
+    geometry: Any, bounds: Bounds, shape: tuple[int, int, int],
 ) -> Optional[np.ndarray]:
-    """Voxelize the actual tetra mesh volume into the optimizer grid.
-
-    This keeps FreeCAD cutouts and holes as voids automatically instead of
-    treating the whole bounding box as designable material.
-    """
-    if mesh is None or bounds is None:
-        return None
-    if not hasattr(mesh, "p") or not hasattr(mesh, "t"):
-        surface_mask = _surface_design_domain_grid(mesh, bounds, nelx, nely, nelz)
-        if surface_mask is not None:
-            return surface_mask
-        return _cad_design_domain_grid(mesh, bounds, nelx, nely, nelz)
-    try:
-        points = np.asarray(mesh.p, dtype=float)
-        cells = np.asarray(mesh.t, dtype=int)
-    except Exception:
-        return _surface_design_domain_grid(mesh, bounds, nelx, nely, nelz)
-    if points.ndim != 2 or points.shape[0] < 3 or points.shape[1] == 0:
-        return None
-    if cells.ndim != 2 or cells.shape[0] < 4 or cells.shape[1] == 0:
-        return _surface_design_domain_grid(mesh, bounds, nelx, nely, nelz)
-
-    nelx, nely, nelz = max(1, int(nelx)), max(1, int(nely)), max(1, int(nelz))
-    mins, maxs = bounds
-    mins = np.asarray(mins[:3], dtype=float)
-    maxs = np.asarray(maxs[:3], dtype=float)
-    span = np.maximum(maxs - mins, 1e-12)
-    step = span / np.asarray([nelx, nely, nelz], dtype=float)
-
-    n_cells = nelx * nely * nelz
-    if n_cells <= 75_000:
-        samples = 5
-    elif n_cells <= 150_000:
-        samples = 4
-    else:
-        samples = 3
-    core_threshold = 0.45
-    sub_step = step / float(samples)
-    xs = mins[0] + (np.arange(nelx * samples, dtype=float) + 0.5) * sub_step[0]
-    ys = mins[1] + (np.arange(nely * samples, dtype=float) + 0.5) * sub_step[1]
-    zs = mins[2] + (np.arange(nelz * samples, dtype=float) + 0.5) * sub_step[2]
-    active_samples = np.zeros((nelx, nely, nelz, samples**3), dtype=bool)
-
-    pts = points[:3].T
-    tets = cells[:4].T
-
-    _numba_voxelize_tets(
-        pts, tets, mins, sub_step, nelx, nely, nelz, samples, xs, ys, zs, active_samples
-    )
-
-    occupancy = np.mean(active_samples, axis=3)
-    core = occupancy >= core_threshold
-    touched = occupancy > 0.0
-
-    # Preserve boundary cells that genuinely intersect the source body while
-    # rejecting isolated one-sample slivers away from the coherent volume.
-    if np.any(core):
-        try:
-            import scipy.ndimage as ndi
-
-            near_core = ndi.binary_dilation(
-                core,
-                structure=np.ones((3, 3, 3), dtype=bool),
-                iterations=1,
-            )
-            active = core | (touched & near_core)
-        except Exception:
-            min_sample_fraction = max(1.0 / float(samples**3), 0.08)
-            active = occupancy >= min_sample_fraction
-    else:
-        active = touched
-
-    if not np.any(active):
-        logger.warning(
-            "Topology optimization: source mesh produced an empty voxel design domain; "
-            "continuing with passive contact regions only."
-        )
-    return active
+    """The voxels whose centers lie in a CAD body or a closed surface; None for an open surface."""
+    mask = _surface_design_domain_grid(geometry, bounds, *shape)
+    return mask if mask is not None else _cad_design_domain_grid(geometry, bounds, *shape)
 
 
-def _non_design_region_masks(
-    payloads: list[Any],
-    bounds: tuple[np.ndarray, np.ndarray],
-    nelx: int,
-    nely: int,
-    nelz: int,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Voxelize closed CAD solids supplied as explicit non-design regions."""
-    shape = (int(nelx), int(nely), int(nelz))
-    solid = np.zeros(shape, dtype=bool)
-    void = np.zeros(shape, dtype=bool)
-    for payload in payloads:
-        if isinstance(payload, dict) and str(payload.get("type") or "").lower() == "topology_non_design_region":
-            geometry = payload.get("geometry")
-            region_type = str(payload.get("region_type") or "solid").lower()
-        elif isinstance(payload, dict) and "geometry" in payload:
-            geometry = payload.get("geometry")
-            region_type = str(payload.get("region_type") or "solid").lower()
-        else:
-            geometry = payload
-            region_type = "solid"
-
-        mask = _mesh_design_domain_grid(geometry, bounds, nelx, nely, nelz)
-        if mask is None or not np.any(mask):
+def non_design_mask(shapes: Sequence[Any], bounds: Bounds, design_domain: np.ndarray) -> np.ndarray:
+    """The voxels of the design domain that lie in the non-design layers."""
+    mask = np.zeros(design_domain.shape, dtype=bool)
+    for layer in shapes:
+        voxels = design_domain_grid(layer, bounds, design_domain.shape)
+        if voxels is None or not np.any(voxels & design_domain):
             raise ValueError(
-                "A non-design face layer could not be resolved on the design grid. "
-                "Increase its thickness or refine the voxel grid in Mesh."
+                "A non-design layer is thinner than the voxels. Make it thicker or refine the voxel mesh."
             )
-        if region_type == "void":
-            void |= np.asarray(mask, dtype=bool)
-        else:
-            solid |= np.asarray(mask, dtype=bool)
-    solid &= ~void
-    return solid, void
+        mask |= voxels & design_domain
+    return mask

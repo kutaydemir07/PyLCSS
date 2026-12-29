@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE.
-"""Validated mesh readers used by the public CAD importer."""
+"""Mesh readers of the CAD import."""
 
 from __future__ import annotations
 
@@ -10,6 +10,8 @@ from typing import Any, Literal, TypedDict
 
 import numpy as np
 from numpy.typing import NDArray
+
+from .mesh_3mf import read_mesh_3mf
 
 MeshFormat = Literal["stl", "obj", "3mf"]
 
@@ -244,15 +246,6 @@ def load_obj(path: Path) -> MeshData:
 
 
 def load_3mf(path: Path) -> MeshData:
-    """Read a 3MF package with trimesh and combine its transformed geometry."""
-    try:
-        import trimesh
-    except ImportError as exc:
-        raise ImportError("trimesh is required for 3MF import.") from exc
-
-    geometry = trimesh.load(path, file_type="3mf", force="mesh", process=False)
-    if isinstance(geometry, trimesh.Scene):
-        geometry = geometry.to_geometry()
-    if not isinstance(geometry, trimesh.Trimesh):
-        raise ValueError(f"{path.name} does not contain a triangle mesh.")
-    return _validated_mesh(geometry.vertices, geometry.faces, "3mf")
+    """Read the meshes of a 3MF file at their place in the build."""
+    vertices, faces = read_mesh_3mf(path)
+    return _validated_mesh(vertices, faces, "3mf")

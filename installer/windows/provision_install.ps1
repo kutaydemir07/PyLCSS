@@ -31,7 +31,7 @@ function Assert-PathWithinInstall {
         "$root\",
         [System.StringComparison]::OrdinalIgnoreCase
     )) {
-        throw "Refusing path outside the PyLCSS installation: $resolved"
+        throw "This path is outside the PyLCSS installation: $resolved"
     }
 }
 
@@ -101,7 +101,7 @@ try {
         Write-InstallStatus `
             -Stage "runtime" `
             -State "running" `
-            -Message "Preparing the isolated Python runtime."
+            -Message "Setting up Python."
 
         if (-not (Test-Path -LiteralPath $PythonArchive -PathType Leaf)) {
             throw "Bundled Python archive is missing: $PythonArchive"
@@ -137,19 +137,27 @@ try {
         $pthFile = Get-ChildItem -LiteralPath $pythonRoot -Filter "python*._pth" |
             Select-Object -First 1
         if ($null -eq $pthFile) {
-            throw "The isolated Python path configuration was not found."
-        }
-        $pthLines = Get-Content -LiteralPath $pthFile.FullName
-        $pthLines = $pthLines | ForEach-Object {
-            if ($_ -eq "#import site") { "import site" } else { $_ }
-        }
-        if ($pthLines -notcontains "Lib\site-packages") {
-            $pthLines += "Lib\site-packages"
+            throw "The path configuration (._pth) of the bundled Python was not found."
         }
         # CPython's embeddable runtime ignores PYTHONPATH while a ._pth file is
-        # active. The application directory must therefore be explicit here.
-        if ($pthLines -notcontains $applicationRoot) {
-            $pthLines += $applicationRoot
+        # active. The application directory must therefore be listed here. Keep
+        # it relative to python.exe: an absolute path contains the Windows user
+        # name, and ASCII cannot hold names with letters such as an umlaut. Do
+        # not write UTF-8 instead, because Windows PowerShell 5.1 adds a byte
+        # order mark that breaks the first entry.
+        $applicationEntry = "..\..\app"
+        $pthLines = @(
+            Get-Content -LiteralPath $pthFile.FullName |
+                # Drop the absolute entry that PyLCSS 3.0.0 wrote.
+                Where-Object { $_ -notmatch '^[A-Za-z]:\\' } |
+                ForEach-Object {
+                    if ($_ -eq "#import site") { "import site" } else { $_ }
+                }
+        )
+        foreach ($entry in @("Lib\site-packages", $applicationEntry)) {
+            if ($pthLines -notcontains $entry) {
+                $pthLines += $entry
+            }
         }
         Set-Content `
             -LiteralPath $pthFile.FullName `
@@ -159,20 +167,20 @@ try {
         Write-InstallStatus `
             -Stage "runtime" `
             -State "complete" `
-            -Message "The isolated Python runtime is ready."
+            -Message "Python is ready."
     }
 
     if (-not (Test-Path -LiteralPath $requirements -PathType Leaf)) {
         throw "requirements.txt is missing from the installed application."
     }
     if (-not (Test-Path -LiteralPath $requirementsLock -PathType Leaf)) {
-        throw "The hashed Windows dependency lock is missing: $requirementsLock"
+        throw "The list of package versions and hashes is missing: $requirementsLock"
     }
     if (-not (Test-Path -LiteralPath $bootstrapLock -PathType Leaf)) {
-        throw "The hashed bootstrap dependency lock is missing: $bootstrapLock"
+        throw "The list of installer package versions and hashes is missing: $bootstrapLock"
     }
     if (-not (Test-Path -LiteralPath $PipZipApp -PathType Leaf)) {
-        throw "The bundled pip bootstrap is missing: $PipZipApp"
+        throw "The bundled pip is missing: $PipZipApp"
     }
 
     $env:PIP_DISABLE_PIP_VERSION_CHECK = "1"
@@ -186,7 +194,7 @@ try {
         Write-InstallStatus `
             -Stage "bootstrap" `
             -State "running" `
-            -Message "Installing Python packaging tools."
+            -Message "Installing pip."
         Invoke-Checked -Executable $pythonExe -Arguments @(
             $PipZipApp,
             "install",
@@ -200,14 +208,14 @@ try {
         Write-InstallStatus `
             -Stage "bootstrap" `
             -State "complete" `
-            -Message "Python packaging tools are ready."
+            -Message "pip is ready."
     }
 
     if ($Phase -in @("All", "Requirements")) {
         Write-InstallStatus `
             -Stage "requirements" `
             -State "running" `
-            -Message "Installing engineering packages. This is a large download."
+            -Message "Installing the Python packages. This is a large download."
         Invoke-Checked -Executable $pythonExe -Arguments @(
             "-m",
             "pip",
@@ -219,7 +227,7 @@ try {
             $requirementsLock
         )
         if (-not (Test-Path -LiteralPath $licenseExporter -PathType Leaf)) {
-            throw "The third-party license exporter is missing: $licenseExporter"
+            throw "The script that collects the package licenses is missing: $licenseExporter"
         }
         Invoke-Checked -Executable $pythonExe -Arguments @(
             $licenseExporter,
@@ -229,28 +237,37 @@ try {
         Write-InstallStatus `
             -Stage "requirements" `
             -State "complete" `
-            -Message "Engineering packages and their license notices are installed."
+            -Message "The Python packages and their license texts are installed."
     }
 
     if ($Phase -in @("All", "Verify")) {
         Write-InstallStatus `
             -Stage "verify" `
             -State "running" `
-            -Message "Verifying the PyLCSS runtime."
-        $verification = "import PySide6, pylcss; "
-        if ($selectedWorkspaces -contains "mdao") {
-            $verification += "import torch, nevergrad, SALib; from pylcss.mdao.user_interface.main_application_window import MainWindow; "
-        }
+            -Message "Checking the installation."
+        $updater = Join-Path $applicationRoot "pylcss\updater.py"
+        Invoke-Checked -Executable $pythonExe `
+            -Arguments (@("-X", "utf8", $updater, "test") + $selectedWorkspaces)
+
         if ($selectedWorkspaces -contains "cae") {
-            $verification += "import cadquery, pymoto, vtk; from pylcss.cae.user_interface.main_window import CAEMainWindow; "
+            # The topology solver is compiled on its first run. PyLCSS works without this step,
+            # but the first optimization would then take 16 seconds longer.
+            $example = Join-Path $applicationRoot `
+                "data\cad_environment\topology_optimization\00_quick_cantilever.study"
+            & $pythonExe -m pylcss.cae.cli run $example | Out-Null
         }
-        $verification += "print('PyLCSS runtime verified')"
-        Invoke-Checked -Executable $pythonExe -Arguments @("-c", $verification)
+
+        $projectFile = Join-Path $applicationRoot "pyproject.toml"
+        $versionLine = Select-String -LiteralPath $projectFile `
+            -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+        if ($null -eq $versionLine) {
+            throw "The PyLCSS version was not found in $projectFile"
+        }
 
         $receipt = [ordered]@{
             product = "PyLCSS"
             workspaces = @($selectedWorkspaces)
-            version = "3.0.0"
+            version = $versionLine.Matches[0].Groups[1].Value
             installed_at = (Get-Date).ToUniversalTime().ToString("o")
             python = (& $pythonExe --version 2>&1 | Out-String).Trim()
             runtime = $pythonRoot
@@ -264,7 +281,7 @@ try {
         Write-InstallStatus `
             -Stage "verify" `
             -State "complete" `
-            -Message "The PyLCSS runtime was verified successfully."
+            -Message "The installation is complete."
     }
 }
 catch {

@@ -1,11 +1,9 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Read FreeCAD's exported BREP through CadQuery's OCCT bindings.
-
-The returned container also carries spreadsheet parameters, object metadata,
-and FEM definitions from the companion JSON. Missing or stale geometry is
-represented separately from an unauthored document.
+"""Read the BREP file that FreeCAD exported, and the JSON file beside it with the spreadsheet
+parameters, objects and FEM definitions. Missing or outdated geometry is told apart from an empty
+document.
 """
 
 from __future__ import annotations
@@ -19,9 +17,7 @@ from typing import Any, Dict, Optional
 logger = logging.getLogger(__name__)
 
 
-# Lazy-import cadquery / OCP -- the bridge is loaded by the node registry
-# at app startup and we don't want a slow OCP import to delay the splash
-# screen if FreeCAD isn't being used this session.
+# CadQuery is imported only here, because it is slow and FreeCAD may not be used at all
 def _occt_modules():
     """Return the BREP reader, shape, builder, and CadQuery wrapper classes."""
     from cadquery.occ_impl.shapes import Shape as ShapeCls  # type: ignore
@@ -32,15 +28,15 @@ def _occt_modules():
         from OCP.BRep import BRep_Builder  # type: ignore
     except ImportError as exc:  # pragma: no cover - OCP shape mismatch
         raise ImportError(
-            "OCP (CadQuery's OCCT bindings) not importable; cannot read BREP. "
-            "Is cadquery installed? Original error: " + str(exc)
+            "The BREP file cannot be read because OCP, the OpenCASCADE module of CadQuery, cannot "
+            "be imported. Is cadquery installed? Original error: " + str(exc)
         ) from exc
     return BRepTools, TopoDS_Shape, BRep_Builder, ShapeCls
 
 
 @dataclass
 class FreeCadImportedShape:
-    """Container for one BREP + sidecar pair PyLCSS got from FreeCAD."""
+    """Geometry and data of one FreeCAD document."""
 
     shape: Any  # cadquery.Shape
     sidecar: Dict[str, Any] = field(default_factory=dict)
@@ -51,17 +47,9 @@ class FreeCadImportedShape:
     def parameters(self) -> Dict[str, float]:
         return dict(self.sidecar.get("parameters", {}) or {})
 
-    @property
-    def per_shape_metadata(self) -> list:
-        return list(self.sidecar.get("shapes", []) or [])
-
-    @property
-    def fem_summary(self) -> list:
-        return list(self.sidecar.get("fem", []) or [])
-
 
 def read_brep_from_fcstd(fcstd_path: Path | str) -> Optional[FreeCadImportedShape]:
-    """Locate the BREP + sidecar siblings of ``fcstd_path`` and load them.
+    """Load the BREP and JSON files beside ``fcstd_path``.
 
     Returns None if neither BREP nor metadata is available. When only metadata
     is available, or geometry is stale/unreadable, returns a container with
@@ -80,12 +68,12 @@ def read_brep_from_fcstd(fcstd_path: Path | str) -> Optional[FreeCadImportedShap
 
     if not brep_path.is_file():
         logger.debug(
-            "No BREP sibling for %s; user hasn't saved in FreeCAD yet (or the "
-            "auto-export macro didn't install).",
+            "No BREP file next to %s. The document has not been saved in FreeCAD yet, or the "
+            "export macro is not installed.",
             fcstd_path.name,
         )
         if sidecar:
-            # Still return the sidecar so e.g. parameter-only consumers can run.
+            # The JSON file is still useful, for example for the parameters.
             return FreeCadImportedShape(
                 shape=None,
                 sidecar=sidecar,
@@ -94,7 +82,7 @@ def read_brep_from_fcstd(fcstd_path: Path | str) -> Optional[FreeCadImportedShap
             )
         return None
 
-    # Never present geometry older than the authoritative FreeCAD document.
+    # Do not use geometry that is older than the FreeCAD document.
     # This happens when the save observer failed or FreeCAD was closed before
     # the BREP export completed.
     try:
@@ -103,7 +91,7 @@ def read_brep_from_fcstd(fcstd_path: Path | str) -> Optional[FreeCadImportedShap
             and brep_path.stat().st_mtime_ns < fcstd_path.stat().st_mtime_ns
         ):
             logger.warning(
-                "BREP %s is older than %s; refusing stale geometry.",
+                "BREP %s is older than %s, so it is not used.",
                 brep_path.name,
                 fcstd_path.name,
             )
@@ -119,7 +107,7 @@ def read_brep_from_fcstd(fcstd_path: Path | str) -> Optional[FreeCadImportedShap
     try:
         BRepTools, TopoDS_Shape, BRep_Builder, ShapeCls = _occt_modules()
     except ImportError:
-        logger.exception("Cannot read BREP because OCP is not importable.")
+        logger.exception("The BREP file cannot be read because OCP cannot be imported.")
         return FreeCadImportedShape(
             shape=None,
             sidecar=sidecar,
@@ -132,9 +120,7 @@ def read_brep_from_fcstd(fcstd_path: Path | str) -> Optional[FreeCadImportedShap
     ok = BRepTools.Read_s(occ_shape, str(brep_path), builder)
     if not ok or occ_shape.IsNull():
         logger.warning("BRepTools.Read failed for %s", brep_path)
-        # Preserve the distinction between an unauthored document (no BREP)
-        # and a corrupt/unreadable export (BREP exists).  FreeCadPartNode can
-        # keep the former pending while reporting the latter as a real error.
+        # Without a BREP file the document is still empty; a BREP file that cannot be read is an error.
         return FreeCadImportedShape(
             shape=None,
             sidecar=sidecar,

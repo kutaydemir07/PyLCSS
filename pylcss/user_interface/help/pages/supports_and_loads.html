@@ -1,0 +1,31 @@
+<h1>Supports and loads</h1>
+<p>Click <b>Add support</b> or <b>Add load</b> and then the face in the 3D view. To choose the faces later with a rule, right-click <b>Supports</b> or <b>Loads</b> and choose <b>Add support without picking a face</b> or <b>Add load without picking a face</b>.</p>
+<h2>Supports</h2>
+<table>
+<tr><th>Study</th><th>Available supports</th></tr>
+<tr><td>FEA, shape, size</td><td>Fixed, displacement, roller or frictionless, cylindrical, elastic, compression-only and symmetry. A thermal analysis also has fixed temperature, a submodel the submodel boundary.</td></tr>
+<tr><td>FEA with shells or beams</td><td>Fixed, pinned (rotations free), displacement and symmetry</td></tr>
+<tr><td>Crash</td><td>Fixed (clamped), pinned (rotations free), symmetry (also holds the rotations about the two in-plane axes) and constrained XY, YZ or XZ (no movement along those two axes)</td></tr>
+<tr><td>Topology</td><td>Fixed, symmetry and constrained XY, YZ or XZ</td></tr>
+</table>
+<p>In a static study the supports together must stop the part from moving or rotating freely.</p>
+<h2>Loads</h2>
+<p>The list <b>Type</b> of a load holds the loads that act in the chosen analysis on the chosen elements. If you change the analysis later, a load that no longer acts is marked and left out of the calculation.</p>
+<table>
+<tr><th>Load</th><th>Where it acts</th></tr>
+<tr><td>Force, moment, pressure, bearing load</td><td>On the selected faces. A force can also act on edges and vertices. A bearing load spreads the force of a pin over the loaded half of a hole in a solid part.</td></tr>
+<tr><td>Hydrostatic, variable and mapped pressure</td><td>On faces of solid parts. The pressure follows a depth, a formula or a table of points.</td></tr>
+<tr><td>Shell edge load</td><td>On an edge of a shell, in N per mm of edge.</td></tr>
+<tr><td>Gravity, rotational velocity, body force, body temperature</td><td>On all parts, without a selection. Body force and body temperature can also act on a single part.</td></tr>
+<tr><td>Bolt pretension</td><td>On the shank of a bolt in a solid part. The bolt is tightened first, and then the other loads act.</td></tr>
+<tr><td>Heat flux, concentrated heat flux, internal heat generation, convection, radiation</td><td>In the thermal analyses.</td></tr>
+</table>
+<p>A load of zero or an incomplete load is refused before the run, with the reason.</p>
+<div class="note">A topology optimization with gravity also needs a force, pressure or moment. With its own weight as the only load, the stiffest design has no material at all.</div>
+<h2>Axes</h2>
+<p>The components of a force, a moment, a body force, and of a displacement or symmetry support are along the global axes. Under <b>Axes</b> you can turn them by angles or choose a coordinate system.</p>
+<p><b>New coordinate system…</b> makes one and shows it below <b>Geometry</b>. Type its origin and axes, or click <b>Take from a face</b> and then the face: a round face gives its axis, a flat one its normal. In a cylindrical system X, Y and Z are the radial, tangential and axial direction. A load in it can only have an axial component. The directions 1, 2 and 3 of an orthotropic material use the same systems.</p>
+<h2>Change over time</h2>
+<p>In a dynamic, transient, nonlinear or multi-step analysis, a load, a prescribed displacement and a fixed temperature can follow a time curve. Enter the time and the factor in the section <b>Change over time</b>. The factor multiplies the value of the load.</p>
+<h2>Load cases</h2>
+<p>Without load cases, all loads act together. To solve them separately, open <b>Load cases</b> below the loads, click <b>Add load case</b> and tick the loads that belong to each case. Every case uses all of the supports. In FEA, shape and size studies each load can be scaled by a factor, except convection and radiation. In a topology optimization each case has a weight in the objective.</p>

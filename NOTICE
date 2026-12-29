@@ -1,56 +1,100 @@
-# PyLCSS Third-Party Notices
+# PyLCSS third-party notices
 
-Document version: 3.0.0
-Last updated: 2026-10-23
+Document version: 4.0.0
+Last updated: 2026-12-29
 
-This file identifies third-party software used by or obtainable through
-PyLCSS 3.0.0. It is a notice and license index, not a replacement for the
-license text supplied by each third party.
+This file lists the third-party software that PyLCSS 4.0.0 includes, installs
+or can download. It does not replace the license texts of that software.
 
-PyLCSS-authored code is licensed under the PolyForm Shield License 1.0.0 plus
-the additional LGPL compatibility permission in `LICENSE`. Third-party
-software is not covered by the PyLCSS license. Each component remains subject
-to its own copyright notices, license terms, warranty disclaimers, and source
-obligations. No third-party name or mark implies sponsorship or endorsement.
+The code written for PyLCSS is licensed under the PolyForm Shield License 1.0.0
+with an additional permission for LGPL libraries; both are in `LICENSE`. That
+license does not cover third-party software. Each component keeps its own
+copyright notices, license terms, warranty disclaimers and source obligations.
+Third-party names and marks do not imply sponsorship or endorsement.
 
-## Installed license materials
+## Where the license texts are
 
-The Windows setup installs or retains license materials in:
+Setup installs them in these folders:
 
-- `app/THIRD_PARTY_LICENSES/bundled/` for software carried inside setup or the
-  launcher;
-- `app/THIRD_PARTY_LICENSES/common/` for commonly referenced full license
-  texts; and
-- `app/THIRD_PARTY_LICENSES/python-packages/` for the actual Python
-  distributions installed into the isolated runtime.
+- `app/THIRD_PARTY_LICENSES/bundled/`: the programs in the setup file, such as
+  CPython.
+- `app/THIRD_PARTY_LICENSES/common/`: full texts of licenses that several
+  components use.
+- `app/THIRD_PARTY_LICENSES/python-packages/`: the installed Python packages.
+  `INDEX.json` and `INDEX.txt` list the license files of each package.
+- `app/THIRD_PARTY_LICENSES/libraries/`: libraries that setup added on Linux.
+- `app/external_solvers/gmsh/`: the license files of Gmsh, next to the program.
 
-Installed wheel metadata licenses and package-internal license trees are
-indexed in `INDEX.json` and `INDEX.txt`, preserving wheel-relative paths.
-Optional solver archives retain their upstream notices beside their binaries.
-The exact packaged license files control if this summary differs from them.
+Downloaded solvers keep their upstream notices next to their programs. If this
+file and a packaged license file differ, the packaged license file applies.
 
-## What setup downloads and what users accept
+## What setup installs and downloads
 
-The setup contains the PyLCSS source, a small launcher, the CPython 3.12.10
-embeddable runtime, and the pinned pip 26.1.2 zipapp. During installation pip
-downloads Windows CPython 3.12 wheels from the configured Python package index,
-using exact versions and SHA-256 hashes in the selected workspace lock:
-`requirements-windows-py312.lock` for both, or
-`requirements-{cae,mdao}-windows-py312.lock` for one workspace. These locks
-include transitive dependencies. CalculiX, OpenCourant, and FreeCAD are
-downloaded only when their optional tasks are selected.
+The Windows setup file contains the PyLCSS source, a small launcher, the CPython 3.12.10
+embeddable runtime, the pip 26.2.1 zipapp, Gmsh 4.15.2 and the surface
+reconstruction tools listed below.
 
-Setup asks for acceptance of the PyLCSS license and displays this notice before
-installation. It does not add a separate click-through for CalculiX,
-OpenCourant, FreeCAD, or Python packages. Selecting or downloading a component
-does not relicense it: its own license still governs use, modification, and
+During installation, pip downloads Windows wheels for CPython 3.12 from the
+configured Python package index. The versions and SHA-256 hashes, including those
+of indirect dependencies, are fixed in `requirements-windows-py312.lock` for both
+workspaces, or `requirements-cae-windows-py312.lock` or
+`requirements-mdao-windows-py312.lock` for one. CalculiX, OpenCourant and FreeCAD
+are downloaded only if you select them.
+
+Setup asks you to accept the PyLCSS license and shows this file before it
+installs. It does not ask separately for CalculiX, OpenCourant, FreeCAD or the
+Python packages. Their own licenses still govern their use, modification and
 redistribution.
 
-## Optional external applications
+The setup files for Linux and macOS contain the PyLCSS source and the CPython
+3.12.16 build listed below. They download the same versions of the Python packages,
+fixed in `installer/linux-macos/locks` of the source code, from PyPI and, for
+PyTorch on Linux, from download.pytorch.org. Gmsh comes from PyPI. CalculiX, if you
+select it, and on Linux the X11, xkbcommon, GLU, OpenGL and OpenMP libraries that
+the system lacks come from conda-forge. Setup unpacks these with micromamba, which
+it deletes afterwards.
+
+## Software included in the setup files for Linux and macOS
+
+| Component | Version | License | Project |
+|---|---:|---|---|
+| CPython, python-build-standalone | 3.12.16+20261215 | Python Software Foundation License 2; the build scripts have the MPL-2.0, the libraries inside have separate notices | https://github.com/astral-sh/python-build-standalone |
+| pip | 26.3.1 | MIT; vendored dependencies have separate notices | https://pip.pypa.io/ |
+
+## Software included in the Windows setup
+
+| Component | Version | License | Project |
+|---|---:|---|---|
+| CPython embeddable runtime | 3.12.10 | Python Software Foundation License 2 and bundled notices | https://www.python.org/ |
+| pip zipapp | 26.2.1 | MIT; vendored dependencies have separate notices | https://pip.pypa.io/ |
+| PyInstaller bootloader | 6.21.0 | GPL-2.0-or-later with the PyInstaller exception | https://pyinstaller.org/ |
+| Inno Setup runtime | 6.x | Inno Setup License | https://jrsoftware.org/isinfo.php |
+| Gmsh | 4.15.2 | GPL-2.0-or-later with the Gmsh exception | https://gmsh.info/ |
+
+### Gmsh 4.15.2
+
+- Purpose: meshing of CAD geometry.
+- Copyright: Copyright (C) 1997-2026 Christophe Geuzaine and Jean-Francois
+  Remacle.
+- License: GNU General Public License version 2 or later, with the exception
+  stated in the upstream license.
+- Source: https://gmsh.info/src/gmsh-4.15.2-source.tgz
+
+Setup includes the unmodified standalone Gmsh program. PyLCSS starts it as a
+separate process and exchanges STEP, GEO and MSH files with it. PyLCSS does not
+import or link the Gmsh SDK or Python library. The upstream license, credits and
+complete source archive are in `external_solvers/gmsh`, together with
+`Gmsh-NOTICE.txt`.
+
+On Linux and macOS, setup downloads the package of the same version that the Gmsh
+project publishes at https://pypi.org/project/gmsh/4.15.2/. PyLCSS starts it as a
+separate process there too.
+
+## Optional external programs
 
 ### CalculiX 2.23 (`ccx_static.exe`)
 
-- Purpose: structural finite-element solves launched as a separate process.
+- Purpose: finite element analysis.
 - Copyright: Copyright (C) 1998-2026 Guido Dhondt, Klaus Wittig, and
   contributors identified by the upstream project.
 - License: GNU General Public License version 2 or later, as stated upstream.
@@ -58,96 +102,87 @@ redistribution.
 - Corresponding source: https://www.dhondt.de/ccx_2.23.src.tar.bz2
 - Project: https://www.calculix.de/
 
-The upstream Windows archive contains additional programs and libraries that
-PyLCSS does not invoke. The provisioner removes the unused `tetgen.exe` and the
-download archive but retains remaining upstream material, including
-`README_Install`. Redistributors must independently satisfy the GPL source and
-notice conditions for every binary they retain.
+PyLCSS starts CalculiX as a separate process. The upstream Windows archive also
+contains programs and libraries that PyLCSS does not use. The PyLCSS install
+script removes the unused `tetgen.exe` and the downloaded archive, and keeps the
+rest, including `README_Install`. If the file is no longer available, the script
+installs CalculiX 2.24 (`ccx_i4_static.exe`) from the same site instead:
+https://www.dhondt.de/calculix_2.24_4win.zip, with the source at
+https://www.dhondt.de/ccx_2.24.src.tar.bz2. Anyone who redistributes these files must meet
+the GPL source and notice conditions for every binary they keep.
 
-### OpenCourant stable build dated 2026-10-11
+On Linux and macOS, setup installs CalculiX 2.23 as built by conda-forge, with
+OpenBLAS, ARPACK and the GCC runtime libraries. Their addresses are in
+`installer/linux-macos/locks`, their license texts in `external_solvers/ccx/licenses`,
+and the build recipe is at https://github.com/conda-forge/calculix-feedstock.
 
-- Purpose: Starter, Engine, and conversion processes for crash/impact work.
+### OpenCourant, stable build of 2026-10-11
+
+- Purpose: crash and impact analysis.
 - Copyright: Copyright (C) 2026 OpenCourant contributors.
 - License: GNU Affero General Public License version 3 or later.
 - Release: https://github.com/OpenCourant/OpenCourant/releases/tag/latest-20261011
 - Corresponding source: https://github.com/OpenCourant/OpenCourant/tree/latest-20261011
-- License: https://github.com/OpenCourant/OpenCourant/blob/main/LICENSE.md
+- License text: https://github.com/OpenCourant/OpenCourant/blob/main/LICENSE.md
 
-The archive includes `COPYRIGHT.md`, `licenses/`, and additional material under
-`extlib/`. Those files remain beside the installed solver and must be preserved
-on redistribution.
+PyLCSS starts the OpenCourant Starter, Engine and conversion programs as separate
+processes. The archive includes `COPYRIGHT.md`, `licenses/` and further material
+in `extlib/`. These files stay next to the installed solver and must be kept when
+the solver is redistributed.
 
-### FreeCAD 1.1.3
+### FreeCAD 26.3
 
-- Purpose: optional interactive CAD authoring and headless parameter updates,
-  launched as separate processes.
+- Purpose: optional CAD modeling and parameter updates.
 - License: GNU Lesser General Public License version 2.1.
-- Release/source: https://github.com/FreeCAD/FreeCAD/tree/1.1.3
-- License: https://github.com/FreeCAD/FreeCAD/blob/1.1.3/LICENSE
+- Release and source: https://github.com/FreeCAD/FreeCAD/tree/26.3
+- License text: https://github.com/FreeCAD/FreeCAD/blob/26.3/LICENSE
 
-PyLCSS starts the official FreeCAD installer, which supplies FreeCAD's notices
-and component licenses. PyLCSS does not bundle the FreeCAD binaries.
-
-## Software carried by the Windows setup or launcher
-
-| Component | Version/build | License | Project |
-|---|---:|---|---|
-| CPython embeddable runtime | 3.12.10 | Python Software Foundation License 2 and bundled notices | https://www.python.org/ |
-| pip zipapp | 26.1.2, SHA-256 pinned | MIT; vendored dependencies have separate notices | https://pip.pypa.io/ |
-| PyInstaller bootloader | 6.21.0 | GPL-2.0-or-later with the PyInstaller exception | https://pyinstaller.org/ |
-| Inno Setup runtime | compiler-selected 6.x | Inno Setup License | https://jrsoftware.org/isinfo.php |
-
-The build copies available license files for these components to
-`THIRD_PARTY_LICENSES/bundled/`.
+PyLCSS starts the official FreeCAD installer, which provides FreeCAD's own notices
+and component licenses, and later runs FreeCAD as a separate process. PyLCSS does
+not include the FreeCAD binaries.
 
 ## Direct Python requirements
 
-This table covers direct requirements. The generated installed-package index
-covers transitive distributions and bundled native libraries.
+The generated index in `THIRD_PARTY_LICENSES/python-packages/` also covers
+indirect dependencies and the native libraries inside the wheels.
 
 | Distribution | Version | Primary license identifier or family |
 |---|---:|---|
 | numpy | 2.2.6 | BSD-3-Clause |
 | scipy | 1.15.2 | BSD-3-Clause and bundled terms |
 | pandas | 2.2.2 | BSD-3-Clause |
-| PySide6 | 6.10.1 | LGPL-3.0-only community option selected for this distribution |
+| PySide6-Essentials | 6.10.1 | LGPL-3.0-only community option selected for this distribution |
 | NodeGraphQt | 0.6.43 | MIT |
 | pyqtgraph | 0.14.0 | MIT |
 | QtAwesome | 1.3.1 | MIT; bundled font works have separate terms below |
-| geomdl | 5.4.0 | MIT |
 | cadquery | 2.6.1 | Apache-2.0 |
 | vtk | 9.3.1 | BSD-3-Clause |
 | scikit-fem | 11.0.0 | BSD-3-Clause |
 | meshio | 5.3.5 | MIT |
 | scikit-image | 0.26.0 | BSD-3-Clause and bundled terms |
-| numpy-stl | 3.2.0 | BSD-3-Clause |
 | trimesh | 4.5.3 | MIT |
-| lxml | 5.3.0 | BSD-3-Clause and bundled terms |
-| fast-simplification | 0.1.13 | MIT |
+| manifold3d | 3.5.4 | Apache-2.0 |
 | rtree | 1.4.1 | MIT; bundled libspatialindex has separate MIT terms |
-| nevergrad | 1.0.4 | MIT |
-| SALib | 1.5.2 | MIT |
 | pyMOTO | 2.0.1 | MIT |
 | torch | 2.9.1 | BSD-3-Clause and bundled terms |
 | scikit-learn | 1.8.0 | BSD-3-Clause |
-| hdbscan | 0.8.41 | BSD-3-Clause |
 | joblib | 1.5.3 | BSD-3-Clause |
 | pint | 0.25.2 | BSD-3-Clause |
 | h5py | 3.11.0 | BSD-3-Clause and HDF5 terms |
-| dill | 0.4.1 | BSD-3-Clause |
+| matplotlib | 3.11.1 | Matplotlib License (PSF-style) and bundled terms |
+| msvc-runtime | 14.44.35112 | Microsoft Visual C++ redistributable terms (Windows only) |
 | networkx | 3.3 | BSD-3-Clause |
 | openpyxl | 3.1.5 | MIT |
-| py7zr | 0.20.8 | LGPL-2.1-or-later; codec dependencies have separate terms |
-| packaging | 26.0 | Apache-2.0 OR BSD-2-Clause |
-| simpleeval | 1.0.3 | MIT |
+| psutil | 7.2.2 | BSD-3-Clause |
+| setuptools | 83.0.0 | MIT; vendored dependencies have separate notices |
 | numba | 0.63.1 | BSD-2-Clause and bundled terms |
-| pymeshlab | 2025.7.post1 | GPL-3.0-or-later |
 | threadpoolctl | 3.6.0 | BSD-3-Clause |
 
-## Icon-font attribution
+## Icon fonts
 
-QtAwesome 1.3.1 is Copyright (c) 2015 the Spyder development team and is MIT
-licensed. Its wheel carries these unmodified, separately licensed font works:
+QtAwesome 1.3.1 is Copyright (c) 2015 the Spyder development team and is licensed
+under the MIT License. Its wheel includes these unmodified fonts, which have their
+own licenses:
 
 | Font work | Version(s) | License |
 |---|---:|---|
@@ -160,47 +195,35 @@ licensed. Its wheel carries these unmodified, separately licensed font works:
 
 Upstream attribution and source:
 https://github.com/spyder-ide/qtawesome/blob/v1.3.1/README.md#license
-The installer includes OFL-1.1, Apache-2.0, CC-BY-4.0, and applicable packaged
-MIT texts under `THIRD_PARTY_LICENSES`.
 
-## LGPL source, replacement, and relinking information
+Setup installs the OFL-1.1, Apache-2.0 and CC-BY-4.0 texts and the MIT texts from
+the package in `THIRD_PARTY_LICENSES`.
 
-The Windows distribution uses the community LGPL option for PySide6/Qt, not a
-Qt commercial license. PyLCSS loads the Python wheels and native libraries at
-runtime. The installation includes the complete PyLCSS source and the
-additional LGPL compatibility permission in `LICENSE`. Recipients may replace
-compatible LGPL-covered wheels or libraries and may modify or reverse engineer
-the PyLCSS portion to the extent stated in that permission. No installation
-mechanism intentionally prevents replacement or relinking.
+## LGPL libraries: source, replacement and relinking
 
-Corresponding-source locations for the selected versions include:
+The setup programs use PySide6 and Qt under the LGPL, not under a
+commercial Qt license. PyLCSS loads the Python wheels and native libraries at run
+time. The installation includes the complete PyLCSS source and the additional
+LGPL permission in `LICENSE`. You may replace LGPL-covered wheels or libraries
+with compatible versions, and modify or reverse engineer PyLCSS as far as that
+permission states. Nothing in the installation is meant to prevent replacement or
+relinking.
 
-- PySide6, Addons, Essentials, and Shiboken6 6.10.1:
+Source for the selected versions:
+
+- PySide6-Essentials and Shiboken6 6.10.1:
   https://download.qt.io/official_releases/QtForPython/pyside6/
 - Qt 6.10.1 libraries carried by those wheels:
   https://download.qt.io/official_releases/qt/6.10/6.10.1/single/
 - CadQuery OCP 7.8.1.1.post1:
   https://github.com/CadQuery/OCP and https://github.com/CadQuery/ocp-build-system
 - CasADi 3.7.2: https://github.com/casadi/casadi/tree/3.7.2
-- py7zr 0.20.8 and its separately packaged codecs:
-  https://github.com/miurahr/py7zr/tree/v0.20.8
 
-The exporter preserves CasADi and CadQuery OCP package-internal license trees
-and license files declared by transitive wheels. A
-redistributor should archive the exact source releases and build scripts used
-and must preserve all applicable notices, source offers, replacement rights,
-and reverse-engineering rights.
+The installed license folders keep the license files of CasADi, CadQuery OCP and
+other indirect dependencies. If you redistribute PyLCSS with these components,
+archive the exact source releases and build scripts you used, and preserve all
+notices, source offers, replacement rights and reverse-engineering rights that
+apply.
 
-This notice supports attribution and compliance review; it is not legal advice.
-Distributors remain responsible for the exact artifacts they ship.
-
-## External Gmsh CAD mesher
-
-The Windows distribution includes the unmodified standalone Gmsh 4.15.2
-command-line executable, invoked as a separate process using STEP/GEO/MSH
-files. PyLCSS does not import or link the Gmsh SDK or Python library.
-Gmsh is copyright (C) 1997-2026 Christophe Geuzaine and Jean-Francois Remacle
-and licensed under GNU GPL version 2 or later with its upstream exception.
-Upstream license, credits and the complete corresponding source archive are
-preserved under `external_solvers/gmsh`; see `Gmsh-NOTICE.txt` there and the
-matching notices under `THIRD_PARTY_LICENSES/bundled/Gmsh-4.15.2`.
+This file is not legal advice. Whoever distributes PyLCSS is responsible for the
+files they ship.

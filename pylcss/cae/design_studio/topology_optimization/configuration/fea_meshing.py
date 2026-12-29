@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE.
-"""Mesh controls for independent FEA of the recovered CAD solid."""
+"""Mesh settings for the FEA of the optimized CAD body."""
 
 from __future__ import annotations
 
@@ -15,7 +15,6 @@ FEA_MESH_DEFAULTS = {
     "fea_element_order": "C3D10",
     "fea_max_elements": 500_000,
     "fea_convergence_tolerance": 0.05,
-    "fea_surface_tolerance_mm": 0.0,
 }
 DEFAULT_FEA_QUALITY = "Standard"
 FEA_QUALITY_OPTIONS = (DEFAULT_FEA_QUALITY, "Mesh Convergence")
@@ -26,7 +25,7 @@ FEA_ELEMENT_ORDERS = {
 
 
 def fea_mesh_options_from_node(node):
-    """Read FEA controls and strip their node-property prefix."""
+    """Return the FEA settings without their prefix."""
     options = {}
     for property_name, default in FEA_MESH_DEFAULTS.items():
         value = node.get_property(property_name)
@@ -37,7 +36,7 @@ def fea_mesh_options_from_node(node):
 
 
 def is_topopt_fea_setting(node, name):
-    """FEA edits prepare the next analysis without invalidating the topology."""
+    """A change of these settings leaves the optimized topology valid."""
     return getattr(node, "KIND", "") == "topopt" and name in {
         *FEA_MESH_DEFAULTS,
         "fea_quality",
@@ -54,10 +53,9 @@ class CadFeaMeshOptions:
     element_order: str = "C3D10"
     max_elements: int = 500_000
     convergence_tolerance: float = 0.05
-    surface_tolerance_mm: float = 0.0
 
     def __post_init__(self):
-        for name in ("element_size_mm", "min_element_size_mm", "mesh_grading", "convergence_tolerance", "surface_tolerance_mm"):
+        for name in ("element_size_mm", "min_element_size_mm", "mesh_grading", "convergence_tolerance"):
             raw = getattr(self, name)
             if isinstance(raw, bool):
                 raise ValueError(
@@ -97,7 +95,7 @@ class CadFeaMeshOptions:
         object.__setattr__(self, "max_elements", int(limit))
 
     def resolve_sizes(self, spans):
-        """Resolve automatic sizing without silently coarsening a request."""
+        """Find the automatic element size; a given size is never made larger."""
         try:
             if isinstance(spans, (str, bytes)):
                 raise ValueError
@@ -106,9 +104,9 @@ class CadFeaMeshOptions:
                 for span in spans
             )
         except (TypeError, ValueError) as exc:
-            raise ValueError("CAD FEA requires finite positive body dimensions.") from exc
+            raise ValueError("FEA needs a body with finite, positive dimensions.") from exc
         if len(spans) != 3 or any(not math.isfinite(s) or s <= 0 for s in spans):
-            raise ValueError("CAD FEA requires finite positive body dimensions.")
+            raise ValueError("FEA needs a body with finite, positive dimensions.")
         maximum = self.element_size_mm or min(max(spans) / 20, min(spans) / 2)
         if self.min_element_size_mm > maximum:
             raise ValueError(

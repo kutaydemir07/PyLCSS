@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE.
-"""Crash-safe JSON helpers shared by application project components."""
+"""Write JSON files so that a crash cannot damage them, and read them."""
 
 from __future__ import annotations
 

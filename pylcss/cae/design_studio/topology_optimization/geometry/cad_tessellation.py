@@ -1,12 +1,36 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Absolute OpenCASCADE tessellation in model units."""
+"""Mesh the surface of a CAD body with an accuracy in mm."""
 from typing import Any
+
 import numpy as np
 
+
+def cad_extents(shape: Any) -> np.ndarray:
+    """Size of a CAD shape along X, Y and Z, at most a little too large.
+
+    CadQuery's BoundingBox is exact and needs several seconds for a body with many spline faces.
+    """
+    from OCP.Bnd import Bnd_Box
+    from OCP.BRepBndLib import BRepBndLib
+
+    box = Bnd_Box()
+    BRepBndLib.Add_s(shape.wrapped, box, False)
+    if box.IsVoid():
+        raise ValueError("The CAD shape is empty.")
+    box.SetGap(0.0)
+    values = box.Get()
+    return np.subtract(values[3:], values[:3])
+
+
+def cad_size(shape: Any) -> float:
+    """Diagonal of the box around a CAD shape."""
+    return float(np.linalg.norm(cad_extents(shape)))
+
+
 def private_cad_mesh_copy(shape: Any):
-    """Isolate CAD topology and geometry before meshing can populate pcurves."""
+    """Return a copy of the shape, because meshing changes it."""
     import cadquery as cq
     from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
 
@@ -20,7 +44,7 @@ def tessellate_cad_absolute(shape: Any, tolerance: float, angular_tolerance: flo
                             *, return_face_ranges: bool = False,
                             max_triangles: int | None = None, max_vertices: int | None = None,
                             missing_face_mesh_parameters: tuple[tuple[float, float], ...] = ()):
-    """Mesh a CAD shape with absolute model-unit deflection, preserving seams.
+    """Mesh a CAD shape with a deflection in mm.
 
     CadQuery's Shape.tessellate uses relative OCC deflection. Extract the OCC
     triangulation directly so it cannot replace this absolute mesh implicitly.
@@ -47,8 +71,7 @@ def tessellate_cad_absolute(shape: Any, tolerance: float, angular_tolerance: flo
     source = shape.val() if hasattr(shape, "val") else shape
     source_faces = source.Faces()
     if retry_parameters:
-        box = source.BoundingBox()
-        body_size = float(np.linalg.norm([box.xlen, box.ylen, box.zlen]))
+        body_size = cad_size(source)
     shape = private_cad_mesh_copy(source)
     BRepTools.Clean_s(shape.wrapped)
     mesher = BRepMesh_IncrementalMesh(shape.wrapped, float(tolerance), False,
@@ -75,8 +98,7 @@ def tessellate_cad_absolute(shape: Any, tolerance: float, angular_tolerance: flo
                 # A sliver narrower than the body's deflection cannot be
                 # meshed at it (BRepMesh reports Failure). Keep the caller's
                 # accuracy relative to size, scaled to this face's own size.
-                face_box = face.BoundingBox()
-                face_size = float(np.linalg.norm([face_box.xlen, face_box.ylen, face_box.zlen]))
+                face_size = cad_size(face)
                 if 0. < face_size < body_size:
                     retry_tolerance = retry_tolerance * face_size / body_size
                 BRepTools.Clean_s(face.wrapped)
@@ -122,3 +144,48 @@ def tessellate_cad_absolute(shape: Any, tolerance: float, angular_tolerance: flo
     result = (np.asarray(vertices, dtype=float), np.asarray(triangles, dtype=np.int64))
     return (*result, face_ranges) if return_face_ranges else result
 
+
+def cad_body(shape: Any) -> Any:
+    """The CadQuery shape of an assembly or a workplane."""
+    if hasattr(shape, "toCompound"):
+        return shape.toCompound()
+    return shape.val() if hasattr(shape, "val") else shape
+
+
+def display_mesh_of(shape: Any) -> dict[str, Any]:
+    """The triangles of a CAD shape for the 3D view, which are made once and kept on the shape.
+
+    ``face_ranges`` has the first and last vertex and the first and last triangle of each face.
+    """
+    body = cad_body(shape)
+    for owner in (shape, body):
+        mesh = getattr(owner, "_pylcss_display_mesh", None)
+        if mesh is not None:
+            return mesh
+    vertices, faces, ranges = tessellate_cad_absolute(
+        body, max(1e-4, min(0.1, cad_size(body) * 1e-3)), return_face_ranges=True)
+    mesh = {"vertices": vertices, "faces": faces, "face_ranges": tuple(ranges)}
+    keep_display_mesh(shape, mesh)
+    return mesh
+
+
+def keep_display_mesh(shape: Any, mesh: dict[str, Any] | None) -> None:
+    """Keep the display mesh that another process has made for a CAD shape."""
+    for owner in (shape, cad_body(shape)):
+        owner._pylcss_display_mesh = mesh
+
+
+def edge_points(edge: Any, count: int = 24) -> np.ndarray:
+    """Points along a CAD edge at equal distances, in order; the ends only if it has no length."""
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.GCPnts import GCPnts_UniformAbscissa
+
+    try:
+        curve = BRepAdaptor_Curve(edge.wrapped)
+        sampler = GCPnts_UniformAbscissa(curve, count)
+        points = [curve.Value(sampler.Parameter(number)) for number in range(1, sampler.NbPoints() + 1)]
+        if len(points) > 1:
+            return np.array([(point.X(), point.Y(), point.Z()) for point in points])
+    except Exception:  # the edge at the tip of a cone or the pole of a sphere has no curve
+        pass
+    return np.array([edge.startPoint().toTuple(), edge.endPoint().toTuple()])

@@ -1,9 +1,7 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Headless study evaluation for system-modeling function blocks.
-
-Compiled function blocks see this module as ``cad``::
+"""Run studies from the functions of an MDAO model, where this module is called ``cad``::
 
     r = cad.fea("front_panel.study", thickness=t, fillet_r=ro)
     return r.max_stress, r.mass
@@ -13,7 +11,8 @@ function          study type                  backend
 ================  ==========================  ==========================
 ``cad.fea``       FEA                         CalculiX (static or modal)
 ``cad.impact``    Crash                       OpenCourant (explicit)
-``cad.topopt``    Topology / Lattice Infill   Density (SIMP) / lattice
+``cad.topopt``    Topology optimization       Density (SIMP)
+``cad.lattice``   Lattice infill              Level fields of the cells
 ================  ==========================  ==========================
 
 Keyword inputs set named geometry parameters (CadQuery script or FreeCAD
@@ -23,13 +22,15 @@ spreadsheet aliases). ``_settings`` sets numeric study settings by the keys
 :class:`CadResult`, with a fixed-name standard subset (``max_stress``,
 ``compliance``, ``mass``, ``volume``, ``peak_disp``...) next to the raw result.
 
-Completed evaluations use a process-local LRU cache (32 entries, 256 MiB).
-Keys include the study file and the files it references, the analysis kind,
-load case, inputs and settings.
+The last 32 results (at most 256 MiB) are kept in memory. A result is used again only if the study
+file, the files it refers to, the load case, the inputs and the settings are the same.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 import logging
 import os
 from pathlib import Path
@@ -43,9 +44,9 @@ from .materials import PRESET_OWNED_PROPERTIES
 logger = logging.getLogger(__name__)
 
 __all__ = [
-    "fea", "impact", "crash", "topopt", "CadResult", "clear_cache",
-    "discover_exposed_parameters",
+    "fea", "impact", "crash", "topopt", "lattice", "CadResult", "clear_cache",
     "discover_override_controls",
+    "stoppable",
 ]
 
 # Study types each entry point accepts.
@@ -53,7 +54,9 @@ _KINDS = {
     "fea": ("fea", "shape_opt", "size_opt"),
     "impact": ("crash",),
     "crash": ("crash",),
+    # Models made before ``cad.lattice`` run their lattice studies with ``cad.topopt``.
     "topopt": ("topopt", "lattice"),
+    "lattice": ("lattice",),
 }
 
 # Numeric settings an optimizer may drive, per study item kind.
@@ -61,15 +64,18 @@ NUMERIC_CONTROLS: dict[str, dict[str, str]] = {
     "geometry": {
         "length_x": "Length X", "width_y": "Width Y", "height_z": "Height Z",
         "diameter": "Diameter", "length": "Length",
+        "tube_width": "Width", "tube_height": "Height",
+        "wall_thickness": "Wall thickness", "corner_radius": "Corner radius",
     },
     "material": {
         "youngs_modulus": "Young's modulus", "poissons_ratio": "Poisson's ratio",
         "density": "Density", "yield_strength": "Yield strength",
-        "tangent_modulus": "Tangent modulus", "failure_strain": "Failure strain",
-        "strain_rate_c": "Strain-rate C", "strain_rate_p": "Strain-rate P",
+        "tangent_modulus": "Tangent modulus", "tensile_strength": "Tensile strength",
+        "uniform_elongation": "Uniform elongation", "failure_strain": "Failure strain",
+        "strain_rate_c": "Cowper-Symonds C", "strain_rate_p": "Cowper-Symonds p",
     },
     "mesh": {
-        "element_size": "Element size", "refinement_size": "Refinement size",
+        "element_size": "Element size",
     },
     "shell_section": {
         "shell_thickness": "Shell thickness", "shell_nip": "Shell integration points",
@@ -84,27 +90,32 @@ NUMERIC_CONTROLS: dict[str, dict[str, str]] = {
     },
     "impact": {
         "velocity_x": "Velocity X", "velocity_y": "Velocity Y", "velocity_z": "Velocity Z",
-        "impactor_mass_kg": "Impactor mass", "node_tolerance": "Surface search tolerance",
-        "wall_friction": "Wall friction", "wall_gap_mm": "Wall gap",
+        "impactor_mass_kg": "Impactor mass", "wall_friction": "Wall friction",
         "self_contact_friction": "Self-contact friction",
     },
     "crash_solver": {
         "end_time": "End time", "n_frames": "Result frames",
-        "history_samples": "History samples",
-        "mass_scaling_target_dt": "Mass-scaling target dt", "time_step_scale": "Time-step scale",
+        "mass_scaling_target_dt": "Time step of mass scaling", "time_step_scale": "Time-step safety factor",
     },
     "topopt": {
-        "volfrac": "Target material fraction", "voxel_size": "Element size",
+        "volfrac": "Maximum volume fraction", "voxel_size": "Element size",
         "topology_minimum_solid_size_mm": "Minimum member size",
-        "max_voxel_elements": "Maximum elements", "penal": "SIMP penalty",
+        "penal": "SIMP penalty",
         "density_cutoff": "Retained threshold", "max_iter": "Maximum iterations",
-        "tol": "Convergence tolerance", "convergence_patience": "Convergence patience",
-        "load_pnorm_p": "Worst-case p-norm",
+        "tol": "Convergence tolerance",
+        "validation_yield_safety_factor": "Required yield safety factor",
     },
     "lattice": {
         "lattice_target_relative_density": "Relative density",
+        "infill_grading_min_density": "Lowest density", "infill_grading_max_density": "Highest density",
         "infill_cell_size_mm": "Cell size", "infill_skin_thickness_mm": "Skin thickness",
     },
+}
+
+#: The choice that a number of the settings belongs to, and the value with which it counts.
+_CHOICE_OF_NUMBER = {
+    "infill_cell_size_mm": ("infill_cell_size_mode", "Manual"),
+    "infill_skin_thickness_mm": ("infill_skin_mode", "Manual"),
 }
 
 _GROUPS = {
@@ -143,13 +154,19 @@ def _load_study(data: Mapping[str, Any], project_dir: str | None = None):
 
 def discover_override_controls(study_data: Mapping[str, Any]) -> list[dict[str, Any]]:
     """List the numeric study settings ``_settings`` accepts, with current values."""
+    from .shape_optimization.variables import PRIMITIVE_DIMENSIONS
+
     study = _load_study(study_data)
     controls: list[dict[str, Any]] = []
     for prefix, display, settings in _study_items(study):
         allowed = NUMERIC_CONTROLS.get(settings.KIND, {})
-        if settings.KIND == "geometry" and settings.source not in {"Box", "Cylinder"}:
-            allowed = {}
+        if settings.KIND == "geometry":
+            allowed = {name: allowed[name] for name in PRIMITIVE_DIMENSIONS.get(settings.source, ())}
         for prop, label in allowed.items():
+            if study.kind == "crash" and settings.KIND == "material" and not settings.reads_in_crash(prop):
+                continue
+            if settings.KIND == "lattice" and not settings.uses_number(prop):
+                continue
             value = settings.get_property(prop)
             if not isinstance(value, (bool, int, float)):
                 continue
@@ -164,13 +181,8 @@ def discover_override_controls(study_data: Mapping[str, Any]) -> list[dict[str, 
     return controls
 
 
-def discover_exposed_parameters(study_data: Mapping[str, Any]) -> list[str]:
-    """Return the geometry parameter names the ``cad.*`` keyword inputs accept."""
-    return sorted(_load_study(study_data).geometry_parameters())
-
-
 def study_analysis(study_data: Mapping[str, Any]) -> str:
-    """Return the ``cad`` entry point for a study file: fea, impact or topopt."""
+    """Return the ``cad`` entry point for a study file: fea, impact, topopt or lattice."""
     kind = str(study_data.get("kind") or "")
     return {
         "fea": "fea",
@@ -178,18 +190,15 @@ def study_analysis(study_data: Mapping[str, Any]) -> str:
         "topopt": "topopt",
         "shape_opt": "fea",
         "size_opt": "fea",
-        "lattice": "topopt",
+        "lattice": "lattice",
     }.get(kind, "")
 
 
 class CadResult:
-    """Standardised view of a study evaluation result.
-
-    Fields are standardized per analysis kind, with zero defaults for most
-    missing numeric values. Optional diagnostics remain optional. The raw solver result
-    remains accessible via attribute / item lookup, so anything
-    the solver produces — VTK-renderable mesh, ENER fields, FRD step list — is
-    still reachable when a function-block needs it.
+    """Result of a study, with fixed field names for each study type. Reading a field that the
+    solver did not calculate raises an error, because a zero would look like a perfect design to an
+    optimizer. Everything else in the raw result, such as the mesh or the energies, can be read by
+    its own name.
     """
 
     __slots__ = ("_kind", "_raw", "_standard")
@@ -207,9 +216,11 @@ class CadResult:
             return std[name]
         if name in raw:
             return raw[name]
+        analysis = str(raw.get("analysis_type") or raw.get("type") or self._kind)
         raise AttributeError(
-            f"CadResult has no field '{name}'. "
-            f"Standard fields: {sorted(std)}; raw keys: {sorted(raw)}"
+            f"This study ({analysis}) has no result '{name}'. "
+            f"Available: {', '.join(sorted(std)) or 'none'}. "
+            f"Raw solver results: {', '.join(sorted(raw))}"
         )
 
     def __getitem__(self, key: str):
@@ -219,7 +230,7 @@ class CadResult:
         return key in self._standard or key in self._raw
 
     def pick(self, *names: str) -> tuple:
-        """Return the requested fields in order — for tuple unpacking.
+        """Return the fields in this order.
 
         Example::
 
@@ -228,11 +239,11 @@ class CadResult:
         return tuple(self[n] for n in names)
 
     def standard(self) -> Dict[str, Any]:
-        """Return a fresh dict of the standardised fields."""
+        """Return a dict of the fixed fields."""
         return dict(self._standard)
 
     def raw(self) -> Dict[str, Any]:
-        """Return a shallow raw-result copy; arrays and mesh objects are shared."""
+        """Return a copy of the raw result; arrays and the mesh are not copied."""
         return dict(self._raw)
 
     @property
@@ -245,37 +256,69 @@ class CadResult:
         return f"CadResult(kind={self._kind!r}, {scalars})"
 
 
+def _finite(value: Any) -> float | None:
+    """Return *value* as a finite float, or None when there is no such number."""
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if np.isfinite(number) else None
+
+
 def _standardize(kind: str, raw: Mapping[str, Any]) -> Dict[str, Any]:
-    """Map the solver-specific result keys onto the documented standard set."""
+    """Fill the fixed fields from the raw result."""
     std: Dict[str, Any] = {}
 
+    def copy(name: str, *keys: str) -> None:
+        """Store the first finite raw value under *name*; leave it out otherwise."""
+        for key in keys or (name,):
+            number = _finite(raw.get(key))
+            if number is not None:
+                std[name] = number
+                return
+
     if kind == "fea":
-        peak_stress = raw.get("peak_stress_nodal", raw.get("max_stress_gauss", 0.0))
-        std["max_stress"]    = float(peak_stress or 0.0)
-        std["compliance"]    = float(raw.get("compliance") or 0.0)
-        std["strain_energy"] = float(raw.get("strain_energy", 0.0))
-        std["volume"]        = float(raw.get("volume", 0.0))
-        std["mass"]          = float(raw.get("mass", 0.0))
-        std["peak_disp"]     = float(raw.get("peak_displacement", 0.0))
-        reaction = np.asarray(
-            raw.get("reaction_force", np.zeros(3)), dtype=float
-        ).reshape(-1)
-        std["reaction_force"] = tuple(float(v) for v in reaction[:3])
-        std["reaction_magnitude"] = float(
-            raw.get("reaction_magnitude", np.linalg.norm(reaction))
-        )
+        frequencies = raw.get("frequencies_hz") or raw.get("modal_frequencies_hz")
+        # A buckling run repeats its factors under the frequency key.
+        if frequencies and not raw.get("buckling_factors"):
+            std["frequencies"] = tuple(float(value) for value in frequencies)
+        if raw.get("buckling_factors"):
+            std["buckling_factors"] = tuple(
+                float(value["factor"] if isinstance(value, Mapping) else value)
+                for value in raw["buckling_factors"]
+            )
+        # A mode shape has an arbitrary scale, so its displacement and stress
+        # are not results of the design.
+        if not frequencies and not raw.get("buckling_factors"):
+            stress = raw.get("stress")
+            if stress is None or np.size(stress):
+                copy("max_stress", "peak_stress_nodal", "max_stress_gauss")
+            copy("peak_disp", "peak_displacement")
+            copy("compliance")
+            copy("strain_energy")
+            if raw.get("reaction_force") is not None:
+                reaction = np.asarray(raw["reaction_force"], dtype=float).reshape(-1)
+                if reaction.size >= 3 and np.all(np.isfinite(reaction[:3])):
+                    std["reaction_force"] = tuple(float(v) for v in reaction[:3])
+                    std["reaction_magnitude"] = float(np.linalg.norm(reaction[:3]))
+            copy("reaction_magnitude")
+            copy("min_safety_factor", "minimum_yield_safety_factor", "min_safety_factor")
+        copy("min_temperature")
+        copy("max_temperature")
+        copy("volume")
+        copy("mass")
 
     elif kind in {"impact", "crash"}:
-        std["max_stress"]      = float(raw.get("peak_stress", 0.0))
-        std["peak_disp"]       = float(raw.get("peak_displacement", 0.0))
-        std["absorbed_energy"] = float(raw.get("absorbed_energy", 0.0))
-        std["absorbed_energy_kj"] = float(
-            raw.get(
-                "absorbed_energy_kj",
-                float(raw.get("absorbed_energy", 0.0)) / 1.0e6,
-            )
-        )
-        std["n_failed"]        = int(raw.get("n_failed", 0))
+        copy("max_stress", "peak_stress")
+        copy("peak_disp", "peak_displacement")
+        copy("absorbed_energy")
+        copy("absorbed_energy_kj")
+        if "absorbed_energy_kj" not in std and "absorbed_energy" in std:
+            std["absorbed_energy_kj"] = std["absorbed_energy"] / 1.0e6
+        if raw.get("n_failed") is not None:
+            std["n_failed"] = int(raw["n_failed"])
         for field in (
             "peak_force",
             "mean_force",
@@ -284,67 +327,62 @@ def _standardize(kind: str, raw: Mapping[str, Any]) -> Dict[str, Any]:
             "crush_distance",
             "peak_acceleration_g",
             "delta_v",
+            "energy_balance_max_error",
+            "mass_balance_max_error",
         ):
-            std[field] = float(raw.get(field, 0.0) or 0.0)
+            copy(field)
         std["quality_status"] = str(raw.get("quality_status") or "")
-        std["numerical_status"] = str(raw.get("numerical_status") or "")
-        std["physical_validation_status"] = str(
-            raw.get("physical_validation_status") or ""
-        )
-        std["ml_eligible"] = bool(raw.get("ml_eligible"))
-        if raw.get("energy_balance_max_error") is not None:
-            std["energy_balance_max_error"] = float(
-                raw["energy_balance_max_error"]
-            )
-        if raw.get("mass_balance_max_error") is not None:
-            std["mass_balance_max_error"] = float(
-                raw["mass_balance_max_error"]
-            )
+
+    elif raw.get("study_kind") == "lattice_infill":
+        _standardize_lattice(std, raw)
 
     elif kind == "topopt":
-        density = raw.get("density", None)
-        if "final_vol_frac" in raw:
-            final_vol_frac = float(raw.get("final_vol_frac") or 0.0)
-        else:
-            elem_vol = raw.get("element_volumes", None)
-            if density is not None and elem_vol is not None and len(density) == len(elem_vol):
-                density_arr = np.asarray(density, dtype=float)
-                elem_vol_arr = np.asarray(elem_vol, dtype=float)
-                denom = float(np.sum(elem_vol_arr))
-                final_vol_frac = (
-                    float(np.sum(density_arr * elem_vol_arr) / denom)
-                    if denom > 0.0 else 0.0
-                )
-            else:
-                final_vol_frac = float(np.mean(density)) if density is not None and len(density) else 0.0
-        std["final_vol_frac"] = final_vol_frac
-        std["target_vol_frac"] = float(raw.get("target_vol_frac") or 0.0)
-        std["compliance"] = float(raw.get("compliance") or 0.0)
-        std["mass"] = float(
-            raw.get("recovered_design_mass", raw.get("mass")) or 0.0
-        )
-        std["volume"] = float(
-            raw.get("recovered_design_volume", raw.get("volume")) or 0.0
-        )
-        std["density_equivalent_mass"] = float(
-            raw.get("density_equivalent_mass", raw.get("mass")) or 0.0
-        )
-        std["density_equivalent_volume"] = float(
-            raw.get("density_equivalent_volume", raw.get("volume")) or 0.0
-        )
-        std["total_volume"] = float(raw.get("total_volume") or 0.0)
+        copy("final_vol_frac")
+        density = raw.get("density")
+        if "final_vol_frac" not in std and density is not None and len(density):
+            density_arr = np.asarray(density, dtype=float)
+            elem_vol = raw.get("element_volumes")
+            weights = None
+            if elem_vol is not None and len(elem_vol) == len(density):
+                weights = np.asarray(elem_vol, dtype=float)
+                if not float(np.sum(weights)) > 0.0:
+                    weights = None
+            std["final_vol_frac"] = float(np.average(density_arr, weights=weights))
+        copy("target_vol_frac")
+        copy("compliance")
+        copy("mass", "recovered_design_mass", "mass")
+        copy("volume", "recovered_design_volume", "volume")
+        copy("density_equivalent_mass", "density_equivalent_mass", "mass")
+        copy("density_equivalent_volume", "density_equivalent_volume", "volume")
+        copy("total_volume")
 
     return std
 
 
-# ──────────────────────────────────────────────────────────────────────
-# Cache
-# ──────────────────────────────────────────────────────────────────────
+def _standardize_lattice(std: Dict[str, Any], raw: Mapping[str, Any]) -> None:
+    surface, infill = raw["recovered_shape"], raw["lattice_infill"]
+    measured, stiffness = surface["lattice_diagnostics"], infill.get("effective_stiffness") or {}
+    values = {
+        "volume": raw["volume"],
+        "relative_density": surface["lattice_sizing"]["cell_relative_density"],
+        "final_vol_frac": raw["final_vol_frac"],
+        "member_thickness": infill["built_member"].get("value"),
+        "min_member_thickness": measured.get("min_wall_thickness_mm"),
+        "surface_area": measured.get("surface_area_mm2"),
+        "pore_diameter": measured.get("median_pore_diameter_mm"),
+        "hydraulic_diameter": measured.get("hydraulic_diameter_mm"),
+        "overhang_fraction": measured.get("overhang_fraction"),
+        "relative_modulus": stiffness.get("young_isotropic_relative"),
+    }
+    std.update((name, number) for name, value in values.items() if (number := _finite(value)) is not None)
+
+
+# -- cache -------------------------------------------------------------
 _cache = EvaluationCache()
 
 
 def clear_cache() -> None:
-    """Release every cached evaluation and its retained arrays."""
+    """Empty the cache."""
     _cache.clear()
 
 
@@ -368,11 +406,21 @@ def crash(study_path: str, _settings: Mapping[str, Any] | None = None, *,
 
 def topopt(study_path: str, _settings: Mapping[str, Any] | None = None, *,
            _case: str | None = None, **inputs) -> CadResult:
-    """Run a topology optimization or lattice infill study."""
+    """Run a topology optimization."""
     return _evaluate(study_path, inputs, "topopt", _settings, _case)
 
 
+def lattice(study_path: str, _settings: Mapping[str, Any] | None = None, **inputs) -> CadResult:
+    """Fill the part of a lattice infill study."""
+    return _evaluate(study_path, inputs, "lattice", _settings)
+
+
 def _resolve_path(study_path: str) -> str:
+    from pylcss.project.links import find_study
+
+    in_project = find_study(str(study_path))
+    if in_project is not None:
+        return str(in_project)
     path = os.path.abspath(str(study_path))
     if not os.path.isfile(path):
         try:
@@ -382,7 +430,7 @@ def _resolve_path(study_path: str) -> str:
             if os.path.isfile(candidate):
                 path = os.path.abspath(candidate)
         except Exception:
-            logger.debug("Repository root is unavailable.", exc_info=True)
+            logger.debug("The PyLCSS folder was not found.", exc_info=True)
     if not os.path.isfile(path):
         raise FileNotFoundError(f"Study file not found: {path}")
     return path
@@ -399,15 +447,17 @@ def _file_fingerprint(path: Path | None) -> tuple:
 
 
 def _dependency_fingerprint(study) -> tuple:
-    """Fingerprint the CAD, mesh and FreeCAD files the study reads."""
+    """Return a hash of the files that the study reads."""
     entries = []
     for part in study.parts:
-        if part.geometry.source in {"CAD File", "Mesh File", "Shell Mesh (NPZ)"}:
+        if part.geometry.source in {"CAD File", "Mesh File", "FEA Mesh File", "Shell Mesh (NPZ)"}:
             entries.append(_file_fingerprint(part.geometry.resolved_path()))
         elif part.geometry.source == "FreeCAD Part":
             from .geometry import freecad_document_path
 
             entries.append(_file_fingerprint(freecad_document_path(part.geometry, part.name)))
+    if study.kind == "lattice":
+        entries += [_file_fingerprint(study.solver.file_path(name)) for name in study.solver.FILE_SETTINGS]
     return tuple(entries)
 
 
@@ -429,14 +479,38 @@ def _apply_settings(study, settings: Mapping[str, float]) -> None:
             value = int(round(float(number)))
         else:
             value = float(number)
+        if study.kind == "crash" and block.KIND == "material" and not block.reads_in_crash(prop):
+            law = block.get_property("hardening_law")
+            raise ValueError(f"{prefix}: {NUMERIC_CONTROLS['material'][prop]} has no effect, "
+                             f"because the hardening law is {law!r}.")
+        if block.KIND == "lattice" and not block.uses_number(prop):
+            raise ValueError(f"{NUMERIC_CONTROLS['lattice'][prop]} has no effect with the settings of the lattice.")
+        if prop in _CHOICE_OF_NUMBER:
+            block.set_property(*_CHOICE_OF_NUMBER[prop])
         # A material preset owns its values; overriding one makes it custom.
         if block.KIND == "material" and prop in PRESET_OWNED_PROPERTIES:
             block.set_property("preset", "Custom")
         block.set_property(prop, value)
 
 
+_stopped: ContextVar[Callable[[], bool] | None] = ContextVar("stopped", default=None)
+
+
+@contextmanager
+def stoppable(stopped: Callable[[], bool]) -> Iterator[None]:
+    """End a study that runs inside this block, in this thread, once ``stopped`` is true.
+
+    The study raises ``run_control.StudyCancelled`` then.
+    """
+    token = _stopped.set(stopped)
+    try:
+        yield
+    finally:
+        _stopped.reset(token)
+
+
 def _evaluate(study_path, inputs, kind, settings=None, case=None) -> CadResult:
-    from .model import Study
+    from .model import Study, StudyError
     from .runner import run_study
 
     path = _resolve_path(study_path)
@@ -449,11 +523,11 @@ def _evaluate(study_path, inputs, kind, settings=None, case=None) -> CadResult:
     canonical_inputs = tuple(sorted((str(k), _to_float(v)) for k, v in inputs.items()))
     canonical_settings = tuple(sorted((str(k), _to_float(v)) for k, v in (settings or {}).items()))
     stat = os.stat(path)
-    cache_key = (
+    design_key = (
         path, int(stat.st_mtime_ns), int(stat.st_size), _dependency_fingerprint(study),
-        kind, case, canonical_inputs, canonical_settings,
+        kind, canonical_inputs, canonical_settings,
     )
-    cached = _cache.get(cache_key)
+    cached = _cache.get((*design_key, case))
     if cached is not None:
         return cached
 
@@ -467,20 +541,44 @@ def _evaluate(study_path, inputs, kind, settings=None, case=None) -> CadResult:
     for name, value in canonical_inputs:
         study.set_geometry_parameter(name, value)
     _apply_settings(study, dict(canonical_settings))
+    if study.solver.has_property("external_work_dir"):
+        # Designs evaluated at the same time would overwrite each other's files
+        # in one folder. Every run gets a folder of its own instead.
+        study.solver.set_property("external_work_dir", "")
 
     logger.info("cad runtime: evaluating %s on %s", kind, path)
-    result = run_study(study)
+    result = run_study(study, cancel_callback=_stopped.get())
     payload = result.case(case)
     if payload is None:
         raise KeyError(f"Study {Path(path).name!r} has no load case {case!r}; "
                        f"available: {sorted(result.results)}")
+    for warning in payload.get("warnings") or []:
+        logger.warning("%s: %s", Path(path).name, warning)
+
+    def usable(data: Mapping[str, Any]) -> bool:
+        return study.kind != "fea" or data.get("converged") is not False
+
+    if not usable(payload):
+        raise StudyError(
+            f"The solution of {Path(path).name!r} did not converge, so its results "
+            "are not used."
+        )
+    # The run solved every load case, so keep them all for the calls that
+    # follow. The requested one goes in last and is therefore evicted last.
+    for name, data in result.results.items():
+        if data is not payload and usable(data):
+            _remember((*design_key, name), CadResult(kind, data))
     wrapped = CadResult(kind, payload)
-    _cache.put(cache_key, wrapped, result_size_bytes((wrapped.raw(), wrapped.standard())))
+    _remember((*design_key, case), wrapped)
     return wrapped
 
 
+def _remember(key: tuple, result: CadResult) -> None:
+    _cache.put(key, result, result_size_bytes((result.raw(), result.standard())))
+
+
 def _to_float(value: Any) -> float:
-    """Coerce inputs so cache keys are hashable and stable."""
+    """Convert the inputs to a key for the cache."""
     try:
         numeric = float(value)
     except (TypeError, ValueError) as exc:

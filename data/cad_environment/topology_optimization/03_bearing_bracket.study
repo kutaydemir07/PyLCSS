@@ -1,0 +1,154 @@
+{
+  "format": "pylcss-study",
+  "version": 1,
+  "kind": "topopt",
+  "name": "Airplane bearing bracket",
+  "description": "Bearing bracket for an aircraft control linkage, three load cases.",
+  "parts": [
+    {
+      "name": "Bracket",
+      "geometry": {
+        "description": "Wedge-shaped design space, 92 x 39 mm base, bearing 47 mm above it.",
+        "source": "CadQuery Script",
+        "code": "# Bearing bracket design space. Units: mm. X along the base, Y across, Z up.\n# The bearing axis runs along Y, 47 mm above the base.\nW, H_base, H_axis = 39.0, 8.0, 47.0\nbore, boss = 15.875, 14.0        # bearing outer diameter, boss radius\nbolt_hole, washer = 4.9, 11.0    # No. 10-32 bolts\nbolts = [(x, y) for x in (-38.0, 38.0) for y in (-11.5, 11.5)]\n\nprofile = (\n    cq.Workplane('XZ', origin=(0, W / 2, 0)).moveTo(-46, 0).lineTo(46, 0).lineTo(46, H_base)\n    .lineTo(12.6, H_axis + 6.1).threePointArc((0, H_axis + boss), (-12.6, H_axis + 6.1))\n    .lineTo(-46, H_base).close().extrude(W)\n)\nresult = profile.cut(cq.Workplane('XZ', origin=(0, W, 0)).center(0, H_axis).circle(bore / 2).extrude(2 * W))\nfor x, y in bolts:\n    result = result.cut(cq.Workplane('XY').center(x, y).circle(bolt_hole / 2).extrude(H_base + 50))\n    result = result.cut(cq.Workplane('XY').workplane(offset=H_base - 1).center(x, y).circle(washer / 2).extrude(60))\nfaces = result.faces().vals()\nhole = [f for f in faces if f.geomType() == 'CYLINDER' and abs(f.Center().z - H_axis) < 0.5\n        and f.BoundingBox().xmax < bore / 2 + 0.1]\nresult.newObject(hole).tag('bearing')\nwalls = [f for f in faces if f.geomType() == 'CYLINDER' and f.BoundingBox().zmax < H_base\n         and f.BoundingBox().xmax - f.BoundingBox().xmin < bolt_hole + 0.1]\nresult.newObject(walls).tag('bolt_holes')\n",
+        "parameters": ""
+      },
+      "material": {
+        "name": "15-5PH stainless steel",
+        "settings": {
+          "youngs_modulus": 200000.0,
+          "poissons_ratio": 0.27,
+          "density": 7.833e-09,
+          "yield_strength": 1000.0
+        }
+      }
+    }
+  ],
+  "solver": {
+    "non_design_regions": "[{\"name\": \"Bearing ring\", \"face_indices\": [12], \"thickness_mm\": 3, \"face_signatures\": [{\"type\": \"CYLINDER\", \"area\": 1945.0385516537808, \"center\": [0.0, -1.3834286842597394e-15, 47.0]}]}, {\"name\": \"Bolt seats\", \"face_indices\": [13, 14, 15, 16], \"thickness_mm\": 7, \"face_signatures\": [{\"type\": \"PLANE\", \"area\": 76.17576786791851, \"center\": [-38.0, -11.5, 7.000000000000001]}, {\"type\": \"PLANE\", \"area\": 76.17576786791851, \"center\": [38.0, -11.5, 7.000000000000001]}, {\"type\": \"PLANE\", \"area\": 76.17576786791851, \"center\": [-38.0, 11.5, 7.000000000000001]}, {\"type\": \"PLANE\", \"area\": 76.17576786791851, \"center\": [38.0, 11.5, 7.000000000000001]}]}]",
+    "cad_export_filename": "bearing_bracket.step",
+    "topology_minimum_solid_size_mm": 4.5,
+    "voxel_size": 1.5,
+    "volfrac": 0.25,
+    "symmetry_axes": "Y"
+  },
+  "supports": [
+    {
+      "name": "Bolt holes",
+      "settings": {},
+      "selection": {
+        "description": "Walls of the four bolt holes",
+        "part": "Bracket",
+        "selector_type": "Tag",
+        "tag": "bolt_holes"
+      }
+    }
+  ],
+  "loads": [
+    {
+      "name": "Horizontal 5.56 kN",
+      "settings": {
+        "description": "1,250 lbf along +X.",
+        "load_type": "Bearing Load",
+        "force_x": 5560.0,
+        "force_y": 0.0,
+        "force_z": 0.0
+      },
+      "selection": {
+        "description": "Bearing bore",
+        "part": "Bracket",
+        "selector_type": "Tag",
+        "tag": "bearing"
+      }
+    },
+    {
+      "name": "45° down 8.34 kN",
+      "settings": {
+        "description": "1,875 lbf, 45° down and along +X.",
+        "load_type": "Bearing Load",
+        "force_x": 5897.3,
+        "force_y": 0.0,
+        "force_z": -5897.3
+      },
+      "selection": {
+        "description": "Bearing bore",
+        "part": "Bracket",
+        "selector_type": "Tag",
+        "tag": "bearing"
+      }
+    },
+    {
+      "name": "Vertical 11.12 kN",
+      "settings": {
+        "description": "2,500 lbf straight down.",
+        "load_type": "Bearing Load",
+        "force_x": 0.0,
+        "force_y": 0.0,
+        "force_z": -11120.0
+      },
+      "selection": {
+        "description": "Bearing bore",
+        "part": "Bracket",
+        "selector_type": "Tag",
+        "tag": "bearing"
+      }
+    }
+  ],
+  "load_cases": [
+    {
+      "name": "Horizontal 1,250 lbf",
+      "loads": [
+        "Horizontal 5.56 kN"
+      ]
+    },
+    {
+      "name": "45° down 1,875 lbf",
+      "loads": [
+        "45° down 8.34 kN"
+      ]
+    },
+    {
+      "name": "Vertical 2,500 lbf",
+      "loads": [
+        "Vertical 11.12 kN"
+      ]
+    }
+  ],
+  "info": {
+    "copyright": "Copyright (c) 2026 Kutay Demir.",
+    "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+    "group": "Engineering",
+    "title": "Airplane bearing bracket",
+    "problem": "A steel bracket with four bolts holds a bearing above a base plate. In the challenge by GrabCAD and Alcoa the printed bracket with the highest strength for its weight won. Bearing, bolts and three loads are given.",
+    "loads": [
+      "Horizontal: 5.56 kN (1,250 lbf)",
+      "45° down: 8.34 kN (1,875 lbf)",
+      "Vertical down: 11.12 kN (2,500 lbf)",
+      "The four holes for No. 10-32 bolts are fixed"
+    ],
+    "design_variables": [
+      "Volume fraction 25% inside a wedge-shaped envelope (3 mm around the bearing and the bolt seats always stay)"
+    ],
+    "limits": [
+      "Minimum sum of the compliances of the three load cases",
+      "The challenge limit is a von Mises stress below 1000 MPa (15-5PH yield); check it with FEA on the recovered shape"
+    ],
+    "published": [
+      "The challenge names the winners, but not their mass"
+    ],
+    "result": [
+      "0.24 kg, converged after 44 iterations in less than a minute",
+      "Maximum displacement 0.02 mm"
+    ],
+    "simplifications": [
+      "The envelope of 92 x 39 x 61 mm with the bearing 47 mm above the base was drawn for this example; it is not the original STEP file",
+      "Bearing and bolts are replaced by a bearing load and fixed hole walls"
+    ],
+    "sources": [
+      {
+        "name": "Airplane bearing bracket challenge, GrabCAD and Alcoa",
+        "url": "https://grabcad.com/challenges/airplane-bearing-bracket-challenge"
+      }
+    ]
+  }
+}

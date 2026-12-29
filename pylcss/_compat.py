@@ -1,4 +1,4 @@
-"""Resolve legacy module names to the same canonical workspace modules."""
+"""Let old module names import the modules that replaced them."""
 import importlib
 import importlib.abc
 import importlib.util

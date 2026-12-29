@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Construction and combination of evaluated sample batches."""
+"""Create and combine evaluated samples."""
 
 from collections.abc import Sequence
 

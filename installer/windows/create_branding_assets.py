@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
-"""Create Windows installer artwork from the canonical PyLCSS application logo."""
+"""Create the images of the Windows installer from the PyLCSS logo."""
 
 from __future__ import annotations
 
@@ -49,8 +49,6 @@ def _create_wizard_image(logo: Image.Image, destination: Path) -> None:
             pixels[x, y] = color
 
     draw = ImageDraw.Draw(canvas, "RGBA")
-    # Clean minimalist design: no blobs, no outlines
-
     fitted_logo = _contain(logo, (350, 350))
     logo_x = (width - fitted_logo.width) // 2
     canvas.alpha_composite(fitted_logo, (logo_x, 155))
@@ -63,13 +61,13 @@ def _create_wizard_image(logo: Image.Image, destination: Path) -> None:
     title_x = (width - (title_box[2] - title_box[0])) // 2
     draw.text((title_x, 560), title, font=title_font, fill=WHITE)
 
-    subtitle = "ENGINEERING DESIGN PLATFORM"
+    subtitle = "CAE and MDAO"
     subtitle_box = draw.textbbox((0, 0), subtitle, font=subtitle_font)
     subtitle_x = (width - (subtitle_box[2] - subtitle_box[0])) // 2
     draw.text((subtitle_x, 647), subtitle, font=subtitle_font, fill=BLUE)
     draw.rounded_rectangle((116, 696, 364, 701), radius=2, fill=GREEN)
 
-    detail = "Model  •  Simulate  •  Optimize"
+    detail = "Simulation and design optimization"
     detail_box = draw.textbbox((0, 0), detail, font=detail_font)
     detail_x = (width - (detail_box[2] - detail_box[0])) // 2
     draw.text((detail_x, 738), detail, font=detail_font, fill=(100, 115, 135, 255))
@@ -87,8 +85,8 @@ def _create_small_image(logo: Image.Image, destination: Path) -> None:
 
 
 def _create_splash_image(logo: Image.Image, destination: Path) -> None:
-    """Create the compact borderless image shown while the GUI initializes."""
-    width, height = 520, 360
+    """Create the small borderless image shown while the application starts."""
+    width, height, gap = 520, 320, 14
     canvas = Image.new("RGBA", (width, height), NAVY_TOP)
     pixels = canvas.load()
     for y in range(height):
@@ -100,30 +98,18 @@ def _create_splash_image(logo: Image.Image, destination: Path) -> None:
         for x in range(width):
             pixels[x, y] = color
 
+    # The logo and the name together stand in the middle.
     fitted_logo = _contain(logo, (210, 210))
-    canvas.alpha_composite(
-        fitted_logo,
-        ((width - fitted_logo.width) // 2, 22),
-    )
-
     draw = ImageDraw.Draw(canvas, "RGBA")
-    title_font = _font("segoeuib.ttf", 46)
-    subtitle_font = _font("segoeui.ttf", 17)
-    title = "PyLCSS"
-    title_box = draw.textbbox((0, 0), title, font=title_font)
+    title, title_font = "PyLCSS", _font("segoeuib.ttf", 46)
+    left, top, right, bottom = draw.textbbox((0, 0), title, font=title_font)
+    logo_y = (height - fitted_logo.height - gap - (bottom - top)) // 2
+    canvas.alpha_composite(fitted_logo, ((width - fitted_logo.width) // 2, logo_y))
     draw.text(
-        ((width - (title_box[2] - title_box[0])) // 2, 238),
+        ((width - (right - left)) // 2 - left, logo_y + fitted_logo.height + gap - top),
         title,
         font=title_font,
         fill=WHITE,
-    )
-    subtitle = "ENGINEERING DESIGN PLATFORM"
-    subtitle_box = draw.textbbox((0, 0), subtitle, font=subtitle_font)
-    draw.text(
-        ((width - (subtitle_box[2] - subtitle_box[0])) // 2, 307),
-        subtitle,
-        font=subtitle_font,
-        fill=BLUE,
     )
     canvas.convert("RGB").save(destination, format="PNG", optimize=True)
 

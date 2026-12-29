@@ -1,0 +1,368 @@
+{
+  "_copyright": "Copyright (c) 2026 Kutay Demir.",
+  "_license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+  "_group": "Engineering",
+  "_title": "Blind flange: thickness and pressure rating",
+  "_problem": "Which flange thickness is safe at which pressure? The model runs the CalculiX study of the DN50 blind flange for each thickness and pressure and shows the range where the stress limit holds.",
+  "_loads": [
+    "Internal pressure 16 to 63 bar inside the gasket diameter",
+    "Gasket ring with three times the internal pressure",
+  "Bolt force in balance with both"
+  ],
+  "_design_variables": [
+    "H: flange thickness 8 to 20 mm",
+    "p_bar: internal pressure 16 to 63 bar"
+  ],
+  "_limits": [
+    "Von Mises stress at most 163 MPa (P245GH yield 245 MPa / 1.5)",
+    "Minimum mass"
+  ],
+  "_published": [
+    "EN 1092-1 gives 20 mm for DN50 PN40"
+  ],
+  "_result": [
+    "At 40 bar: 12 mm gives 155 MPa and 1.92 kg, 10 mm gives 222 MPa and fails",
+    "Stress grows in proportion to the pressure and falls with the square of the thickness. 8 mm is enough for 18 bar, 15 mm for 63 bar."
+  ],
+  "_simplifications": [
+    "Same model as the CAE example \"Blind flange DN50 PN40\": linear elastic, room temperature, constant gasket pressure",
+    "Each design is one CalculiX run of 2 to 5 seconds. Train a surrogate before the solution space and the sensitivity"
+  ],
+  "_sources": [
+    {
+      "name": "EN 1092-1 PN 40 flange dimensions",
+      "url": "https://www.savoypipinginc.com/material-data-sheet/en-1092-1-pn-40-dimension-weight-flanges.pdf"
+    }
+  ],
+  "product_name": "Blind flange pressure rating",
+  "systems": [
+    {
+      "name": "Blind flange",
+      "graph": {
+        "graph": {
+          "layout_direction": 0,
+          "acyclic": true,
+          "pipe_collision": false,
+          "pipe_slicing": true,
+          "pipe_style": 1,
+          "accept_connection_types": "{}",
+          "reject_connection_types": "{}"
+        },
+        "nodes": {
+          "0x1000000002": {
+            "type_": "com.pfd.input.InputNode",
+            "icon": null,
+            "name": "Flange thickness",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 205.0,
+            "height": 250.0,
+            "pos": [
+              0.0,
+              -80.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [],
+            "output_ports": [
+              {
+                "name": "H",
+                "multi_connection": true,
+                "display_name": true
+              }
+            ],
+            "custom": {
+              "var_name": "H",
+              "unit": "mm",
+              "min": "8",
+              "max": "20"
+            }
+          },
+          "0x1000000003": {
+            "type_": "com.pfd.input.InputNode",
+            "icon": null,
+            "name": "Internal pressure",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 205.0,
+            "height": 250.0,
+            "pos": [
+              0.0,
+              14.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [],
+            "output_ports": [
+              {
+                "name": "p_bar",
+                "multi_connection": true,
+                "display_name": true
+              }
+            ],
+            "custom": {
+              "var_name": "p_bar",
+              "unit": "bar",
+              "min": "16",
+              "max": "63"
+            }
+          },
+          "0x1000000004": {
+            "type_": "com.pfd.custom_block.CustomBlockNode",
+            "icon": null,
+            "name": "Blind Flange FEA",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 445.0,
+            "height": 420.0,
+            "pos": [
+              266.0,
+              -33.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [
+              {
+                "name": "H",
+                "multi_connection": false,
+                "display_name": true
+              },
+              {
+                "name": "p_bar",
+                "multi_connection": false,
+                "display_name": true
+              }
+            ],
+            "output_ports": [
+              {
+                "name": "max_stress",
+                "multi_connection": true,
+                "display_name": true
+              },
+              {
+                "name": "mass",
+                "multi_connection": true,
+                "display_name": true
+              }
+            ],
+            "custom": {
+              "func_name": "Blind_Flange",
+              "num_inputs": "2",
+              "num_outputs": "2",
+              "surrogate_controls": false,
+              "surrogate_model_path": "",
+              "use_surrogate": false,
+              "surrogate_status": "Not Trained",
+              "surrogate_train_trigger": 0.0,
+              "code_content": "# CalculiX run of the blind flange example. The gasket ring presses with three times the\n# internal pressure, and the bolts hold both. 1 bar is 0.1 MPa.\npressure = 0.1 * float(p_bar)\nbolt_force = 14080.0 * pressure           # N, 56.3 kN at 40 bar\nresult = cad.fea(\n    \"data/cad_environment/01_fea/01_blind_flange.study\",\n    _settings={\n        \"load:Internal pressure::pressure\": pressure,\n        \"load:Gasket reaction::pressure\": 3.0 * pressure,\n        \"load:Bolt force::force_z\": -bolt_force,\n    },\n    H=float(H),\n)\nmax_stress = float(result.max_stress)     # MPa\nmass = 1000.0 * float(result.mass)        # tonne to kg\n"
+            }
+          },
+          "0x1000000005": {
+            "type_": "com.pfd.output.OutputNode",
+            "icon": null,
+            "name": "Maximum stress",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 221.0,
+            "height": 332.0,
+            "pos": [
+              532.0,
+              -80.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [
+              {
+                "name": "max_stress",
+                "multi_connection": false,
+                "display_name": true
+              }
+            ],
+            "output_ports": [],
+            "custom": {
+              "var_name": "max_stress",
+              "unit": "MPa",
+              "req_min": "-inf",
+              "req_max": "163",
+              "minimize": false,
+              "maximize": false
+            }
+          },
+          "0x1000000006": {
+            "type_": "com.pfd.output.OutputNode",
+            "icon": null,
+            "name": "Mass",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 221.0,
+            "height": 332.0,
+            "pos": [
+              532.0,
+              14.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [
+              {
+                "name": "mass",
+                "multi_connection": false,
+                "display_name": true
+              }
+            ],
+            "output_ports": [],
+            "custom": {
+              "var_name": "mass",
+              "unit": "kg",
+              "req_min": "-inf",
+              "req_max": "inf",
+              "minimize": true,
+              "maximize": false
+            }
+          }
+        },
+        "connections": [
+          {
+            "out": [
+              "0x1000000002",
+              "H"
+            ],
+            "in": [
+              "0x1000000004",
+              "H"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000003",
+              "p_bar"
+            ],
+            "in": [
+              "0x1000000004",
+              "p_bar"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000004",
+              "max_stress"
+            ],
+            "in": [
+              "0x1000000005",
+              "max_stress"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000004",
+              "mass"
+            ],
+            "in": [
+              "0x1000000006",
+              "mass"
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

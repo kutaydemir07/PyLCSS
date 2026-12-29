@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
-"""OpenCourant-specific executable discovery and process supervision."""
+"""Find and run the programs of OpenCourant."""
 
 from __future__ import annotations
 
@@ -13,9 +13,16 @@ import re
 import shutil
 import tempfile
 import time
+from typing import Any
 
 from pylcss.cae.solver_backends.base import SolverBackendError
-from pylcss.cae.solver_backends.execution import _RUNS_ROOT, resolve_executable, run_process, tail
+from pylcss.cae.solver_backends.execution import (
+    _RUNS_ROOT,
+    resolve_executable,
+    run_in_progress,
+    run_process,
+    tail,
+)
 from pylcss.process_utils import windows_io_path
 
 
@@ -40,8 +47,8 @@ _CYCLE_TIME = re.compile(r"\bT=\s*([+\-\d.eEdD]+)")
 
 @contextmanager
 def native_run_directory(output_dir: Path, job_name: str):
-    """Keep Windows solver intermediates short and publish them to the run folder."""
-    # Reserve room for restart suffixes and temporary PID/hostname-based names.
+    """On Windows, run in a folder with a short path and move the files to the run folder afterwards."""
+    # Leave room for the endings that the solver adds to its file names.
     if os.name != "nt" or len(str(output_dir)) + len(job_name) + 32 <= 235:
         yield output_dir
         return
@@ -63,64 +70,57 @@ def native_run_directory(output_dir: Path, job_name: str):
 
     try:
         shutil.copytree(windows_io_path(output_dir), scratch, dirs_exist_ok=True)
-        yield scratch
+        with run_in_progress(windows_io_path(output_dir)):
+            yield scratch
     finally:
         try:
             shutil.copytree(scratch, windows_io_path(output_dir), dirs_exist_ok=True)
         except OSError as exc:
             raise SolverBackendError(
-                f"Could not copy OpenCourant artifacts to {output_dir}. The files are in {scratch}: {exc}"
+                f"Could not copy the OpenCourant files to {output_dir}. The files are in {scratch}: {exc}"
             ) from exc
         if scratch.parent == root:
             shutil.rmtree(scratch, ignore_errors=True)
 
 
-def read_courant_diagnostics(
-    work_dir: Path,
-    job_name: str,
-) -> dict[str, object]:
-    """Read Starter/Engine termination and summary counts from OUT files."""
+# Warnings that say nothing about the study, by their number:
+#   506        The Starter sets the stiffness of a spot weld to that of its force curve.
+#   343, 1167  Nodes are closer than the thickness of the sheets, as at flanges that touch. The contact
+#              takes the given distance as the start, and PyLCSS itself warns about parts that overlap.
+_EXPECTED_WARNINGS = frozenset({343, 506, 1167})
+_WARNING = re.compile(r"^WARNING ID :\s*(\d+)\s*\n\**\s*(?:WARNING:\s*)?(\S.*)$", re.MULTILINE)
+_ERROR_COUNT = re.compile(r"^\s*(\d+)\s+ERROR\(S\)\s*$", re.MULTILINE)
+# Warning 312 names every pair of conditions that acts on the same node.
+_KINEMATIC_WARNING = 312
+_KINEMATIC_PAIR = re.compile(r"KINEMATIC CONDITIONS BETWEEN:\s*\n\s*(\S.*?)\s*\n\s*(\S.*?)\s*\n")
+_SUPPORT_AND_WALL = {"BOUNDARY CONDITION", "RIGID WALL"}
 
-    def stage(path: Path) -> dict[str, object]:
-        io_path = windows_io_path(path)
-        if not io_path.is_file():
-            return {
-                "path": str(path),
-                "available": False,
-                "normal_termination": False,
-                "error_count": None,
-                "warning_count": None,
-            }
-        text = io_path.read_text(encoding="utf-8", errors="replace")
-        errors = re.findall(r"(?mi)^\s*(\d+)\s+ERROR\(S\)\s*$", text)
-        warnings = re.findall(r"(?mi)^\s*(\d+)\s+WARNING\(S\)\s*$", text)
-        # A Starter with warnings ends "TERMINATION WITH WARNING": a normal end
-        # whose warnings the summary counts.
-        upper = text.upper()
-        normal_termination = "NORMAL TERMINATION" in upper or "TERMINATION WITH WARNING" in upper
-        return {
-            "path": str(path.resolve()),
-            "available": True,
-            "normal_termination": normal_termination,
-            "error_count": (
-                int(errors[-1]) if errors else 0 if normal_termination else None
-            ),
-            "warning_count": (
-                int(warnings[-1]) if warnings else 0 if normal_termination else None
-            ),
-        }
 
+def _listing_messages(listing: Path) -> dict[str, Any]:
+    text = windows_io_path(listing).read_text(encoding="utf-8", errors="replace")
+    warnings = {int(number): title.strip() for number, title in _WARNING.findall(text) if int(number) not in _EXPECTED_WARNINGS}
+    if all({first, second} == _SUPPORT_AND_WALL for first, second in _KINEMATIC_PAIR.findall(text)):
+        # A symmetry plane and the wall hold different directions of a node.
+        warnings.pop(_KINEMATIC_WARNING, None)
+    errors = _ERROR_COUNT.findall(text)
     return {
-        "starter": stage(work_dir / f"{job_name}_0000.out"),
-        "engine": stage(work_dir / f"{job_name}_0001.out"),
+        "errors": int(errors[-1]) if errors else 0,
+        "warnings": list(warnings.values()),
+        "finished": "NORMAL TERMINATION" in text or "TERMINATION WITH WARNING" in text,
     }
+
+
+def read_solver_messages(work_dir: Path, job_name: str) -> dict[str, dict[str, Any]]:
+    """Errors, unexpected warnings and the end of the Starter and of the Engine, from their listings."""
+    return {name: _listing_messages(work_dir / f"{job_name}_{number}.out")
+            for name, number in (("starter", "0000"), ("engine", "0001"))}
 
 
 def resolve_opencourant_executables(
     starter_override: str | None,
     engine_override: str | None,
 ) -> tuple[str | None, str | None]:
-    """Resolve the Starter and Engine binaries using the shared policy."""
+    """Find the Starter and Engine programs."""
     starter = resolve_executable(
         starter_override,
         env_vars=(
@@ -140,26 +140,8 @@ def resolve_opencourant_executables(
     return starter, engine
 
 
-def stage_file(source: Path, work_dir: Path) -> Path:
-    """Copy a deck into the run directory without overwriting itself."""
-    destination = work_dir / source.name
-    try:
-        already_staged = destination.resolve() == source.resolve()
-    except OSError:
-        already_staged = False
-    if already_staged:
-        return destination
-    try:
-        shutil.copy2(windows_io_path(source), windows_io_path(destination))
-    except OSError as exc:
-        raise SolverBackendError(
-            f"Could not stage OpenCourant deck {source} in {work_dir}: {exc}"
-        ) from exc
-    return destination
-
-
 def _runtime_environment(binary_path: str) -> tuple[list[str], dict[str, str]]:
-    """Return paths required by an official OpenCourant installation."""
+    """Return the environment variables that an OpenCourant installation needs."""
     binary = Path(binary_path).resolve()
     extra_paths = [str(binary.parent)]
     root = next(
@@ -184,6 +166,12 @@ def _runtime_environment(binary_path: str) -> tuple[list[str], dict[str, str]]:
 
     environment: dict[str, str] = {}
     environment["OPENCOURANT_PATH"] = str(root)
+    if platform == "linux64":
+        # Linux looks for shared libraries here, not on PATH.
+        inherited = os.environ.get("LD_LIBRARY_PATH")
+        environment["LD_LIBRARY_PATH"] = os.pathsep.join(
+            [*extra_paths[1:], *([inherited] if inherited else [])]
+        )
     if "KMP_STACKSIZE" not in os.environ:
         environment["KMP_STACKSIZE"] = "400m"
 
@@ -247,14 +235,13 @@ def _run_stage(
     cancel_callback: Callable[[], bool] | None,
     job_name: str,
     stage: str,
-    failure_subject: str,
     thread_count: int | None = None,
     on_cycle: Callable[[str], None] | None = None,
 ) -> str:
     extra_paths, extra_environment = _runtime_environment(executable)
     if thread_count is not None:
         # Keep the OpenMP/BLAS runtimes aligned with the requested SMP width.
-        # A machine-wide OMP_NUM_THREADS must not expand this solver's pool.
+        # OMP_NUM_THREADS of the computer must not raise it.
         extra_environment.update(
             {
                 "OMP_NUM_THREADS": str(thread_count),
@@ -292,7 +279,7 @@ def _run_stage(
         stage,
     )
     raise SolverBackendError(
-        f"OpenCourant {stage} failed{failure_subject}. Last solver output:\n"
+        f"OpenCourant {stage} failed. Last solver output:\n"
         + (output or "(stdout was empty)\n")
         + "\n"
         + context
@@ -307,7 +294,6 @@ def run_starter(
     timeout_s: float,
     cancel_callback: Callable[[], bool] | None,
     job_name: str,
-    user_supplied: bool,
 ) -> str:
     """Run Starter in the single SPMD domain required by the bundled Engine."""
     return _run_stage(
@@ -319,12 +305,11 @@ def run_starter(
         cancel_callback=cancel_callback,
         job_name=job_name,
         stage="Starter",
-        failure_subject=" on the user-supplied deck" if user_supplied else "",
         thread_count=1,
     )
 
 
-# Minimum elements per SMP thread.  Explicit dynamics synchronises every
+# Minimum elements per SMP thread.  Explicit dynamics synchronizes every
 # thread on every cycle, so a thread that owns too few elements spends more
 # time at the barrier than integrating.  Measured on the 3394-shell crashbox
 # (0.5 ms, identical deck and I/O, 22 logical CPUs), wall time was:
@@ -333,18 +318,16 @@ def run_starter(
 #     8 threads 3.7 s | 16 threads 7.6 s | 22 threads 24.7 s
 #
 # The 26,520-shell example also ran its first 2 ms in 11.7 s with four
-# threads versus 15.9 s with 22. Keep the element-based rule for tiny models,
-# with a conservative ceiling until an operator explicitly tunes their model.
+# threads versus 15.9 s with 22. So the number follows the elements of small models and is at most
+# four unless the user sets another one.
 _MIN_ELEMENTS_PER_SMP_THREAD = 800
 _DEFAULT_MAX_SMP_THREADS = 4
 
 
-def _engine_thread_count(element_count: int | None) -> int:
+def _engine_thread_count(element_count: int) -> int:
     """Choose an SMP width that keeps enough work on each thread.
 
-    Default to at most four threads, including for user-supplied decks with
-    unknown model size. ``PYLCSS_OPENCOURANT_THREADS`` overrides this limit
-    for operators who have profiled their own models.
+    At most four, or the number in the environment variable ``PYLCSS_OPENCOURANT_THREADS``.
     """
     logical_cpus = max(1, os.cpu_count() or 1)
     override = str(os.environ.get("PYLCSS_OPENCOURANT_THREADS") or "").strip()
@@ -362,9 +345,7 @@ def _engine_thread_count(element_count: int | None) -> int:
                 "Ignoring PYLCSS_OPENCOURANT_THREADS=%d; must be >= 1.", requested
             )
     default_limit = min(logical_cpus, _DEFAULT_MAX_SMP_THREADS)
-    if element_count is None or element_count <= 0:
-        return default_limit
-    affordable = int(element_count) // _MIN_ELEMENTS_PER_SMP_THREAD
+    affordable = element_count // _MIN_ELEMENTS_PER_SMP_THREAD
     return max(1, min(default_limit, affordable))
 
 
@@ -376,17 +357,16 @@ def run_engine(
     timeout_s: float,
     cancel_callback: Callable[[], bool] | None,
     job_name: str,
-    user_supplied: bool,
-    element_count: int | None = None,
+    element_count: int,
     on_time: Callable[[float], None] | None = None,
 ) -> str:
     """Run Engine with an SMP width matched to the model size."""
     thread_count = _engine_thread_count(element_count)
     logger.info(
-        "OpenCourant Engine: using %d SMP thread(s) for %s element(s) "
+        "OpenCourant Engine: using %d SMP thread(s) for %d element(s) "
         "on %d logical CPU(s)",
         thread_count,
-        element_count if element_count else "an unknown number of",
+        element_count,
         max(1, os.cpu_count() or 1),
     )
 
@@ -404,7 +384,6 @@ def run_engine(
         cancel_callback=cancel_callback,
         job_name=job_name,
         stage="Engine",
-        failure_subject=" on the user-supplied deck" if user_supplied else "",
         thread_count=thread_count,
         on_cycle=report_cycle if on_time is not None else None,
     )

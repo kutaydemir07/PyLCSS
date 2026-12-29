@@ -23,7 +23,7 @@ from pylcss.process_utils import headless_subprocess_kwargs
 logger = logging.getLogger(__name__)
 
 
-# Resolve every alias before changing cells; failed requests must not be saved.
+# Find all names first, so that nothing is saved if one is wrong.
 _SCRIPT = """\
 import sys
 
@@ -82,7 +82,7 @@ def write_parameters_to_fcstd(
     """Push ``params`` into the spreadsheet of ``fcstd_path`` + save.
 
     Returns False for invalid inputs, missing/ambiguous aliases, or execution
-    failure. Callers must not use stale geometry after a failed update.
+    failure. After a failed update the old geometry must not be used.
     """
     if not params:
         return True
@@ -109,19 +109,18 @@ def write_parameters_to_fcstd(
     cmd = freecad_console_command()
     if not cmd:
         logger.warning(
-            "FreeCADCmd not found -- cannot push parameters to %s. "
+            "FreeCADCmd was not found, so the parameters cannot be written to %s. "
             "Run scripts/install_solvers.py --only freecad.",
             fcstd_path.name,
         )
         return False
 
-    # FreeCADCmd loads Init.py (not the GUI-only InitGui.py). Ensure the Mod is
-    # installed here as well as in the GUI launcher so headless optimization
-    # always refreshes the sibling BREP and sidecar.
-    from pylcss.cae.design_studio.freecad_bridge.mod_installer import install_pylcss_mod
+    # FreeCADCmd loads Init.py, so the macro must be installed here too; it writes the BREP and JSON files.
+    from pylcss.cae.design_studio.freecad_bridge.mod_installer import pylcss_mod_arguments
 
-    if not install_pylcss_mod():
-        logger.warning("PyLCSS FreeCAD auto-export Mod could not be installed.")
+    mod_arguments = pylcss_mod_arguments()
+    if not mod_arguments:
+        logger.warning("The FreeCAD Mod of PyLCSS could not be installed.")
         return False
 
     script = _SCRIPT.format(
@@ -140,7 +139,7 @@ def write_parameters_to_fcstd(
             fh.write(script)
             script_path = fh.name
         proc = subprocess.run(
-            [*cmd, script_path],
+            [*cmd, *mod_arguments, script_path],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -150,7 +149,7 @@ def write_parameters_to_fcstd(
         )
         if proc.returncode != 0:
             logger.warning(
-                "FreeCADCmd param push rc=%s for %s\n  stderr: %s\n  stdout: %s",
+                "FreeCADCmd could not write the parameters (exit code %s, %s)\n  stderr: %s\n  stdout: %s",
                 proc.returncode,
                 fcstd_path.name,
                 (proc.stderr or "").strip()[:300],
@@ -158,20 +157,20 @@ def write_parameters_to_fcstd(
             )
             return False
         logger.debug(
-            "FreeCADCmd param push ok for %s: %s",
+            "FreeCADCmd wrote the parameters of %s: %s",
             fcstd_path.name,
             (proc.stdout or "").strip()[:200],
         )
         return True
     except subprocess.TimeoutExpired:
         logger.warning(
-            "FreeCADCmd param push timed out after %.1fs for %s",
+            "FreeCADCmd took longer than %.1f s to write the parameters of %s",
             timeout_s,
             fcstd_path.name,
         )
         return False
     except Exception as exc:
-        logger.warning("FreeCADCmd param push raised: %s", exc)
+        logger.warning("FreeCADCmd error while writing parameters: %s", exc)
         return False
     finally:
         if script_path:

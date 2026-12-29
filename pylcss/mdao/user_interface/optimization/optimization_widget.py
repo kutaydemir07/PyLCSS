@@ -1,647 +1,396 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE.
-"""Main optimization workflow widget."""
+"""The Optimization page."""
 
 from __future__ import annotations
 
+import copy
 import logging
-import os
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 from PySide6 import QtCore, QtWidgets
 
-from pylcss.mdao.optimization.configuration import (
-    parse_feasibility_tolerance,
-    validate_algorithm_settings,
-)
-from pylcss.mdao.optimization.evaluator import default_initial_value
+from pylcss.mdao.optimization import OptimizationResult, Problem
+from pylcss.mdao.optimization.methods import check_method
 from pylcss.mdao.problem import DesignProblem
-from pylcss.mdao.system_modeling.model import load_source_function
-from pylcss.user_interface.common.empty_state import EmptyStateOverlay
-from pylcss.user_interface.common.ui_kit import CollapsibleSection
-
-from .components import (
-    FEASIBILITY_TOL,
-    OptimizationPlotsWidget,
-    SolverSettingsWidget,
+from pylcss.mdao.system_modeling.surrogate_block import can_run_real_functions
+from pylcss.mdao.user_interface.run_control import (
+    MODEL_NOT_STARTED,
+    RunControl,
+    StepStatus,
 )
-from .workers import OptimizationWorker
+from pylcss.project.records import read_record, write_record
+from pylcss.translation import english, tr, tr_message
+from pylcss.user_interface.common.ui_kit import PageTabs
+from pylcss.user_interface.report import ask_pdf_path, save_pdf
+
+from .objective_rows import is_objective
+from .outcome import outcome, short_result
+from .problem_view import ProblemView
+from .progress_view import ProgressView
+from .report import optimization_report
+from .results_view import ResultsView
+from .run_record import RunSnapshot, limits_of, read_result, stored_result
+from .settings_panel import SettingsPanel
+from .stored_setup import carry_over, read_setup, same_names, setup_data, write_setup
+from .worker import OptimizationWorker
 
 logger = logging.getLogger(__name__)
 
-__all__ = [
-    "OptimizationPlotsWidget",
-    "OptimizationWidget",
-    "SolverSettingsWidget",
-]
+__all__ = ["OptimizationWidget"]
+
+NO_OBJECTIVE_TEXT = tr("Choose a quantity of interest to minimize or maximize.")
+_RESULT_FILE = "optimization_result.npz"
+_COUNT_INTERVAL = 200  # milliseconds
 
 
 class OptimizationWidget(QtWidgets.QWidget):
-    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.problem = None
-        self.worker = None
-        self.models = []
-        self.objectives = []
-        self.constraints = []
-        self.feasibility_tolerance = FEASIBILITY_TOL
-        self.system_code = None
+    """Search for the best design; ``settings_panel`` holds the controls.
+
+    ``surrogates_improved`` carries the surrogates that learned from designs checked
+    with the original functions, by the file name their blocks hold.
+    """
+
+    surrogates_improved = QtCore.Signal(dict)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.problem: DesignProblem | None = None
+        self.objectives: list[dict[str, Any]] = []
+        self.constraints: list[dict[str, Any]] = []
+        self.run: RunSnapshot | None = None  # of the result on display
+        self.worker: OptimizationWorker | None = None
+        self._has_real_functions = False
         self._stopping = False
+        self._counted = 0  # evaluations that the line of progress says
+        self._counter = QtCore.QTimer(self, interval=_COUNT_INTERVAL)
+        self._counter.timeout.connect(self._show_evaluations)
 
-        self.init_ui()
-
-    _STOP_QSS = (
-        "QPushButton { background: transparent; color: #cf222e;"
-        " border: 1px solid #cf222e; border-radius: 4px; padding: 8px; font-weight: bold; }"
-        " QPushButton:hover { background: rgba(207, 34, 46, 25); }"
-        " QPushButton:disabled { color: rgba(128, 128, 128, 160);"
-        " border-color: rgba(128, 128, 128, 140); }"
-    )
-
-    def init_ui(self):
-        main_layout = QtWidgets.QHBoxLayout(self)
-        self.splitter = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
-        main_layout.addWidget(self.splitter)
-
-        # --- LEFT PANEL: setup steps + pinned run area ---
-        left_widget = QtWidgets.QWidget()
-        left_widget.setMinimumWidth(380)
-        left_layout = QtWidgets.QVBoxLayout(left_widget)
-        left_layout.setContentsMargins(0, 0, 0, 0)
-        left_layout.setSpacing(4)
-
-        scroll = QtWidgets.QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
-        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
-        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
-        steps = QtWidgets.QWidget()
-        steps_layout = QtWidgets.QVBoxLayout(steps)
-        steps_layout.setContentsMargins(6, 6, 6, 6)
-        steps_layout.setSpacing(8)
-        scroll.setWidget(steps)
-        left_layout.addWidget(scroll, 1)
-
-        # 1. Model and algorithm
-        self.sec_setup = CollapsibleSection("1  Model & algorithm")
-        self.settings_widget = SolverSettingsWidget()
-        self.settings_widget.system_changed.connect(self.load_selected_system)
-        self.settings_widget.method_changed.connect(self._on_method_changed)
-        self.sec_setup.body_layout.addWidget(self.settings_widget)
-
-        # 2. Objectives
-        self.sec_objectives = CollapsibleSection("2  Objectives")
-        self.table_objectives = QtWidgets.QTableWidget(0, 4)
-        self.table_objectives.setHorizontalHeaderLabels(
-            ["Name", "Type", "Weight", "Scale"]
+        self.control = RunControl(
+            self,
+            tr("Run optimization"),
+            tr("Search for the best design that meets the constraints"),
+            self.start_optimization,
+            self.stop_optimization,
         )
-        self.table_objectives.setToolTip(
-            "Weights express preference. Reference Scale removes unit magnitude "
-            "from scalar optimization; leave Auto to freeze the initial response."
+        self.problem_view = ProblemView()
+        self.progress_view = ProgressView()
+        self.results = ResultsView()
+        self.results.report_requested.connect(self._export_report)
+        self.results.design_chosen.connect(self._keep_design)
+        self.tabs = PageTabs()
+        self.tabs.addTab(self.problem_view, tr("Problem"))
+        self.tabs.addTab(self.progress_view, tr("Progress"))
+        self.tabs.addTab(self.results, tr("Results"))
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(14, 10, 14, 10)
+        layout.addWidget(self.tabs)
+        self.tabs.currentChanged.connect(self._show_best_so_far)
+        self._latest: dict[str, Any] | None = None  # report of a run that goes on
+
+        self.settings_panel = SettingsPanel()
+        self.settings_panel.objectives_edited.connect(self.refresh_result_state)
+        self.settings_panel.settings_changed.connect(self._refresh)
+        self._refresh()
+
+    def show_theme(self) -> None:
+        """Write the texts with colors of their own again."""
+        self.problem_view.show_theme()
+        self.results.table.show_theme()
+
+    # -- problem -------------------------------------------------------------------
+    def set_problem(self, problem: DesignProblem | None) -> None:
+        """Show ``problem``, which other pages may share and edit; ``None`` clears.
+
+        Calling this again keeps the weights, the scales, and the last result as long as
+        the variables and outputs have the same names.
+        """
+        previous, self.problem = self.problem, problem
+        self._has_real_functions = problem is not None and can_run_real_functions(
+            problem.system_code
         )
-        self.table_objectives.horizontalHeader().setSectionResizeMode(
-            QtWidgets.QHeaderView.Stretch
-        )
-        self.table_objectives.verticalHeader().setVisible(False)
-        self.table_objectives.setMinimumHeight(150)
-        self.table_objectives.itemChanged.connect(self.on_objective_weight_changed)
-        self.sec_objectives.body_layout.addWidget(self.table_objectives)
-        self._objectives_empty = EmptyStateOverlay(
-            self.table_objectives.viewport(),
-            "No objectives defined.\nMark an output as minimize or maximize in Modeling.",
-            lambda: self.table_objectives.rowCount() == 0,
-        )
+        self.settings_panel.set_problem(problem, has_surrogates=self._has_real_functions)
+        if previous is None or problem is None or not same_names(previous, problem):
+            if self.worker is None:
+                self._forget_result()
+        elif previous is not problem:
+            carry_over(previous, problem)
+        self.refresh_result_state()
 
-        # 3. Starting point (optional, so it starts collapsed)
-        self.sec_start = CollapsibleSection("3  Starting point")
-        self.combo_start = QtWidgets.QComboBox()
-        self.combo_start.addItem("Automatic (centre of bounds)", "default")
-        self.combo_start.addItem("Current values (last result)", "current")
-        self.combo_start.setToolTip(
-            "Where the solver starts.\n"
-            "- Automatic: the centre of each variable's bounds.\n"
-            "- Current values: the values now in the model, which after a run are the last result."
-        )
-        self.combo_start.currentIndexChanged.connect(self._refresh_steps)
-        self.sec_start.body_layout.addWidget(self.combo_start)
-        self.sec_start.set_expanded(False)
-
-        self.sec_objectives.body.setSizePolicy(
-            QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Expanding
-        )
-        for section in (self.sec_setup, self.sec_objectives, self.sec_start):
-            steps_layout.addWidget(section, 1 if section is self.sec_objectives else 0)
-        steps_layout.addStretch()
-
-        # Pinned run area
-        run_area = QtWidgets.QWidget()
-        run_layout = QtWidgets.QVBoxLayout(run_area)
-        run_layout.setContentsMargins(6, 2, 6, 6)
-        run_layout.setSpacing(6)
-
-        self.lbl_run_hint = QtWidgets.QLabel()
-        self.lbl_run_hint.setWordWrap(True)
-        self.lbl_run_hint.setStyleSheet("color: gray; font-style: italic;")
-        run_layout.addWidget(self.lbl_run_hint)
-
-        btn_layout = QtWidgets.QHBoxLayout()
-        self.btn_run = QtWidgets.QPushButton("Run Optimization")
-        self.btn_run.setStyleSheet("font-weight: bold; padding: 8px;")
-        self.btn_run.clicked.connect(self.start_optimization)
-        self.btn_stop = QtWidgets.QPushButton("Stop")
-        self.btn_stop.setStyleSheet(self._STOP_QSS)
-        self.btn_stop.clicked.connect(self.stop_optimization)
-        btn_layout.addWidget(self.btn_run, 1)
-        btn_layout.addWidget(self.btn_stop)
-        run_layout.addLayout(btn_layout)
-
-        self.progress_bar = QtWidgets.QProgressBar()
-        run_layout.addWidget(self.progress_bar)
-        self.lbl_status = QtWidgets.QLabel("Status: Idle")
-        self.lbl_status.setWordWrap(True)
-        run_layout.addWidget(self.lbl_status)
-        left_layout.addWidget(run_area)
-
-        self.splitter.addWidget(left_widget)
-
-        # --- RIGHT PANEL (Formulation / Progress / Results) ---
-        self.plots_widget = OptimizationPlotsWidget()
-        self.splitter.addWidget(self.plots_widget)
-        self.splitter.setSizes([420, 800])
-        self._refresh_steps()
-
-    def _refresh_steps(self, *_args):
-        """Update step marks and summaries, then the run button state."""
-        if not hasattr(self, "sec_start"):
-            return
-        method = self.settings_widget.combo_method.currentText()
-        has_problem = self.problem is not None
-        has_objectives = bool(self.objectives)
-        self.sec_setup.set_state("done" if has_problem else "current")
-        self.sec_setup.set_summary(
-            f"{self.problem.name} \u00b7 {method}" if has_problem else "No model loaded"
-        )
-        self.sec_objectives.set_state(
-            "done" if has_objectives else ("current" if has_problem else "todo")
-        )
-        self.sec_objectives.set_summary(
-            f"{len(self.objectives)} objective(s): "
-            + ", ".join(o["name"] for o in self.objectives)
-            if has_objectives
-            else "No objectives defined"
-        )
-        self.sec_start.set_state("done")
-        self.sec_start.set_summary(self.combo_start.currentText())
-        self._refresh_run_state()
-
-    def _refresh_run_state(self):
-        """Enable Run only when it can work, say why not, and show Stop only while running."""
-        running = self.worker is not None and self.worker.isRunning()
-        method = self.settings_widget.combo_method.currentText()
-        reason = ""
-        if self.problem is None:
-            reason = "Load a system model first."
-        elif not self.objectives:
-            reason = "Define at least one objective to run."
-        elif method == "NSGA-II" and len(self.objectives) < 2:
-            reason = "NSGA-II needs at least two objectives."
-        self.btn_run.setEnabled(not running and not reason)
-        self.lbl_run_hint.setText(reason)
-        self.lbl_run_hint.setVisible(bool(reason) and not running)
-        self.btn_stop.setVisible(running)
-        self.btn_stop.setEnabled(running and not self._stopping)
-        self.progress_bar.setVisible(running)
-
-    def _on_progress(self, data):
-        self.plots_widget.update_data(data)
-        try:
-            self.lbl_status.setText(
-                f"Iteration {int(data.get('iteration', 0))} \u00b7 "
-                f"cost {float(data['cost']):.4g} \u00b7 "
-                f"max violation {float(data['violation']):.2g}"
-            )
-        except (KeyError, TypeError, ValueError):
-            self.lbl_status.setText("Optimizing...")
-
-    def _on_method_changed(self, method):
-        """Keep objective controls honest for scalar versus Pareto solvers."""
-        pareto = str(method) == "NSGA-II"
-        self.table_objectives.setHorizontalHeaderLabels(
-            (
-                ["Name", "Type", "Weight (scalar only)", "Scale (scalar only)"]
-                if pareto
-                else ["Name", "Type", "Weight", "Scale"]
-            )
-        )
-        self.table_objectives.setToolTip(
-            (
-                "NSGA-II retains every selected objective using Pareto "
-                "dominance. Scalar weights and reference scales are ignored."
-                if pareto
-                else "Weights express preference. Reference Scale removes unit "
-                "magnitude from scalar optimization; leave Auto to freeze "
-                "the initial response."
-            )
-        )
-        for row in range(self.table_objectives.rowCount()):
-            for column in (2, 3):
-                item = self.table_objectives.item(row, column)
-                if item is None:
-                    continue
-                flags = item.flags()
-                if pareto:
-                    item.setFlags(flags & ~QtCore.Qt.ItemIsEditable)
-                    item.setToolTip("Ignored by NSGA-II Pareto dominance.")
-                else:
-                    item.setFlags(flags | QtCore.Qt.ItemIsEditable)
-                    item.setToolTip("")
-        self.plots_widget.optimization_method = str(method)
-        self.plots_widget.set_total_objective_visible(not pareto)
-        self.plots_widget._update_formulation_text()
-        self._refresh_steps()
-
-    def load_models(self, models):
-        self.models = models
-        self.settings_widget.system_combo.clear()
-        for m in models:
-            name = m.name if hasattr(m, "name") else m["name"]
-            self.settings_widget.system_combo.addItem(name)
-        if models:
-            self.load_selected_system()
-
-    def load_selected_system(self):
-        idx = self.settings_widget.system_combo.currentIndex()
-        if idx < 0 or idx >= len(self.models):
-            return
-
-        m = self.models[idx]
-        if hasattr(m, "name"):
-            self.load_model_from_system_model(m)
-        else:
-            self.load_model(m["code"], m["inputs"], m["outputs"])
-
-    def load_model(self, code, inputs, outputs):
-        try:
-            # Reusing original parsing logic
-            self.system_code = code
-            system_function = load_source_function(code)
-
-            self.problem = DesignProblem("Optimization_Model", sample_size=3000)
-            self.problem.set_system_model(system_function)
-
-            for inp in inputs:
-                self.problem.add_design_variable(
-                    inp["name"],
-                    inp.get("unit", "-"),
-                    self._parse_float(inp["min"]),
-                    self._parse_float(inp["max"]),
-                )
-            for out in outputs:
-                self.problem.add_quantity_of_interest(
-                    out["name"],
-                    out.get("unit", "-"),
-                    self._parse_float(out["req_min"]),
-                    self._parse_float(out["req_max"]),
-                    minimize=out.get("minimize", False),
-                    maximize=out.get("maximize", False),
-                )
-            self.set_problem(self.problem)
-        except Exception as e:
-            self.lbl_status.setText(f"Error loading model: {str(e)}")
-            logger.error(f"Model load error: {e}", exc_info=True)
-
-    def load_model_from_system_model(self, system_model):
-        try:
-            self.system_code = system_model.source_code
-            self.problem = DesignProblem(system_model.name, sample_size=3000)
-            self.problem.set_system_model(system_model.system_function)
-            for inp in system_model.inputs:
-                self.problem.add_design_variable(
-                    inp["name"],
-                    inp.get("unit", "-"),
-                    self._parse_float(inp["min"]),
-                    self._parse_float(inp["max"]),
-                )
-            for out in system_model.outputs:
-                self.problem.add_quantity_of_interest(
-                    out["name"],
-                    out.get("unit", "-"),
-                    self._parse_float(out["req_min"]),
-                    self._parse_float(out["req_max"]),
-                    minimize=out.get("minimize", False),
-                    maximize=out.get("maximize", False),
-                )
-            self.set_problem(self.problem)
-        except Exception as exc:
-            self.problem = None
-            self.lbl_status.setText(f"Error loading model: {exc}")
-            logger.error("Model load error: %s", exc, exc_info=True)
-
-    def set_problem(self, problem):
-        self.problem = problem
-        self.objectives = [
-            q
-            for q in problem.quantities_of_interest
-            if q.get("minimize") or q.get("maximize")
-        ]
+    def refresh_result_state(self) -> None:
+        """Follow edits of the shared problem and mark a result they outdated."""
+        outputs = self.problem.quantities_of_interest if self.problem else []
+        self.objectives = [item for item in outputs if is_objective(item)]
+        # An objective with a limit is improved only as far as the limit allows.
         self.constraints = [
-            q
-            for q in problem.quantities_of_interest
-            if not (q.get("minimize") or q.get("maximize"))
+            item
+            for item in outputs
+            if not is_objective(item) or np.isfinite(limits_of(item)).any()
         ]
+        if self.run is not None and self.problem is not None:
+            self.results.set_outdated(self.run.key != self._run_key(self.run.pareto))
+        self.settings_panel.refresh(self.problem)
+        self._refresh()
 
-        # Populate UI components
-        self._populate_objectives_table()
-        self.plots_widget.set_problem(problem, self.objectives, self.constraints)
-        self.lbl_status.setText(f"Loaded: {problem.name}")
-        self._refresh_steps()
-
-    def _populate_objectives_table(self):
-        self.table_objectives.blockSignals(True)
-        self.table_objectives.setRowCount(len(self.objectives))
-        for i, obj in enumerate(self.objectives):
-            self.table_objectives.setItem(i, 0, QtWidgets.QTableWidgetItem(obj["name"]))
-            type_str = "Min" if obj.get("minimize") else "Max"
-            self.table_objectives.setItem(i, 1, QtWidgets.QTableWidgetItem(type_str))
-            self.table_objectives.setItem(
-                i, 2, QtWidgets.QTableWidgetItem(str(obj.get("weight", 1.0)))
-            )
-            scale = obj.get("scale")
-            self.table_objectives.setItem(
-                i,
-                3,
-                QtWidgets.QTableWidgetItem(
-                    "Auto" if scale in (None, "") else str(scale)
-                ),
-            )
-        self.table_objectives.blockSignals(False)
-        self._on_method_changed(self.settings_widget.combo_method.currentText())
-
-    def on_objective_weight_changed(self, item):
-        if item.column() not in (2, 3):
-            return
-        try:
-            if item.column() == 2:
-                val = float(item.text())
-                if not np.isfinite(val) or val < 0:
-                    raise ValueError
-                self.objectives[item.row()]["weight"] = val
-            else:
-                text = item.text().strip()
-                if not text or text.lower() == "auto":
-                    self.objectives[item.row()].pop("scale", None)
-                else:
-                    val = float(text)
-                    if not np.isfinite(val) or val <= 0:
-                        raise ValueError
-                    self.objectives[item.row()]["scale"] = val
-            self.plots_widget._update_formulation_text()  # Update formulation display
-        except ValueError:
-            self.table_objectives.blockSignals(True)
-            if item.column() == 2:
-                item.setText(str(self.objectives[item.row()].get("weight", 1.0)))
-            else:
-                scale = self.objectives[item.row()].get("scale")
-                item.setText("Auto" if scale is None else str(scale))
-            self.table_objectives.blockSignals(False)
-
-    def start_optimization(self):
-        if not self.problem:
-            return
-
-        if not self.objectives:
-            QtWidgets.QMessageBox.warning(
-                self, "No Objectives", "Please define at least one objective."
-            )
-            return
-
-        try:
-            solver_settings = self.settings_widget.get_config()
-            validate_algorithm_settings(
-                solver_settings, objective_count=len(self.objectives)
-            )
-        except (ValueError, TypeError, OverflowError) as exc:
-            QtWidgets.QMessageBox.warning(
-                self, "Invalid Optimization Settings", str(exc)
-            )
-            return
-
-        # Stop any existing optimization
-        if self.worker and self.worker.isRunning():
-            self.worker.stop()
-            if not self.worker.wait(250):
-                QtWidgets.QMessageBox.information(
-                    self,
-                    "Optimization Still Stopping",
-                    "The current optimization is still shutting down. Wait a moment and start again.",
-                )
-                return
-
-        # UI State
-        self._stopping = False
-        self.plots_widget.clear_plots()
-        self.plots_widget.reset_results()
-        self.progress_bar.setRange(0, 0)  # Indeterminate
-        self.lbl_status.setText("Optimizing...")
-
-        self.plots_widget.mark_running()
-        self.plots_widget.show_progress()
-
-        # Setup Data
-        x0 = []
-
-        use_current = self.combo_start.currentData() == "current"
-
-        scaling_enabled = (
-            bool(solver_settings.get("scaling", True))
-            or solver_settings.get("method") == "NSGA-II"
+    def _refresh(self) -> None:
+        """Show the problem as the solver gets it, and whether a run can start."""
+        self.problem_view.show_problem(
+            self.problem,
+            self.objectives,
+            self.constraints,
+            weighted=len(self.objectives) > 1 and not self.settings_panel.pareto,
         )
-        scaling_mode = str(solver_settings.get("scaling_mode", "auto"))
-        self.feasibility_tolerance = parse_feasibility_tolerance(solver_settings)
+        blocker, running = self._blocker(), self.worker is not None
+        self.control.set_blocker(blocker, needs_model=blocker == MODEL_NOT_STARTED)
+        self.settings_panel.set_running(running)
+        # The list of the objectives itself says that one has to be chosen.
+        said = running or blocker == NO_OBJECTIVE_TEXT
+        self.settings_panel.set_hint("" if said else self.control.hint)
 
-        for dv in self.problem.design_variables:
-            mn, mx = float(dv["min"]), float(dv["max"])
+    def _blocker(self) -> str:
+        """Why no run can start right now, or an empty string."""
+        if self.problem is None or self.problem.system_model is None:
+            return MODEL_NOT_STARTED
+        if self.worker is not None:
+            return tr("Running\u2026")
+        if not self.objectives:
+            return NO_OBJECTIVE_TEXT
+        try:
+            check_method(self.settings_panel.settings.method, self._engine_problem(self._snapshot()))
+        except ValueError as exc:
+            return tr_message(exc)
+        return ""
 
-            if use_current:
-                # Use current value, clamped to bounds
-                fallback = default_initial_value(
-                    mn,
-                    mx,
-                    scaling=scaling_enabled,
-                    scaling_mode=scaling_mode,
-                )
-                val = float(dv.get("value", fallback))
-                # basic clamping to ensure we don't start out of bounds (which crashes some solvers)
-                if np.isfinite(mn) and val < mn:
-                    val = mn
-                if np.isfinite(mx) and val > mx:
-                    val = mx
-                x0.append(val)
-            else:
-                x0.append(
-                    default_initial_value(
-                        mn,
-                        mx,
-                        scaling=scaling_enabled,
-                        scaling_mode=scaling_mode,
-                    )
-                )
+    def _run_key(self, pareto: bool) -> tuple[Any, ...]:
+        """Identify everything in the problem that changes a result."""
+        preferences = () if pareto else tuple(
+            (item.get("weight", 1.0), item.get("scale")) for item in self.objectives
+        )
+        return self.problem.fingerprint(), preferences
 
-        setup_data = {
-            "variables": self.problem.design_variables,
-            "objectives": self.objectives,
-            "constraints": self.constraints,
-            "x0": np.array(x0),
-            "parameters": {p["name"]: p["value"] for p in self.problem.parameters},
-        }
+    def _snapshot(self) -> RunSnapshot:
+        settings, objectives = self.settings_panel.settings, copy.deepcopy(self.objectives)
+        settings = replace(
+            settings,
+            check_real_functions=settings.check_real_functions and self._has_real_functions,
+        )
+        if self.settings_panel.pareto:  # does not know them, whatever another solver had
+            for item in objectives:
+                item.pop("weight", None)
+                item.pop("scale", None)
+        return RunSnapshot(
+            variables=copy.deepcopy(self.problem.design_variables),
+            objectives=objectives,
+            constraints=copy.deepcopy(self.constraints),
+            settings=settings.stored(),
+            key=self._run_key(self.settings_panel.pareto),
+        )
 
-        # Worker
+    def _engine_problem(self, run: RunSnapshot) -> Problem:
+        parameters = {item["name"]: item["value"] for item in self.problem.parameters}
+        return Problem.read(run.variables, run.objectives, run.constraints, parameters)
+
+    # -- run -----------------------------------------------------------------------
+    def step_status(self) -> StepStatus:
+        """What the step list says about this page."""
+        if self.worker is not None:
+            return StepStatus("running", tr("Running\u2026"))
+        if self.problem is not None and not self.objectives:
+            return StepStatus("todo", tr("No objective"))
+        text, tone = self.results.status
+        if not text:
+            return StepStatus("todo", tr("Not run yet"))
+        if self.results.outdated:
+            return StepStatus("attention", tr("Out of date, run again"))
+        if tone == "good":
+            return StepStatus("done", short_result(self.run, self.results.result))
+        return StepStatus("attention", text)
+
+    def start_optimization(self) -> None:
+        self.refresh_result_state()
+        if self._blocker():
+            return
+        settings, run = self.settings_panel.settings, self._snapshot()
+        self.run = run
+        self._stopping, self._counted = False, 0
         self.worker = OptimizationWorker(
-            self.problem.system_model, setup_data, solver_settings
+            self.problem.system_model,
+            self._engine_problem(run),
+            replace(settings, check_real_functions=run.settings["check_real_functions"]),
+            self.settings_panel.start.design(settings.scaling_mode),
         )
         self.worker.progress.connect(self._on_progress)
-        self.worker.finished.connect(self.on_finished)
-        self.worker.error.connect(self.on_error)
+        self.worker.status.connect(self._on_status)
+        self.worker.finished.connect(self._on_finished)
+        self.worker.error.connect(self._on_error)
+        self.results.begin(run)
+        self.progress_view.begin(run)
+        self.tabs.setCurrentWidget(self.progress_view)
         self.worker.start()
-        self._refresh_run_state()
+        self._counter.start()
+        self.control.report(tr("Starting\u2026"))
+        self._refresh()
 
-    def stop_optimization(self):
-        if self.worker and self.worker.isRunning():
+    def stop_optimization(self) -> None:
+        if self.worker is not None and not self._stopping:
             self.worker.stop()
-            # Keep the QThread referenced until its finished/error signal. A
-            # running QThread destroyed by the UI can terminate the process.
             self._stopping = True
-            self._refresh_run_state()
-            self.lbl_status.setText("Stopping at the next solver checkpoint…")
+            self._counter.stop()
+            self.control.stopping()
 
-    def on_finished(self, result):
-        was_stopping = self._stopping
-        self.worker = None
-        self._stopping = False
-        self.progress_bar.setRange(0, 100)
-        self.progress_bar.setValue(100)
-        self._refresh_run_state()
+    def _expected_evaluations(self) -> int | None:
+        """Only for solvers that use all evaluations they get."""
+        settings = self.run.settings
+        if settings["check_real_functions"]:
+            return None  # searches several times
+        if self.run.pareto:
+            return settings["nsga_popsize"] * (settings["nsga_generations"] + 1)
+        return settings["max_evaluations"] if self.run.method == "L-SHADE" else None
 
-        self.feasibility_tolerance = float(
-            getattr(result, "feasibility_tolerance", FEASIBILITY_TOL)
-        )
-        self.plots_widget.feasibility_tolerance = self.feasibility_tolerance
-        is_feasible = result.max_violation <= self.feasibility_tolerance
-        if was_stopping:
-            msg, color = "Cancelled", "#7f8c8d"
-        elif result.success and getattr(result, "converged", result.success):
-            msg, color = "Converged", "#27ae60"
-        elif result.success and is_feasible:
-            msg, color = "Not converged", "#b7791f"
+    def _show_evaluations(self) -> None:
+        count = self.worker.evaluations
+        if count == self._counted:
+            return  # a text about the original functions stays while they run
+        self._counted, expected = count, self._expected_evaluations()
+        if expected is None:
+            self.control.report(tr("{evaluations:,} evaluations", evaluations=count))
         else:
-            msg, color = "Failed", "#e74c3c"
+            self.control.report(
+                tr("{evaluations:,} of {maximum:,} evaluations",
+                   evaluations=count, maximum=expected),
+                count,
+                expected,
+            )
 
-        if result.max_violation > self.feasibility_tolerance:
-            msg += " · Constraints violated"
-            color = "#e74c3c"
+    def _on_status(self, text: str) -> None:
+        if not self._stopping:
+            self._counted = self.worker.evaluations
+            self.control.report(tr_message(text))
 
-        logger.info("Optimization finished: %s", result.message)
-        self.lbl_status.setText(msg)
-        self.plots_widget._set_result_status(msg, color)
+    def _on_progress(self, reports: list[dict[str, Any]]) -> None:
+        self.progress_view.add(reports)
+        self._latest = reports[-1]
+        self._show_best_so_far()
 
-        # Write the final solution into the Results tab and back to the model.
-        if result.x is not None:
-            self.plots_widget.set_results_final(result, msg, color)
-            self.plots_widget.show_results()
-            for i, val in enumerate(result.x):
-                self.problem.design_variables[i]["value"] = float(val)
+    def _show_best_so_far(self, _tab: int = 0) -> None:
+        if self._latest is not None and self.tabs.currentWidget() is self.results:
+            self.results.show_live(self._latest)
 
-    def on_error(self, msg):
+    def _release_worker(self) -> None:
+        # The result arrives just before the thread ends; Qt aborts the program
+        # when a running QThread is destroyed.
+        self._counter.stop()
+        self._latest = None
+        self.worker.wait()
         self.worker = None
         self._stopping = False
-        self._refresh_run_state()
-        self.lbl_status.setText("Failed")
-        self.plots_widget._set_result_status("Failed", "#e74c3c")
-        QtWidgets.QMessageBox.critical(self, "Error", msg)
+        self.control.finish()
 
-    # --- Utils ---
-    def _parse_float(self, val):
-        if isinstance(val, (int, float)):
-            return float(val)
-        if isinstance(val, str):
-            v = val.strip().lower()
-            if v in ("inf", "+inf"):
-                return float("inf")
-            if v == "-inf":
-                return float("-inf")
-            try:
-                return float(val)
-            except ValueError:
-                pass
-        return 0.0
+    def _on_finished(self, result: OptimizationResult) -> None:
+        status, improved = outcome(result, self._stopping), self.worker.improved_surrogates
+        self._release_worker()
+        logger.info("Optimization finished: %s %s", english(status[0]), result.message)
+        self._show_result(result, status)
+        if result.objectives:
+            self._keep_design()
+        self.refresh_result_state()
+        if improved:
+            self.surrogates_improved.emit(improved)
 
-    def save_to_folder(self, folder_path: str):
-        """
-        Saves the current optimization setup (variables, objectives, constraints, settings)
-        to a JSON file in the project folder.
-        """
-        data = {
-            "variables": self.problem.design_variables if self.problem else [],
-            "objectives": self.objectives,
-            "constraints": self.constraints,
-            "settings": self.settings_widget.get_config(),
-        }
+    def _on_error(self, message: str) -> None:
+        self.results.set_status(tr("The run failed"), "bad")
+        self._release_worker()
+        self.refresh_result_state()
+        QtWidgets.QMessageBox.critical(self, tr("Optimization failed"), tr_message(message))
 
-        file_path = os.path.join(folder_path, "optimization_setup.json")
-        from pylcss.io_manager.project_io import atomic_json_dump
+    # -- result --------------------------------------------------------------------
+    def _show_result(self, result: OptimizationResult, status: tuple[str, str]) -> None:
+        if result.pareto_front:
+            self.progress_view.show_front(result.pareto_front)
+        self.results.show_result(result, status)
+        self.tabs.setCurrentWidget(self.results)
 
-        atomic_json_dump(data, file_path, indent=4)
-
-    def load_from_folder(self, folder_path: str):
-        """
-        Loads the optimization setup from a JSON file and populates the UI.
-        """
-        file_path = os.path.join(folder_path, "optimization_setup.json")
-        if not os.path.exists(file_path):
+    def _keep_design(self) -> None:
+        """Offer the design on display as a start, here and as the nominal point elsewhere."""
+        if self.problem is None:
             return
+        names = [item["name"] for item in self.run.variables]
+        values = dict(zip(names, self.results.result.x.tolist()))
+        for item in self.problem.design_variables:
+            if item["name"] in values:
+                item["value"] = values[item["name"]]
+        self.settings_panel.refresh(self.problem)
 
-        from pylcss.io_manager.project_io import load_json_object
+    def _forget_result(self) -> None:
+        self.run = None
+        self.results.reset()
+        self.progress_view.reset()
 
-        data = load_json_object(file_path)
+    def keep_result(self) -> None:
+        """The model changed, but only because its surrogates learned from this run."""
+        if self.run is not None:
+            self.run = replace(self.run, key=self._run_key(self.run.pareto))
+            self.refresh_result_state()
 
-        # 1. Load Variables
-        if self.problem and "variables" in data:
-            self.problem.design_variables = data["variables"]
-
-        # 2. Load Objectives
-        if "objectives" in data:
-            self.objectives = data["objectives"]
-            self._populate_objectives_table()
-
-        # 3. Load Constraints
-        if "constraints" in data:
-            self.constraints = data["constraints"]
-
-        # 4. Load Settings
-        if "settings" in data:
-            self._apply_settings_to_ui(data["settings"])
-
-    def _apply_settings_to_ui(self, settings):
-        # Apply solver settings to the UI
-        if "method" in settings:
-            idx = self.settings_widget.combo_method.findText(settings["method"])
-            if idx >= 0:
-                self.settings_widget.combo_method.setCurrentIndex(idx)
-
-        # Advanced parameters live in SolverSettingsWidget.settings (edited via
-        # the pop-up dialog), not as individual widgets, so merge them there.
-        stored = self.settings_widget.settings
-        for key, value in settings.items():
-            if key == "method":
-                continue
-            stored[key] = value
-        method = str(
-            settings.get("method", self.settings_widget.combo_method.currentText())
+    def _export_report(self) -> None:
+        path = ask_pdf_path(self, tr("{name} optimization report", name=self.problem.name))
+        if path is None:
+            return
+        report = optimization_report(
+            self.problem.name,
+            self.run,
+            self.results.result,
+            self.results.status,
+            self.progress_view.history,
+            self.problem.parameters,
         )
-        budget_key = self.settings_widget._budget_key(method)
-        if (
-            budget_key is not None
-            and "maxiter" in settings
-            and budget_key not in settings
-        ):
-            stored[budget_key] = settings["maxiter"]
+        save_pdf(self, path, report)
+
+    # -- project -------------------------------------------------------------------
+    def project_data(self) -> dict[str, Any]:
+        """The entries of the user that belong to a saved project."""
+        panel = self.settings_panel
+        return setup_data(self.problem, panel.settings, panel.start.stored())
+
+    def save_to_folder(self, folder: str | Path) -> None:
+        write_setup(folder, self.project_data())
+
+    def load_from_folder(self, folder: str | Path) -> None:
+        setup = read_setup(folder, self.problem)
+        if setup is None:
+            return
+        settings, start = setup
+        self.refresh_result_state()
+        self.settings_panel.set_settings(settings)
+        if start is not None:
+            self.settings_panel.start.restore(start)
+
+    def result_identity(self) -> tuple[Any, ...]:
+        """What makes up the result on display; empty without a result."""
+        return () if self.results.result is None else (self.results.result,)
+
+    def save_result(self, folder: str | Path) -> None:
+        """Save the design that was found and the way to it."""
+        results = self.results
+        if results.result is not None:
+            write_record(
+                Path(folder) / _RESULT_FILE,
+                stored_result(
+                    self.run, self.progress_view.history, results.result, results.status
+                ),
+            )
+
+    def load_result(self, folder: str | Path) -> None:
+        """Show the saved result of the problem that was loaded before."""
+        path = Path(folder) / _RESULT_FILE
+        if self.problem is None or not path.is_file():
+            return
+        self.run, history, result, status = read_result(read_record(path))
+        self.results.begin(self.run)
+        self.progress_view.begin(self.run)
+        self.progress_view.show_history(history, result.limit_sizes)
+        self._show_result(result, status)
+        self.refresh_result_state()

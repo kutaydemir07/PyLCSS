@@ -1,52 +1,40 @@
 {
   "_copyright": "Copyright (c) 2026 Kutay Demir.",
   "_license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
-  "_title": "Crashworthiness Trade Space — Screening Surrogate",
-  "_purpose": "Explore the coupled mass, intrusion, and acceleration trade space of a crash structure before committing to expensive explicit simulations.",
-  "_fidelity": "Analytical screening response surface, not an impact solver. Refit the equations to correlated OpenCourant or test data before making safety decisions.",
-  "_visual_target": "Inspect 2D solution-space trade contours balancing peak deceleration against crush tube energy absorption.",
-  "_engineering_decision": "Select Stage 1 and Stage 2 crush tube force levels that decouple deceleration severity from intrusion stroke, bounding maximum pulse acceleration while keeping residual kinetic energy within acceptable dissipation limits.",
-  "_baseline": "Stage 1 force = 85.0 kN, Stage 2 force = 120.0 kN, yielding peak acceleration = 24.2 g, force order margin = 35.0 kN, residual energy = 1.8 kJ.",
+  "_group": "Engineering",
+  "_title": "Vehicle front crash: crush-force targets",
+  "_problem": "A 2000 kg car hits a rigid wall at 56 km/h. Two crush zones, each 0.3 m long, have to absorb 242 kJ. Find a range of crush forces F_1 and F_2 that can be handed to the engineers who design the two zones.",
+  "_loads": [
+    "Full-width rigid wall at 56 km/h, vehicle mass 2000 kg"
+  ],
   "_design_variables": [
-    "Stage 1 crush force: 60.0 to 110.0 kN",
-    "Stage 2 crush force: 90.0 to 150.0 kN"
+    "F_1: mean crush force of the front zone, 0 to 1000 kN",
+    "F_2: mean crush force of the rear zone, 0 to 1000 kN"
   ],
-  "_load_cases": [
-    "Frontal rigid wall impact at 56 km/h with 1500 kg effective vehicle mass"
+  "_limits": [
+    "Residual energy at most 0 kJ: both zones together absorb all kinetic energy",
+    "Peak acceleration at most 313.9 m/s² (32 g)",
+    "F_1 not larger than F_2, so that the front zone collapses first"
   ],
-  "_requirements": [
+  "_published": [
+    "Largest solution box: F_1 = 291 to 516 kN, F_2 = 516 to 628 kN"
+  ],
+  "_result": [
+    "The box from the paper is feasible at all four corners. The example \"Crash box: section for a force target\" takes the lower limit of F_1 as its target."
+  ],
+  "_simplifications": [
+    "Constant crush force in each zone, no engine or barrier deformation, no strain-rate effect"
+  ],
+  "_sources": [
     {
-      "name": "Peak Acceleration",
-      "requirement": "Peak vehicle deceleration <= 28.0 g to prevent excessive occupant restraint loads."
-    },
-    {
-      "name": "Force Ordering",
-      "requirement": "Stage 2 force >= Stage 1 force + 15.0 kN to ensure progressive staging."
-    },
-    {
-      "name": "Residual Energy",
-      "requirement": "Residual impact kinetic energy <= 3.0 kJ prior to compartment firewall contact."
+      "name": "Zimmermann and von Hoessle, Computing solution spaces for robust design, Int. J. Numer. Meth. Engng 94 (2013)",
+      "url": "https://doi.org/10.1002/nme.4450"
     }
   ],
-  "_deliverables": [
-    "Solution space 2D box bounds for Stage 1 and Stage 2 force levels",
-    "Coupled trade-off contour plots showing deceleration vs energy absorption",
-    "Design configuration table for candidate explicit FEA crash simulations"
-  ],
-  "_workflow": [
-    "Explore design-variable bounds and requirement feasibility.",
-    "Identify a robust box-shaped region for thickness and crush length.",
-    "Use the selected region to define an OpenCourant design-of-experiments campaign."
-  ],
-  "_acceptance_criteria": [
-    "All three response requirements are satisfied throughout the retained solution box.",
-    "The surrogate domain never exceeds its correlated simulation or test envelope.",
-    "Final candidates pass explicit energy, mass-balance, and physical-correlation checks."
-  ],
-  "product_name": "Crashworthiness Screening Surrogate",
+  "product_name": "Vehicle front crash",
   "systems": [
     {
-      "name": "Two-Stage Crashworthiness",
+      "name": "Vehicle front crash",
       "graph": {
         "graph": {
           "layout_direction": 0,
@@ -58,10 +46,10 @@
           "reject_connection_types": "{}"
         },
         "nodes": {
-          "0x2cb0ad0d0d0": {
+          "0x1000000002": {
             "type_": "com.pfd.input.InputNode",
             "icon": null,
-            "name": "Stage 1 Crush Force",
+            "name": "Crush force, zone 1",
             "color": [
               13,
               18,
@@ -83,11 +71,11 @@
             "disabled": false,
             "selected": false,
             "visible": true,
-            "width": 204.359375,
-            "height": 249.60000000000002,
+            "width": 205.0,
+            "height": 250.0,
             "pos": [
-              -52.90247596630596,
-              556.9687660251772
+              0.0,
+              -80.0
             ],
             "layout_direction": 0,
             "port_deletion_allowed": true,
@@ -95,22 +83,22 @@
             "input_ports": [],
             "output_ports": [
               {
-                "name": "stage_1_force",
+                "name": "F_1",
                 "multi_connection": true,
                 "display_name": true
               }
             ],
             "custom": {
-              "var_name": "stage_1_force",
-              "unit": "N",
+              "var_name": "F_1",
+              "unit": "kN",
               "min": "0",
-              "max": "1000000"
+              "max": "1000"
             }
           },
-          "0x2cb0c860c90": {
+          "0x1000000003": {
             "type_": "com.pfd.input.InputNode",
             "icon": null,
-            "name": "Stage 2 Crush Force",
+            "name": "Crush force, zone 2",
             "color": [
               13,
               18,
@@ -132,11 +120,11 @@
             "disabled": false,
             "selected": false,
             "visible": true,
-            "width": 204.359375,
-            "height": 249.60000000000002,
+            "width": 205.0,
+            "height": 250.0,
             "pos": [
-              -23.797254211061784,
-              997.0167189770231
+              0.0,
+              14.0
             ],
             "layout_direction": 0,
             "port_deletion_allowed": true,
@@ -144,22 +132,22 @@
             "input_ports": [],
             "output_ports": [
               {
-                "name": "stage_2_force",
+                "name": "F_2",
                 "multi_connection": true,
                 "display_name": true
               }
             ],
             "custom": {
-              "var_name": "stage_2_force",
-              "unit": "N",
+              "var_name": "F_2",
+              "unit": "kN",
               "min": "0",
-              "max": "1000000"
+              "max": "1000"
             }
           },
-          "0x2cb0c82de10": {
+          "0x1000000004": {
             "type_": "com.pfd.custom_block.CustomBlockNode",
             "icon": null,
-            "name": "Two-Stage Crashworthiness Surrogate",
+            "name": "Energy and deceleration",
             "color": [
               13,
               18,
@@ -179,48 +167,48 @@
               180
             ],
             "disabled": false,
-            "selected": true,
+            "selected": false,
             "visible": true,
-            "width": 444.890625,
-            "height": 552.0,
+            "width": 445.0,
+            "height": 480.0,
             "pos": [
-              518.7522557776101,
-              651.9324173639297
+              266.0,
+              -37.0
             ],
             "layout_direction": 0,
             "port_deletion_allowed": true,
             "subgraph_session": {},
             "input_ports": [
               {
-                "name": "stage_1_force",
+                "name": "F_1",
                 "multi_connection": false,
                 "display_name": true
               },
               {
-                "name": "stage_2_force",
+                "name": "F_2",
                 "multi_connection": false,
                 "display_name": true
               }
             ],
             "output_ports": [
               {
-                "name": "peak_acceleration",
-                "multi_connection": true,
-                "display_name": true
-              },
-              {
                 "name": "residual_energy",
                 "multi_connection": true,
                 "display_name": true
               },
               {
-                "name": "force_order_margin",
+                "name": "peak_acceleration",
+                "multi_connection": true,
+                "display_name": true
+              },
+              {
+                "name": "force_order",
                 "multi_connection": true,
                 "display_name": true
               }
             ],
             "custom": {
-              "func_name": "Crashworthiness_Screening_Surrogate",
+              "func_name": "Front_Crash",
               "num_inputs": "2",
               "num_outputs": "3",
               "surrogate_controls": false,
@@ -228,13 +216,13 @@
               "use_surrogate": false,
               "surrogate_status": "Not Trained",
               "surrogate_train_trigger": 0.0,
-              "code_content": "# Analytical two-stage crashworthiness screening model.\n# Refit constants and equations to correlated test or OpenCourant data.\nvehicle_mass_kg = 2000.0\nstage_1_stroke_m = 0.3\nstage_2_stroke_m = 0.3\nimpact_speed_mps = 15.6\n\ninitial_kinetic_energy = 0.5 * vehicle_mass_kg * impact_speed_mps**2\nabsorbed_energy = (\n    stage_1_force * stage_1_stroke_m\n    + stage_2_force * stage_2_stroke_m\n)\nresidual_energy = initial_kinetic_energy - absorbed_energy\npeak_acceleration = stage_2_force / vehicle_mass_kg\nforce_order_margin = stage_1_force - stage_2_force"
+              "code_content": "# Two crush zones in series: zone 1 collapses first, then zone 2.\nvehicle_mass = 2000.0        # kg\nimpact_speed = 56.0 / 3.6    # m/s\nstroke_1 = 0.3               # m, usable crush length of zone 1\nstroke_2 = 0.3               # m, usable crush length of zone 2\n\nkinetic_energy = 0.5 * vehicle_mass * impact_speed**2 / 1000  # kJ\nabsorbed_energy = F_1 * stroke_1 + F_2 * stroke_2  # kJ\n\nresidual_energy = kinetic_energy - absorbed_energy\npeak_acceleration = 1000 * F_2 / vehicle_mass\nforce_order = F_1 - F_2\n"
             }
           },
-          "0x2cb0c861b50": {
+          "0x1000000005": {
             "type_": "com.pfd.output.OutputNode",
             "icon": null,
-            "name": "Peak Acceleration",
+            "name": "Residual energy",
             "color": [
               13,
               18,
@@ -256,11 +244,62 @@
             "disabled": false,
             "selected": false,
             "visible": true,
-            "width": 220.703125,
-            "height": 331.5,
+            "width": 221.0,
+            "height": 332.0,
             "pos": [
-              1261.7015595140583,
-              289.38109163166473
+              556.6,
+              -127.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [
+              {
+                "name": "residual_energy",
+                "multi_connection": false,
+                "display_name": true
+              }
+            ],
+            "output_ports": [],
+            "custom": {
+              "var_name": "residual_energy",
+              "unit": "kJ",
+              "req_min": "-inf",
+              "req_max": "0",
+              "minimize": false,
+              "maximize": false
+            }
+          },
+          "0x1000000006": {
+            "type_": "com.pfd.output.OutputNode",
+            "icon": null,
+            "name": "Peak acceleration",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 221.0,
+            "height": 332.0,
+            "pos": [
+              556.6,
+              -33.0
             ],
             "layout_direction": 0,
             "port_deletion_allowed": true,
@@ -276,67 +315,16 @@
             "custom": {
               "var_name": "peak_acceleration",
               "unit": "m/s^2",
-              "req_min": "0",
-              "req_max": "320",
-              "minimize": false,
-              "maximize": false
-            }
-          },
-          "0x2cb12073fd0": {
-            "type_": "com.pfd.output.OutputNode",
-            "icon": null,
-            "name": "Force-Order Margin",
-            "color": [
-              13,
-              18,
-              23,
-              255
-            ],
-            "border_color": [
-              74,
-              84,
-              85,
-              255
-            ],
-            "text_color": [
-              255,
-              255,
-              255,
-              180
-            ],
-            "disabled": false,
-            "selected": false,
-            "visible": true,
-            "width": 221.28125,
-            "height": 331.5,
-            "pos": [
-              1237.553860782815,
-              1102.1056791288318
-            ],
-            "layout_direction": 0,
-            "port_deletion_allowed": true,
-            "subgraph_session": {},
-            "input_ports": [
-              {
-                "name": "force_order_margin",
-                "multi_connection": false,
-                "display_name": true
-              }
-            ],
-            "output_ports": [],
-            "custom": {
-              "var_name": "force_order_margin",
-              "unit": "N",
               "req_min": "-inf",
-              "req_max": "0",
+              "req_max": "313.9",
               "minimize": false,
               "maximize": false
             }
           },
-          "0x2cb12059c50": {
+          "0x1000000007": {
             "type_": "com.pfd.output.OutputNode",
             "icon": null,
-            "name": "Residual Energy",
+            "name": "Force difference, zones 1 and 2",
             "color": [
               13,
               18,
@@ -358,26 +346,26 @@
             "disabled": false,
             "selected": false,
             "visible": true,
-            "width": 219.59375,
-            "height": 331.5,
+            "width": 221.0,
+            "height": 332.0,
             "pos": [
-              1257.8431449589696,
-              702.2314490261731
+              556.6,
+              61.0
             ],
             "layout_direction": 0,
             "port_deletion_allowed": true,
             "subgraph_session": {},
             "input_ports": [
               {
-                "name": "residual_energy",
+                "name": "force_order",
                 "multi_connection": false,
                 "display_name": true
               }
             ],
             "output_ports": [],
             "custom": {
-              "var_name": "residual_energy",
-              "unit": "J",
+              "var_name": "force_order",
+              "unit": "kN",
               "req_min": "-inf",
               "req_max": "0",
               "minimize": false,
@@ -388,52 +376,52 @@
         "connections": [
           {
             "out": [
-              "0x2cb0ad0d0d0",
-              "stage_1_force"
+              "0x1000000002",
+              "F_1"
             ],
             "in": [
-              "0x2cb0c82de10",
-              "stage_1_force"
+              "0x1000000004",
+              "F_1"
             ]
           },
           {
             "out": [
-              "0x2cb0c860c90",
-              "stage_2_force"
+              "0x1000000003",
+              "F_2"
             ],
             "in": [
-              "0x2cb0c82de10",
-              "stage_2_force"
+              "0x1000000004",
+              "F_2"
             ]
           },
           {
             "out": [
-              "0x2cb0c82de10",
-              "peak_acceleration"
-            ],
-            "in": [
-              "0x2cb0c861b50",
-              "peak_acceleration"
-            ]
-          },
-          {
-            "out": [
-              "0x2cb0c82de10",
+              "0x1000000004",
               "residual_energy"
             ],
             "in": [
-              "0x2cb12059c50",
+              "0x1000000005",
               "residual_energy"
             ]
           },
           {
             "out": [
-              "0x2cb0c82de10",
-              "force_order_margin"
+              "0x1000000004",
+              "peak_acceleration"
             ],
             "in": [
-              "0x2cb12073fd0",
-              "force_order_margin"
+              "0x1000000006",
+              "peak_acceleration"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000004",
+              "force_order"
+            ],
+            "in": [
+              "0x1000000007",
+              "force_order"
             ]
           }
         ]

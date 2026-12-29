@@ -1,0 +1,630 @@
+{
+  "_copyright": "Copyright (c) 2026 Kutay Demir.",
+  "_license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+  "_group": "Engineering",
+  "_title": "Wind turbine tower: mass and resonance",
+  "_problem": "The tower of a 5 MW wind turbine must not resonate with the rotor. Its first bending frequency has to lie above the rotation frequency of the rotor (1P) and below the blade-passing frequency (3P). Find base and top diameters and wall thicknesses that do this with little steel.",
+  "_loads": [
+    "Rotor speed 6.9 to 12.1 rpm: 1P up to 0.202 Hz, 3P from 0.345 Hz",
+    "Rotor thrust of 0.79 MN at 11.4 m/s (thrust coefficient 0.8, an assumed value)",
+    "Tower-top mass: rotor 110 t, nacelle 240 t"
+  ],
+  "_design_variables": [
+    "D_base 4 to 8 m, D_top 3 to 5 m",
+    "t_base 15 to 60 mm, t_top 10 to 40 mm"
+  ],
+  "_limits": [
+    "First fore-aft frequency 0.212 to 0.328 Hz: 5% away from 1P and 3P",
+    "Bending stress at most 200 MPa",
+    "Diameter-to-thickness ratio at most 180, a rule of thumb against shell buckling",
+    "Minimum tower mass"
+  ],
+  "_published": [
+    "NREL 5 MW reference tower: base 6 m x 35.1 mm, top 3.87 m x 24.7 mm, 347,460 kg, first fore-aft frequency 0.324 Hz"
+  ],
+  "_result": [
+    "Same tower in this model: 347,375 kg and 0.323 Hz",
+    "Lightest tower within the limits: base 4.96 m x 27.5 mm, top 3.0 m x 16.7 mm, 209 t, 0.212 Hz. A real tower is heavier because of fatigue, which is not checked here."
+  ],
+  "_simplifications": [
+    "Euler-Bernoulli beam with a rigid foundation and a rigid rotor",
+    "No fatigue, no extreme gust, no door opening; buckling only through the thickness ratio"
+  ],
+  "_sources": [
+    {
+      "name": "Jonkman et al., Definition of a 5-MW Reference Wind Turbine for Offshore System Development, NREL/TP-500-38060 (2009)",
+      "url": "https://doi.org/10.2172/947422"
+    }
+  ],
+  "product_name": "Wind turbine tower",
+  "systems": [
+    {
+      "name": "Wind turbine tower",
+      "graph": {
+        "graph": {
+          "layout_direction": 0,
+          "acyclic": true,
+          "pipe_collision": false,
+          "pipe_slicing": true,
+          "pipe_style": 1,
+          "accept_connection_types": "{}",
+          "reject_connection_types": "{}"
+        },
+        "nodes": {
+          "0x1000000002": {
+            "type_": "com.pfd.input.InputNode",
+            "icon": null,
+            "name": "Base diameter",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 205.0,
+            "height": 250.0,
+            "pos": [
+              0.0,
+              -174.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [],
+            "output_ports": [
+              {
+                "name": "D_base",
+                "multi_connection": true,
+                "display_name": true
+              }
+            ],
+            "custom": {
+              "var_name": "D_base",
+              "unit": "m",
+              "min": "4",
+              "max": "8"
+            }
+          },
+          "0x1000000003": {
+            "type_": "com.pfd.input.InputNode",
+            "icon": null,
+            "name": "Base wall thickness",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 205.0,
+            "height": 250.0,
+            "pos": [
+              0.0,
+              -80.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [],
+            "output_ports": [
+              {
+                "name": "t_base",
+                "multi_connection": true,
+                "display_name": true
+              }
+            ],
+            "custom": {
+              "var_name": "t_base",
+              "unit": "mm",
+              "min": "15",
+              "max": "60"
+            }
+          },
+          "0x1000000004": {
+            "type_": "com.pfd.input.InputNode",
+            "icon": null,
+            "name": "Top diameter",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 205.0,
+            "height": 250.0,
+            "pos": [
+              0.0,
+              14.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [],
+            "output_ports": [
+              {
+                "name": "D_top",
+                "multi_connection": true,
+                "display_name": true
+              }
+            ],
+            "custom": {
+              "var_name": "D_top",
+              "unit": "m",
+              "min": "3",
+              "max": "5"
+            }
+          },
+          "0x1000000005": {
+            "type_": "com.pfd.input.InputNode",
+            "icon": null,
+            "name": "Top wall thickness",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 205.0,
+            "height": 250.0,
+            "pos": [
+              0.0,
+              108.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [],
+            "output_ports": [
+              {
+                "name": "t_top",
+                "multi_connection": true,
+                "display_name": true
+              }
+            ],
+            "custom": {
+              "var_name": "t_top",
+              "unit": "mm",
+              "min": "10",
+              "max": "40"
+            }
+          },
+          "0x1000000006": {
+            "type_": "com.pfd.custom_block.CustomBlockNode",
+            "icon": null,
+            "name": "Tower bending mode",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 445.0,
+            "height": 540.0,
+            "pos": [
+              266.0,
+              -47.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [
+              {
+                "name": "D_base",
+                "multi_connection": false,
+                "display_name": true
+              },
+              {
+                "name": "t_base",
+                "multi_connection": false,
+                "display_name": true
+              },
+              {
+                "name": "D_top",
+                "multi_connection": false,
+                "display_name": true
+              },
+              {
+                "name": "t_top",
+                "multi_connection": false,
+                "display_name": true
+              }
+            ],
+            "output_ports": [
+              {
+                "name": "frequency",
+                "multi_connection": true,
+                "display_name": true
+              },
+              {
+                "name": "stress",
+                "multi_connection": true,
+                "display_name": true
+              },
+              {
+                "name": "slenderness",
+                "multi_connection": true,
+                "display_name": true
+              },
+              {
+                "name": "tower_mass",
+                "multi_connection": true,
+                "display_name": true
+              }
+            ],
+            "custom": {
+              "func_name": "Tower",
+              "num_inputs": "4",
+              "num_outputs": "4",
+              "surrogate_controls": false,
+              "surrogate_model_path": "",
+              "use_surrogate": false,
+              "surrogate_status": "Not Trained",
+              "surrogate_train_trigger": 0.0,
+              "code_content": "import numpy as np\n\n# Reference turbine: NREL 5 MW on its land-based tower\nheight = 87.6                  # m, tower base to yaw bearing\nE = 210e9                      # Pa\ndensity = 8500.0               # kg/m^3, steel with paint, bolts, welds, flanges\nrotor_mass = 110000.0          # kg\nnacelle_mass = 240000.0        # kg\nrotor_height = 1.96            # m, rotor shaft above the yaw bearing\nnacelle_height = 1.75          # m, nacelle center of mass above the yaw bearing\nrotor_inertia = 17.7e6         # kg m^2, rotor about its diameter\n# Rotor thrust at 11.4 m/s with a thrust coefficient of 0.8, about 0.79 MN\nthrust = 0.5 * 1.225 * np.pi * 63.0**2 * 11.4**2 * 0.8\n\n# Diameter and wall thickness taper linearly from base to top.\n# The last axis runs along the height; the first one holds the samples.\nn = 201\ns = np.linspace(0.0, 1.0, n)\nz = s * height\ndz = height / (n - 1)\n\n\ndef along_height(base, top):\n    base = np.asarray(base, dtype=float)[..., None]\n    top = np.asarray(top, dtype=float)[..., None]\n    return base * (1 - s) + top * s\n\n\ndef integrate(y):\n    \"\"\"Integral from the tower base to every height (trapezoidal rule).\"\"\"\n    steps = np.cumsum((y[..., 1:] + y[..., :-1]) / 2, axis=-1) * dz\n    return np.concatenate([np.zeros_like(steps[..., :1]), steps], axis=-1)\n\n\nD = along_height(D_base, D_top)\nt = along_height(t_base, t_top) / 1000  # m\ninertia = np.pi / 64 * (D**4 - (D - 2 * t)**4)\nmass_per_length = density * np.pi * (D - t) * t\n\n# First fore-aft bending mode by Stodola iteration: load the tower with its\n# own inertia forces, integrate the curvature twice, normalize, repeat.\nw = np.broadcast_to(s**2, D.shape)\nslope = np.broadcast_to(2 * s / height, D.shape)\nfor _ in range(8):\n    top, turn = w[..., -1:], slope[..., -1:]\n    rotor = rotor_mass * (top + rotor_height * turn)\n    nacelle = nacelle_mass * (top + nacelle_height * turn)\n    top_moment = (\n        rotor * rotor_height + nacelle * nacelle_height + rotor_inertia * turn\n    )\n    load = mass_per_length * w\n    shear = rotor + nacelle + integrate(load)[..., -1:] - integrate(load)\n    bending = top_moment + integrate(shear)[..., -1:] - integrate(shear)\n    slope_new = integrate(bending / (E * inertia))\n    w_new = integrate(slope_new)\n    end, end_turn = w_new[..., -1:], slope_new[..., -1:]\n    # Rayleigh quotient of the new shape\n    work = (\n        integrate(load * w_new)[..., -1:] + (rotor + nacelle) * end\n        + top_moment * end_turn\n    )\n    kinetic = (\n        integrate(mass_per_length * w_new**2)[..., -1:]\n        + rotor_mass * (end + rotor_height * end_turn)**2\n        + nacelle_mass * (end + nacelle_height * end_turn)**2\n        + rotor_inertia * end_turn**2\n    )\n    omega = np.sqrt(work / kinetic)\n    w, slope = w_new / end, slope_new / end\n\nfrequency = omega[..., 0] / (2 * np.pi)\ntower_mass = integrate(mass_per_length)[..., -1]\n# Maximum bending stress along the height under the rotor thrust, in MPa\nstress = np.max(thrust * (height + rotor_height - z) * D / 2 / inertia, axis=-1) / 1e6\nslenderness = np.max(D / t, axis=-1)\n"
+            }
+          },
+          "0x1000000007": {
+            "type_": "com.pfd.output.OutputNode",
+            "icon": null,
+            "name": "First fore-aft frequency",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 221.0,
+            "height": 332.0,
+            "pos": [
+              536.0,
+              -174.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [
+              {
+                "name": "frequency",
+                "multi_connection": false,
+                "display_name": true
+              }
+            ],
+            "output_ports": [],
+            "custom": {
+              "var_name": "frequency",
+              "unit": "Hz",
+              "req_min": "0.212",
+              "req_max": "0.328",
+              "minimize": false,
+              "maximize": false
+            }
+          },
+          "0x1000000008": {
+            "type_": "com.pfd.output.OutputNode",
+            "icon": null,
+            "name": "Bending stress",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 221.0,
+            "height": 332.0,
+            "pos": [
+              536.0,
+              -80.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [
+              {
+                "name": "stress",
+                "multi_connection": false,
+                "display_name": true
+              }
+            ],
+            "output_ports": [],
+            "custom": {
+              "var_name": "stress",
+              "unit": "MPa",
+              "req_min": "-inf",
+              "req_max": "200",
+              "minimize": false,
+              "maximize": false
+            }
+          },
+          "0x1000000009": {
+            "type_": "com.pfd.output.OutputNode",
+            "icon": null,
+            "name": "Diameter-to-thickness ratio",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 221.0,
+            "height": 332.0,
+            "pos": [
+              536.0,
+              14.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [
+              {
+                "name": "slenderness",
+                "multi_connection": false,
+                "display_name": true
+              }
+            ],
+            "output_ports": [],
+            "custom": {
+              "var_name": "slenderness",
+              "unit": "-",
+              "req_min": "-inf",
+              "req_max": "180",
+              "minimize": false,
+              "maximize": false
+            }
+          },
+          "0x100000000a": {
+            "type_": "com.pfd.output.OutputNode",
+            "icon": null,
+            "name": "Tower mass",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 221.0,
+            "height": 332.0,
+            "pos": [
+              536.0,
+              108.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [
+              {
+                "name": "tower_mass",
+                "multi_connection": false,
+                "display_name": true
+              }
+            ],
+            "output_ports": [],
+            "custom": {
+              "var_name": "tower_mass",
+              "unit": "kg",
+              "req_min": "-inf",
+              "req_max": "inf",
+              "minimize": true,
+              "maximize": false
+            }
+          }
+        },
+        "connections": [
+          {
+            "out": [
+              "0x1000000002",
+              "D_base"
+            ],
+            "in": [
+              "0x1000000006",
+              "D_base"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000003",
+              "t_base"
+            ],
+            "in": [
+              "0x1000000006",
+              "t_base"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000004",
+              "D_top"
+            ],
+            "in": [
+              "0x1000000006",
+              "D_top"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000005",
+              "t_top"
+            ],
+            "in": [
+              "0x1000000006",
+              "t_top"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000006",
+              "frequency"
+            ],
+            "in": [
+              "0x1000000007",
+              "frequency"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000006",
+              "stress"
+            ],
+            "in": [
+              "0x1000000008",
+              "stress"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000006",
+              "slenderness"
+            ],
+            "in": [
+              "0x1000000009",
+              "slenderness"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000006",
+              "tower_mass"
+            ],
+            "in": [
+              "0x100000000a",
+              "tower_mass"
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

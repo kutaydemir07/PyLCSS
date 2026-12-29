@@ -1,9 +1,12 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Regression metrics and array validation shared by all model backends."""
+"""Error measures and checks of arrays for all kinds of models."""
 
 from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -11,12 +14,16 @@ from sklearn.metrics import mean_squared_error, r2_score
 
 from .contracts import FloatArray, Metrics
 
+# Below this R², a surrogate explains too little to replace the function it
+# was trained on.
+MINIMUM_USABLE_R2 = 0.8
+
 
 def as_feature_matrix(values: ArrayLike, *, name: str = "X") -> FloatArray:
     """Return a finite ``(samples, features)`` float array."""
     array = np.asarray(values, dtype=np.float64)
     if array.ndim != 2:
-        raise ValueError(f"{name} must be a 2-D array; received shape {array.shape}.")
+        raise ValueError(f"{name} must be a 2D array; received shape {array.shape}.")
     if array.shape[0] == 0 or array.shape[1] == 0:
         raise ValueError(f"{name} must contain at least one sample and one feature.")
     if not np.isfinite(array).all():
@@ -62,13 +69,40 @@ def validate_training_data(
     return features, targets
 
 
+def split_test_rows(
+    X: np.ndarray,
+    y: np.ndarray,
+    X_test: np.ndarray | None = None,
+    y_test: np.ndarray | None = None,
+) -> tuple[FloatArray, FloatArray, tuple[FloatArray, FloatArray] | None]:
+    """Return the training rows, and the test rows or None if there are none."""
+    features, targets = validate_training_data(X, y)
+    sizes = [0 if rows is None else np.size(rows) for rows in (X_test, y_test)]
+    if not any(sizes):
+        return features, targets, None
+    if not all(sizes):
+        raise ValueError("X_test and y_test must both be empty or both contain rows.")
+    test_X, test_y = validate_training_data(X_test, y_test, minimum_samples=1)
+    if test_X.shape[1] != features.shape[1]:
+        raise ValueError("Training and test feature counts differ.")
+    if test_y.shape[1] != targets.shape[1]:
+        raise ValueError("Training and test output counts differ.")
+    return features, targets, (test_X, test_y)
+
+
 def evaluate_predictions(
     y_true: ArrayLike,
     y_pred: ArrayLike,
+    std: ArrayLike | None = None,
     *,
-    max_samples: int = 100,
+    max_samples: int = 500,
+    output_names: Sequence[str] = (),
 ) -> Metrics:
-    """Calculate stable aggregate metrics without hiding shape mismatches."""
+    """Score the predictions of each output; arrays of different shape are an error.
+
+    The first ``max_samples`` rows are kept for display, together with their
+    standard deviations if the model knows them.
+    """
     if max_samples < 0:
         raise ValueError("max_samples must be non-negative.")
 
@@ -79,23 +113,57 @@ def evaluate_predictions(
             "y_true and y_pred must have identical shapes; "
             f"received {actual.shape} and {predicted.shape}."
         )
+    names = output_labels(output_names, actual.shape[1])
 
-    mse = float(mean_squared_error(actual, predicted))
-    if actual.shape[0] < 2:
-        r2 = 1.0 if mse <= np.finfo(np.float64).eps else 0.0
-    else:
-        r2 = float(r2_score(actual, predicted, multioutput="uniform_average"))
-
+    per_output = [
+        {
+            "name": name,
+            "R2": _r2_of_output(actual[:, index], predicted[:, index]),
+            "RMSE": float(
+                np.sqrt(mean_squared_error(actual[:, index], predicted[:, index]))
+            ),
+            "max_error": float(np.abs(actual[:, index] - predicted[:, index]).max()),
+        }
+        for index, name in enumerate(names)
+    ]
     return {
-        "RMSE": float(np.sqrt(mse)),
-        "R2": r2,
+        "per_output": per_output,
         "y_test": actual[:max_samples].tolist(),
         "y_pred": predicted[:max_samples].tolist(),
+        "y_std": None
+        if std is None or not np.isfinite(std).all()
+        else np.reshape(std, actual.shape)[:max_samples].tolist(),
     }
 
 
+def output_labels(
+    names: Sequence[str], count: int, kind: str = "Output"
+) -> list[str]:
+    """Return the names, or numbered ones when there are none."""
+    labels = [str(name) for name in names]
+    if not labels:
+        labels = [f"{kind} {index + 1}" for index in range(count)]
+    if len(labels) != count:
+        raise ValueError(f"Expected {count} {kind.lower()} names, got {len(labels)}.")
+    return labels
+
+
+def _r2_of_output(actual: FloatArray, predicted: FloatArray) -> float:
+    """R² of one output; an output that never changes counts as right or wrong."""
+    size = float(np.abs(actual).max())
+    if np.ptp(actual) <= 1e-12 * size:
+        worst = float(np.abs(actual - predicted).max())
+        return 1.0 if worst <= 1e-6 * size or worst == 0.0 else 0.0
+    return float(r2_score(actual, predicted))
+
+
+def weakest_output(metrics: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the scores of the output the model predicts worst."""
+    return min(metrics["per_output"], key=lambda item: item["R2"])
+
+
 def prediction_features(X: ArrayLike) -> tuple[FloatArray, bool]:
-    """Accept one design or a batch while retaining the caller's convention."""
+    """Accept one design or several and remember which it was."""
     features = np.asarray(X, dtype=np.float64)
     single = features.ndim == 1
     if single:
@@ -106,6 +174,16 @@ def prediction_features(X: ArrayLike) -> tuple[FloatArray, bool]:
 def format_prediction(values: ArrayLike, *, single: bool = False) -> FloatArray:
     """Preserve batch rows, including a one-row single-output prediction."""
     matrix = as_target_matrix(values, name="prediction")
+    if single:
+        return matrix[0]
+    return matrix[:, 0] if matrix.shape[1] == 1 else matrix
+
+
+def format_uncertainty(values: ArrayLike, *, single: bool = False) -> FloatArray:
+    """Shape standard deviations like predictions; NaN means "not available"."""
+    matrix = np.asarray(values, dtype=np.float64)
+    if matrix.ndim == 1:
+        matrix = matrix.reshape(-1, 1)
     if single:
         return matrix[0]
     return matrix[:, 0] if matrix.shape[1] == 1 else matrix

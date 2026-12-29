@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
-"""Boundary validation shared by solver-specific deck writers."""
+"""Checks of the input values for both solvers."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from pylcss.cae.solver_backends.base import SolverBackendError
 
 
 def finite_float(value: Any, *, label: str) -> float:
-    """Convert a value to a finite float with a user-actionable error."""
+    """Convert a value to a finite float or raise an error that names it."""
     try:
         result = float(value)
     except (TypeError, ValueError) as exc:
@@ -58,7 +58,7 @@ def integer(
 
 
 def record_list(value: Any, *, label: str) -> list[dict[str, Any]]:
-    """Normalize a sequence of mapping records at a public API boundary."""
+    """Return the records as a list of dicts."""
     if value is None:
         return []
     if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
@@ -71,21 +71,40 @@ def record_list(value: Any, *, label: str) -> list[dict[str, Any]]:
     return records
 
 
+_MATERIAL_KEYS = {
+    "E": (("E",), "Young's modulus"),
+    "nu": (("nu", "poissons_ratio"), "Poisson's ratio"),
+    "rho": (("rho", "density"), "density"),
+}
+
+
+def material_value(material: Mapping[str, Any] | None, key: str) -> float:
+    """A required elastic property (``E``, ``nu`` or ``rho``); a missing one is an error."""
+    names, label = _MATERIAL_KEYS[key]
+    for name in names:
+        if (material or {}).get(name) is not None:
+            return finite_float(material[name], label=f"Material {label}")
+    name = str((material or {}).get("name") or "").strip()
+    if name:
+        raise SolverBackendError(f"Material {name} has no {label}. Enter it in the material.")
+    raise SolverBackendError(f"The material has no {label}. Enter it in the material.")
+
+
 def validate_isotropic_material(
     material: Mapping[str, Any],
     *,
     require_yield: bool = False,
     validate_strain_rate: bool = False,
 ) -> None:
-    """Validate the material values required by both external backends."""
+    """Check the material values that both solvers need."""
     if not isinstance(material, Mapping):
         raise SolverBackendError("Material must be a dictionary.")
     youngs_modulus = positive_float(
-        material.get("E", 210000.0),
+        material_value(material, "E"),
         label="Material Young's modulus",
     )
     poissons_ratio = finite_float(
-        material.get("nu", material.get("poissons_ratio", 0.3)),
+        material_value(material, "nu"),
         label="Material Poisson's ratio",
     )
     if not -1.0 < poissons_ratio < 0.5:
@@ -93,7 +112,7 @@ def validate_isotropic_material(
             "Material Poisson's ratio must be between -1.0 and 0.5."
         )
     positive_float(
-        material.get("rho", material.get("density", 7.85e-9)),
+        material_value(material, "rho"),
         label="Material density",
     )
     yield_strength = nonnegative_float(
@@ -106,7 +125,7 @@ def validate_isotropic_material(
     )
     if require_yield and tangent_modulus >= youngs_modulus:
         raise SolverBackendError(
-            "Material tangent modulus must be smaller than Young's modulus."
+            "The tangent modulus of the material must be smaller than Young's modulus."
         )
     nonnegative_float(
         material.get("failure_strain", 0.0) or 0.0,
@@ -128,5 +147,5 @@ def validate_isotropic_material(
             )
     if require_yield and yield_strength <= 0.0:
         raise SolverBackendError(
-            "Nonlinear plastic analysis requires a positive material yield strength."
+            "A plastic analysis needs a material with a yield strength greater than zero."
         )

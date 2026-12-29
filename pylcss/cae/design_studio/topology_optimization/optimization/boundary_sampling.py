@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE.
-"""Integrate selected triangles/lines onto the analysis grid without padding."""
+"""Map selected faces and lines to nodes of the voxel grid."""
 
 from __future__ import annotations
 
@@ -12,8 +12,7 @@ from ..models.study import BoundaryMesh
 def sample_boundary(boundary: BoundaryMesh, resolution: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
     """Sample at half a cell spacing; preserve each cell's integrated force.
 
-    These points lie on the selected geometry. Rounding to analysis nodes
-    approximates that geometry at mesh resolution, without filling its bounds.
+    The points lie on the selection and are then rounded to nodes.
     """
     boundary.validate()
     vertices = boundary.vertices
@@ -25,7 +24,8 @@ def sample_boundary(boundary: BoundaryMesh, resolution: np.ndarray) -> tuple[np.
         divisions = max(1, int(np.ceil(2.0 * np.max(np.linalg.norm(edges * resolution, axis=1)))))
         sample_count += divisions ** 2 if len(cell) == 3 else divisions
         if sample_count > 2_000_000:
-            raise ValueError("Selected boundary exceeds the 2,000,000-sample integration budget on this grid; reduce analysis resolution.")
+            raise ValueError("The selected geometry needs more than 2,000,000 samples on this "
+                             "grid. Use a coarser voxel mesh.")
         if len(cell) == 3:
             i, j = np.indices((divisions, divisions))
             first = i + j < divisions

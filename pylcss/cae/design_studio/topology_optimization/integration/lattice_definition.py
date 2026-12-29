@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE.
-"""Cell-family and density properties for direct geometric infill."""
+"""Cell type and density settings of a lattice infill."""
 
 from ..manufacturing.lattice_families import ALL_INFILL_FAMILY_NAMES
 

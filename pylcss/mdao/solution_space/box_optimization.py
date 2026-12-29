@@ -4,187 +4,191 @@
 # Computing solution spaces for robust design
 # https://doi.org/10.1002/nme.4450
 
-"""Phase-I/Phase-II optimization of one axis-aligned solution-space box."""
+"""The largest box around a starting box: growth, consolidation and a final test."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from typing import Optional
 
 import numpy as np
 
-from .contracts import (
-    EvaluatableProblem,
-    FloatArray,
-    IntArray,
-    ProgressCallback,
-    SampleBatch,
-    StopCallback,
-)
-from .coordinates import VariableLayout
-from .phase1 import make_box_state, make_point_box, run_phase_one
-from .phase2 import run_phase_two
-from .validation import (
-    minimum_all_success_sample_size,
-    validate_box_optimization_inputs,
-)
+from .box_problem import BoxProblem
+from .box_test import FinalTest, Requirement, first_test_size
+from .consolidation import Consolidation
+from .contracts import BoolArray, FloatArray, Report, ShouldStop
+from .evaluation import EvaluationLimitReached
+from .growth import GROWTH_DESIGNS, Trimmer, grow_box
+from .sample_pool import SamplePool
+from .steps_in_boxes import PartOfProblem
+from .trimming import trim_box
+
+# A variable with less than this share of its design range has practically no width.
+MINIMUM_WIDTH = 1e-7
+
+_SCOUTING_ROUNDS = 8
+_GROWTH_RESERVE = 0.3  # share of a limited budget that growth leaves for the rest
 
 
 @dataclass(frozen=True)
-class BoxOptimizationResult:
-    """Result of optimizing one axis-aligned solution-space box."""
+class OptimizedBox:
+    """A normalized box and the final test that it went through, if any."""
 
-    bounds: FloatArray
-    good_fraction: float
-    good_fraction_lower_bound: float
-    successes: int
-    sample_count: int
-    samples: SampleBatch
-    phase1_iters: int
-    phase2_iters: int
-    target_reached: bool
-    cancelled: bool
+    box: FloatArray
+    test: Optional[FinalTest] = None
+    limit_reached: bool = False
+
+    @property
+    def has_width(self) -> bool:
+        return bool(np.all(variables_with_width(self.box)))
+
+    @property
+    def is_verified(self) -> bool:
+        return self.has_width and self.test is not None and self.test.passed
 
 
 def optimize_box(
-    problem: EvaluatableProblem,
-    x0: FloatArray,
-    init_bounds: Optional[FloatArray],
-    dsl: FloatArray,
-    dsu: FloatArray,
-    reqL: FloatArray,
-    reqU: FloatArray,
-    parameters: Optional[FloatArray],
-    ind_parameters: IntArray,
-    sample_size: int,
-    growth_rate: float,
-    target_good_fraction: float,
-    confidence: float,
-    phase1_max_iterations: int,
-    phase2_max_iterations: int,
-    phase1_convergence_tol: float,
-    weight: Optional[FloatArray] = None,
-    callback: Optional[ProgressCallback] = None,
-    label: str = "",
-    stop_callback: Optional[StopCallback] = None,
-) -> BoxOptimizationResult:
-    """Optimize active variables and restore fixed/uncertain coordinates in the result."""
-    dsl = np.asarray(dsl, dtype=float)
-    dsu = np.asarray(dsu, dtype=float)
-    reqL = np.asarray(reqL, dtype=float)
-    reqU = np.asarray(reqU, dtype=float)
-    validate_box_optimization_inputs(
-        x0=x0,
-        init_bounds=init_bounds,
-        dsl=dsl,
-        dsu=dsu,
-        reqL=reqL,
-        reqU=reqU,
-        sample_size=sample_size,
-        growth_rate=growth_rate,
-        target_good_fraction=target_good_fraction,
-        confidence=confidence,
-        phase1_max_iterations=phase1_max_iterations,
-        phase2_max_iterations=phase2_max_iterations,
-        phase1_convergence_tol=phase1_convergence_tol,
+    problem: BoxProblem,
+    start: FloatArray,
+    rng: np.random.Generator,
+    requirement: Requirement,
+    *,
+    core: Optional[FloatArray] = None,
+    should_stop: ShouldStop,
+    report: Report,
+) -> OptimizedBox:
+    """Return the largest box around ``start`` with the required share of good designs.
+
+    The result contains the box ``core`` if one is given; it must hold enough good
+    designs itself.
+    """
+    result = _optimize(
+        problem, start, rng, requirement, core=core, should_stop=should_stop, report=report
     )
-    input_count = dsl.size
-    if parameters is None or np.asarray(parameters).size == 0:
-        layout = VariableLayout.from_bounds(dsl, dsu, None)
-        input_indices = np.arange(input_count)
-        if np.asarray(ind_parameters).size:
-            raise ValueError("parameter indices require parameter bounds")
-    else:
-        layout = VariableLayout.from_parameters(parameters)
-        declared = np.asarray(ind_parameters, dtype=int)
-        if not np.array_equal(np.sort(declared), layout.parameter_indices):
-            raise ValueError(
-                "ind_parameters must identify every parameter exactly once"
-            )
-        if layout.parameters.shape[1] == input_count:
-            input_indices = np.arange(input_count)
-        elif layout.active_indices.size == input_count:
-            input_indices = layout.active_indices.copy()
-        else:
-            raise ValueError(
-                "design bounds must match either active or all model variables"
-            )
-        fixed = dsl == dsu
-        layout.parameters[:, input_indices[fixed]] = np.vstack((dsl[fixed], dsu[fixed]))
-    active = layout.active_mask[input_indices]
-    lower = dsl[active]
-    widths = dsu[active] - lower
-    physical = (
-        make_point_box(x0, dsl, dsu)
-        if init_bounds is None
-        else np.asarray(init_bounds, dtype=float).copy()
+    stepped = problem.cell_widths > 0.0
+    if not result.is_verified or not stepped.any() or stepped.all():
+        return result
+    # The ranges with steps are settled now, so the other ones can fill the space left.
+    rest = PartOfProblem(problem, result.box, stepped)
+    again = _optimize(
+        rest,
+        result.box[~stepped],
+        rng,
+        requirement,
+        core=None if core is None else core[~stepped],
+        should_stop=should_stop,
+        report=report,
     )
-    normalized = (physical[active] - lower[:, None]) / widths[:, None]
-    if weight is None:
-        weights = np.ones(lower.size)
-    else:
-        weights = np.asarray(weight, dtype=float)
-        if weights.shape == (input_count,):
-            weights = weights[active]
-        elif weights.shape != (lower.size,):
-            raise ValueError("weight must match active or supplied design variables")
-        if not np.all(np.isfinite(weights)) or np.any(weights < 0.0):
-            raise ValueError("weight values must be finite and non-negative")
-    state = make_box_state(normalized, layout.parameters.shape[1], reqU.size)
-    run_phase_one(
-        state,
+    if again.is_verified and _volume(again.box) > _volume(result.box[~stepped]):
+        return replace(again, box=rest.whole(again.box))
+    return result
+
+
+def _optimize(
+    problem: BoxProblem,
+    start: FloatArray,
+    rng: np.random.Generator,
+    requirement: Requirement,
+    *,
+    core: Optional[FloatArray] = None,
+    should_stop: ShouldStop,
+    report: Report,
+) -> OptimizedBox:
+    if not np.all(variables_with_width(start)):
+        return OptimizedBox(start)
+    pool = SamplePool(problem.dimension)
+    counter = problem.counter
+
+    def sample(box: FloatArray, count: int) -> tuple[FloatArray, BoolArray]:
+        designs, samples = problem.sample(box, count, rng)
+        pool.add(box, designs, samples["is_bad"])
+        return designs, samples["is_good"]
+
+    trim: Trimmer = trim_box
+    if core is not None:
+        trim = _trimmer_around(core, problem, rng)
+    reserve = first_test_size(requirement, counter.available)
+    reserve += int(min(5 * GROWTH_DESIGNS, _GROWTH_RESERVE * counter.available))
+    box, limit_reached = start, False
+    report("Growing the box")
+    try:
+        with counter.reserve(reserve):
+            box = grow_box(start, sample, trim, should_stop, report)
+    except EvaluationLimitReached:
+        limit_reached = True
+    if should_stop() or not np.all(variables_with_width(box)):
+        return OptimizedBox(box, None, limit_reached)
+    consolidation = Consolidation(
         problem,
-        widths,
-        lower,
-        reqL,
-        reqU,
-        layout.parameters,
-        layout.parameter_indices,
-        sample_size,
-        growth_rate,
-        weights,
-        phase1_convergence_tol,
-        confidence=confidence,
-        phase1_max_iterations=phase1_max_iterations,
-        stop_callback=stop_callback,
-        callback=callback,
-        label=label,
+        box,
+        pool,
+        rng,
+        requirement,
+        core=core,
+        should_stop=should_stop,
+        report=report,
     )
-    validation_size = max(
-        sample_size, minimum_all_success_sample_size(target_good_fraction, confidence)
-    )
-    run_phase_two(
-        state,
-        problem,
-        widths,
-        lower,
-        reqL,
-        reqU,
-        layout.parameters,
-        layout.parameter_indices,
-        validation_size,
-        target_good_fraction,
-        confidence,
-        weights,
-        phase2_max_iterations=phase2_max_iterations,
-        stop_callback=stop_callback,
-        callback=callback,
-        label=label,
-    )
-    active_bounds = state.bounds * widths[:, None] + lower[:, None]
-    full_bounds = layout.expand_bounds(active_bounds)
-    return BoxOptimizationResult(
-        bounds=full_bounds[input_indices],
-        good_fraction=state.good_fraction,
-        good_fraction_lower_bound=state.good_fraction_lower_bound,
-        successes=state.m,
-        sample_count=state.N,
-        samples=state.samples,
-        phase1_iters=state.phase1_iter_count,
-        phase2_iters=state.phase2_iter_count,
-        target_reached=state.phase2_target_reached,
-        cancelled=bool(stop_callback and stop_callback()),
+    consolidation.run()
+    return OptimizedBox(
+        consolidation.box,
+        consolidation.test,
+        limit_reached or consolidation.cut_short,
     )
 
 
-__all__ = ["BoxOptimizationResult", "optimize_box"]
+def scout_box(
+    problem: BoxProblem,
+    start: FloatArray,
+    rng: np.random.Generator,
+    should_stop: ShouldStop,
+) -> FloatArray:
+    """Grow a box for a few rounds, to compare it with other starts."""
+
+    def sample(box: FloatArray, count: int) -> tuple[FloatArray, BoolArray]:
+        designs, samples = problem.sample(box, count, rng)
+        return designs, samples["is_good"]
+
+    return grow_box(
+        start,
+        sample,
+        trim_box,
+        should_stop,
+        lambda _text: None,
+        designs_per_round=GROWTH_DESIGNS // 2,
+        max_rounds=_SCOUTING_ROUNDS,
+    )
+
+
+def variables_with_width(box: FloatArray) -> BoolArray:
+    return box[:, 1] - box[:, 0] >= MINIMUM_WIDTH
+
+
+def _volume(box: FloatArray) -> float:
+    return float(np.prod(box[:, 1] - box[:, 0]))
+
+
+def _trimmer_around(
+    core: FloatArray, problem: BoxProblem, rng: np.random.Generator
+) -> Callable[[FloatArray, FloatArray, BoolArray], FloatArray]:
+    """Return a trimmer that only cuts designs which are bad because of the growth.
+
+    A core may contain a small share of bad designs, which continue outside of it.
+    Cutting them off would undo the growth of the other variables, so a bad design only
+    counts if moving the variables outside of the core to its center makes it good.
+    """
+    center = np.mean(core, axis=1, keepdims=True)
+
+    def trim(box: FloatArray, designs: FloatArray, good: BoolArray) -> FloatArray:
+        relevant = good.copy()
+        if not good.all():
+            bad = designs[:, ~good]
+            inside = (bad >= core[:, :1]) & (bad <= core[:, 1:])
+            moved = problem.evaluate(np.where(inside, bad, center), rng)
+            relevant[~good] = moved["is_good"]
+        return trim_box(box, designs[:, relevant], good[relevant], core)
+
+    return trim
+
+
+__all__ = ["MINIMUM_WIDTH", "OptimizedBox", "optimize_box", "scout_box", "variables_with_width"]

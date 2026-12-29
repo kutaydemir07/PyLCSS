@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
-"""Mesh validation and connectivity conversion for external solver decks."""
+"""Check meshes and convert their connectivity for the solvers."""
 
 from __future__ import annotations
 
@@ -11,10 +11,32 @@ import numpy as np
 from numpy.typing import NDArray
 
 from pylcss.cae.solver_backends.base import SolverBackendError
+from pylcss.cae.solver_backends.validation import material_value
 
 
 FloatArray: TypeAlias = NDArray[np.float64]
 IntArray: TypeAlias = NDArray[np.int_]
+
+
+class CombinedMesh:
+    """Tetrahedra of several parts as one mesh."""
+
+    def __init__(self, points: np.ndarray, connectivity: np.ndarray) -> None:
+        """*points* and *connectivity* have one column per node and per element."""
+        self.p = np.ascontiguousarray(points, dtype=float)
+        self.t = np.ascontiguousarray(connectivity, dtype=int)
+
+
+class ResultMesh:
+    """A mesh of blocks with different elements. *points* has one row per node."""
+
+    def __init__(self, points: np.ndarray, blocks: list[tuple[str, np.ndarray]]) -> None:
+        self.p = np.asarray(points, dtype=float).T
+        self.cell_blocks = blocks
+        width = max(cells.shape[1] for _, cells in blocks)
+        self.t = np.concatenate([
+            np.pad(cells, ((0, 0), (0, width - cells.shape[1])), mode="edge") for _, cells in blocks
+        ]).T
 
 
 def _points(mesh: Any, *, label: str) -> FloatArray:
@@ -99,8 +121,7 @@ def mesh_to_tet4(
     )
     if connectivity.shape[0] > 4:
         warnings.append(
-            "Higher-order tetrahedra were downgraded to their four corner "
-            "nodes for this external deck."
+            "The quadratic tetrahedra were written as linear ones with their four corner nodes."
         )
 
     v0, v1, v2, v3 = (points[cells[:, index]] for index in range(4))
@@ -115,7 +136,7 @@ def mesh_to_tet4(
     if np.any(degenerate):
         raise SolverBackendError(
             f"Tetrahedral mesh contains {int(np.count_nonzero(degenerate))} "
-            "degenerate element(s); repair or remesh before solving."
+            "degenerate element(s). Mesh the part again or repair the CAD."
         )
 
     flipped = signed_six_volume < 0.0
@@ -125,71 +146,6 @@ def mesh_to_tet4(
             cells[flipped, 0].copy(),
         )
     return points, cells
-
-
-def compact_tet4_mesh(
-    mesh: Any,
-    warnings: list[str],
-) -> tuple[Any, dict[int, int] | None]:
-    """Return a corner-only linear tetrahedron mesh free of orphan midside nodes.
-
-    Returns ``(mesh, None)`` unchanged for shells or already-compact Tet4 meshes.
-    For higher-order tetrahedral meshes (e.g. Tet10) whose midside nodes are
-    unused by linear elements, returns a new ``skfem.MeshTet`` containing only
-    referenced corner vertices along with the ``old_index -> new_index`` map.
-    """
-    if is_shell_mesh(mesh):
-        return mesh, None
-    points = _points(mesh, label="Tetrahedral mesh")
-    connectivity = _connectivity(mesh, rows=4, label="Tetrahedral mesh")
-    corners = connectivity[:4]
-    used = np.unique(corners)
-    if connectivity.shape[0] == 4 and used.size == points.shape[0]:
-        return mesh, None
-
-    if connectivity.shape[0] > 4 or tet10_connectivity(mesh) is not None:
-        warnings.append(
-            "Higher-order tetrahedra (Tet10) are not supported by OpenCourant "
-            "explicit solid elements; downgraded to linear Tet4 corner nodes "
-            f"({points.shape[0] - used.size} unused midside node(s) removed)."
-        )
-    elif used.size < points.shape[0]:
-        warnings.append(
-            f"Removed {points.shape[0] - used.size} unused orphan node(s) before "
-            "building the OpenCourant deck."
-        )
-
-    remap = np.full(points.shape[0], -1, dtype=int)
-    remap[used] = np.arange(used.size, dtype=int)
-    compact_points = np.ascontiguousarray(points[used].T)
-    compact_cells = np.ascontiguousarray(remap[corners])
-
-    try:
-        from skfem import MeshTet
-
-        compact_mesh: Any = MeshTet(compact_points, compact_cells)
-    except Exception:
-        class _CompactTetMesh:
-            def __init__(self, p: FloatArray, t: IntArray) -> None:
-                self.p = p
-                self.t = t
-
-        compact_mesh = _CompactTetMesh(compact_points, compact_cells)
-
-    for attr in (
-        "geometry_selection_tolerance_mm",
-        "element_size_mm",
-        "quality_report",
-        "cad_source",
-    ):
-        if hasattr(mesh, attr):
-            try:
-                setattr(compact_mesh, attr, getattr(mesh, attr))
-            except Exception:
-                pass
-
-    index_map = {int(old): int(new) for old, new in zip(used.tolist(), range(used.size))}
-    return compact_mesh, index_map
 
 
 def tet10_connectivity(mesh: Any) -> IntArray | None:
@@ -214,13 +170,12 @@ def mesh_to_tet10(
     *, check_jacobians: bool = False,
 ) -> tuple[FloatArray, IntArray]:
     """Return validated, positively oriented ten-node C3D10 tetrahedra."""
-    del warnings  # Kept for API symmetry with the linear converter.
+    del warnings  # Same arguments as the function for linear elements
     points = _points(mesh, label="C3D10 deck writer")
     connectivity = tet10_connectivity(mesh)
     if connectivity is None or connectivity.shape[1] == 0:
         raise SolverBackendError(
-            "C3D10 deck writer expected ten-node connectivity in mesh.t or "
-            "mesh.dofs.element_dofs."
+            "C3D10 elements need ten nodes each, in mesh.t or mesh.dofs.element_dofs."
         )
     cells = connectivity.T.copy()
     _validate_indices(cells, node_count=points.shape[0], label="C3D10 mesh")
@@ -237,7 +192,7 @@ def mesh_to_tet10(
     if np.any(degenerate):
         raise SolverBackendError(
             f"C3D10 mesh contains {int(np.count_nonzero(degenerate))} "
-            "degenerate element(s); repair or remesh before solving."
+            "degenerate element(s). Mesh the part again or repair the CAD."
         )
 
     if check_jacobians:
@@ -295,6 +250,19 @@ def crash_part_of_nodes(mesh: Any, node_index: Any) -> IntArray:
     return np.searchsorted(starts, node_index, side="right") - 1
 
 
+def element_shell_thickness(mesh: Any, first_nodes: Any) -> FloatArray:
+    """Shell thickness of elements given by their first node; zero for solid elements."""
+    first_nodes = np.asarray(first_nodes, dtype=int)
+    if not is_shell_mesh(mesh):
+        return np.zeros(first_nodes.shape)
+    parts = getattr(mesh, "crash_parts", None)
+    values = np.array([part.thickness for part in parts] if parts
+                      else [getattr(mesh, "shell_thickness", None) or 0.0], dtype=float)
+    if not np.all(values > 0.0):
+        raise SolverBackendError("The shell mesh has no thickness.")
+    return values[crash_part_of_nodes(mesh, first_nodes)]
+
+
 def element_density_thickness(mesh: Any, material: dict[str, Any],
                               first_nodes: Any) -> tuple[FloatArray, FloatArray]:
     """Density and shell thickness of elements given by their first node.
@@ -302,17 +270,10 @@ def element_density_thickness(mesh: Any, material: dict[str, Any],
     One part uses *material* and ``mesh.shell_thickness``; an assembled crash
     model takes both from the part that owns each element.
     """
-    density = float(material.get("rho", material.get("density", 7.85e-9)))
-    thickness = float(getattr(mesh, "shell_thickness", 1.5) or 1.5)
-    first_nodes = np.asarray(first_nodes, dtype=int)
     parts = getattr(mesh, "crash_parts", None)
-    if not parts:
-        return np.full(first_nodes.shape, density), np.full(first_nodes.shape, thickness)
-    owner = crash_part_of_nodes(mesh, first_nodes)
-    densities = np.array([float(part.material.get("rho", part.material.get("density", density)))
-                          for part in parts])
-    thicknesses = np.array([float(part.thickness or thickness) for part in parts])
-    return densities[owner], thicknesses[owner]
+    materials = [part.material for part in parts] if parts else [material]
+    densities = np.array([float(material_value(item, "rho")) for item in materials])
+    return densities[crash_part_of_nodes(mesh, first_nodes)], element_shell_thickness(mesh, first_nodes)
 
 
 def is_shell_mesh(mesh: Any) -> bool:
@@ -407,15 +368,6 @@ def spread_quad_cell_values(mesh: Any, values: FloatArray | None) -> FloatArray 
     return values
 
 
-def mesh_to_shell(
-    mesh: Any,
-    warnings: list[str],
-) -> tuple[FloatArray, IntArray]:
-    """Return validated three-node shell triangles, dropping zero-area cells."""
-    points, triangles, _ = _shell_triangles(mesh, warnings)
-    return points, triangles
-
-
 def _shell_triangles(
     mesh: Any,
     warnings: list[str],
@@ -451,7 +403,7 @@ def _shell_triangles(
         )
         triangles = triangles[keep]
     if triangles.shape[0] == 0:
-        raise SolverBackendError("Shell mesh contains no non-degenerate elements.")
+        raise SolverBackendError("Every element of the shell mesh is degenerate.")
     return points, triangles, keep
 
 
@@ -468,11 +420,10 @@ def id_lines(ids: Iterable[int], per_line: int = 12) -> list[str]:
 
 def load_vector(load: dict[str, Any]) -> FloatArray:
     """Return a validated finite three-vector from a load dictionary."""
+    if load.get("vector") is None:
+        raise SolverBackendError(f"{load.get('name') or 'Load'} has no vector.")
     try:
-        vector = np.asarray(
-            load.get("vector", [0.0, 0.0, 0.0]),
-            dtype=float,
-        ).reshape(-1)
+        vector = np.asarray(load["vector"], dtype=float).reshape(-1)
     except (TypeError, ValueError) as exc:
         raise SolverBackendError("Load vector must contain three numbers.") from exc
     if vector.size != 3 or not np.all(np.isfinite(vector)):

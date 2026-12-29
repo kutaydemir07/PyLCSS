@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE.
-"""Private helpers for replacing files without exposing partial writes."""
+"""Replace a file so that a half-written one is never visible."""
 
 from __future__ import annotations
 

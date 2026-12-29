@@ -1,0 +1,438 @@
+{
+  "_copyright": "Copyright (c) 2026 Kutay Demir.",
+  "_license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+  "_group": "Engineering",
+  "_title": "Crash box: section for a force target",
+  "_problem": "The vehicle front crash example needs at least 291 kN from the front crush zone, which is 0.3 m long. If two square DP800 tubes carry it, each one has to give 146 kN. Which width and wall thickness reach that with the least mass?",
+  "_loads": [
+    "Rigid wall at 10 m/s crushes the tube by 150 mm"
+  ],
+  "_design_variables": [
+    "width: outer width of the tube, 50 to 80 mm",
+    "wall: wall thickness, 1.5 to 3.0 mm"
+  ],
+  "_limits": [
+    "Mean crushing force at least 146 kN per tube",
+    "Minimum mass"
+  ],
+  "_published": [
+    "Test of the original tube, 59.7 × 57 × 1.18 mm: 42.5 kN mean force"
+  ],
+  "_result": [
+    "50 mm wide, 2.3 mm: 144 kN, 1.03 kg, just below the target",
+    "50 mm wide, 2.4 mm: 155 kN, 1.07 kg, reaches the target",
+    "60 mm wide, 2.3 mm: 152 kN, 1.25 kg. A wider tube needs more mass for the same force."
+  ],
+  "_simplifications": [
+    "Same model as the CAE example \"Axial crushing of a square tube\". Its mean force is 11% above the test, so choose the wall a little thicker than found here.",
+    "The run checks the force level. The energy of the vehicle needs both crush zones.",
+    "One evaluation is one crash run of about 1 minute. Train a surrogate before computing a solution space."
+  ],
+  "_sources": [
+    {
+      "name": "Tarigopula, Langseth, Hopperstad and Clausen, Axial crushing of thin-walled high-strength steel sections (2006)",
+      "url": "https://doi.org/10.1016/j.ijimpeng.2005.07.010"
+    },
+    {
+      "name": "Zimmermann and von Hoessle, Computing solution spaces for robust design (2013)",
+      "url": "https://doi.org/10.1002/nme.4450"
+    }
+  ],
+  "product_name": "Crash box sizing",
+  "systems": [
+    {
+      "name": "Crash box",
+      "graph": {
+        "graph": {
+          "layout_direction": 0,
+          "acyclic": true,
+          "pipe_collision": false,
+          "pipe_slicing": true,
+          "pipe_style": 1,
+          "accept_connection_types": "{}",
+          "reject_connection_types": "{}"
+        },
+        "nodes": {
+          "0x1000000002": {
+            "type_": "com.pfd.input.InputNode",
+            "icon": null,
+            "name": "Tube width",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 205.0,
+            "height": 250.0,
+            "pos": [
+              0.0,
+              -80.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [],
+            "output_ports": [
+              {
+                "name": "width",
+                "multi_connection": true,
+                "display_name": true
+              }
+            ],
+            "custom": {
+              "var_name": "width",
+              "unit": "mm",
+              "min": "50",
+              "max": "80"
+            }
+          },
+          "0x1000000003": {
+            "type_": "com.pfd.input.InputNode",
+            "icon": null,
+            "name": "Wall thickness",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 205.0,
+            "height": 250.0,
+            "pos": [
+              0.0,
+              14.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [],
+            "output_ports": [
+              {
+                "name": "wall",
+                "multi_connection": true,
+                "display_name": true
+              }
+            ],
+            "custom": {
+              "var_name": "wall",
+              "unit": "mm",
+              "min": "1.5",
+              "max": "3.0"
+            }
+          },
+          "0x1000000004": {
+            "type_": "com.pfd.custom_block.CustomBlockNode",
+            "icon": null,
+            "name": "Crash simulation",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 445.0,
+            "height": 540.0,
+            "pos": [
+              275.6,
+              -47.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [
+              {
+                "name": "width",
+                "multi_connection": false,
+                "display_name": true
+              },
+              {
+                "name": "wall",
+                "multi_connection": false,
+                "display_name": true
+              }
+            ],
+            "output_ports": [
+              {
+                "name": "mean_force",
+                "multi_connection": true,
+                "display_name": true
+              },
+              {
+                "name": "peak_force",
+                "multi_connection": true,
+                "display_name": true
+              },
+              {
+                "name": "mass",
+                "multi_connection": true,
+                "display_name": true
+              }
+            ],
+            "custom": {
+              "func_name": "Crash_Tube",
+              "num_inputs": "2",
+              "num_outputs": "3",
+              "surrogate_controls": false,
+              "surrogate_model_path": "",
+              "use_surrogate": false,
+              "surrogate_status": "Not Trained",
+              "surrogate_train_trigger": 0.0,
+              "code_content": "# OpenCourant run of the square tube example with another section.\nresult = cad.crash(\n    \"data/cad_environment/02_impact/02_square_tube.study\",\n    width=float(width),\n    depth=float(width),\n    wall=float(wall),\n    _settings={\"solver::end_time\": 15.0},  # ms, 150 mm at 10 m/s\n)\nmean_force = float(result.mean_force)  # kN\npeak_force = float(result.peak_force)  # kN\nmass = float(result.structural_mass_kg)\n"
+            }
+          },
+          "0x1000000005": {
+            "type_": "com.pfd.output.OutputNode",
+            "icon": null,
+            "name": "Mean crushing force",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 221.0,
+            "height": 332.0,
+            "pos": [
+              545.5,
+              -174.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [
+              {
+                "name": "mean_force",
+                "multi_connection": false,
+                "display_name": true
+              }
+            ],
+            "output_ports": [],
+            "custom": {
+              "var_name": "mean_force",
+              "unit": "kN",
+              "req_min": "146",
+              "req_max": "inf",
+              "minimize": false,
+              "maximize": false
+            }
+          },
+          "0x1000000006": {
+            "type_": "com.pfd.output.OutputNode",
+            "icon": null,
+            "name": "Peak crushing force",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 221.0,
+            "height": 332.0,
+            "pos": [
+              545.5,
+              -80.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [
+              {
+                "name": "peak_force",
+                "multi_connection": false,
+                "display_name": true
+              }
+            ],
+            "output_ports": [],
+            "custom": {
+              "var_name": "peak_force",
+              "unit": "kN",
+              "req_min": "-inf",
+              "req_max": "inf",
+              "minimize": false,
+              "maximize": false
+            }
+          },
+          "0x1000000008": {
+            "type_": "com.pfd.output.OutputNode",
+            "icon": null,
+            "name": "Mass",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 221.0,
+            "height": 332.0,
+            "pos": [
+              545.5,
+              14.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [
+              {
+                "name": "mass",
+                "multi_connection": false,
+                "display_name": true
+              }
+            ],
+            "output_ports": [],
+            "custom": {
+              "var_name": "mass",
+              "unit": "kg",
+              "req_min": "-inf",
+              "req_max": "inf",
+              "minimize": true,
+              "maximize": false
+            }
+          }
+        },
+        "connections": [
+          {
+            "out": [
+              "0x1000000002",
+              "width"
+            ],
+            "in": [
+              "0x1000000004",
+              "width"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000003",
+              "wall"
+            ],
+            "in": [
+              "0x1000000004",
+              "wall"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000004",
+              "mean_force"
+            ],
+            "in": [
+              "0x1000000005",
+              "mean_force"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000004",
+              "peak_force"
+            ],
+            "in": [
+              "0x1000000006",
+              "peak_force"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000004",
+              "mass"
+            ],
+            "in": [
+              "0x1000000008",
+              "mass"
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

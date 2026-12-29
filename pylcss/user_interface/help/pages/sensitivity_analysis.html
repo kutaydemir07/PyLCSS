@@ -1,0 +1,28 @@
+<h1>Sensitivity analysis</h1>
+<p>A sensitivity analysis shows how much each design variable contributes to the variance of a quantity of interest, as Sobol indices.</p>
+<table>
+<tr><th>Sobol index</th><th>Meaning</th></tr>
+<tr><td>First order (S1)</td><td>The share of the variance that a design variable causes by itself</td></tr>
+<tr><td>Total order (ST)</td><td>That share plus all interactions with other design variables. A design variable with ST near zero can be held at any value in its range.</td></tr>
+<tr><td>Second order (S2)</td><td>The share caused by the interaction of two design variables</td></tr>
+</table>
+<h2>Running it</h2>
+<ol>
+<li>Under <b>Design variables</b>, untick one that keeps one value, and enter the value. Choose a distribution for the others: <b>Uniform</b>, <b>Log-uniform</b> for a range over several orders of magnitude, or <b>Normal</b>, which puts the limits three standard deviations from the middle.</li>
+<li>Choose how accurate the indices have to be. The run ends when S1 and ST of every quantity of interest are within this value, or at <b>Maximum evaluations</b>.</li>
+<li>Click <b>Run sensitivity</b>. The results improve while it runs. After <b>Stop</b>, the next run goes on from there.</li>
+</ol>
+<p>With <i>N</i> base samples and <i>D</i> design variables, a run needs <i>N</i>&nbsp;&times;&nbsp;(2<i>D</i>&nbsp;+&nbsp;2) evaluations. It starts with <i>N</i>&nbsp;=&nbsp;64 and doubles <i>N</i>.</p>
+<h2>Reading the results</h2>
+<p>Click a design variable in a chart or a table to see how the quantity of interest changes over its range. <b>All quantities of interest</b> compares ST for all of them. The charts show up to ten design variables with more than 1% of the variance, the table lists all.</p>
+<p>The value after &plusmn; is half the width of the 95% confidence interval. Where the intervals of two design variables overlap, their order is not certain.</p>
+<p>If a few extreme values make up the variance of a quantity of interest, its indices are not reliable. This happens where the model nearly divides by zero. Choose ranges without that region.</p>
+<h2>Method</h2>
+<p>The designs come from a scrambled Sobol sequence in the scheme of Saltelli (2002). S1 and ST use the estimators of Azzini, Mara and Rosati (2020), and the confidence intervals compare eight parts of the sequence.</p>
+<h2>Sources</h2>
+<table>
+<tr><td>Sobol indices</td><td>I. M. Sobol&prime;, <a href="https://doi.org/10.1016/S0378-4754(00)00270-6">Global sensitivity indices for nonlinear mathematical models and their Monte Carlo estimates</a>, Mathematics and Computers in Simulation 55 (2001), 271&ndash;280</td></tr>
+<tr><td>Samples</td><td>A. Saltelli, <a href="https://doi.org/10.1016/S0010-4655(02)00280-1">Making best use of model evaluations to compute sensitivity indices</a>, Computer Physics Communications 145 (2002), 280&ndash;297</td></tr>
+<tr><td>First order (S1)</td><td>I. Azzini, T. Mara and R. Rosati, <a href="https://arxiv.org/abs/2006.08232">Monte Carlo estimators of first- and total-orders Sobol' indices</a>, arXiv:2006.08232 (2020)</td></tr>
+<tr><td>Accuracy</td><td>P. L'Ecuyer, M. K. Nakayama, A. B. Owen and B. Tuffin, <a href="https://doi.org/10.1109/WSC60868.2023.10408613">Confidence Intervals for Randomized Quasi-Monte Carlo Estimators</a>, Winter Simulation Conference (2023), 445&ndash;456</td></tr>
+</table>

@@ -1,0 +1,67 @@
+{
+  "format": "pylcss-study",
+  "version": 1,
+  "kind": "lattice",
+  "name": "Gyroid bone scaffold",
+  "description": "Porous titanium cylinder for a compression test.",
+  "parts": [
+    {
+      "name": "Scaffold",
+      "geometry": {
+        "description": "Cylinder of 11.04 x 16.56 mm.",
+        "source": "CadQuery Script",
+        "code": "# Compression specimen, 5 cells wide and 7.5 cells high. Units: mm.\nresult = cq.Workplane(\"XY\").circle(D / 2).extrude(H)\n",
+        "parameters": "D = 11.04\nH = 16.56"
+      },
+      "material": {
+        "name": "Titanium Ti-6Al-4V"
+      }
+    }
+  ],
+  "solver": {
+    "structure_mode": "gyroid",
+    "lattice_target_relative_density": 0.38,
+    "infill_cell_size_mode": "Manual",
+    "infill_cell_size_mm": 2.208,
+    "infill_normalize_tpms_thickness": true,
+    "infill_skin_mode": "None",
+    "infill_effective_stiffness": true
+  },
+  "info": {
+    "copyright": "Copyright (c) 2026 Kutay Demir.",
+    "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+    "group": "Engineering",
+    "title": "Gyroid bone scaffold",
+    "problem": "A titanium implant is much stiffer than bone and takes the load off it. A gyroid lattice lowers the stiffness, and bone can grow into its pores. Build the specimen of a published compression test and compare the stiffness.",
+    "loads": [
+      "No load: the stiffness comes from the homogenization of one cell"
+    ],
+    "design_variables": [
+      "Relative density 38%, a porosity of 62%",
+      "Cell size 2.208 mm, walls of uniform thickness"
+    ],
+    "limits": [
+      "Young's modulus in the range of cortical bone, 6 to 30 GPa in compression"
+    ],
+    "published": [
+      "Design: porosity 62%, walls of 0.3 mm",
+      "Printed part: porosity 54.9%",
+      "Compression test: 6.81 GPa. Solid titanium in the same test: 35.8 GPa."
+    ],
+    "result": [
+      "Walls of 0.28 mm at the designed porosity",
+      "Young's modulus 16.0% of solid titanium, or 5.7 GPa. With the relative density of the printed part, 45.1%, it is 20.8% or 7.4 GPa.",
+      "The test lies between the two values."
+    ],
+    "simplifications": [
+      "Linear elastic, no roughness or defects of the printed walls",
+      "The homogenization assumes many cells next to each other; the specimen is five cells wide"
+    ],
+    "sources": [
+      {
+        "name": "Naghavi et al., Mechanical characterisation and numerical modelling of TPMS-based gyroid and diamond Ti6Al4V scaffolds for bone implants (2022)",
+        "url": "https://doi.org/10.3390/bioengineering9100504"
+      }
+    ]
+  }
+}

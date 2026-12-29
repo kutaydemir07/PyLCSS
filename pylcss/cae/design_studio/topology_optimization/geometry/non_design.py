@@ -1,15 +1,25 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE.
-"""Closed, conformal layers of preserved material selected on CAD faces."""
+"""Non-design layers on chosen CAD faces."""
 
 from __future__ import annotations
 
 import json
 import math
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import cadquery as cq
-from OCP.BRepOffsetAPI import BRepOffsetAPI_MakeThickSolid
+import numpy as np
+from OCP.BRepAdaptor import BRepAdaptor_Surface
+from OCP.BRepLProp import BRepLProp_SLProps
+from OCP.BRepOffsetAPI import BRepOffsetAPI_MakeOffsetShape, BRepOffsetAPI_MakeThickSolid
+from OCP.TopAbs import TopAbs_REVERSED
+
+# Height of a layer above its face, as a share of the size of the part
+REACH = 1e-3
+CHANGED_FACE = "The selected non-design face has changed. Select its faces again."
 
 
 def design_domain_shape(value: Any) -> cq.Shape:
@@ -21,26 +31,26 @@ def design_domain_shape(value: Any) -> cq.Shape:
     if isinstance(value, (list, tuple)):
         shapes = [design_domain_shape(item) for item in value if item is not None]
         if not shapes:
-            raise ValueError("Connect a CAD design domain before selecting faces.")
+            raise ValueError("Add a CAD solid as design space before you select faces.")
         return shapes[0] if len(shapes) == 1 else cq.Compound.makeCompound(shapes)
     if hasattr(value, "val"):
         value = value.val()
     if not isinstance(value, cq.Shape) or not value.Solids():
-        raise ValueError("Non-design face layers require a closed CAD design domain.")
+        raise ValueError("Non-design faces need a closed CAD solid as design space.")
     return value
 
 
 def read_non_design_regions(value: Any) -> list[dict[str, Any]]:
-    """Validate the serializable face selections and their physical thicknesses."""
+    """Check the chosen faces and the thickness of their layers."""
     try:
         regions = json.loads(value or "[]") if isinstance(value, str) else value
     except (TypeError, ValueError) as exc:
-        raise ValueError("Invalid saved non-design face selection.") from exc
+        raise ValueError("A saved selection of non-design faces is not valid.") from exc
     if not isinstance(regions, list):
         raise ValueError("Non-design regions must be a list of face selections.")
     for region in regions:
         if not isinstance(region, dict):
-            raise ValueError("Invalid non-design region.")
+            raise ValueError("A non-design region is not valid.")
         indices = region.get("face_indices")
         if (
             not isinstance(indices, list)
@@ -51,9 +61,9 @@ def read_non_design_regions(value: Any) -> list[dict[str, Any]]:
         try:
             thickness = float(region["thickness_mm"])
         except (KeyError, TypeError, ValueError) as exc:
-            raise ValueError("Enter a positive non-design thickness in mm.") from exc
+            raise ValueError("Enter the thickness of the non-design layer in mm.") from exc
         if not math.isfinite(thickness) or thickness <= 0.0:
-            raise ValueError("Non-design thickness must be positive and finite.")
+            raise ValueError("The thickness of a non-design layer must be greater than zero.")
     return regions
 
 
@@ -83,205 +93,104 @@ def _matches_signature(face: cq.Face, signature: dict[str, Any]) -> bool:
     )
 
 
-def _clip_cylindrical_layer(layer: cq.Shape, domain: cq.Shape) -> cq.Shape:
-    """Intersect an offset cylinder without introducing subtractive trim seams.
+def face_layer(face: cq.Face, reach: float, thickness: float) -> cq.Shape:
+    """The material down to *thickness* below a face of the part.
 
-    Some coincident cylinders are misclassified by Common. Its independent
-    exterior partition must account for all of the input material, and the
-    result must pass both existing source and offset-layer containment checks.
-    Only an exact trim normalization may precede a retry. The older two-Cut
-    construction remains a checked fallback for the coincident-face case.
+    The layer starts at the distance *reach* above the face, so that it crosses the part and no two
+    faces coincide. It can also leave a thin part at the other side. Everything that uses a layer cuts
+    it with the part.
     """
-    from .cad_volume import measure_cad_volume
-    from .cad_features import (
-        _assert_source_contains_material, _native_boolean, _normalize_boolean_trims,
-    )
-    from .step_export import _closed
+    radius = _smallest_convex_radius(face)
+    if thickness >= radius:
+        raise ValueError(f"A layer on this face must be thinner than the radius of the face, {radius:.4g} mm.")
+    shape = _offset_solid(face, reach, thickness)
+    if shape is None:
+        raise ValueError("This face cannot have a layer. Select another face.")
+    return shape
 
-    # An offset can already lie completely inside the source. Prove this with
-    # both Boolean partitions before avoiding a redundant clipping operation:
-    # even Common can introduce tiny self-crossing cap trims at a shoulder.
+
+def _smallest_convex_radius(face: cq.Face) -> float:
+    """The smallest radius of an outward curve of the face. A thicker layer would fold there."""
+    surface = BRepAdaptor_Surface(face.wrapped)
+    outward = -1.0 if face.wrapped.Orientation() == TopAbs_REVERSED else 1.0
+    largest = 0.0
+    for u in np.linspace(surface.FirstUParameter(), surface.LastUParameter(), 9):
+        for v in np.linspace(surface.FirstVParameter(), surface.LastVParameter(), 9):
+            shape = BRepLProp_SLProps(surface, float(u), float(v), 2, 1e-9)
+            if shape.IsCurvatureDefined():
+                largest = max(largest, -outward * shape.MinCurvature(), -outward * shape.MaxCurvature())
+    return 1.0 / largest if largest > 0.0 else math.inf
+
+
+def _offset_solid(face: cq.Face, reach: float, thickness: float) -> cq.Shape | None:
+    """The solid between the offsets *reach* above and *thickness* below a face, or None."""
     try:
-        _assert_source_contains_material(layer, domain)
-        return layer
-    except (ValueError, RuntimeError):
-        pass
-    normalized_layer = None
-    try:
-        # A simple bore can have ambiguous offset pcurves too. Normalize the
-        # unchanged layer before trusting an invalid exterior classification.
-        normalized_layer = _normalize_boolean_trims(layer)
-        _assert_source_contains_material(normalized_layer, domain)
-        return normalized_layer
-    except (ValueError, RuntimeError):
-        pass
-
-    reference, _ = measure_cad_volume(layer)
-    tolerance = reference * 1e-6
-    exterior = _native_boolean(layer, domain, "cut")
-    if not exterior.isValid() or (exterior.Faces() and not _closed(exterior)):
-        raise ValueError("The cylindrical layer exterior is not a valid closed partition.")
-    outside = sum(measure_cad_volume(solid)[0] for solid in exterior.Solids())
-    expected = reference - outside
-    if expected <= 0.0:
-        raise ValueError("The cylindrical face layer has no material inside its source.")
-
-    def checked(candidate):
-        if not candidate.isValid() or not _closed(candidate):
-            raise ValueError("The cylindrical face intersection is not a valid closed solid.")
-        volume, _ = measure_cad_volume(candidate)
-        if abs(volume - expected) > tolerance:
-            raise ValueError("The cylindrical face intersection did not retain its complete material partition.")
-        _assert_source_contains_material(candidate, domain)
-        _assert_source_contains_material(candidate, layer)
-        return candidate
-
-    for normalize in (False, True):
-        try:
-            operand = (normalized_layer if normalized_layer is not None
-                       else _normalize_boolean_trims(layer)) if normalize else layer
-            return checked(_native_boolean(operand, domain, "common"))
-        except (ValueError, RuntimeError):
-            continue
-    return checked(_native_boolean(
-        domain, _native_boolean(domain, layer, "cut", 1e-6), "cut", 1e-6,
-    ))
+        raised = BRepOffsetAPI_MakeOffsetShape()
+        raised.PerformBySimple(face.wrapped, reach)
+        layer = BRepOffsetAPI_MakeThickSolid()
+        layer.MakeThickSolidBySimple(raised.Shape(), -(reach + thickness))
+        shape = cq.Shape.cast(layer.Shape())
+        if shape.Volume() < 0.0:
+            shape = cq.Shape.cast(shape.wrapped.Reversed())
+        return shape if shape.isValid() and shape.Solids() else None
+    except Exception:  # OpenCASCADE reports a failed offset with several exception types.
+        return None
 
 
-def face_material_layer(face: cq.Face, domain: cq.Shape, thickness: float) -> cq.Shape:
-    """Thicken the actual trimmed surface and retain only its interior material.
+@dataclass(frozen=True)
+class NonDesignLayers:
+    """The layers of a part, one for each chosen face."""
 
-    The negative offset follows the oriented solid face inward, including
-    cavity faces. Clipping retains only material inside the source body.
-    """
-    candidates = []
-    if face.geomType() == "PLANE":
-        vector = face.normalAt().multiply(-thickness)
-        layer = cq.Solid.extrudeLinear(face.outerWire(), face.innerWires(), vector)
-        candidates.append(layer.intersect(domain))
-    else:
-        for solid in domain.Solids():
-            solid_faces = solid.Faces()
-            if len(solid_faces) == 1 and solid_faces[0].isSame(face):
-                try:
-                    candidates.append(solid.shell([], -thickness))
-                except Exception:
-                    pass
-        for offset in (-thickness,):
-            try:
-                builder = BRepOffsetAPI_MakeThickSolid()
-                builder.MakeThickSolidBySimple(face.wrapped, offset)
-                if builder.IsDone():
-                    layer = cq.Shape.cast(builder.Shape())
-                    if layer.Volume() < 0.0:
-                        layer = cq.Shape.cast(layer.wrapped.Reversed())
-                    if layer.isValid() and layer.Solids():
-                        if face.geomType() == "CYLINDER":
-                            # Subtracting twice can introduce malformed caps
-                            # where a counterbore meets a curved shoulder.
-                            clipped = _clip_cylindrical_layer(layer, domain)
-                        else:
-                            clipped = domain.cut(domain.cut(layer, tol=1e-6), tol=1e-6)
-                        if (
-                            not clipped.Solids() or clipped.Volume() <= 1e-9
-                        ) and face.geomType() in {"BSPLINE", "BEZIER", "OFFSET"}:
-                            # OCC may classify a valid offset spline as empty
-                            # during intersection. A sewn faceted copy removes
-                            # that ambiguous offset-surface representation;
-                            # clip it against the original CAD boundary.
-                            vertices, triangles = layer.tessellate(
-                                max(0.001, thickness * 0.2), 0.3
-                            )
-                            facets = [
-                                cq.Face.makeFromWires(
-                                    cq.Wire.makePolygon(
-                                        [vertices[index] for index in triangle],
-                                        close=True,
-                                    )
-                                )
-                                for triangle in triangles
-                            ]
-                            faceted = cq.Solid.makeSolid(
-                                cq.Shell.makeShell(facets)
-                            ).fix()
-                            if faceted.Volume() < 0.0:
-                                faceted = cq.Shape.cast(faceted.wrapped.Reversed())
-                            if faceted.isValid():
-                                clipped = faceted.intersect(domain)
-                        candidates.append(clipped)
-            except Exception:
-                # Report an invalid offset below instead of preserving a
-                # different face or thickness silently.
-                continue
-    candidates = [
-        layer
-        for layer in candidates
-        if layer.Solids() and layer.isValid() and layer.Volume() > 1e-9
-    ]
-    if not candidates:
-        raise ValueError(
-            "This face cannot form a valid inward layer at the requested thickness. Reduce the thickness or select another face."
-        )
-    return max(candidates, key=lambda layer: layer.Volume())
+    regions: str
+    part: cq.Shape | None
+    shapes: tuple[cq.Shape, ...]
+    # The points and triangles of the layers inside the part, for the 3D view
+    mesh: tuple[np.ndarray, np.ndarray] | None
 
 
-def cached_non_design_payloads(
-    node: Any, design_domain: Any,
-) -> list[dict[str, Any]] | None:
-    """Read preserved layers for display without doing CAD boolean operations."""
-    if not node.get_property("non_design_enabled"):
-        return []
-    raw = node.get_property("non_design_regions") or "[]"
-    if not read_non_design_regions(raw):
-        return []
-    cached = getattr(node, "_non_design_cache", None)
-    if cached is not None and cached[0] == raw:
-        domain = design_domain_shape(design_domain)
-        if domain.isSame(cached[1]):
-            return cached[2]
+def layer_mesh(part: Any, layers: Sequence[Any]) -> tuple[np.ndarray, np.ndarray]:
+    """The points and triangles of all *layers* together, cut with the part."""
+    from .part_boundary import PartBoundary, mesh_from_solid
+
+    return mesh_from_solid(PartBoundary(part, layers).kept())
+
+
+def cached_non_design_layers(settings: Any, design_domain: Any) -> NonDesignLayers | None:
+    """The layers if they were already built, or None."""
+    regions = settings.get_property("non_design_regions")
+    if not settings.get_property("non_design_enabled") or not read_non_design_regions(regions):
+        return NonDesignLayers("[]", None, (), None)
+    kept = getattr(settings, "_non_design_layers", None)
+    if kept is not None and kept.regions == regions and design_domain_shape(design_domain).isSame(kept.part):
+        return kept
     return None
 
 
-def non_design_payloads(node: Any, design_domain: Any) -> list[dict[str, Any]]:
-    """Build (and cache) exactly the volumes used by preview and optimization."""
-    if not node.get_property("non_design_enabled"):
-        return []
-    raw = node.get_property("non_design_regions") or "[]"
-    regions = read_non_design_regions(raw)
-    if not regions:
-        return []
-    domain = design_domain_shape(design_domain)
-    cached = getattr(node, "_non_design_cache", None)
-    if cached is not None and cached[0] == raw and domain.isSame(cached[1]):
-        return cached[2]
-    faces = domain.Faces()
-    payloads = []
-    for region in regions:
-        layers = []
-        signatures = region.get("face_signatures", [])
-        for position, index in enumerate(region["face_indices"]):
-            if index >= len(faces) or (
-                signatures
-                and (
-                    position >= len(signatures)
-                    or not _matches_signature(faces[index], signatures[position])
-                )
-            ):
-                raise ValueError(
-                    "The selected non-design face has changed. Select its faces again in the inspector."
-                )
-            layers.append(
-                face_material_layer(faces[index], domain, float(region["thickness_mm"]))
-            )
-        geometry = layers[0]
-        for layer in layers[1:]:
-            geometry = geometry.fuse(layer)
-        payloads.append(
-            {
-                "type": "topology_non_design_region",
-                "region_type": "solid",
-                "geometry": geometry,
-            }
-        )
-    node._non_design_cache = (raw, domain, payloads)
-    return payloads
+def keep_non_design_layers(settings: Any, layers: NonDesignLayers) -> None:
+    """Keep *layers*, so that the run does not build them again."""
+    settings._non_design_layers = layers
+
+
+def non_design_layers(settings: Any, design_domain: Any) -> NonDesignLayers:
+    """The layers of the preview and the optimization."""
+    layers = cached_non_design_layers(settings, design_domain)
+    if layers is None:
+        layers = build_non_design_layers(settings.get_property("non_design_regions"), design_domain)
+        keep_non_design_layers(settings, layers)
+    return layers
+
+
+def build_non_design_layers(regions: str, design_domain: Any) -> NonDesignLayers:
+    part = design_domain_shape(design_domain)
+    faces = part.Faces()
+    reach = REACH * part.BoundingBox().DiagonalLength
+    shapes = []
+    for region in read_non_design_regions(regions):
+        indices, signatures = region["face_indices"], region.get("face_signatures")
+        if signatures and len(signatures) != len(indices):
+            raise ValueError(CHANGED_FACE)
+        for index, signature in zip(indices, signatures or [None] * len(indices)):
+            if index >= len(faces) or signature is not None and not _matches_signature(faces[index], signature):
+                raise ValueError(CHANGED_FACE)
+            shapes.append(face_layer(faces[index], reach, float(region["thickness_mm"])))
+    return NonDesignLayers(regions, part, tuple(shapes), layer_mesh(part, shapes))

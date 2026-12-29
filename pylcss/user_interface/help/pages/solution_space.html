@@ -1,0 +1,29 @@
+<h1>Solution space</h1>
+<p>An optimization gives one design. A solution space gives a range for each design variable, chosen so that nearly every combination of values inside the ranges meets the requirements. Teams can then choose their own variables within these ranges without waiting for each other.</p>
+<ol>
+<li>Enter the limits of the quantities of interest, either in the model or in the table below the plots.</li>
+<li>Click <b>Compute</b>.</li>
+</ol>
+<p>PyLCSS looks for the largest box, which means the widest ranges, in which nearly all designs are good. The table <b>Design variables</b> shows the ranges, the result on the right the share of good designs in the box. That share is a lower confidence bound from a separate random sample. The table <b>Quantities of interest</b> shows the lowest and highest value of each one in the box.</p>
+<p>The plots show sampled designs: good ones, and those that violate a limit in the color of that limit. Drag over a plot to zoom in, and double-click to see everything again.</p>
+<h2>Ranges of your own</h2>
+<p>Drag the edges of the box, or type its limits in the table. <b>Test this box</b> then finds its share of good designs. If a range is given, for example by a supplier, check <b>Hold</b> beside it. The next run keeps it and widens the other ranges.</p>
+<p>At least 99% of the designs in a box have to be good. A lower share under <b>More settings</b> gives a larger box.</p>
+<h2>Methods</h2>
+<table>
+<tr><th>Method</th><th>Result</th></tr>
+<tr><td>Single box</td><td>The largest box</td></tr>
+<tr><td>Multiple boxes</td><td>One box for each separate region of good designs. Click a box in the list to see only this one. <b>Common ranges</b> gives the variables that need not differ the same range in the boxes.</td></tr>
+<tr><td>Product family</td><td>One box for each product variant, and the common range of each variable. Variables with a common range allow the variants to share a component (commonality).</td></tr>
+</table>
+<h2>Repeating a computation</h2>
+<p>The search starts from random numbers, so two runs can give slightly different ranges. To get the same result again, click <b>Keep this seed</b> or enter a <b>Seed</b> under <b>More settings</b>. <b>Compute with 5 seeds</b> shows how much the ranges vary.</p>
+<h2>Dependency graph</h2>
+<p>The tab <b>Dependency graph</b> draws which quantities of interest depend on which design variables (attribute dependency graph, ADG). Click a variable to see only what it depends on and what it affects.</p>
+<h2>Sources</h2>
+<table>
+<tr><td>Single box</td><td>M. Zimmermann and J. E. von Hoessle, <a href="https://doi.org/10.1002/nme.4450">Computing solution spaces for robust design</a>, International Journal for Numerical Methods in Engineering 94 (2013), 290&ndash;307</td></tr>
+<tr><td></td><td>L. Graff, H. Harbrecht and M. Zimmermann, <a href="https://doi.org/10.1007/s00158-016-1454-x">On the computation of solution spaces in high dimensions</a>, Structural and Multidisciplinary Optimization 54 (2016), 811&ndash;829</td></tr>
+<tr><td>Multiple boxes</td><td>K. Demir and D. Gerhard, <a href="https://colloquiam.com/s/Demir_Gerhard_2026a">Computing Multimodal Solution Spaces for Disjoint Feasible Regions</a>, WCCM-ECCOMAS 2026, DOI 10.23967/wccm.2026.350</td></tr>
+<tr><td>Product family</td><td>M. Eichstetter, S. M&uuml;ller and M. Zimmermann, <a href="https://doi.org/10.1115/1.4031637">Product Family Design With Solution Spaces</a>, Journal of Mechanical Design 137 (2015), 121401</td></tr>
+</table>

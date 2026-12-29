@@ -4,8 +4,6 @@
 
 from pylcss.cae.studies.settings import SettingsBlock
 
-from ..models.study import VoxelBC
-
 
 class DensityStudySettings(SettingsBlock):
     """Design-domain, non-design and display settings of a density study.
@@ -17,7 +15,8 @@ class DensityStudySettings(SettingsBlock):
     def declare(self) -> None:
         self.create_property("non_design_enabled", True, widget_type="bool")
         self.create_property("non_design_regions", "[]", widget_type="string")
-        self.create_property("density_cutoff", 0.30, widget_type="float")
+        # 0 finds the threshold at which the part has the optimized volume.
+        self.create_property("density_cutoff", 0.0, widget_type="float")
         self.create_property(
             "visualization",
             "Recovered Surface",
@@ -28,6 +27,3 @@ class DensityStudySettings(SettingsBlock):
             "cad_export_filename", "topology_optimized.step", widget_type="string"
         )
         self.create_property("cad_export_format", "STEP", widget_type="string")
-
-    def _build_bc(self) -> VoxelBC:
-        return VoxelBC()

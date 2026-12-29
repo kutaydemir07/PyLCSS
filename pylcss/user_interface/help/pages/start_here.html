@@ -1,0 +1,27 @@
+<h1>Start here</h1>
+<p>The bar on the left opens the three parts of PyLCSS:</p>
+<table>
+<tr><th>Page</th><th>What it is for</th></tr>
+<tr><td>Home</td><td>New studies, recent projects and examples.</td></tr>
+<tr><td>CAE</td><td>Build or import a part, then run a structural, thermal, modal or crash analysis, or optimize its shape, dimensions, topology or lattice.</td></tr>
+<tr><td>MDAO</td><td>Describe a system with design variables and functions, then compute its solution space, optimize it, analyze its sensitivity or train surrogate models.</td></tr>
+</table>
+<p>CAE and MDAO work on the same project, and saving stores both.</p>
+<h2>Your first CAE study</h2>
+<p>To see a finished setup, open one of the examples on Home. To set up a structural study yourself:</p>
+<ol>
+<li>On Home, choose <b>FEA</b> under <b>New study</b>.</li>
+<li>In the step <b>Geometry</b>, set the shape, dimensions and material of the part.</li>
+<li>In <b>Mesh</b>, set the element size.</li>
+<li>In <b>Supports</b>, click <b>Add support</b> and then the face that is held. Do the same in <b>Loads</b>.</li>
+<li>If the top bar shows how many things are left to fix, click that text to see them.</li>
+<li>Click <b>Run study</b> or press <kbd>F5</kbd>. The results are in the last step.</li>
+</ol>
+<h2>Your first MDAO model</h2>
+<ol>
+<li>On Home, choose <b>System model</b>, or open one of the MDAO examples.</li>
+<li>Add blocks with <b>+ Design variable</b>, <b>+ Function</b> and <b>+ Quantity of interest</b> below the model.</li>
+<li>Connect the blocks by dragging from port to port. Double-click the function to write its code.</li>
+<li>Select a quantity of interest and enter its limits, or set its role to <b>Minimize</b> or <b>Maximize</b>.</li>
+<li>Open <b>Solution space</b> on the left and click <b>Compute</b>.</li>
+</ol>

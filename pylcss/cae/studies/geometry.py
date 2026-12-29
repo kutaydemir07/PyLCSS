@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import ast
 import builtins
 import functools
 import logging
@@ -12,18 +13,24 @@ import math
 import os
 import re
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from .parameters import PARAMETER_NAME_RE, format_parameter_text, parse_parameter_text
 from .settings import SettingsBlock, StudyError, require_number
 
+if TYPE_CHECKING:
+    from .model import Study
+
 logger = logging.getLogger(__name__)
 
+# Built by the program itself; the other sources read a file.
+BUILT_SOURCES = frozenset({"Box", "Cylinder", "Tube", "Plate Surface", "Beam Centerline", "CadQuery Script"})
 GEOMETRY_SOURCES = (
     "Box",
     "Cylinder",
+    "Tube",
     "Plate Surface",
     "Beam Centerline",
     "CadQuery Script",
@@ -33,8 +40,9 @@ GEOMETRY_SOURCES = (
     "Shell Mesh (NPZ)",
     "FreeCAD Part",
 )
-# Sources whose analysis representation is a mesh rather than a CAD solid.
+# Sources that give a mesh and no CAD solid.
 MESH_SOURCES = frozenset({"Mesh File", "FEA Mesh File", "Shell Mesh (NPZ)"})
+_DRAWN_SOURCES = frozenset({"CadQuery Script", "CAD File", "FreeCAD Part"})
 
 DEFAULT_CADQUERY_CODE = """# Names available: cq, math, np, params and every parameter below.
 # Assign the part to `result`.
@@ -57,6 +65,24 @@ _SAFE_BUILTINS = {
 }
 
 
+def sources_for(study: Study) -> tuple[str, ...]:
+    """The kinds of geometry that the elements of the study can mesh."""
+    if not study.uses_calculix and study.kind != "topopt":
+        return GEOMETRY_SOURCES
+    elements = study.mesh.get_property("mesh_type") if study.uses_calculix else ""
+    if elements in {"Beam", "Truss"}:
+        usable = _DRAWN_SOURCES | {"Beam Centerline"}
+    elif study.is_plane:
+        usable = _DRAWN_SOURCES | {"Plate Surface"}
+    elif elements == "Shell":
+        usable = set(GEOMETRY_SOURCES) - {"Mesh File", "FEA Mesh File", "Beam Centerline"}
+    else:
+        usable = set(GEOMETRY_SOURCES) - {*MESH_SOURCES, "Plate Surface", "Beam Centerline"}
+    if study.kind == "fea" and elements not in {"Beam", "Truss"}:
+        usable = usable | {"FEA Mesh File"}
+    return tuple(source for source in GEOMETRY_SOURCES if source in usable)
+
+
 class GeometrySettings(SettingsBlock):
     """Where a part's geometry comes from, plus its placement."""
 
@@ -69,7 +95,12 @@ class GeometrySettings(SettingsBlock):
         self.create_property("length_x", 100.0, widget_type="float")
         self.create_property("width_y", 40.0, widget_type="float")
         self.create_property("height_z", 20.0, widget_type="float")
-        # Cylinder
+        # Tube: outer size of its cross section
+        self.create_property("tube_width", 60.0, widget_type="float")
+        self.create_property("tube_height", 60.0, widget_type="float")
+        self.create_property("wall_thickness", 1.5, widget_type="float")
+        self.create_property("corner_radius", 4.0, widget_type="float")
+        # Cylinder; the length and the axis are those of the tube too
         self.create_property("diameter", 20.0, widget_type="float")
         self.create_property("length", 40.0, widget_type="float")
         self.create_property("axis", "Z", widget_type="combo", items=["X", "Y", "Z"])
@@ -118,11 +149,24 @@ class GeometrySettings(SettingsBlock):
         except StudyError:
             return []
 
+    def uses_parameter(self, name: str) -> bool:
+        """Whether the geometry reads the parameter; a script may leave out some of them."""
+        if self.source != "CadQuery Script":
+            return self.source == "FreeCAD Part"
+        try:
+            script = ast.parse(str(self.get_property("code") or ""))
+        except SyntaxError:
+            return True
+        names = {node.id for node in ast.walk(script) if isinstance(node, ast.Name)}
+        return name in names or "params" in names
+
     def set_parameter(self, name: str, value: float) -> bool:
         values = self.parameter_values()
         if name not in values:
             return False
-        values[name] = float(value)
+        # A script may need a whole number, for example for the number of holes.
+        whole = isinstance(values[name], int) and float(value).is_integer()
+        values[name] = int(value) if whole else float(value)
         self.set_property("parameters", format_parameter_text(values))
         return True
 
@@ -131,21 +175,20 @@ class GeometrySettings(SettingsBlock):
 
 
 def resolve_data_path(value: Any, project_dir: str | None = None) -> Path | None:
-    """Resolve an absolute, project-relative, repository-relative or cwd path."""
+    """Resolve an absolute, project-relative, cwd or repository-relative path."""
     raw = str(value or "").strip()
     if not raw:
         return None
     path = Path(raw).expanduser()
-    candidates = [path]
-    if project_dir:
-        candidates.append(Path(project_dir) / path)
+    # The project comes first: other folders can hold a file of the same name.
+    candidates = [Path(project_dir) / path] if project_dir else []
+    candidates.append(path)
     try:
         from pylcss.config import BASE_DIR
 
         candidates.append(Path(os.path.dirname(BASE_DIR)) / path)
     except Exception:
-        logger.debug("Repository root is unavailable.", exc_info=True)
-    candidates.append(Path.cwd() / path)
+        logger.debug("The PyLCSS folder was not found.", exc_info=True)
     for candidate in candidates:
         if candidate.is_file():
             return candidate.resolve()
@@ -181,6 +224,7 @@ def build_part_geometry(settings: GeometrySettings) -> Any:
     builders = {
         "Box": _build_box,
         "Cylinder": _build_cylinder,
+        "Tube": _build_tube,
         "Plate Surface": _build_plate_surface,
         "Beam Centerline": _build_beam_centerline,
         "CadQuery Script": _build_cadquery,
@@ -262,6 +306,41 @@ def _build_cylinder(settings: GeometrySettings) -> Any:
     return cq.Workplane("XY").newObject([solid])
 
 
+def _build_tube(settings: GeometrySettings) -> Any:
+    """A tube with a rectangular cross section; a corner radius of half the width makes it round."""
+    import cadquery as cq
+
+    width = require_number(settings.get_property("tube_width"), "Width", positive=True)
+    height = require_number(settings.get_property("tube_height"), "Height", positive=True)
+    wall = require_number(settings.get_property("wall_thickness"), "Wall thickness", positive=True)
+    radius = require_number(settings.get_property("corner_radius"), "Corner radius")
+    length = require_number(settings.get_property("length"), "Length", positive=True)
+    half = 0.5 * min(width, height)
+    if wall >= half:
+        raise StudyError("The wall of the tube is thicker than half of its width.")
+    if not 0.0 <= radius <= half:
+        raise StudyError("The corner radius of the tube must lie between 0 and half of its width.")
+    direction = _axis_vector(str(settings.get_property("axis") or "Z"))
+    start = direction.multiply(-0.5 * length if settings.get_property("centered") else 0.0)
+    # The width lies along X, or along Y for a tube along X.
+    across = cq.Vector(0.0, 1.0, 0.0) if abs(direction.x) > 0.5 else cq.Vector(1.0, 0.0, 0.0)
+    plane = cq.Plane(origin=start, xDir=across, normal=direction)
+
+    def column(inset: float) -> Any:
+        wide, high, round_ = width - 2.0 * inset, height - 2.0 * inset, radius - inset
+        if round_ >= 0.5 * max(wide, high) * (1.0 - 1.0e-9):
+            return cq.Workplane(plane).circle(0.5 * wide).extrude(length)
+        body = cq.Workplane(plane).rect(wide, high).extrude(length)
+        if round_ <= 0.0:
+            return body
+        if round_ >= 0.5 * min(wide, high) * (1.0 - 1.0e-9):
+            slot = cq.Workplane(plane).slot2D(max(wide, high), min(wide, high), 0.0 if wide > high else 90.0)
+            return slot.extrude(length)
+        return body.edges(cq.selectors.ParallelDirSelector(direction)).fillet(round_)
+
+    return column(0.0).cut(column(wall))
+
+
 def _build_cadquery(settings: GeometrySettings) -> Any:
     import cadquery as cq
 
@@ -297,7 +376,17 @@ def _build_cadquery(settings: GeometrySettings) -> Any:
         raise StudyError(
             "The CadQuery script must assign `result` to a Workplane, Shape or Assembly."
         )
-    return result
+    return _drawn_lines(result)
+
+
+def _drawn_lines(shape: Any) -> Any:
+    """All lines of a drawing that ends without ``wire()``; its Workplane holds only the last one."""
+    import cadquery as cq
+
+    edges = shape.ctx.pendingEdges if isinstance(shape, cq.Workplane) else []
+    if len(edges) > 1 and any(edge is shape.val() for edge in edges):
+        return cq.Workplane("XY").newObject([cq.Compound.makeCompound(edges)])
+    return shape
 
 
 _GENERIC_CAD_BODY_RE = re.compile(
@@ -336,8 +425,7 @@ def select_cad_solid(shape: Any, solid_index: int, *, source_name: str = "CAD fi
         )
     if solid_index < 0 or solid_index >= len(solids):
         raise StudyError(
-            f"{source_name} contains {len(solids)} solid "
-            f"{'body' if len(solids) == 1 else 'bodies'}; body index {solid_index} is out of range."
+            f"Body index {solid_index} is out of range. Number of solid bodies in {source_name}: {len(solids)}."
         )
     return cq.Workplane("XY").newObject([solids[solid_index]])
 
@@ -390,7 +478,7 @@ def _step_solid_names(path: Path | str, expected_count: int) -> list[str] | None
 
 
 def cad_solid_names(path: Path, count: int) -> list[str]:
-    """Return human-readable names for the *count* solid bodies of *path*."""
+    """Return names for the *count* solid bodies of *path*."""
     if count <= 0:
         return []
     if count == 1:
@@ -399,6 +487,14 @@ def cad_solid_names(path: Path, count: int) -> list[str]:
     if step_names is not None:
         return step_names
     return [f"{path.stem} - Body {index + 1}" for index in range(count)]
+
+
+def body_names(geometry: GeometrySettings, count: int) -> list[str]:
+    """Names for the solid bodies of a part, from its CAD file if it has names."""
+    path = geometry.resolved_path() if geometry.source == "CAD File" else None
+    if path is not None:
+        return cad_solid_names(path, count)
+    return [f"{geometry.name()} - Body {number + 1}" for number in range(count)]
 
 
 @functools.lru_cache(maxsize=8)
@@ -444,7 +540,7 @@ def _import_file(settings: GeometrySettings) -> Any:
 
 
 def _load_npz_shell_mesh(settings: GeometrySettings) -> Any:
-    from .meshing import load_shell_mesh_npz
+    from .shell_mesh import load_shell_mesh_npz
 
     path = settings.resolved_path()
     if path is None:
@@ -515,9 +611,8 @@ def _load_freecad_part(settings: GeometrySettings) -> Any:
     }
     unknown = sorted(set(requested) - set(on_disk))
     if unknown:
-        raise StudyError(
-            "FreeCAD spreadsheet has no aliases named " + ", ".join(unknown) + "."
-        )
+        names = ", ".join(unknown)
+        raise StudyError(f"The FreeCAD spreadsheet has no aliases named {names}.")
     if not changed:
         return imported.shape
     timeout_s = require_number(
@@ -529,7 +624,7 @@ def _load_freecad_part(settings: GeometrySettings) -> Any:
         )
     imported = read_brep_from_fcstd(target)
     if imported is None or imported.shape is None:
-        raise StudyError("FreeCAD saved the parameters but exported no readable BREP.")
+        raise StudyError("FreeCAD saved the parameters but wrote no readable BREP file.")
     written = _numeric_parameters(imported.parameters)
     mismatched = [
         name
@@ -537,30 +632,21 @@ def _load_freecad_part(settings: GeometrySettings) -> Any:
         if name not in written or abs(written[name] - value) > 1e-9 * max(1.0, abs(value))
     ]
     if mismatched:
-        raise StudyError(
-            "FreeCAD did not confirm the updated aliases: " + ", ".join(mismatched)
-        )
+        names = ", ".join(mismatched)
+        raise StudyError(f"FreeCAD did not take over the new values of {names}.")
     return imported.shape
 
 
 def _load_fea_mesh_file(settings: GeometrySettings) -> Any:
-    """Import an FEA volume or shell mesh (.inp, .msh, .unv, .vtk, .vtu)."""
-    from pylcss.cae.solver_backends.calculix_mesh_import import import_fea_mesh
+    """Import an FEA volume or shell mesh (.inp, .msh, .unv, .bdf, .vtk, .vtu)."""
+    from pylcss.cae.solver_backends.mesh_import import import_fea_mesh
 
     path = settings.resolved_path()
     if path is None:
-        raise StudyError("FEA Mesh File: choose an .inp, .msh, .unv, or .vtk/.vtu mesh file.")
+        raise StudyError("FEA mesh file: choose an .inp, .msh, .unv, .bdf, .vtk or .vtu file.")
     try:
         return import_fea_mesh(path)
     except Exception as exc:
         raise StudyError(f"Could not import FEA mesh {path.name}: {exc}") from exc
 
 
-def sync_freecad_parameters(settings: GeometrySettings) -> dict[str, float]:
-    """Copy the spreadsheet aliases saved in FreeCAD into the part parameters."""
-    from pylcss.cae.design_studio.freecad_bridge.brep_reader import read_brep_from_fcstd
-
-    imported = read_brep_from_fcstd(freecad_document_path(settings, settings.name()))
-    values = _numeric_parameters(getattr(imported, "parameters", None) or {})
-    settings.set_property("parameters", format_parameter_text(values) if values else "")
-    return values

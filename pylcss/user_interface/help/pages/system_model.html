@@ -1,0 +1,68 @@
+<h1>System model</h1>
+<p>An MDAO model consists of blocks. Values go from the design variables through the functions to the quantities of interest.</p>
+<table>
+<tr><th>Block</th><th>Role</th></tr>
+<tr><td>Design variable</td><td>A value to choose, with a unit and a lower and upper bound</td></tr>
+<tr><td>Function</td><td>A calculation in Python, a CAE study or a trained surrogate</td></tr>
+<tr><td>Quantity of interest</td><td>A result with limits, or an objective to minimize or maximize</td></tr>
+<tr><td>Intermediate variable</td><td>A value that one function passes to another under its own name</td></tr>
+</table>
+<h2>Building a model</h2>
+<ol>
+<li>Add blocks with the buttons below the model and connect them by dragging from port to port.</li>
+<li>Select a block to edit it on the right. Double-click a function to edit its code.</li>
+<li>Look at <b>Checks</b> on the right. It lists blocks without a connection, duplicate names and units that do not match. <b>Notes</b> below it lists loops and assumptions about units.</li>
+</ol>
+<p>Leave a limit empty if there is none on that side.</p>
+<p><b>Run analysis</b> at the top right starts a solution space, an optimization or a sensitivity analysis. You can run them in any order. After a change to the model, a note above their results says that they are out of date.</p>
+<h2>Mouse and keys in the blocks view</h2>
+<table>
+<tr><td>Wheel, <kbd>Ctrl</kbd>+<kbd>+</kbd>, <kbd>Ctrl</kbd>+<kbd>-</kbd></td><td>Zoom</td></tr>
+<tr><td>Drag with the middle button, or <kbd>Space</kbd>+drag</td><td>Move the view</td></tr>
+<tr><td><kbd>Ctrl</kbd>+click, or drag over an empty place</td><td>Select several blocks</td></tr>
+<tr><td>Arrow keys</td><td>Move the selected blocks</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>X</kbd>, <kbd>C</kbd>, <kbd>V</kbd>, <kbd>A</kbd></td><td>Cut, copy, paste, select all</td></tr>
+<tr><td><kbd>Shift</kbd>+<kbd>D</kbd>, <kbd>F</kbd>, <kbd>Q</kbd>, <kbd>V</kbd></td><td>Add a design variable, a function, a quantity of interest, an intermediate variable</td></tr>
+</table>
+<h2>Writing a system as text</h2>
+<p>The switch above the model shows a system as <b>Blocks</b> or as <b>Text</b>. You can edit either one, and the other follows.</p>
+<pre>design variable width [mm]: 10 to 50  "Width of the beam"
+design variable force [N]: 0 to 2000
+
+function Bending(width, force) -&gt; stress, mass:
+    stress = 6 * force * 300 / width**3
+    mass = 2.4e-3 * width**2
+
+quantity of interest stress [MPa]: &lt;= 250
+quantity of interest mass [kg]: minimize</pre>
+<p>Variables with the same name are connected. If the names differ, write where the value comes from: <code>function Bending(b = width, force) -&gt; stress:</code>. If two functions return the same name, write the function as well: <code>quantity of interest stress = Bending.stress</code>.</p>
+<ul>
+<li>A quantity of interest can have the limits <code>&gt;= 5</code>, <code>&lt;= 5</code> or <code>0 to 5</code>, and <code>minimize</code> or <code>maximize</code>. Separate two entries with a comma.</li>
+<li><code>intermediate variable load [kN]</code> gives a value between two functions a unit and a block of its own. In a loop, <code>intermediate variable load [kN]: start 20</code> also sets its start value.</li>
+<li><code>surrogate function</code> uses the trained surrogate of the function instead of its code.</li>
+<li>A comment starts with <code>#</code> and is saved with the model.</li>
+</ul>
+<p>If a line cannot be read, the note below the text shows which one and why. Until you correct it, the blocks stay as they were and no analysis starts. Blocks keep their place and their trained surrogate when you edit the text.</p>
+<h2>Coupled functions (loops)</h2>
+<p>Two functions are coupled if each one needs a result of the other. A heavier robot needs a stronger motor, and a stronger motor makes the robot heavier. Connect such functions in a loop. PyLCSS finds the loop and solves it by iteration for every design.</p>
+<ul>
+<li>The iteration starts with the value 1 and runs the functions until the values converge. All analyses use the converged values.</li>
+<li>If a function cannot be calculated with 1, or if the loop has several solutions, add an intermediate variable to the loop and enter its <b>Start value</b>. A loop between two systems starts in the middle of the range of the design variable that connects them, or with 1 if a limit of that range is missing.</li>
+<li>Some designs have no solution, for example if each stronger motor adds more weight than it can carry. Such a design counts as failed. Solution space shows it as <b>Evaluation failed</b>.</li>
+</ul>
+<p>The functions in a loop run several times for each design, usually 3 to 10 times. If one of them is slow, such as a CAE study, train a surrogate for it.</p>
+<h2>Using a CAE study in a function</h2>
+<ol>
+<li>Save the project with the study in it.</li>
+<li>Select the function, click <b>Edit function&hellip;</b> and open the tab <b>CAE study</b>.</li>
+<li>Click <b>Choose from this project</b> and select the study, or browse for a <code>.study</code> file.</li>
+<li>Assign each input of the block to a setting of the study, such as a dimension, a material value or a load, and choose a result for each output.</li>
+<li>Click <b>Insert the code</b>, then OK.</li>
+</ol>
+<p>PyLCSS shows a warning if an input is not in the unit that the study expects. Every evaluation runs the solver, so consider a surrogate before you sample or optimize the model.</p>
+<h2>Several systems</h2>
+<p>Under <b>Systems</b> you can split a product into several systems, each with its own blocks. Variables with the same name in different systems are connected. <b>How they connect&hellip;</b> lists them.</p>
+<h2>Sources</h2>
+<table>
+<tr><td>Coupled functions (loops)</td><td>C. T. Kelley, <a href="https://doi.org/10.1137/1.9780898718898">Solving Nonlinear Equations with Newton's Method</a>, SIAM (2003)</td></tr>
+</table>

@@ -1,0 +1,20 @@
+<h1>Lattices</h1>
+<p>PyLCSS makes lattices in two ways. Lattice optimization adapts the density of the cells to the loads. Lattice infill fills a body with cells that you choose.</p>
+<h2>Lattice optimization</h2>
+<p>In a topology study, set <b>Optimization type</b> to <b>Lattice</b> and choose the unit cell. PyLCSS finds the boundary of the part and the relative density of the cells in it that give the highest stiffness for the loads and the volume limit.</p>
+<p>The cells get densities between <b>Minimum relative density</b> and <b>Maximum relative density</b>. No cell exists between the maximum density and the solid, so the densest regions are built solid.</p>
+<p>After the run, <b>Generate lattice</b> on the Results page builds the cells. The compliance at the top of the page is the value of the optimization, for very small cells. The compliance under <b>Lattice geometry</b> is calculated with the walls and struts themselves. The two come closer with smaller cells.</p>
+<p>For one load case, a solid design from topology optimization is usually stiffer at the same mass. A lattice makes sense when the load direction varies, or when the part should absorb energy.</p>
+<div class="caution">The optimization does not calculate stress in the walls and struts. Check it with <b>Verify with FEA</b>. Buckling and fatigue of the cells need a test.</div>
+<h2>Lattice infill</h2>
+<p>A lattice infill study needs a body and no loads. Choose the unit cell, the relative density and the cell size, and add a skin if you need one. Cells can follow Cartesian, cylindrical or spherical coordinates, and density and cell size can vary through the part. The list has sheet and skeletal TPMS cells such as the gyroid, strut cells such as BCC and the octet truss, Voronoi foam, and lattices along the edges of a mesh.</p>
+<p>Click <b>Generate lattice</b>. The Results page has the density that was reached, the walls and pores, and the effective stiffness of the cells.</p>
+<h2>Export</h2>
+<p>Every lattice can be saved as STL or 3MF for printing. A small lattice can also be saved as a STEP solid of triangles, and an infill of struts or sheets as a CalculiX mesh of beams or shells (<code>.inp</code>).</p>
+<h2>Sources</h2>
+<table>
+<tr><td>Surfaces (TPMS)</td><td>H. G. von Schnering and R. Nesper, <a href="https://doi.org/10.1007/BF01313411">Nodal surfaces of Fourier series: Fundamental invariants of structured matter</a>, Zeitschrift f&uuml;r Physik B 83 (1991), 407&ndash;412</td></tr>
+<tr><td>Spinodoid</td><td>S. Kumar, S. Tan, L. Zheng and D. M. Kochmann, <a href="https://doi.org/10.1038/s41524-020-0341-6">Inverse-designed spinodoid metamaterials</a>, npj Computational Materials 6 (2020), 73</td></tr>
+<tr><td>Effective stiffness</td><td>E. Andreassen and C. S. Andreasen, <a href="https://doi.org/10.1016/j.commatsci.2013.09.006">How to determine composite material properties using numerical homogenization</a>, Computational Materials Science 83 (2014), 488&ndash;495</td></tr>
+<tr><td></td><td>R. Hill, <a href="https://doi.org/10.1088/0370-1298/65/5/307">The Elastic Behaviour of a Crystalline Aggregate</a>, Proceedings of the Physical Society A 65 (1952), 349&ndash;354</td></tr>
+</table>

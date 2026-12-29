@@ -12,7 +12,6 @@ from typing import Any
 
 
 PARAMETER_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_SLOT_NAME_RE = re.compile(r"^param_([1-9]\d*)_name$")
 
 
 def parse_parameter_text(text: str) -> dict[str, Any]:
@@ -53,17 +52,3 @@ def format_parameter_text(params: Mapping[str, Any]) -> str:
     if any(not PARAMETER_NAME_RE.fullmatch(str(name)) for name in params):
         return repr(dict(params))
     return "\n".join(f"{name}={value!r}" for name, value in params.items())
-
-
-def parameter_slot_indices(custom: Mapping[str, Any]) -> tuple[int, ...]:
-    """Discover saved slots, respecting an explicit active socket count."""
-    indices = sorted(
-        int(match.group(1))
-        for key in custom
-        if (match := _SLOT_NAME_RE.fullmatch(str(key)))
-    )
-    try:
-        count = max(0, int(custom["param_count"]))
-    except (KeyError, TypeError, ValueError, OverflowError):
-        return tuple(indices)
-    return tuple(index for index in indices if index <= count)

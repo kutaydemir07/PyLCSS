@@ -12,7 +12,9 @@ from typing import Any, Callable
 
 from PySide6 import QtCore
 
-from pylcss.cae.studies.runner import GeometryCache, StudyCancelled, run_study
+from pylcss.cae.studies.geometry_cache import GeometryCache
+from pylcss.cae.studies.run_control import StudyCancelled
+from pylcss.cae.studies.runner import run_study
 from pylcss.cae.studies.settings import StudyError
 
 logger = logging.getLogger(__name__)
@@ -41,6 +43,26 @@ class StudyRunWorker(QtCore.QThread):
         self.input_file_dir = input_file_dir
         # A TopOpt solver result: rebuild its result geometry without optimizing.
         self.solved_result = solved_result
+        # Stopped with its design kept; see finish_early.
+        self.keep_design = False
+
+    def finish_early(self) -> bool:
+        """Stop, keeping the last design of a topology optimization or the best one of a shape or size optimization.
+
+        Other studies end without a result, and so does a second request.
+        Returns whether a design is kept.
+        """
+        self.keep_design = (
+            self.study.kind in {"topopt", "shape_opt", "size_opt"} and self.solved_result is None
+            and not self.isInterruptionRequested()
+        )
+        self.requestInterruption()
+        return self.keep_design
+
+    def stop(self) -> None:
+        """End the run at once, without a result."""
+        self.keep_design = False
+        self.requestInterruption()
 
     def run(self) -> None:
         def progress(info, density, step, total):
@@ -49,26 +71,23 @@ class StudyRunWorker(QtCore.QThread):
         try:
             settings_runner = None
             if self.study.kind == "lattice":
-                # Building the cells is long native work; it runs in the CAD
-                # worker process so the interface stays responsive.
-                from pylcss.cae.user_interface.cad.execution_workers import run_lattice_infill_job
+                # Building the cells takes long, so it runs in the CAD process.
+                from pylcss.cae.background.optimization_jobs import run_lattice_infill
 
-                settings_runner = run_lattice_infill_job
+                settings_runner = run_lattice_infill
             elif self.study.kind == "topopt":
-                # Run SIMP optimization and surface recovery in an isolated
-                # subprocess so Numba/OCCT/pyMOTO never contend on the GUI GIL
-                # and Stop terminates the solve cleanly on a separate CPU pool.
-                from pylcss.cae.user_interface.cad.execution_workers import run_topopt_job
+                # The optimization runs in a separate process, so the window stays responsive and
+                # Stop works at once.
+                from pylcss.cae.background.optimization_jobs import run_topology_optimization
 
-                settings_runner = run_topopt_job
+                settings_runner = partial(run_topology_optimization, keep_design=lambda: self.keep_design)
                 if self.solved_result is not None:
-                    settings_runner = partial(run_topopt_job, solved_result=self.solved_result)
+                    settings_runner = partial(run_topology_optimization, solved_result=self.solved_result)
             elif self.study.kind in {"shape_opt", "size_opt"}:
-                # Run COBYLA optimization, mesh morphing, and CalculiX evaluations
-                # in an isolated OS worker process so the GUI stays responsive.
-                from pylcss.cae.user_interface.cad.execution_workers import run_shape_opt_job
+                # The optimization runs in a separate process, so the window stays responsive.
+                from pylcss.cae.background.optimization_jobs import run_shape_or_size_optimization
 
-                settings_runner = run_shape_opt_job
+                settings_runner = partial(run_shape_or_size_optimization, keep_design=lambda: self.keep_design)
             result = run_study(
                 self.study,
                 progress_callback=progress,
@@ -88,14 +107,14 @@ class StudyRunWorker(QtCore.QThread):
                 logger.error("Study failed:\n%s", traceback.format_exc())
             self.failed.emit(_message(exc))
             return
-        if self.isInterruptionRequested():
+        if self.isInterruptionRequested() and not self.keep_design:
             self.cancelled.emit()
             return
         self.succeeded.emit(result)
 
 
 class TaskWorker(QtCore.QThread):
-    """Runs one callable off the GUI thread (geometry builds, meshing)."""
+    """Runs one function in the background, such as building a part or a mesh."""
 
     succeeded = QtCore.Signal(object)
     failed = QtCore.Signal(str)
@@ -107,6 +126,9 @@ class TaskWorker(QtCore.QThread):
     def run(self) -> None:
         try:
             value = self._task()
+        except StudyCancelled:
+            self.failed.emit("Stopped.")
+            return
         except Exception as exc:
             if not isinstance(exc, StudyError):
                 logger.error("Background task failed:\n%s", traceback.format_exc())

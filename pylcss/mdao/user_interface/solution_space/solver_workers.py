@@ -4,286 +4,254 @@
 # Computing solution spaces for robust design
 # https://doi.org/10.1002/nme.4450
 
+"""Background threads of the solution-space page."""
+
+from __future__ import annotations
+
 import logging
 import time
+from collections.abc import Sequence
+from dataclasses import dataclass
 
+import numpy as np
 from PySide6 import QtCore
 
-from ...solution_space.models import MMSSParameters, MultiModalResult
-from ...solution_space.multimodal import MultiModalSolutionSpaceSolver
-from ...solution_space.product_family import compute_product_family_solutions
-from ...solution_space.resampling import resample_multimodal_solution_spaces
+from pylcss.translation import tr, tr_message
+
+from ...batch import EvaluationCancelled
+from ...problem import DesignProblem
+from ...solution_space import (
+    FamilyResult,
+    Limits,
+    MultipleBoxResult,
+    MultipleBoxSolver,
+    ProductFamilySolver,
+    Requirement,
+    SolutionSpaceSolver,
+)
+from ...solution_space.box_problem import BoxProblem
+from ...solution_space.box_test import check_box
+from ...solution_space.contracts import SampleBatch
+from ...solution_space.design_space import DesignSpace
+from ...solution_space.resampling import PlotAxes, sample_for_plots
+from .results import SolverRun, TestedBox
 
 logger = logging.getLogger(__name__)
 
+__all__ = [
+    "SEED_LIMIT",
+    "AnalysisWorker",
+    "BoxTestWorker",
+    "MultipleBoxWorker",
+    "ProductFamilyWorker",
+    "ResampleWorker",
+    "RunInputs",
+    "SolverWorker",
+]
 
-class MultiModalResampleWorker(QtCore.QThread):
-    """Resample visible multi-modal boxes without blocking plot controls."""
+SEED_LIMIT = 2**31
 
+
+@dataclass(frozen=True)
+class RunInputs:
+    """What a calculation starts from; ``problem`` must be a private copy."""
+
+    problem: DesignProblem
+    lower: np.ndarray  # design range, one value per variable
+    upper: np.ndarray
+    limits: Limits
+    held: np.ndarray  # ranges that the box keeps, NaN for the free variables
+    requirement: Requirement
+    seed: int
+
+
+class AnalysisWorker(QtCore.QThread):
+    """Run one calculation; ``finished`` always follows, also after cancel or error.
+
+    The model is wrapped so that a stop request also ends a long batch of slow model calls,
+    and to count the evaluations while they run.
+    """
+
+    progress_signal = QtCore.Signal(str)
     result_signal = QtCore.Signal(object)
     error_signal = QtCore.Signal(str)
 
-    def __init__(
-        self,
-        problem,
-        bounds,
-        dsl,
-        dsu,
-        req_u,
-        req_l,
-        sample_size,
-        *,
-        active_plots=None,
-        center_slice=False,
-    ) -> None:
+    def __init__(self, inputs: RunInputs) -> None:
         super().__init__()
-        self.problem = problem
-        self.bounds = [box_bounds.copy() for box_bounds in bounds]
-        self.dsl = dsl.copy()
-        self.dsu = dsu.copy()
-        self.req_u = req_u.copy()
-        self.req_l = req_l.copy()
-        self.sample_size = int(sample_size)
-        self.active_plots = list(active_plots or [])
-        self.center_slice = bool(center_slice)
+        self.inputs = inputs
+        self._stop_requested = False
+        self.evaluations = 0
+        self.model_seconds = 0.0
+        self._model = inputs.problem.system_model
+        inputs.problem.set_system_model(self._run_model)
+
+    def _run_model(self, **values):
+        if self._stop_requested:
+            raise EvaluationCancelled("Stopped by the user.")
+        designs = max(map(np.size, values.values()), default=1)
+        started = time.perf_counter()
+        try:
+            return self._model(**values)
+        except Exception:
+            if designs > 1:  # these designs follow one by one
+                designs, started = 0, time.perf_counter()
+            raise
+        finally:
+            self.evaluations += designs
+            self.model_seconds += time.perf_counter() - started
+
+    def stop(self) -> None:
+        self._stop_requested = True
+
+    def stopped(self) -> bool:
+        return self._stop_requested
 
     def run(self) -> None:
         try:
-            samples = resample_multimodal_solution_spaces(
-                self.problem,
-                self.bounds,
-                self.dsl,
-                self.dsu,
-                self.req_u,
-                self.req_l,
-                None,
-                self.sample_size,
-                active_plots=self.active_plots,
-                center_slice=self.center_slice,
-            )
+            result = self.calculate()
         except Exception as exc:
-            logger.exception("Multi-modal resampling failed")
-            self.error_signal.emit(str(exc))
+            if not self._stop_requested:
+                logger.exception("%s failed", type(self).__name__)
+                self.error_signal.emit(str(exc))
         else:
-            self.result_signal.emit(samples)
+            if not self._stop_requested:
+                self.result_signal.emit(result)
+
+    def calculate(self) -> object:
+        """Return the result; runs in the background thread."""
+        raise NotImplementedError
+
+    def report(self, text: str) -> None:
+        self.progress_signal.emit(tr_message(text))
+
+    def box_problem(self) -> BoxProblem:
+        inputs = self.inputs
+        space = DesignSpace.of_problem(inputs.problem, inputs.lower, inputs.upper, held=inputs.held)
+        return BoxProblem(inputs.problem, space, inputs.limits)
 
 
-class MultiModalSolverWorker(QtCore.QThread):
-    """Run Multi-Modal discovery and box refinement off the UI thread."""
-
-    progress_signal = QtCore.Signal(str)
-    finished_signal = QtCore.Signal(object)
-    error_signal = QtCore.Signal(str)
+class SolverWorker(AnalysisWorker):
+    """Compute one box, once per seed; the result is a list of ``SolverRun``."""
 
     def __init__(
-        self,
-        problem,
-        dsl,
-        dsu,
-        reqL,
-        reqU,
-        parameters=None,
-        params=None,
-        weight=None,
+        self, inputs: RunInputs, *, include_objectives: bool, max_evaluations: int | None = None, run_count: int = 1
     ) -> None:
-        super().__init__()
-        self.problem = problem
-        self.dsl = dsl
-        self.dsu = dsu
-        self.reqL = reqL
-        self.reqU = reqU
-        self.parameters = parameters
-        self.params = params if params is not None else MMSSParameters()
-        self.weight = weight
-        self._stop_requested = False
-        self.result: MultiModalResult | None = None
-        self.result_mutex = QtCore.QMutex()
-        self.solver = None
+        super().__init__(inputs)
+        self.include_objectives = include_objectives
+        self.max_evaluations = max_evaluations
+        self.run_count = run_count
 
-    def stop(self) -> None:
-        self._stop_requested = True
-        if self.solver is not None:
-            self.solver.stop()
+    def calculate(self) -> list[SolverRun]:
+        runs = []
+        while len(runs) < self.run_count and not self.stopped():
+            runs.append(self._solve(len(runs)))
+        return runs
 
-    def run(self) -> None:
-        try:
-            self.solver = MultiModalSolutionSpaceSolver(
-                problem=self.problem,
-                dsl=self.dsl,
-                dsu=self.dsu,
-                reqL=self.reqL,
-                reqU=self.reqU,
-                parameters=self.parameters,
-                params=self.params,
-                weight=self.weight,
-            )
-
-            def progress_callback(_box, _samples, message):
-                if self._stop_requested:
-                    self.solver.stop()
-                self.progress_signal.emit(message)
-
-            result = self.solver.solve(
-                callback=progress_callback,
-                stop_callback=lambda: self._stop_requested,
-            )
-            if self._stop_requested:
-                return
-
-            self.result_mutex.lock()
-            try:
-                self.result = result
-            finally:
-                self.result_mutex.unlock()
-            self.finished_signal.emit(result)
-        except Exception as exc:
-            logger.exception("Multi-modal solution-space solve failed")
-            if not self._stop_requested:
-                self.error_signal.emit(str(exc))
-
-
-class SolverWorker(QtCore.QThread):
-    progress_signal = QtCore.Signal(
-        str
-    )  # Only msg to prevent GUI freezing from large data
-    finished_signal = QtCore.Signal(object, float, object)  # box, time, samples
-    error_signal = QtCore.Signal(str)
-
-    def __init__(self, solver) -> None:
-        super().__init__()
-        self.solver = solver
-        self._stop_requested = False
-        # Add mutex to protect shared data access
-        self.result_mutex = QtCore.QMutex()
-
-    def stop(self) -> None:
-        self._stop_requested = True
-        if hasattr(self.solver, "stop"):
-            self.solver.stop()
-
-    def run(self) -> None:
-        try:
-            start_time = time.time()
-            # Pass a callback that emits the signal and checks for stop
-            result = self.solver.solve(
-                callback=self.emit_progress, stop_callback=lambda: self._stop_requested
-            )
-            if not self._stop_requested:
-                if not result[1]:
-                    raise RuntimeError(
-                        "No solution space reached the requested reliability target"
-                    )
-                elapsed_time = time.time() - start_time
-                # Protect the write of heavy data with mutex
-                self.result_mutex.lock()
-                try:
-                    self.solver.latest_results = result[3]
-                finally:
-                    self.result_mutex.unlock()
-
-                # Emit signal with None for samples, UI should read from solver.latest_results
-                self.finished_signal.emit(
-                    result[0], elapsed_time, None
-                )  # box, time, samples=None
-        except Exception as exc:
-            logger.exception("Solution-space solve failed")
-            if not self._stop_requested:
-                self.error_signal.emit(str(exc))
-
-    def emit_progress(self, _dvbox, _samples, msg) -> None:
-        if self._stop_requested:
-            if hasattr(self.solver, "stop"):
-                self.solver.stop()
-        self.progress_signal.emit(msg)
-
-
-class ProductFamilyWorker(QtCore.QThread):
-    progress_signal = QtCore.Signal(
-        str, int, int, str
-    )  # variant_name, current_variant, total_variants, progress_msg
-    finished_signal = QtCore.Signal(object)  # results dict
-    error_signal = QtCore.Signal(str)
-
-    def __init__(
-        self,
-        problem,
-        weight,
-        dsl,
-        dsu,
-        search_lower,
-        search_upper,
-        parameters,
-        solver_type,
-    ) -> None:
-        super().__init__()
-        self.problem = problem
-        self.weight = weight
-        self.dsl = dsl
-        self.dsu = dsu
-        self.search_lower = search_lower
-        self.search_upper = search_upper
-        self.parameters = parameters
-        self.solver_type = solver_type
-        self._stop_requested = False
-
-    def stop(self) -> None:
-        self._stop_requested = True
-
-    def run(self) -> None:
-        try:
-            # Get total number of variants for progress tracking
-            self.total_variants = (
-                len(self.problem.requirement_sets) + 1
-            )  # +1 for platform
-
-            def progress_callback(
-                variant_name, current_variant, total_variants, progress_msg=""
-            ):
-                if self._stop_requested:
-                    return
-                self.progress_signal.emit(
-                    variant_name, current_variant, total_variants, progress_msg
-                )
-
-            # Run product family computation
-            results = compute_product_family_solutions(
-                self.problem,
-                self.weight,
-                self.dsl,
-                self.dsu,
-                self.search_lower,
-                self.search_upper,
-                self.parameters,
-                self.solver_type,
-                progress_callback=progress_callback,
-                stop_callback=lambda: self._stop_requested,
-            )
-
-            if not self._stop_requested:
-                # Emit final progress for platform calculation
-                self.progress_signal.emit(
-                    "Platform", self.total_variants, self.total_variants, "Complete"
-                )
-                self.finished_signal.emit(results)
-
-        except Exception as exc:
-            logger.exception("Product-family solution-space solve failed")
-            if not self._stop_requested:
-                self.error_signal.emit(str(exc))
-
-    def emit_progress(self, variant_name, progress_msg="") -> None:
-        """Emit progress signal with variant name and progress message."""
-        if self._stop_requested:
-            return
-        # Emit variant progress with message (e.g., "Phase I - Iter 5")
-        self.progress_signal.emit(
-            variant_name, self.current_variant, self.total_variants, progress_msg
+    def _solve(self, number: int) -> SolverRun:
+        inputs = self.inputs
+        solver = SolutionSpaceSolver(
+            inputs.problem,
+            inputs.lower,
+            inputs.upper,
+            inputs.limits.lower,
+            inputs.limits.upper,
+            held=inputs.held,
+            include_objectives=self.include_objectives,
+            requirement=inputs.requirement,
+            max_evaluations=self.max_evaluations,
+            seed=(inputs.seed + number) % SEED_LIMIT,
         )
 
+        def report(text: str) -> None:
+            text = tr_message(text)
+            if self.run_count > 1:
+                text = tr("Run {number} of {count}: {step}", number=number + 1, count=self.run_count, step=text)
+            self.progress_signal.emit(text)
 
-__all__ = [
-    "MultiModalResampleWorker",
-    "MultiModalSolverWorker",
-    "ProductFamilyWorker",
-    "SolverWorker",
-]
+        started = time.perf_counter()
+        box, samples = solver.solve(report, self.stopped)
+        return SolverRun(box, samples, solver.summary, time.perf_counter() - started, solver.optimum)
+
+
+class MultipleBoxWorker(AnalysisWorker):
+    """Find several separate boxes; the result is a ``MultipleBoxResult``."""
+
+    def calculate(self) -> MultipleBoxResult:
+        inputs = self.inputs
+        solver = MultipleBoxSolver(
+            inputs.problem,
+            inputs.lower,
+            inputs.upper,
+            inputs.limits.lower,
+            inputs.limits.upper,
+            held=inputs.held,
+            requirement=inputs.requirement,
+            seed=inputs.seed,
+        )
+        return solver.solve(self.report, self.stopped)
+
+
+class ProductFamilyWorker(AnalysisWorker):
+    """Solve every product variant with common ranges; the result is a ``FamilyResult``."""
+
+    def __init__(self, inputs: RunInputs, variants: dict[str, Limits]) -> None:
+        super().__init__(inputs)
+        self.variants = variants
+
+    def calculate(self) -> FamilyResult | None:
+        inputs = self.inputs
+        solver = ProductFamilySolver(
+            inputs.problem,
+            inputs.lower,
+            inputs.upper,
+            self.variants,
+            held=inputs.held,
+            requirement=inputs.requirement,
+            seed=inputs.seed,
+        )
+        return solver.solve(self.report, self.stopped)
+
+
+class BoxTestWorker(AnalysisWorker):
+    """Count the good designs in a given box; the result is a ``TestedBox``."""
+
+    def __init__(self, inputs: RunInputs, bounds: np.ndarray) -> None:
+        super().__init__(inputs)
+        self.bounds = bounds.copy()
+
+    def calculate(self) -> TestedBox:
+        inputs, box_problem = self.inputs, self.box_problem()
+        started = time.perf_counter()
+        test = check_box(box_problem, self.bounds, inputs.requirement, np.random.default_rng(inputs.seed))
+        elapsed = time.perf_counter() - started
+        box = box_problem.space.box(self.bounds)
+        return TestedBox(self.bounds, float(np.prod(box[:, 1] - box[:, 0])), test, elapsed)
+
+
+class ResampleWorker(AnalysisWorker):
+    """Evaluate fresh points for every plot; the result is one batch per plot."""
+
+    def __init__(
+        self,
+        inputs: RunInputs,
+        boxes: Sequence[np.ndarray],
+        *,
+        sample_size: int,
+        plot_axes: Sequence[PlotAxes],
+        others_at_center: bool,
+    ) -> None:
+        super().__init__(inputs)
+        self.boxes = [box.copy() for box in boxes]
+        self.sample_size = sample_size
+        self.plot_axes = plot_axes
+        self.others_at_center = others_at_center
+
+    def calculate(self) -> list[SampleBatch]:
+        return sample_for_plots(
+            self.box_problem(),
+            self.boxes,
+            self.plot_axes,
+            self.sample_size,
+            np.random.default_rng(),
+            others_at_center=self.others_at_center,
+        )

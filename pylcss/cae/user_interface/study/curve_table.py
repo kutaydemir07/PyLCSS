@@ -14,35 +14,51 @@ from __future__ import annotations
 import re
 from typing import Any, Callable, Sequence
 
+import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from .forms import NumberEdit
+from pylcss.cae.user_interface.number_input import NumberFormatError, parse_decimal, unit_of_label
+from pylcss.translation import mid_sentence, tr, tr_message
+from pylcss.user_interface.common.language import draw_line
+from pylcss.user_interface.common.theme_manager import series_color, set_look
+
+from .entries import NumberEdit
 
 Rows = list[list[float]]
 
 
-def parse_curve_text(text: str, columns: int = 2) -> Rows:
-    """Rows of *columns* numbers from pasted text; shorter lines are skipped.
+def read_curve_text(text: str, columns: int = 2) -> tuple[Rows, str]:
+    """Rows of *columns* numbers from pasted text, and what is wrong with the first bad line.
 
-    A header line ("strain  stress") is skipped too. A decimal comma is read
-    as a decimal point when the columns are split by tabs or semicolons.
+    Lines that do not start with a number (a header, a remark) are skipped. A decimal comma
+    is read when tabs, semicolons or spaces split the columns; a line such as "0,5,250,3"
+    can be read in two ways and is a problem.
     """
     rows: Rows = []
-    for line in str(text or "").splitlines():
+    for number, line in enumerate(str(text or "").splitlines(), start=1):
         line = line.strip()
-        if not line:
+        if not re.match(r"[+\-−.,]?\d", line):
             continue
+        spaced = line.split()
         if "\t" in line or ";" in line:
-            fields = [field.strip().replace(",", ".") for field in re.split(r"[\t;]+", line)]
+            fields = [field.strip() for field in re.split(r"[\t;]+", line)]
+        elif len(spaced) >= columns and not any(field[0] == "," or field[-1] == "," for field in spaced):
+            fields = spaced
         else:
             fields = [field for field in re.split(r"[,\s]+", line) if field]
+            if len(fields) > columns and "." not in line:
+                return rows, (tr("Line {number}, “{line}”: the commas can be decimal commas or separators. "
+                              "Write decimal points, or separate the columns with semicolons.",
+                                 number=number, line=line))
         try:
-            numbers = [float(field) for field in fields[:columns]]
-        except ValueError:
-            continue
-        if len(numbers) == columns:
-            rows.append(numbers)
-    return rows
+            numbers = [parse_decimal(field) for field in fields[:columns]]
+        except NumberFormatError as exc:
+            return rows, tr("Line {number}: {problem}", number=number, problem=tr_message(exc))
+        if len(numbers) != columns:
+            return rows, tr("Line {number}, “{line}”: {columns} numbers are needed.",
+                            number=number, line=line, columns=columns)
+        rows.append(numbers)
+    return rows, ""
 
 
 class CurvePreview(QtWidgets.QWidget):
@@ -61,6 +77,7 @@ class CurvePreview(QtWidgets.QWidget):
     ) -> None:
         super().__init__(parent)
         self._rows: Rows = []
+        self._model: Callable[[Any], Any] | None = None
         self._x_label = x_label
         self._y_label = y_label
         self._series = tuple(series)
@@ -71,8 +88,14 @@ class CurvePreview(QtWidgets.QWidget):
         self._rows = [list(row) for row in rows]
         self.update()
 
+    def set_model(self, model: Callable[[Any], Any] | None) -> None:
+        """Draw the points as measured ones and *model*, a function of x, as the line."""
+        self._model = model
+        self.update()
+
     def paintEvent(self, _event: QtGui.QPaintEvent) -> None:  # noqa: N802 - Qt API
         painter = QtGui.QPainter(self)
+        painter.setLayoutDirection(QtCore.Qt.LeftToRight)
         painter.setRenderHint(QtGui.QPainter.Antialiasing)
         palette = self.palette()
         text_color = palette.color(QtGui.QPalette.WindowText)
@@ -84,17 +107,18 @@ class CurvePreview(QtWidgets.QWidget):
         metrics = QtGui.QFontMetrics(font)
         left = metrics.horizontalAdvance("00000.0") + 6
         bottom = metrics.height() + 4
-        top = metrics.height() + 4
-        area = QtCore.QRectF(left, top, max(10, self.width() - left - 8),
-                             max(10, self.height() - bottom - top - 4))
+        width = max(10, self.width() - left - 8)
+        title = tr("{y} against {x}", y=self._y_label, x=mid_sentence(self._x_label))
+        if metrics.horizontalAdvance(title) > width:  # the table above names both columns
+            title = metrics.elidedText(self._y_label, QtCore.Qt.ElideRight, int(width))
+        # Arabic comes from another font, whose letters are taller than the line of this one.
+        top = max(metrics.height(), metrics.boundingRect(title).height()) + 4
+        area = QtCore.QRectF(left, top, width, max(10, self.height() - bottom - top - 4))
         painter.setPen(muted)
-        painter.drawText(QtCore.QRectF(left, 0, area.width(), metrics.height()),
-                         QtCore.Qt.AlignLeft, f"{self._y_label} against {self._x_label.lower()}")
+        draw_line(painter, QtCore.QRectF(left, 0, width, top - 2), title)
         painter.setPen(QtGui.QPen(muted, 1))
         painter.drawRect(area)
         if len(self._rows) < 2:
-            painter.setPen(text_color)
-            painter.drawText(area, QtCore.Qt.AlignCenter, "Two points or more")
             return
         xs = [row[0] for row in self._rows]
         curves = [[row[column] for row in self._rows] for column in range(1, len(self._rows[0]))]
@@ -109,6 +133,11 @@ class CurvePreview(QtWidgets.QWidget):
                 ys[:-1] + [ys[-2] + (ys[-1] - ys[-2]) * (x1 - xs[-2]) / (xs[-1] - xs[-2])]
                 for ys in curves
             ]
+        line_x = xs
+        lines = curves
+        if self._model is not None:
+            line_x = np.linspace(x0, x1, 80)
+            lines = [np.asarray(self._model(line_x), dtype=float).tolist()]
         y0 = min(0.0, min(min(ys) for ys in curves))
         y1 = max(max(ys) for ys in curves)
         if x1 - x0 <= 0.0:
@@ -122,27 +151,25 @@ class CurvePreview(QtWidgets.QWidget):
                 area.bottom() - (y - y0) / (y1 - y0) * area.height(),
             )
 
-        accent = palette.color(QtGui.QPalette.Highlight)
-        colors = [accent, QtGui.QColor("#d9822b"), QtGui.QColor("#3fa34d"), QtGui.QColor("#a05fc4")]
+        colors = [QtGui.QColor(series_color(index)) for index in range(len(curves))]
         painter.save()
         painter.setClipRect(area.adjusted(-3, -3, 3, 3))
         for index, ys in enumerate(curves):
-            color = colors[index % len(colors)]
-            points = [mapped(x, y) for x, y in zip(xs, ys)]
+            color = colors[index]
             painter.setPen(QtGui.QPen(color, 2))
             painter.setBrush(QtCore.Qt.NoBrush)
-            painter.drawPolyline(QtGui.QPolygonF(points))
+            painter.drawPolyline(QtGui.QPolygonF([mapped(x, y) for x, y in zip(line_x, lines[index])]))
             painter.setBrush(color)
-            for point in points:
-                painter.drawEllipse(point, 2.5, 2.5)
+            for x, y in zip(xs, ys):
+                painter.drawEllipse(mapped(x, y), 2.5, 2.5)
         painter.restore()
         if len(curves) > 1 and len(self._series) >= len(curves):
-            # A legend of the curve names, coloured like their lines.
+            # A legend of the curve names, colored like their lines.
             x = area.right()
             for index in reversed(range(len(curves))):
                 name = self._series[index]
                 x -= metrics.horizontalAdvance(name)
-                painter.setPen(colors[index % len(colors)])
+                painter.setPen(colors[index])
                 painter.drawText(QtCore.QPointF(x, metrics.ascent()), name)
                 x -= metrics.horizontalAdvance("  ")
         painter.setPen(text_color)
@@ -161,9 +188,11 @@ class CurveTable(QtWidgets.QWidget):
     """Editable (x, y) points of one curve setting, with checks and a preview.
 
     More than two *headers* make rows of one x and several y values; *series*
-    then names the curves in the preview's legend.
+    then names the curves in the preview's legend. The columns after the first
+    show the stored value times *scale*, for a display unit.
 
-    ``check(rows)`` returns a message for an invalid curve, or None. A layout
+    ``check(rows)`` returns a message for an invalid curve, or None, and
+    ``start()`` the rows of a new curve instead of one row of zeros. A layout
     builds it through the form's editor hook: ``set_value`` shows the setting
     and ``commit(rows)`` stores an edit.
     """
@@ -176,15 +205,19 @@ class CurveTable(QtWidgets.QWidget):
         *,
         headers: Sequence[str],
         check: Callable[[Rows], str | None] | None = None,
-        empty_text: str = "No points yet.",
+        empty_text: str = "",
+        start: Callable[[], Rows] | None = None,
         series: Sequence[str] = (),
+        scale: float = 1.0,
         parent: QtWidgets.QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._commit = commit
+        self._scale = scale
         self._headers = tuple(headers)
         self._columns = max(2, len(self._headers))
         self._check = check
+        self._start = start
         self._rows: Rows = []
         self._built = False
         layout = QtWidgets.QVBoxLayout(self)
@@ -204,13 +237,14 @@ class CurveTable(QtWidgets.QWidget):
         layout.addWidget(self._empty)
         buttons = QtWidgets.QHBoxLayout()
         buttons.setSpacing(6)
-        self._add = QtWidgets.QPushButton("Add Point")
-        self._add.setToolTip("Add a point after the last one.")
+        self._add = QtWidgets.QPushButton(tr("Add point"))
+        self._add.setToolTip(tr("Adds a point after the last one."))
         self._add.clicked.connect(self._add_row)
         buttons.addWidget(self._add)
-        self._paste = QtWidgets.QPushButton("Paste")
+        self._paste = QtWidgets.QPushButton(tr("Paste"))
         self._paste.setToolTip(
-            f"Replace the points with {self._columns} columns copied from a spreadsheet or text file."
+            tr("Replace the points with {columns} columns copied from a spreadsheet or text file.",
+               columns=self._columns)
         )
         self._paste.clicked.connect(self._paste_rows)
         buttons.addWidget(self._paste)
@@ -218,16 +252,16 @@ class CurveTable(QtWidgets.QWidget):
         layout.addLayout(buttons)
         self._message = QtWidgets.QLabel("")
         self._message.setWordWrap(True)
-        self._message.setStyleSheet("color: #e5534b;")
+        set_look(self._message, tone="bad")
         self._message.hide()
         layout.addWidget(self._message)
-        self._preview = CurvePreview(
+        self.preview = CurvePreview(
             self._headers[0],
             self._headers[1] if self._columns == 2 else " / ".join(series or self._headers[1:]),
             series=series,
         )
-        layout.addWidget(self._preview)
-        self.set_value(block.get_property(name))
+        layout.addWidget(self.preview)
+        self.set_value(block.get_property(name) if block is not None else [])
 
     # -- value -------------------------------------------------------------
     def rows(self) -> Rows:
@@ -237,17 +271,22 @@ class CurveTable(QtWidgets.QWidget):
         rows: Rows = []
         for row in value or []:
             try:
-                rows.append([float(row[column]) for column in range(self._columns)])
+                x, *values = (float(row[column]) for column in range(self._columns))
             except (TypeError, ValueError, IndexError):
                 continue
+            rows.append([x, *(value * self._scale for value in values)])
         if self._built and rows == self._rows:
             return
         self._rows = rows
         self._rebuild()
 
+    def show_model(self, model: Callable[[Any], Any] | None) -> None:
+        """Draw a function of the first column through the points."""
+        self.preview.set_model(model)
+
     def _changed(self) -> None:
         self._rebuild()
-        self._commit(self.rows())
+        self._commit([[x, *(value / self._scale for value in values)] for x, *values in self._rows])
 
     # -- rows --------------------------------------------------------------
     def _rebuild(self) -> None:
@@ -258,15 +297,18 @@ class CurveTable(QtWidgets.QWidget):
                 widget.hide()
                 widget.deleteLater()
         self._grid_host.setVisible(bool(self._rows))
-        self._empty.setVisible(not self._rows)
+        self._empty.setVisible(not self._rows and bool(self._empty.text()))
         if self._rows:
             for column, title in enumerate(self._headers):
                 header = QtWidgets.QLabel(title)
                 header.setEnabled(False)
-                self._grid.addWidget(header, 0, column)
+                header.setWordWrap(True)
+                self._grid.addWidget(header, 0, column, QtCore.Qt.AlignBottom)
         for row, values in enumerate(self._rows, start=1):
             for column, value in enumerate(values):
-                edit = NumberEdit(value)
+                edit = NumberEdit(value, unit=unit_of_label(self._headers[column]))
+                edit.setProperty("entryNoticeLabel", True)
+                edit.notice_changed.connect(self._show_message)
                 edit.committed.connect(
                     lambda number, r=row - 1, c=column: self._set_cell(r, c, float(number))
                 )
@@ -274,13 +316,18 @@ class CurveTable(QtWidgets.QWidget):
             remove = QtWidgets.QToolButton()
             remove.setText("✕")
             remove.setAutoRaise(True)
-            remove.setToolTip("Remove this point.")
+            remove.setToolTip(tr("Remove this point."))
             remove.clicked.connect(lambda _checked=False, r=row - 1: self._remove(r))
             self._grid.addWidget(remove, row, self._columns)
-        message = self._check(self.rows()) if self._check is not None else None
+        self._show_message("")
+        self.preview.set_rows(self._rows)
+        self.preview.setVisible(len(self._rows) > 1)
+
+    def _show_message(self, notice: str) -> None:
+        """A notice about the last entry, or else what is wrong with the curve."""
+        message = notice or (self._check(self.rows()) if self._check is not None else None)
         self._message.setText(message or "")
         self._message.setVisible(bool(message))
-        self._preview.set_rows(self._rows)
 
     # -- edits -------------------------------------------------------------
     def _set_cell(self, row: int, column: int, value: float) -> None:
@@ -291,7 +338,7 @@ class CurveTable(QtWidgets.QWidget):
 
     def _add_row(self) -> None:
         if not self._rows:
-            self._rows.append([0.0] * self._columns)
+            self._rows = self._start() if self._start is not None else [[0.0] * self._columns]
         elif len(self._rows) == 1:
             last = self._rows[-1]
             self._rows.append([last[0] + 0.1, *last[1:]])
@@ -306,13 +353,18 @@ class CurveTable(QtWidgets.QWidget):
         self._changed()
 
     def _paste_rows(self) -> None:
-        rows = parse_curve_text(QtWidgets.QApplication.clipboard().text(), self._columns)
+        rows, problem = read_curve_text(QtWidgets.QApplication.clipboard().text(), self._columns)
+        if problem:
+            self._message.setText(tr("The points were not changed.") + f" {problem}")
+            self._message.show()
+            return
         if len(rows) < 2:
-            self._message.setText(f"The clipboard holds no rows of {self._columns} numbers.")
+            self._message.setText(tr("The clipboard holds no rows of {columns} numbers.",
+                                     columns=self._columns))
             self._message.show()
             return
         self._rows = rows
         self._changed()
 
 
-__all__ = ["CurvePreview", "CurveTable", "parse_curve_text"]
+__all__ = ["CurvePreview", "CurveTable", "read_curve_text"]

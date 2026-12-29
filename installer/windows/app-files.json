@@ -1,0 +1,30 @@
+{
+  "directories": ["pylcss", "data"],
+  "files": [
+    "LICENSE",
+    "NOTICE",
+    "README.md",
+    "pyproject.toml",
+    "requirements.txt",
+    "requirements-core.txt",
+    "requirements-mdao.txt",
+    "requirements-cae.txt",
+    "requirements-mdao-windows-py312.lock",
+    "requirements-cae-windows-py312.lock",
+    "requirements-windows-py312.lock",
+    "scripts/install_solvers.py",
+    "scripts/solver_setup/__init__.py",
+    "scripts/solver_setup/archives.py",
+    "scripts/solver_setup/downloads.py",
+    "scripts/solver_setup/freecad.py",
+    "scripts/solver_setup/notices.py",
+    "scripts/solver_setup/paths.py",
+    "scripts/solver_setup/programs.py",
+    "scripts/solver_setup/releases.py",
+    "scripts/export_third_party_licenses.py"
+  ],
+  "copies": {
+    "LICENSE.txt": "LICENSE",
+    "THIRD_PARTY_NOTICES.txt": "NOTICE"
+  }
+}

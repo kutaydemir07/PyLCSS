@@ -1,10 +1,11 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Shared typing contracts for the solution-space package."""
+"""Types of the solution-space package."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Callable, Protocol, TypedDict
 
 import numpy as np
@@ -16,14 +17,14 @@ IntArray = NDArray[np.int_]
 
 
 class EvaluatableProblem(Protocol):
-    """Minimal model interface required by the numerical algorithms."""
+    """What the algorithms need from a model."""
 
     def evaluate_matrix(self, values: FloatArray) -> FloatArray:
         """Evaluate all quantities of interest for column-oriented samples."""
 
 
 class SampleBatch(TypedDict):
-    """Evaluated samples shared by solvers and UI consumers."""
+    """Evaluated samples, as the solvers return them and the page shows them."""
 
     points: FloatArray
     is_good: BoolArray
@@ -32,8 +33,24 @@ class SampleBatch(TypedDict):
     violation_idx: IntArray
 
 
-ProgressCallback = Callable[[object | None, object | None, str], None]
-StopCallback = Callable[[], bool]
+@dataclass(frozen=True)
+class SolveSummary:
+    """What a solution-space result is worth, for display next to the box."""
+
+    status: str  # "verified", "unverified", "degenerate", "not_found", "cancelled"
+    message: str
+    good_fraction: float = float("nan")  # share of good designs in the final test
+    good_fraction_lower_bound: float = float("nan")  # at ``confidence``
+    confidence: float = 0.95
+    target_good_fraction: float = 0.99
+    sample_count: int = 0  # independent designs in the final test
+    evaluations: int = 0
+    seed: int | None = None
+    degenerate_variables: tuple[int, ...] = ()  # indices with practically no width
+
+
+Report = Callable[[str], None]  # receives one line about the current step
+ShouldStop = Callable[[], bool]
 
 
 __all__ = [
@@ -41,7 +58,8 @@ __all__ = [
     "EvaluatableProblem",
     "FloatArray",
     "IntArray",
-    "ProgressCallback",
+    "Report",
     "SampleBatch",
-    "StopCallback",
+    "ShouldStop",
+    "SolveSummary",
 ]

@@ -1,24 +1,23 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE.
-"""RenderQualityMixin — presentation quality for the CAD/FEA viewer.
+"""Ambient occlusion, anti-aliasing and transparency of the 3D view.
 
-Everything here is display-only: no filter in this module changes geometry,
-field values, or anything a result depends on.
+Nothing here changes geometry or field values.
 
-Three VTK 9.3 constraints shape the design, all of them measured rather than
-assumed (a custom pass silently *disables* the alternatives, it does not warn):
+VTK 9.3 gives no warning when one of these settings disables another. Measured:
 
-* Installing a render pass via ``vtkRenderer::SetPass`` bypasses both MSAA and
-  ``UseFXAA``.  With an SSAO pass active, the two normal anti-aliasing routes
-  produce byte-identical output to no anti-aliasing at all, so the pass chain
-  has to supply its own — hence ``vtkSSAAPass``.
-* ``vtkSSAAPass`` must sit *outside* ``vtkSSAOPass``.  The other nesting order
-  renders a nearly blank frame.
-* Depth peeling does not engage while a pass chain is installed
-  (``GetLastRenderingUsedDepthPeeling()`` stays 0).  Correct transparency and
-  ambient occlusion are therefore mutually exclusive, which is why
-  :meth:`_refresh_render_quality` picks one path per frame based on whether
-  the scene actually contains translucent actors.
+* A render pass set with ``vtkRenderer::SetPass`` bypasses both MSAA and ``UseFXAA``.
+  With an SSAO pass both have no effect, so ``vtkSSAAPass`` does the anti-aliasing.
+* ``vtkSSAAPass`` must be outside ``vtkSSAOPass``. The other order gives a nearly blank
+  frame.
+* Depth peeling does not work while a pass chain is installed
+  (``GetLastRenderingUsedDepthPeeling()`` stays 0). So a picture has either correct
+  transparency or ambient occlusion. :meth:`_refresh_render_quality` chooses by whether
+  something in the scene is transparent.
+* FXAA must not run on a multisampled window: software OpenGL (Mesa llvmpipe,
+  as on a remote desktop or a VM) then returns a black picture. Depth peeling
+  also loses a translucent face that lies on an opaque one when the window is
+  multisampled, so the transparency path uses FXAA alone.
 """
 
 from __future__ import annotations
@@ -27,20 +26,22 @@ import logging
 
 import numpy as np
 import vtk
-from PySide6 import QtCore
+from PySide6 import QtCore, QtGui
+
+from pylcss.translation import tr
+from pylcss.user_interface.common.theme_manager import THEMES
 
 __all__ = ["RenderQualityMixin"]
 
 _LOG = logging.getLogger(__name__)
 
-# Above this cell count the supersampling pass costs more than it returns —
-# a 4x fragment load on a multi-million-element mesh stalls interaction.
+# Above this number of cells, supersampling (four times the pixels) makes the view slow.
 _SSAA_MAX_CELLS = 1_500_000
 # Ambient occlusion samples a hemisphere of this fraction of the model
 # diagonal. Too small and the effect vanishes; too large and flat faces bleed.
 _SSAO_RADIUS_FRACTION = 0.025
 _SSAO_BIAS_FRACTION = 0.001
-# Base colour for CAD geometry that does not ask for one of its own.
+# Base color for CAD geometry that does not ask for one of its own.
 _CAD_COLOR = (0.40, 0.51, 0.58)
 
 
@@ -53,20 +54,15 @@ class RenderQualityMixin:
     def _init_render_quality(self):
         """Install lighting and the pass chain. Safe to call once from __init__."""
         self._quality_enabled = True
-        # Physically based shading is the intended look, but it needs a vetted
-        # shader context, so the Phong fallback holds until the probe passes —
-        # see _probe_gl_capability and _enable_realistic_shading.
+        # Physically based shading needs working shaders. Phong shading is used until
+        # _probe_gl_capability has tested them.
         self._shading_mode = "standard"
         self._ssao_pass = None
         self._ssaa_pass = None
         self._pass_chain_installed = False
         self._interacting = False
-        self._scene_diagonal = 1.0
         self._env_texture = None
-        self._light_kit = None
-        self._silhouette_actors = []
-        # Nothing that needs a shader may be switched on until a real context
-        # has been confirmed — see _probe_gl_capability.
+        # Nothing that needs a shader may be switched on before this test.
         self._gl_checked = False
         self._gl_capable = False
 
@@ -74,28 +70,11 @@ class RenderQualityMixin:
         self._apply_viewport_background(self._light_mode)
         self._build_pass_chain()
 
-        # Quality degrades during camera motion and is restored when the user
-        # lets go — the same trick every commercial viewer uses to keep orbit
-        # responsive on large models.
-        try:
-            self.interactor.AddObserver(
-                "StartInteractionEvent", self._on_interaction_start
-            )
-            self.interactor.AddObserver(
-                "EndInteractionEvent", self._on_interaction_end
-            )
-        except Exception:
-            _LOG.debug("Could not install interaction-quality observers.", exc_info=True)
-
         self._refresh_render_quality()
 
     def _build_light_kit(self):
-        """Replace VTK's single headlight with a three-point studio rig.
-
-        A headlight sits at the camera, so every surface facing the viewer is
-        lit identically and curvature reads as flat.  The key/fill/back split
-        is what makes a machined part look solid; the warm key against a cool
-        fill is the convention CAD packages use.
+        """Use three lights, not only the one of VTK at the camera, which makes curved faces look
+        flat. The main light is slightly warm and the fill light cool.
         """
         try:
             kit = vtk.vtkLightKit()
@@ -111,10 +90,8 @@ class RenderQualityMixin:
             kit.SetKeyLightAzimuth(20)
             kit.SetMaintainLuminance(True)
             kit.AddLightsToRenderer(self.renderer)
-            # The overlay layer carries supports and load arrows. Without the
-            # same rig they shade differently from the part underneath.
+            # Supports and load arrows get the same light as the part.
             kit.AddLightsToRenderer(self.bc_renderer)
-            self._light_kit = kit
         except Exception:
             _LOG.debug("Could not install the light kit.", exc_info=True)
 
@@ -141,16 +118,13 @@ class RenderQualityMixin:
     def _probe_gl_capability(self):
         """Decide once whether this context can run the shader-based features.
 
-        VTK 9.3 draws a gradient background through a shader quad and does not
-        degrade when the shader will not compile — it dereferences the null
-        program and takes the process down.  Contexts that behave this way do
-        exist in the field: RDP sessions, VMs without 3-D acceleration, and
-        stale drivers all produce one.  ``ReportCapabilities`` names the GL
-        version on a working context and returns "no device context" on a
-        broken one, which is the cheapest reliable discriminator.
+        VTK 9.3 draws a gradient background through a shader quad and crashes when the shader cannot
+        be compiled.  This happens in remote desktop sessions, in virtual machines without 3D
+        acceleration, and with old drivers.  ``ReportCapabilities`` names the GL version on a
+        working context and returns "no device context" on a broken one, so its text tells the two
+        apart.
 
-        Must run after a real render: the report is meaningless before the
-        context is realised, and probing early would latch a false negative.
+        Call it only after the first drawing; before that the report says nothing.
         """
         if self._gl_checked:
             return self._gl_capable
@@ -169,23 +143,21 @@ class RenderQualityMixin:
         self._gl_capable = capable
         if not capable:
             _LOG.warning(
-                "Graphics context reports no usable OpenGL; the viewer will "
-                "run with a flat background and no ambient occlusion."
+                tr("No usable OpenGL found. The 3D view has a flat background and no ambient occlusion.")
             )
         return capable
 
     def _on_first_render(self):
-        """Upgrade presentation quality once the context is known good.
+        """Switch on the shader features if they work.
 
-        Deferred through the event loop rather than applied inline: this runs
-        from the render window's EndEvent, and re-rendering from inside that
-        callback re-enters the renderer.
+        This is called from the EndEvent of the window, where drawing again is not allowed, so it
+        runs a little later.
         """
         if self._gl_checked:
             return
         if not self._probe_gl_capability():
             return
-        QtCore.QTimer.singleShot(0, self._apply_deferred_quality)
+        QtCore.QTimer.singleShot(0, self, self._apply_deferred_quality)
 
     def _apply_deferred_quality(self):
         if self._viewer_closed:
@@ -202,22 +174,22 @@ class RenderQualityMixin:
     # quality path selection
     # ------------------------------------------------------------------
     def _scene_has_translucency(self):
-        """True when any visible actor is drawn with alpha < 1."""
-        for renderer in (self.renderer, self.bc_renderer):
-            try:
-                actors = renderer.GetActors()
-            except Exception:
+        """True when a visible part of the model is drawn with alpha < 1.
+
+        The tint of supports and loads does not count: it is one layer that lies on
+        the model, so it needs no sorting, and the model keeps its look with it.
+        """
+        try:
+            actors = self.renderer.GetActors()
+        except Exception:
+            return False
+        actors.InitTraversal()
+        for _ in range(actors.GetNumberOfItems()):
+            actor = actors.GetNextActor()
+            if actor is None or not actor.GetVisibility() or getattr(actor, "_bc_overlay", False):
                 continue
-            actors.InitTraversal()
-            for _ in range(actors.GetNumberOfItems()):
-                actor = actors.GetNextActor()
-                if actor is None or not actor.GetVisibility():
-                    continue
-                try:
-                    if actor.GetProperty().GetOpacity() < 0.999:
-                        return True
-                except Exception:
-                    continue
+            if actor.GetProperty().GetOpacity() < 0.999:
+                return True
         return False
 
     def _visible_cell_count(self):
@@ -248,11 +220,10 @@ class RenderQualityMixin:
     def _refresh_render_quality(self):
         """Choose the ambient-occlusion path or the transparency path.
 
-        See the module docstring: in VTK 9.3 these cannot be combined, so the
-        scene decides.  Opaque geometry — the normal CAD and result case — gets
-        occlusion and supersampling; anything translucent gets depth peeling
-        with MSAA/FXAA instead, because a wrong-order transparent overlay is a
-        worse defect than a missing contact shadow.
+        VTK 9.3 cannot combine them (see the module docstring). A scene without
+        transparent parts gets occlusion and supersampling. Otherwise depth peeling
+        with FXAA is used, because surfaces drawn in the wrong order look worse than
+        missing contact shadows.
         """
         render_window = self.vtkWidget.GetRenderWindow()
         want_ssao = (
@@ -266,12 +237,13 @@ class RenderQualityMixin:
         if want_ssao:
             self._update_scene_scale()
             cells = self._visible_cell_count()
-            # Drop supersampling on heavy meshes but keep the occlusion, which
-            # is the part that actually conveys shape.
+            # No supersampling for large meshes; ambient occlusion stays, because it shows the shape.
             head = self._ssaa_pass if cells <= _SSAA_MAX_CELLS else self._ssao_pass
             try:
                 self.renderer.SetUseDepthPeeling(False)
-                self.renderer.UseFXAAOff()
+                # The pass chain smooths the model; MSAA is for the overlay layer.
+                self.bc_renderer.UseFXAAOff()
+                render_window.SetMultiSamples(8)
                 self.renderer.SetPass(head)
                 self._pass_chain_installed = True
             except Exception:
@@ -281,7 +253,7 @@ class RenderQualityMixin:
             self._install_transparency_path(render_window)
 
     def _install_transparency_path(self, render_window):
-        """MSAA + FXAA + depth peeling, with no custom pass installed."""
+        """FXAA + depth peeling, with no custom pass installed."""
         try:
             self.renderer.SetPass(None)
             self._pass_chain_installed = False
@@ -289,8 +261,9 @@ class RenderQualityMixin:
             _LOG.debug("Could not clear the render pass.", exc_info=True)
         try:
             render_window.SetAlphaBitPlanes(1)
-            render_window.SetMultiSamples(8)
-            self.renderer.UseFXAAOn()
+            render_window.SetMultiSamples(0)
+            # The overlay is the last layer: its filter smooths the whole picture once.
+            self.bc_renderer.UseFXAAOn()
             self.renderer.SetUseDepthPeeling(True)
             self.renderer.SetMaximumNumberOfPeels(8)
             self.renderer.SetOcclusionRatio(0.0)
@@ -298,20 +271,20 @@ class RenderQualityMixin:
             _LOG.debug("Could not configure the transparency path.", exc_info=True)
 
     def _on_interaction_start(self, *_args):
-        """Drop to the cheap path while the camera is moving."""
+        """Lower the quality while the camera moves."""
         if not self._interacting:
             self._interacting = True
             self._refresh_render_quality()
 
     def _on_interaction_end(self, *_args):
-        """Restore full quality once the camera settles."""
+        """Restore the quality when the camera stops."""
         if self._interacting:
             self._interacting = False
             self._refresh_render_quality()
             try:
                 self._request_render()
             except Exception:
-                _LOG.debug("Optional UI operation failed.", exc_info=True)
+                _LOG.debug("A display update failed.", exc_info=True)
 
     def _update_scene_scale(self):
         """Re-scale ambient occlusion to the model.
@@ -336,7 +309,6 @@ class RenderQualityMixin:
         )
         if not np.isfinite(diagonal) or diagonal <= 0.0:
             return
-        self._scene_diagonal = diagonal
         if self._ssao_pass is not None:
             try:
                 self._ssao_pass.SetRadius(_SSAO_RADIUS_FRACTION * diagonal)
@@ -348,52 +320,22 @@ class RenderQualityMixin:
     # background
     # ------------------------------------------------------------------
     def _apply_viewport_background(self, light):
-        """Gradient backdrop for the active theme, flat where unsupported."""
-        if light:
-            top, bottom = (0.99, 0.99, 1.00), (0.72, 0.77, 0.85)
-        else:
-            top, bottom = (0.22, 0.25, 0.30), (0.06, 0.07, 0.09)
-        radial = self._gl_capable and hasattr(vtk.vtkViewport, "GradientModes")
+        """The canvas color of the theme, the same as around the view tools."""
+        color = QtGui.QColor(THEMES["light" if light else "dark"]["canvas"])
         try:
-            # VTK blends from Background to Background2: bottom to top in the
-            # vertical mode, centre to corners in the radial one. The radial
-            # backdrop is lit in the middle, behind the model, and falls off
-            # towards the corners.
-            first, second = (top, bottom) if radial else (bottom, top)
-            self.renderer.SetBackground(*first)
-            self.renderer.SetBackground2(*second)
+            self.renderer.GradientBackgroundOff()
+            self.renderer.SetBackground(color.redF(), color.greenF(), color.blueF())
         except Exception:
-            _LOG.debug("Could not set the background colours.", exc_info=True)
-            return
-        if not self._gl_capable:
-            # A flat clear needs no shader, so it is the safe state before the
-            # context has been vetted and the permanent state when it fails.
-            try:
-                self.renderer.GradientBackgroundOff()
-                self.renderer.SetBackground(*[(a + b) / 2.0 for a, b in zip(top, bottom)])
-            except Exception:
-                _LOG.debug("Could not set a flat background.", exc_info=True)
-            return
-        try:
-            self.renderer.GradientBackgroundOn()
-        except Exception:
-            _LOG.debug("Could not enable the gradient background.", exc_info=True)
-        if radial:
-            # Radial gradients arrived in VTK 9.3; older versions keep the
-            # vertical default set up above.
-            self.renderer.SetGradientMode(
-                vtk.vtkViewport.GradientModes.VTK_GRADIENT_RADIAL_VIEWPORT_FARTHEST_CORNER
-            )
+            _LOG.debug("Could not set the background color.", exc_info=True)
 
     # ------------------------------------------------------------------
     # materials
     # ------------------------------------------------------------------
     def _environment_texture(self):
-        """Build a procedural equirectangular environment map for PBR.
+        """Create the picture of the surroundings that metal reflects.
 
-        Physically based metals reflect their surroundings; with no
-        environment they render nearly black.  A three-stop sky/horizon/ground
-        ramp is enough to make the shading read correctly and costs no asset.
+        Physically based metal reflects its surroundings and is nearly black without them. A simple
+        picture of sky, horizon and ground is enough.
         """
         if self._env_texture is not None:
             return self._env_texture
@@ -407,8 +349,7 @@ class RenderQualityMixin:
             lower = horizon + (ground - horizon) * np.clip((t - 0.5) / 0.5, 0, 1)
             ramp = np.where(t < 0.5, upper, lower)
             rgb = np.repeat(ramp[:, None, :], width, axis=1)
-            # A soft bright patch stands in for a key light so curved metal
-            # picks up a highlight that moves with the camera.
+            # A bright spot gives curved metal a highlight.
             yy, xx = np.mgrid[0:height, 0:width]
             glow = np.exp(-(((xx - width * 0.3) / 14.0) ** 2
                             + ((yy - height * 0.28) / 9.0) ** 2))
@@ -437,25 +378,15 @@ class RenderQualityMixin:
         return self._env_texture
 
     def _enable_realistic_shading(self):
-        """Adopt physically based metal shading for CAD geometry.
-
-        This is the viewer's one shading style, not an option: it is switched
-        on as soon as the context is known good and never switched back off.
-        PBR and image-based lighting both need working shader support, so they
-        follow the same gate as the gradient background — see
-        :meth:`_probe_gl_capability`.  A context that fails that probe keeps
-        the Phong fallback in :meth:`apply_cad_material`, which is the only
-        reason that branch still exists.
-
-        Runs after the first render, so CAD actors built before the probe
-        completed are restyled here rather than left on the fallback.
+        """Draw CAD parts as metal with physically based shading. It is switched on once
+        :meth:`_probe_gl_capability` has found working shaders; otherwise :meth:`apply_cad_material`
+        keeps Phong shading. Parts that are already shown are changed too.
         """
         if self._shading_mode == "realistic" or not self._gl_capable:
             return
         texture = self._environment_texture()
         if texture is None:
-            # Metal with nothing to reflect renders nearly black, which is a
-            # worse result than the Phong fallback.
+            # Without surroundings metal would be nearly black, so keep Phong shading.
             return
         try:
             self.renderer.UseImageBasedLightingOn()
@@ -475,16 +406,10 @@ class RenderQualityMixin:
         try:
             self._request_render()
         except Exception:
-            _LOG.debug("Optional UI operation failed.", exc_info=True)
+            _LOG.debug("A display update failed.", exc_info=True)
 
     def apply_cad_material(self, actor, color=_CAD_COLOR):
-        """Style an actor as machined metal.
-
-        Normally physically based: metal is defined by its metallic and
-        roughness response, and the environment map supplies the reflections
-        that make a milled face read as milled.  The Phong fallback below is
-        for contexts without usable shaders, where the stock VTK look — broad
-        specular at power 20 — would otherwise read as plastic.
+        """Draw an actor as metal: physically based if the shaders work, otherwise with Phong shading.
         """
         if actor is None:
             return
@@ -493,8 +418,7 @@ class RenderQualityMixin:
         except Exception:
             return
         actor._pylcss_material = "cad"
-        # Kept so a restyle at the shading switch-over does not silently
-        # repaint a part that asked for its own colour.
+        # Remember a color of its own for the change of the shading.
         actor._pylcss_material_color = tuple(color)
         try:
             if self._shading_mode == "realistic":
@@ -512,7 +436,7 @@ class RenderQualityMixin:
                     prop.SetCoatStrength(0.0)
                     prop.SetEdgeTint(0.92, 0.93, 0.95)
                 except Exception:
-                    _LOG.debug("Extended PBR knobs unavailable.", exc_info=True)
+                    _LOG.debug("Extended PBR settings unavailable.", exc_info=True)
             else:
                 prop.SetInterpolationToPhong()
                 prop.SetColor(*color)
@@ -524,12 +448,8 @@ class RenderQualityMixin:
             _LOG.debug("Could not apply the CAD material.", exc_info=True)
 
     def apply_result_material(self, actor):
-        """Style an actor carrying a result field.
-
-        Contour colours have to be read against the legend, so the specular
-        term is kept low here — a hot highlight shifts the apparent colour and
-        makes the plot lie.  PBR is deliberately never used for result actors
-        for the same reason.
+        """Draw an actor with a result field. Highlights and reflections would change the colors,
+        which must match the legend, so they are weak here and physically based shading is not used.
         """
         if actor is None:
             return
@@ -547,31 +467,22 @@ class RenderQualityMixin:
     # ------------------------------------------------------------------
     # render hook
     # ------------------------------------------------------------------
-    def render_simulation(self, data, is_sub_render=False):
-        """Re-fit presentation quality after the result renderers have run.
-
-        ``RenderQualityMixin`` precedes ``SimulationRenderingMixin`` in the
-        MRO, so this wraps the real implementation rather than replacing it.
-        Hooking here — instead of at each of the renderer's many exit points —
-        keeps the scale and pass-path decisions in one place.
+    def render_simulation(self, data):
+        """Draw the result, then adjust the quality to it. This class comes before
+        ``SimulationRenderingMixin`` in the MRO, so the call reaches the method there.
         """
-        result = super().render_simulation(data, is_sub_render=is_sub_render)
-        if is_sub_render:
-            return result
+        super().render_simulation(data)
         try:
             self._apply_result_materials()
             self._update_scene_scale()
             self._refresh_render_quality()
         except Exception:
             _LOG.debug("Could not refresh render quality.", exc_info=True)
-        return result
 
     def _apply_result_materials(self):
-        """Damp specular on actors that carry a colour-mapped field.
-
-        A hot highlight shifts the apparent colour of a contour band, so a
-        value read off the model stops matching the legend.  Actors without
-        scalar colouring keep whatever material their renderer chose.
+        """Weaken the highlights on actors with a result field, so that the colors match the legend.
+        Actors without
+        scalar coloring keep whatever material their renderer chose.
         """
         for actor in [self.current_actor, *getattr(self, "actors", [])]:
             if actor is None or getattr(actor, "_bc_overlay", False):
@@ -594,51 +505,3 @@ class RenderQualityMixin:
             except Exception:
                 continue
             self.apply_result_material(actor)
-
-    # ------------------------------------------------------------------
-    # silhouette
-    # ------------------------------------------------------------------
-    def attach_silhouette(self, actor, color=(0.10, 0.11, 0.13), width=2.0):
-        """Draw a view-dependent outline around *actor*.
-
-        The outline is what separates a part from the backdrop in a screenshot;
-        it recomputes per frame because it depends on the camera direction.
-        """
-        if actor is None:
-            return None
-        try:
-            mapper = actor.GetMapper()
-            if mapper is None:
-                return None
-            mapper.Update()
-            dataset = mapper.GetInput()
-            if dataset is None or dataset.GetNumberOfPolys() == 0:
-                return None
-            silhouette = vtk.vtkPolyDataSilhouette()
-            silhouette.SetInputData(dataset)
-            silhouette.SetCamera(self.renderer.GetActiveCamera())
-            silhouette.SetEnableFeatureAngle(0)
-            sil_mapper = vtk.vtkPolyDataMapper()
-            sil_mapper.SetInputConnection(silhouette.GetOutputPort())
-            sil_mapper.ScalarVisibilityOff()
-            sil_actor = vtk.vtkActor()
-            sil_actor.SetMapper(sil_mapper)
-            sil_actor.GetProperty().SetColor(*color)
-            sil_actor.GetProperty().SetLineWidth(width)
-            sil_actor.GetProperty().LightingOff()
-            sil_actor.PickableOff()
-            sil_actor._pylcss_silhouette = True
-            self.renderer.AddActor(sil_actor)
-            self._silhouette_actors.append(sil_actor)
-            return sil_actor
-        except Exception:
-            _LOG.debug("Could not build a silhouette.", exc_info=True)
-            return None
-
-    def clear_silhouettes(self):
-        for actor in list(getattr(self, "_silhouette_actors", [])):
-            try:
-                self.renderer.RemoveActor(actor)
-            except Exception:
-                _LOG.debug("Optional UI operation failed.", exc_info=True)
-        self._silhouette_actors = []

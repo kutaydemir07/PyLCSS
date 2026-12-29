@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Crash-safe persistence for system-modeling graphs."""
+"""Save and load the systems of a model."""
 
 from __future__ import annotations
 
@@ -10,6 +10,8 @@ from os import PathLike
 from typing import Any
 
 from pylcss.io_manager.project_io import atomic_json_dump, load_json_object
+
+from .text_names import with_todays_keywords
 
 FORMAT_VERSION = 1
 
@@ -20,7 +22,7 @@ def save_systems(
     *,
     product_name: str = "Product",
 ) -> None:
-    """Validate and atomically save serialized graph records."""
+    """Check the systems and save them; an error leaves the old file as it was."""
 
     document = {
         "_copyright": "Copyright (c) 2026 Kutay Demir.",
@@ -40,10 +42,13 @@ def save_systems(
 def load_systems(
     path: str | PathLike[str],
 ) -> tuple[str, list[dict[str, Any]]]:
-    """Load a validated document without creating or touching widgets."""
+    """Load and check a systems file without any widgets."""
 
     data = load_json_object(path, required_keys=("systems",))
     records = _validate_document(data)
+    for record in records:
+        if "text" in record:
+            record["text"] = with_todays_keywords(record["text"])
     product_name = data.get("product_name", "Product")
     return product_name.strip() or "Product", records
 
@@ -76,7 +81,13 @@ def _validate_document(data: dict[str, Any]) -> list[dict[str, Any]]:
         if not isinstance(session, dict):
             raise ValueError(f"System {index} has no valid graph object.")
         names.add(normalized_name)
-        records.append({"name": normalized_name, "graph": session})
+        record = {"name": normalized_name, "graph": session}
+        text = system.get("text")
+        if text is not None:
+            if not isinstance(text, str):
+                raise ValueError(f"The text of system {index} must be a string.")
+            record["text"] = text
+        records.append(record)
     return records
 
 

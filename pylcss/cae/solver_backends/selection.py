@@ -1,10 +1,11 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
-"""CAD geometry and coordinate-expression selection for solver decks."""
+"""Find the nodes and element faces of a selection on CAD faces or by coordinates."""
 
 from __future__ import annotations
 
 import ast
+import functools
 import math
 from collections.abc import Mapping, Sequence
 from typing import Any, TypeAlias
@@ -13,7 +14,6 @@ import numpy as np
 from numpy.typing import NDArray
 
 from pylcss.cae.solver_backends.base import SolverBackendError
-from pylcss.cae.solver_backends.mesh import mesh_to_tet4
 
 
 IntArray: TypeAlias = NDArray[np.int_]
@@ -30,7 +30,7 @@ def _as_items(value: Any) -> list[Any]:
 
 
 def normalize_geometries(value: Any) -> list[Any]:
-    """Normalize node output aliases into CAD entities or mesh selections."""
+    """Return the CAD faces or mesh selections of a load or support."""
     if value is None:
         return []
     if isinstance(value, Mapping):
@@ -51,7 +51,7 @@ def normalize_geometries(value: Any) -> list[Any]:
 
 
 def dict_geometries(data: Mapping[str, Any]) -> list[Any]:
-    """Extract every supported geometry/entity alias from a load or constraint."""
+    """Return the faces and edges of a load or support, under whichever name they are stored."""
     for key in (
         "geometries",
         "entities",
@@ -89,7 +89,7 @@ _ALLOWED_NP_ATTRS: dict[str, Any] = {
 
 
 class _SafeNumpy:
-    """Read-only namespace for approved NumPy expression functions."""
+    """The NumPy functions that an expression may use."""
 
     def __getattr__(self, name: str) -> Any:
         try:
@@ -99,7 +99,7 @@ class _SafeNumpy:
 
 
 class _ConditionValidator(ast.NodeVisitor):
-    """Validate the small expression language supported by saved CAD studies."""
+    """Check that an expression uses only what is allowed."""
 
     _ALLOWED_NODES = (
         ast.Expression,
@@ -170,6 +170,35 @@ class _ConditionValidator(ast.NodeVisitor):
             self.visit(keyword.value)
 
 
+class _ForArrays(ast.NodeTransformer):
+    """Let ``and``, ``or``, ``not`` and ``0 < x < 5`` compare whole arrays."""
+
+    @staticmethod
+    def _call(name: str, values: list[ast.expr]) -> ast.expr:
+        return ast.Call(ast.Name(name, ast.Load()), values, [])
+
+    def visit_BoolOp(self, node: ast.BoolOp) -> ast.expr:
+        self.generic_visit(node)
+        return self._call("_all" if isinstance(node.op, ast.And) else "_any", node.values)
+
+    def visit_UnaryOp(self, node: ast.UnaryOp) -> ast.expr:
+        self.generic_visit(node)
+        return self._call("_not", [node.operand]) if isinstance(node.op, ast.Not) else node
+
+    def visit_Compare(self, node: ast.Compare) -> ast.expr:
+        self.generic_visit(node)
+        terms = [node.left, *node.comparators]
+        pairs = [ast.Compare(left, [op], [right]) for left, op, right in zip(terms, node.ops, terms[1:])]
+        return pairs[0] if len(pairs) == 1 else self._call("_all", pairs)
+
+
+_ARRAY_LOGIC: dict[str, Any] = {
+    "_all": lambda *values: functools.reduce(np.logical_and, values),
+    "_any": lambda *values: functools.reduce(np.logical_or, values),
+    "_not": np.logical_not,
+}
+
+
 def _mesh_points(mesh: Any, *, label: str) -> NDArray[np.float64]:
     if mesh is None or not hasattr(mesh, "p"):
         raise SolverBackendError(f"{label} expected a mesh with node coordinates.")
@@ -199,6 +228,7 @@ def nodes_matching_condition(
     try:
         expression_ast = ast.parse(expression, mode="eval")
         _ConditionValidator().visit(expression_ast)
+        expression_ast = ast.fix_missing_locations(_ForArrays().visit(expression_ast))
         raw_mask = eval(  # noqa: S307 - AST and namespace are strictly whitelisted.
             compile(expression_ast, "<pylcss-condition>", "eval"),
             {"__builtins__": {}},
@@ -208,6 +238,7 @@ def nodes_matching_condition(
                 "z": z,
                 "np": _SafeNumpy(),
                 **_ALLOWED_CONDITION_FUNCS,
+                **_ARRAY_LOGIC,
             },
         )
     except Exception as exc:
@@ -230,6 +261,26 @@ def nodes_matching_condition(
     return node_ids
 
 
+def cad_face_normal(face: Any, point: Sequence[float]) -> NDArray[np.float64]:
+    """Unit normal of a CAD face at the point of it nearest to *point*."""
+    from cadquery import Vector
+
+    x, y, z = (float(value) for value in point)
+    try:
+        normal = np.asarray(face.normalAt(Vector(x, y, z)).toTuple(), dtype=float)
+    except Exception as exc:
+        raise SolverBackendError(
+            f"The selected CAD face gives no normal near ({x:.4g}, {y:.4g}, {z:.4g}) mm, so its "
+            "mesh faces cannot be found. Repair that face in the CAD model."
+        ) from exc
+    length = float(np.linalg.norm(normal))
+    if not math.isfinite(length) or length <= 0.0:
+        raise SolverBackendError(
+            f"The selected CAD face has a zero normal near ({x:.4g}, {y:.4g}, {z:.4g}) mm. "
+            "Repair that face in the CAD model.")
+    return normal / length
+
+
 def nodes_matching_geometries(
     mesh: Any,
     geometries: Sequence[Any],
@@ -243,11 +294,11 @@ def nodes_matching_geometries(
         tolerance_value = float(tolerance)
     except (TypeError, ValueError) as exc:
         raise SolverBackendError(
-            "Geometry-selection tolerance must be numeric."
+            "The tolerance of the selection must be numeric."
         ) from exc
     if not math.isfinite(tolerance_value) or tolerance_value < 0.0:
         raise SolverBackendError(
-            "Geometry-selection tolerance must be finite and non-negative."
+            "The tolerance of the selection must be finite and non-negative."
         )
     if cap_to_mesh_tolerance:
         resolved_tolerance = getattr(mesh, 'geometry_selection_tolerance_mm', None)
@@ -285,11 +336,12 @@ def nodes_matching_geometries(
 
     if not cad_entities:
         if return_facets:
-            raise SolverBackendError('Facet ownership requires native CAD faces.')
+            raise SolverBackendError('Mesh faces can only be assigned to CAD faces.')
         return np.asarray(sorted(set(selected)), dtype=int)
     if return_facets and (selected or not getattr(mesh,'cad_face_selection_by_facets',False)
             or any(getattr(entity,'ShapeType',lambda:None)()!='Face' for entity in cad_entities)):
-        raise SolverBackendError('Facet ownership requires native CAD faces and native CAD meshing.')
+        raise SolverBackendError('Mesh faces can only be assigned to CAD faces if the part was '
+                                 'meshed from CAD.')
 
     cache_key = None
     if getattr(mesh, 'enable_geometry_selection_cache', False):
@@ -352,8 +404,8 @@ def nodes_matching_geometries(
         distance_to = getattr(entity, "distanceTo", None)
         if not callable(distance) and not callable(distance_to):
             raise SolverBackendError(
-                "Selected CAD entity does not support surface-distance checks. "
-                "Use a CAD face, stored mesh selection, or coordinate condition."
+                "The distance to the selected CAD object cannot be measured. Select a CAD face, "
+                "mesh nodes or a coordinate condition."
             )
 
         for node_index in candidates:
@@ -391,20 +443,10 @@ def nodes_matching_geometries(
                 normal = np.cross(xyz[:, 1] - xyz[:, 0], xyz[:, 2] - xyz[:, 0])
                 length = np.linalg.norm(normal, axis=1)
                 normal /= np.maximum(length[:, None], 1e-30)
-                native_list = []
-                for point in xyz.mean(axis=1):
-                    try:
-                        native_list.append(entity.normalAt(Vector(*point)).toTuple())
-                    except Exception:
-                        native_list.append((0.0, 0.0, 0.0))
-                native = np.asarray(native_list, dtype=float)
-                native_len = np.linalg.norm(native, axis=1)
-                native /= np.maximum(native_len[:, None], 1e-30)
+                native = np.array([cad_face_normal(entity, point) for point in xyz.mean(axis=1)])
                 # Corner incidence alone is ambiguous on the cap of an outer
                 # cylinder. Require facet normals to agree with the CAD face.
-                aligned = (native_len == 0.0) | (
-                    np.abs(np.einsum("ij,ij->i", normal, native)) >= np.sqrt(0.5)
-                )
+                aligned = np.abs(np.einsum("ij,ij->i", normal, native)) >= np.sqrt(0.5)
                 face_ids = face_ids[(length > 0) & aligned]
             selected_facets.extend(face_ids.tolist())
             if len(face_ids):
@@ -458,87 +500,13 @@ WEDGE_FACE_CORNERS: tuple[tuple[int, ...], ...] = (
 )
 
 
-def _cell_block_face_defs(cell_type: str) -> tuple[tuple[int, ...], ...]:
-    ctype = str(cell_type).strip().lower()
-    if ctype in ("tetra", "tetra10", "c3d4", "c3d10", "c3d10t"):
-        return tuple(tuple(int(i) for i in row) for row in TET_FACE_CORNERS)
-    if ctype in ("hexahedron", "hexahedron20", "c3d8", "c3d8r", "c3d8i", "c3d20", "c3d20r"):
-        return HEX_FACE_CORNERS
-    if ctype in ("wedge", "wedge15", "c3d6", "c3d15"):
-        return WEDGE_FACE_CORNERS
-    return ()
-
-
-def external_solid_face_data(
-    cell_blocks: Sequence[tuple[str, np.ndarray]],
-) -> list[tuple[tuple[int, ...], int, int]]:
-    """Return exterior faces for multi-type solid meshes as ``(corner_nodes, elem_1based, face_1based)``."""
-    face_map: dict[tuple[int, ...], list[tuple[tuple[int, ...], int, int]]] = {}
-    elem_id = 1
-    for ctype, conn in cell_blocks:
-        fdefs = _cell_block_face_defs(ctype)
-        arr = np.asarray(conn, dtype=int)
-        if arr.ndim != 2 or not fdefs:
-            elem_id += int(arr.shape[0]) if arr.ndim == 2 else 0
-            continue
-        for row in arr:
-            for face_idx, fcorners in enumerate(fdefs, start=1):
-                nodes = tuple(int(row[i]) for i in fcorners)
-                key = tuple(sorted(nodes))
-                face_map.setdefault(key, []).append((nodes, elem_id, face_idx))
-            elem_id += 1
-    return [entries[0] for entries in face_map.values() if len(entries) == 1]
-
-
-def external_tet_face_data(cells: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Return unique boundary face node triples and their (element, face) owners."""
-    face_nodes = np.sort(cells[:, TET_FACE_CORNERS], axis=-1).reshape(-1, 3)
-    _, inverse, counts = np.unique(face_nodes, axis=0, return_inverse=True, return_counts=True)
-    exterior = np.flatnonzero(counts[inverse.reshape(-1)] == 1)
-    return face_nodes[exterior], np.column_stack((exterior // 4, exterior % 4 + 1))
-
-
 def tet_face_sets_for_geometries(
     mesh: Any,
     geometries: Sequence[Any],
-    tolerance: float = 1.5,
 ) -> list[tuple[int, int]]:
     """Return 1-based CalculiX element/face ids on selected CAD boundaries."""
     if mesh is None or not hasattr(mesh, "p") or not hasattr(mesh, "t"):
         return []
-    if len(geometries) == 1 and isinstance(geometries[0], Mapping):
-        stored_faces = geometries[0].get("tet_faces")
-        if stored_faces is not None:
-            return [(int(element), int(face)) for element, face in stored_faces
-                    if 1 <= int(element) <= mesh.t.shape[1] and 1 <= int(face) <= 6]
-    resolved_tolerance = getattr(mesh, 'geometry_selection_tolerance_mm', None)
-    if resolved_tolerance is not None:
-        tolerance = min(float(tolerance), float(resolved_tolerance))
-    cell_blocks = getattr(mesh, "cell_blocks", None)
-    if cell_blocks:
-        selected_set = set(
-            int(v)
-            for v in nodes_matching_geometries(mesh, geometries, tolerance=tolerance).tolist()
-        )
-        if not selected_set:
-            return []
-        result: list[tuple[int, int]] = []
-        for nodes, elem_id, face_idx in external_solid_face_data(cell_blocks):
-            if all(n in selected_set for n in nodes):
-                result.append((elem_id, face_idx))
-        return result
-    try:
-        _, cells = mesh_to_tet4(mesh, [])
-    except SolverBackendError:
-        return []
+    from .element_faces import face_pairs
 
-    exterior_nodes, owners = external_tet_face_data(cells)
-    native_facets=cad_facets_matching_geometries(mesh,geometries)
-    if native_facets is not None:
-        native_keys = set(map(tuple, np.sort(mesh.facets[:, native_facets].T, axis=1)))
-        matched = np.fromiter((tuple(face) in native_keys for face in exterior_nodes),
-                              dtype=bool, count=len(exterior_nodes))
-    else:
-        selected_nodes = nodes_matching_geometries(mesh, geometries, tolerance=tolerance)
-        matched = np.all(np.isin(exterior_nodes, selected_nodes), axis=1)
-    return [(int(element) + 1, int(face)) for element, face in owners[matched]]
+    return face_pairs(mesh, geometries)

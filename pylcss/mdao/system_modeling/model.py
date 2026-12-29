@@ -1,22 +1,24 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Executable system-model container and source loader."""
+"""A system model that can be run, and loading it from its code."""
 
 from __future__ import annotations
 
+import ast
 from collections.abc import Callable, Mapping, Sequence
 import hashlib
 import importlib.util
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import sys
 from types import ModuleType
 from typing import Any
 from uuid import uuid4
 
-from pylcss.config import MODEL_CACHE_DIR
+from pylcss.config import MODEL_CACHE_DIR, USER_DATA_DIR
+from pylcss.mdao.trust import UntrustedModelError, file_digest, is_trusted
 
 from .types import CompiledModel, InputSpec, ModelCallable, OutputSpec
 
@@ -27,11 +29,13 @@ class ModelSourceError(ValueError):
     """Raised when generated model source cannot provide one entry point."""
 
 
-class SystemModel:
-    """A callable system model plus its serializable interface metadata.
+class SurrogateChangedError(RuntimeError):
+    """Raised when a surrogate file is not the one the model was built with."""
 
-    Source passed to :meth:`from_code_string` is trusted application/user code.
-    It is imported as Python and is not a security sandbox.
+
+class SystemModel:
+    """A system model that can be called, with its inputs and outputs. :meth:`from_code_string` runs
+    the code as normal Python without a sandbox, so it must come from a trusted source.
     """
 
     def __init__(
@@ -61,7 +65,7 @@ class SystemModel:
         inputs: Sequence[Mapping[str, Any]],
         outputs: Sequence[Mapping[str, Any]],
     ) -> SystemModel:
-        """Import trusted source and create a process-importable model."""
+        """Import trusted code and create a model that worker processes can import too."""
 
         module = _load_source_module(code_string)
         system_function = _find_entry_point(module)
@@ -72,11 +76,13 @@ class SystemModel:
         cls,
         models: Sequence[CompiledModel],
         merged_name: str = "Merged",
+        *,
+        every_output: bool = False,
     ) -> SystemModel:
         """Create one executable model from one or more compiled models."""
 
         if not models:
-            raise ValueError("At least one model is required.")
+            raise ValueError("There is no model to merge.")
         if len(models) == 1:
             model = models[0]
             return cls.from_code_string(
@@ -88,7 +94,7 @@ class SystemModel:
 
         from .merge import create_merged_model
 
-        merged = create_merged_model(models)
+        merged = create_merged_model(models, every_output=every_output)
         return cls.from_code_string(
             merged_name,
             merged["code"],
@@ -103,21 +109,15 @@ class SystemModel:
         if not isinstance(result, Mapping):
             raise TypeError(
                 f"Model {self.name!r} returned {type(result).__name__}; "
-                "expected a mapping of output names to values."
+                "expected a mapping of names to values."
             )
         return dict(result)
-
-    def get_input_names(self) -> list[str]:
-        return [item["name"] for item in self.inputs]
-
-    def get_output_names(self) -> list[str]:
-        return [item["name"] for item in self.outputs]
 
 
 def load_source_function(
     source: str, function_name: str | None = None
 ) -> Callable[..., Any]:
-    """Load trusted model or probe source with an importable file context."""
+    """Import the code of a model from a file."""
 
     module = _load_source_module(source)
     if function_name is None:
@@ -125,25 +125,98 @@ def load_source_function(
     function = getattr(module, function_name, None)
     if not callable(function):
         raise ModelSourceError(
-            f"Model source does not define callable {function_name!r}."
+            f"The model code does not define the function {function_name!r}."
         )
     return function
 
 
+def surrogate_folder() -> Path:
+    """Folder of all trained surrogates; setup moves older ones here too."""
+    return Path(USER_DATA_DIR) / "data_surrogate"
+
+
 def resolve_surrogate_path(path: str, base_dir: str | Path | None = None) -> Path:
+    """Find a surrogate by its path, beside the model source, or by its name.
+
+    Blocks made by older versions hold a full path into the program folder, so
+    the file name decides once the file is no longer there.
+    """
     candidates = [Path(path)]
-    if not candidates[0].is_absolute():
-        candidates.append(Path(base_dir or MODEL_CACHE_DIR) / path)
+    if base_dir is not None:
+        candidates.append(Path(base_dir) / path)
+    candidates.append(surrogate_folder() / PureWindowsPath(path).name)
     for candidate in candidates:
         if candidate.is_file():
             return candidate.resolve()
     raise FileNotFoundError(f"Surrogate model not found: {path}")
 
 
-def load_surrogate(path: str, base_dir: str | Path) -> Any:
+def load_surrogate(
+    path: str,
+    base_dir: str | Path,
+    digest: str | None = None,
+    ports: tuple[Sequence[str], Sequence[str]] | None = None,
+) -> Any:
+    """Load a surrogate that this user trained or approved.
+
+    ``digest`` is the file content at build time. Models saved without one load
+    whatever trusted file is at ``path``. ``ports`` are the input and output names
+    of the block; a surrogate that knows its own must have been trained for them.
+    """
+    resolved = resolve_surrogate_path(path, base_dir)
+    if digest is not None and file_digest(resolved) != digest:
+        raise SurrogateChangedError(
+            f"The surrogate file {resolved.name} has changed since the model was started. Start "
+            "the model again to use the new file."
+        )
+    if not is_trusted(resolved):
+        raise UntrustedModelError(resolved)
     import joblib
 
-    return joblib.load(resolve_surrogate_path(path, base_dir))
+    model = joblib.load(resolved)
+    domain = getattr(model, "domain", None)  # estimators from elsewhere have none
+    if domain is not None and ports is not None:
+        domain.require_ports(*ports)
+    return model
+
+
+def untrusted_surrogates(models: Sequence[Mapping[str, Any]]) -> list[Path]:
+    """Return surrogate files that need approval before these models can run.
+
+    Only the ``code`` of each model is read and nothing is executed, so this also
+    works on the merged source stored in a project. Missing files are left out;
+    loading the model reports them.
+    """
+    found: dict[Path, None] = {}
+    for model in models:
+        for path in _surrogate_paths(model["code"]):
+            try:
+                resolved = resolve_surrogate_path(path)
+            except FileNotFoundError:
+                continue
+            if not is_trusted(resolved):
+                found[resolved] = None
+    return list(found)
+
+
+def _surrogate_paths(source: str) -> list[str]:
+    paths: list[str] = []
+    for node in ast.walk(ast.parse(source)):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "load_surrogate"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+        ):
+            paths.append(str(node.args[0].value))
+        elif isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "_MODEL_SOURCES"
+            for target in node.targets
+        ):
+            for part in ast.literal_eval(node.value):
+                paths.extend(_surrogate_paths(part))
+    return paths
 
 
 def _load_source_module(source: str) -> ModuleType:
@@ -184,7 +257,7 @@ def _copy_specs(
 def _write_source_once(path: Path, source: str) -> None:
     if path.exists():
         if path.read_text(encoding="utf-8") != source:
-            raise ModelSourceError(f"Generated-model cache collision at {path}.")
+            raise ModelSourceError(f"Two different models use the same cache file {path}.")
         return
 
     temporary_path = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
@@ -225,16 +298,17 @@ def _find_entry_point(module: ModuleType) -> ModelCallable:
     ]
     if len(candidates) != 1:
         raise ModelSourceError(
-            "Model source must define 'system_function' or exactly one "
-            "'system_function_<number>' entry point."
+            "The model code must define 'system_function' or exactly one 'system_function_<number>'."
         )
     return candidates[0]
 
 
 __all__ = [
     "ModelSourceError",
+    "SurrogateChangedError",
     "SystemModel",
     "load_source_function",
     "load_surrogate",
     "resolve_surrogate_path",
+    "untrusted_surrogates",
 ]

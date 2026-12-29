@@ -1,11 +1,7 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""FreeCAD subprocess integration and BREP document synchronization.
-
-FreeCAD runs in a separate process so its GUI and Python dependencies remain
-independent of PyLCSS. Geometry and parameters are exchanged through files.
-The export hook uses the modern FreeCAD document and spreadsheet APIs.
+"""Parts from FreeCAD. FreeCAD runs as its own program; geometry and parameters are exchanged through files.
 """
 
 from __future__ import annotations

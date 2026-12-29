@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE.
-"""On-demand CalculiX analysis of the completed TopOpt CAD solid."""
+"""CalculiX FEA of the CAD body or of the generated lattice of a topology result."""
 
 from __future__ import annotations
 
@@ -9,406 +9,296 @@ from time import perf_counter
 
 import numpy as np
 
-from ..geometry.cad_gmsh_cli import cad_tet_mesh_cli
-from ..geometry.lattice_cad import topopt_export_formats
 from ..configuration.fea_meshing import CadFeaMeshOptions, DEFAULT_FEA_QUALITY, FEA_QUALITY_OPTIONS
+from ..configuration.voxel_meshing import available_voxel_memory_bytes
+from ..geometry.cad_gmsh_cli import ElementLimitError
+from ..geometry.export_formats import topopt_export_formats
 from ._common import validate_boundary_definitions, validated_cad_shape
+from .solver_memory import direct_solver_memory
+
+#: Meshes of a convergence study: every mesh has edges of this share of the one before.
+_NEXT_MESH = 0.8
+_MOST_MESHES = 4
+#: The automatic element size does not give more elements than about this number, which needs a few GB.
+_AUTOMATIC_ELEMENTS = 100_000
+#: Most elements lie at the surface: about this many for every square of the surface edge length.
+_ELEMENTS_PER_SURFACE_SQUARE = 10.0
+#: Share of the volume whose stress is checked where the maximum has no limit. Such a peak covers a few elements.
+CHECKED_VOLUME = 0.999
+#: Needs a tenth of the memory of the direct solver for a lattice, and about five times as long.
+_LOW_MEMORY_SOLVER = "Iterative Cholesky"
+#: Share of the free memory that the direct solver may take.
+_MEMORY_SHARE = 0.9
 
 
-def _lattice_input_fingerprint(geometry_hash, material, supports, loads, options, surface_tolerance=0.):
-    """Reuse a CalculiX response when geometry, material, BCs and meshing agree."""
-    import hashlib
-    import json
-    from collections.abc import Mapping
-    def canonical(value):
-        if isinstance(value, Mapping):
-            return {str(key): canonical(item) for key, item in sorted(value.items())}
-        if isinstance(value, (tuple, list)):
-            return [canonical(item) for item in value]
-        if isinstance(value, np.ndarray):
-            return canonical(value.tolist())
-        if isinstance(value, np.generic):
-            return value.item()
-        if value is None or isinstance(value, (str, float, int, bool)):
-            return value
-        shape = value.val() if callable(getattr(value, 'val', None)) else value
-        if callable(getattr(shape, 'exportBrep', None)):
-            from ..geometry.cad_fingerprint import cad_shape_fingerprint
-            return {'brep_sha256': cad_shape_fingerprint(shape)}
-        raise TypeError('Unsupported analysis input for response reuse')
-    try:
-        settings = options.as_dict()
-        settings.pop('element_order')  # Same corner mesh can be promoted to quadratic.
-        data = canonical([
-            'pylcss-topopt-calculix-fea-v4', geometry_hash,
-            material, supports, loads, settings, surface_tolerance,
-        ])
-        return hashlib.sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode()).hexdigest()
-    except (TypeError, ValueError, RuntimeError):
-        return None  # Unsupported inputs disable reuse, never weaken the key.
-
-
-def is_lattice_analysis(result):
-    return bool(result.get('generated_lattice') or result.get('study_kind') == 'lattice_optimization')
-
-
-def topopt_fea_unavailable_reason(result):
-    """Share the geometry eligibility check between the action and the solver."""
+def topopt_fea_unavailable_reason(result) -> str:
+    """What is still missing before the FEA can run, or an empty text."""
     if not isinstance(result, dict) or result.get("type") != "topopt_voxel":
-        return "Run TopOpt"
-    if str(result.get("physics_mode") or "structural").lower() != "structural":
-        return "Unsupported study physics"
-    if (result.get("multibody") or {}).get("global_joints"):
-        return "Connector analysis required"
-    if result.get("lattice_optimization") and not result.get("generated_lattice"):
-        return "Generate the lattice before running verification FEA."
-    if is_lattice_analysis(result):
-        surface = result.get('recovered_shape')
-        if not isinstance(surface, dict) or any(
-            surface.get(key) is None or not np.asarray(surface[key]).size for key in ('vertices', 'faces')
-        ):
-            return 'Generate the lattice surface first'
-        return ''
+        return "Run the study first."
+    if result.get("generated_lattice"):
+        return ""
+    if result.get("lattice_optimization"):
+        return "Generate the lattice first."
     if "STEP" not in topopt_export_formats(result):
-        return "STL lattice"
+        return "This result has no CAD solid."
     if result.get("cad_shape") is None and result.get("shape") is None:
-        return "Build CAD"
+        return "Build the CAD solid first."
     report = result.get("cad_reconstruction") or {}
     if report.get("is_solid") is False or report.get("export_ready") is False:
-        return "Build a valid CAD solid with restored interfaces"
+        return "The FEA needs a closed CAD solid."
     return ""
 
 
-def run_topopt_fea(
-    result,
-    material,
-    supports,
-    loads,
-    *,
-    quality=DEFAULT_FEA_QUALITY,
-    mesh_options=None,
-    load_cases=None,
-    progress_callback=None,
-    cancel_callback=None,
-    initial_analysis=None,
-    _shared_meshes=None,
-):
-    """Solve the current CAD or resolved lattice, using geometric boundary conditions."""
-    if load_cases:
-        from .quality_gate import _peak
+class _CadBody:
+    """The CAD solid, which Gmsh meshes from its faces."""
 
-        case_checks = []
-        governing = None
-        governing_stress = -1.
-        shared_meshes = {}
-        for case in load_cases:
-            name = case['name']
-            if progress_callback is not None:
-                progress_callback(f'Checking {name}')
-            response = run_topopt_fea(
-                result, material, supports, case['loads'], quality=quality,
-                mesh_options=mesh_options, progress_callback=progress_callback,
-                cancel_callback=cancel_callback, _shared_meshes=shared_meshes,
-            )
-            if response is None:
-                return None
-            stress = _peak(response, 'stress')
-            displacement = _peak(response, 'displacement')
-            if stress is None or displacement is None:
-                raise ValueError(f'Load case {name!r} did not provide finite stress and displacement.')
-            if stress > governing_stress:
-                governing = dict(response, load_case=name)
-                governing_stress = stress
-            case_checks.append({
-                'name': name, 'peak_stress': stress, 'peak_displacement': displacement,
-                'compliance': response.get('compliance'),
-                'equilibrium_balanced': response.get('equilibrium_balanced'),
-                'converged': (response.get('convergence_study') or {}).get('converged'),
-            })
-        return dict(governing, case_checks=case_checks)
+    source = "topopt_cad_fea"
+    second_mesh = 0.5
 
-    from pylcss.cae.solver_backends import ExternalRunConfig, run_calculix_static
+    def __init__(self, result, options: CadFeaMeshOptions):
+        from ..geometry.cad_gmsh_cli import SURFACE_SHARE
 
-    reason = topopt_fea_unavailable_reason(result)
-    if reason:
-        raise ValueError(f"CAD FEA unavailable: {reason}.")
-    material, supports, loads = validate_boundary_definitions(
-        material,
-        supports,
-        loads,
-        context="CAD FEA",
-    )
-    if quality not in FEA_QUALITY_OPTIONS:
-        raise ValueError("Choose Standard or Mesh Convergence FEA quality.")
-    mesh_settings = dict(mesh_options or {})
-    mesh_settings.pop("solver_backend", None)  # Legacy callers could select a backend.
-    options = CadFeaMeshOptions(**mesh_settings)
-
-    def cancelled():
-        return cancel_callback is not None and cancel_callback()
-
-    if cancelled():
-        return None
-    lattice = is_lattice_analysis(result)
-    target = 'Lattice material' if lattice else 'CAD'
-    if lattice:
-        from ..geometry.lattice_tet_mesh import lattice_tet_mesh
-        shape = result['recovered_shape']
-        spans = np.ptp(np.asarray(shape['vertices'], dtype=float), axis=0)
-    else:
         shape = result.get("cad_shape")
-        if shape is None:
-            shape = result.get("shape")
-        shape = validated_cad_shape(shape)
-        bounds = shape.BoundingBox()
-        spans = np.array([bounds.xlen, bounds.ylen, bounds.zlen], dtype=float)
-    size, minimum_size = options.resolve_sizes(spans)
-    surface_tolerance = options.surface_tolerance_mm
-    if lattice and surface_tolerance == 0.:
-        generated = result.get('generated_lattice') or {}
-        minimum_member = float(generated.get('minimum_member_thickness_mm') or generated.get('min_thickness_mm') or 0.)
-        recovery = shape.get('surface_recovery_report') or {}
-        spacing = recovery.get('sampling_spacing')
-        # Reserve a small fraction of the physical wall and contour resolution
-        # for the analysis approximation; retain numerical-only preparation
-        # when provenance is absent. The exported source remains unchanged.
-        if minimum_member > 0 and spacing is not None and np.asarray(spacing).size == 3:
-            surface_tolerance = min(.02*minimum_member, .1*float(np.min(spacing)), .05*size)
-    levels = []
+        self.shape = validated_cad_shape(result.get("shape") if shape is None else shape)
+        bounds = result["bounds"]
+        lengths = np.subtract(bounds["max"], bounds["min"])
+        self.span = float(np.max(lengths))
+        self.size, self.minimum = options.resolve_sizes(lengths)
+        if not options.element_size_mm:
+            square = _ELEMENTS_PER_SURFACE_SQUARE * self.shape.Area() / _AUTOMATIC_ELEMENTS
+            self.size = max(self.size, float(np.sqrt(square)) / SURFACE_SHARE)
+        self.options = options
+
+    def equation_solver(self, _mesh) -> str:
+        return "Default"
+
+    def mesh(self, size: float, directory: str, cancel_callback):
+        from ..geometry.cad_gmsh_cli import cad_tet_mesh_cli
+
+        mesh = cad_tet_mesh_cli(
+            self.shape, size, directory, minimum_size=self.minimum * size / self.size,
+            grading=self.options.mesh_grading, element_order=self.options.element_order,
+            max_elements=self.options.max_elements, cancel_callback=cancel_callback)
+        mesh.geometry_selection_tolerance_mm = 0.05 * self.size
+        mesh.cad_face_selection_by_facets = True
+        mesh.cad_face_corner_tolerance_mm = max(1e-8 * self.span, 1e-6)
+        return mesh
+
+
+class _GeneratedLattice:
+    """The walls and struts of the lattice as they are exported."""
+
+    source = "topopt_lattice_fea"
+    second_mesh = 0.7
+
+    def __init__(self, result, options: CadFeaMeshOptions):
+        from ..geometry.lattice_tet_mesh import automatic_edge_length
+
+        self.surface = result["recovered_shape"]
+        self.thinnest = float(result["generated_lattice"]["minimum_member_thickness_mm"])
+        built = (self.surface.get("lattice_sizing") or {}).get("built_member") or {}
+        thickness = max(self.thinnest, float(built.get("value") or 0.0))
+        self.size = options.element_size_mm or automatic_edge_length(self.surface, thickness, options.max_elements)
+        self.options = options
+
+    def equation_solver(self, mesh) -> str:
+        """The direct solver of CalculiX, or a slower one if the free memory is too small for it."""
+        free = available_voxel_memory_bytes()
+        needed = direct_solver_memory(mesh.doflocs.T, mesh.dofs.element_dofs.T)
+        return _LOW_MEMORY_SOLVER if free is not None and needed > _MEMORY_SHARE * free else "Default"
+
+    def mesh(self, size: float, directory: str, cancel_callback):
+        from ..geometry.lattice_tet_mesh import lattice_tet_mesh
+
+        mesh = lattice_tet_mesh(self.surface, size, directory, thinnest=self.thinnest,
+                                element_order=self.options.element_order, max_elements=self.options.max_elements,
+                                cancel_callback=cancel_callback)
+        # The faces of the supports and loads are those of the part, which the lattice only follows this closely.
+        recovery = self.surface.get("surface_recovery_report") or {}
+        distance = (float((recovery.get("envelope_accuracy") or {}).get("contour_cell_half_diagonal") or 0.0)
+                    + float(recovery.get("source_tessellation_tolerance") or 0.0)
+                    + mesh.surface_meshing_report["surface_deviation_mm"])
+        mesh.geometry_selection_tolerance_mm = max(distance, 1e-3 * size)
+        return mesh
+
+
+def stress_within(mesh, stress, share: float) -> float:
+    """The stress that ``share`` of the volume stays below, with the highest corner value of every element."""
+    corners = np.asarray(mesh.t)[:4]
+    points = np.asarray(mesh.p, dtype=float).T[corners]
+    volumes = np.abs(np.linalg.det(points[1:].transpose(1, 0, 2) - points[0][:, None]))
+    highest = np.asarray(stress, dtype=float).ravel()[corners].max(axis=0)
+    order = np.argsort(highest)
+    filled = np.cumsum(volumes[order])
+    return float(highest[order][np.searchsorted(filled, share * filled[-1])])
+
+
+def _solved(mesh, material, supports, loads, level: int, equation_solver: str, cancel_callback):
+    """Run CalculiX and check that it returned fields."""
+    from pylcss.cae.studies.solvers import solve_solid
+
+    analysis = solve_solid(mesh, material, supports, loads, job_name=f"pylcss_topopt_cad_fea_L{level}",
+                           equation_solver=equation_solver, cancel_callback=cancel_callback)
+    fields = [analysis.get(name) for name in ("stress", "displacement")]
+    if analysis.get("mesh") is None or any(
+            field is None or not np.asarray(field).size or not np.isfinite(field).all() for field in fields):
+        raise RuntimeError("CalculiX produced no stress/displacement results.")
+    peak = analysis.get("peak_stress_nodal", analysis.get("max_stress_gauss"))
+    analysis["stress_in_volume"] = stress_within(mesh, analysis["stress"], CHECKED_VOLUME)
+    analysis["checked_stress"], analysis["checked_stress_place"] = _checked_stress(analysis, peak)
+    if str(analysis.get("safety_factor_basis") or "Von Mises").startswith("Von Mises"):
+        for name in ("minimum_yield_safety_factor", "min_safety_factor"):
+            if analysis.get(name) is not None and analysis["checked_stress"]:
+                analysis[name] *= peak / analysis["checked_stress"]
+    return analysis
+
+
+def _checked_stress(analysis, peak: float) -> tuple[float, str]:
+    """The stress for the limit, and where it is taken: everywhere, away from the supports or in most of the volume."""
+    singular = analysis.get("singular_peak")
+    if not singular:
+        return peak, "everywhere"
+    if singular["site"] == "support":
+        from pylcss.cae.studies.shape_optimization.responses import away_from_supports
+        from pylcss.cae.studies.settings import StudyError
+
+        try:
+            return float(np.max(np.ravel(analysis["stress"])[away_from_supports(analysis)])), "away from supports"
+        except StudyError:  # Every node is close to a support.
+            pass
+    return analysis["stress_in_volume"], "volume"
+
+
+def _elements_of_next_mesh(levels, size: float) -> int:
+    """Estimate of the number of elements from the meshes so far."""
+    growth = 3.0
+    last = levels[-1]
+    if len(levels) >= 2:
+        ratio = levels[-2]["maximum_element_size"] / last["maximum_element_size"]
+        growth = float(np.clip(np.log(last["n_elements"] / levels[-2]["n_elements"]) / np.log(ratio), 1.0, 3.0))
+    return int(np.ceil(last["n_elements"] * (last["maximum_element_size"] / size) ** growth))
+
+
+def _change(levels, name: str) -> float | None:
+    """Relative change of a response between the two finest meshes."""
+    if len(levels) < 2:
+        return None
+    coarse, fine = (level[name] for level in levels[-2:])
+    if coarse is None or fine is None or not np.isfinite([coarse, fine]).all() or fine <= 0:
+        return None
+    return abs(fine - coarse) / fine
+
+
+def _stress_measure(levels) -> str:
+    """The stress that converges: not the maximum where it has no limit."""
+    return "stress_in_volume" if any(level["singular_peak"] for level in levels[-2:]) else "peak_von_mises"
+
+
+def _converged(levels, tolerance: float) -> bool | None:
+    changes = [_change(levels, name) for name in ("compliance", _stress_measure(levels))]
+    if changes[0] is None:
+        return None
+    return changes[1] is not None and max(changes) <= tolerance
+
+
+def _analyze(body, material, supports, loads, meshes: dict, *, refine: bool, progress, cancel_callback):
+    """Solve one load case on one mesh, or on finer and finer meshes until the results no longer change."""
+    options = body.options
     started = perf_counter()
-    input_hash = geometry_hash = None
-    base_mesh = None
-    reuse_response = False
-    if initial_analysis is None:
-        initial_analysis=result.get('validation')
-    previous_levels = []
-    if isinstance(initial_analysis, dict):
-        previous_levels = (initial_analysis.get('convergence_study') or {}).get('levels') or []
-    if lattice:
-        from ..geometry.lattice_tet_mesh import lattice_surface_fingerprint, reuse_lattice_mesh, stress_refinement_elements
-        geometry_hash = lattice_surface_fingerprint(shape)
-    else:
-        from ..geometry.cad_fingerprint import cad_shape_fingerprint
-        geometry_hash=cad_shape_fingerprint(shape)
-    input_hash = _lattice_input_fingerprint(geometry_hash, material, supports, loads, options, surface_tolerance)
-    if (input_hash is not None and isinstance(initial_analysis, dict)
-                and initial_analysis.get('analysis_input_sha256') == input_hash
-                and initial_analysis.get('analysis_geometry_sha256') == geometry_hash
-                and initial_analysis.get('source') == ('topopt_lattice_fea' if lattice else 'topopt_cad_fea')
-                and previous_levels):
-            possible = initial_analysis.get('mesh')
-            mesh_report=getattr(possible,'surface_meshing_report' if lattice else 'cad_meshing_report',{})
-            matches_initial_level = (
-                previous_levels[-1].get('maximum_element_size') == size
-                and (not lattice or mesh_report.get('refinement_level') == 0)
-            )
-            if (possible is not None and mesh_report.get('passed')
-                    and (not lattice or mesh_report.get('source_surface_sha256') == geometry_hash)
-                    and (quality == 'Mesh Convergence' or matches_initial_level)):
-                if lattice:base_mesh = possible
-                reuse_response = initial_analysis.get('element_order') == options.element_order
-    analysis = None
-    maximum_levels=4 if quality=='Mesh Convergence' else 1
-    reference_size = previous_levels[-1]['maximum_element_size'] if reuse_response else size
-    refinement_stop_reason=None
+    levels, analysis, stopped = [], None, None
+    size = body.size
     with TemporaryDirectory(prefix="pylcss_topopt_cad_fea_") as directory:
-        for level in range(maximum_levels):
-            if cancelled():
-                return None
-            level_size = size / (2**level)
-            if not lattice:
-                level_size=(reference_size*.8**level if reuse_response else
-                            size if level==0 else .5*size*.8**(level-1))
-            level_minimum = minimum_size*level_size/size
-            if level == 0 and reuse_response:
-                analysis = dict(initial_analysis)
-                entry = dict(previous_levels[-1])
-                entry['reused_from_previous_study_level_count'] = len(previous_levels)
-                entry['refine']=1
-                entry.update(response_reused=True, meshing_seconds=0., solve_seconds=0.)
-                levels.append(entry)
-                continue
-            meshing_started = perf_counter()
-            if not lattice and level>0 and analysis is not None:
-                history=levels if len(levels)>=2 else (initial_analysis or {}).get('convergence_study',{}).get('levels',levels)
-                exponent=3.
-                if len(history)>=2:
-                    older,newer=history[-2:]
-                    ratio=older['maximum_element_size']/newer['maximum_element_size']
-                    if ratio>1.:
-                        exponent=float(np.clip(np.log(newer['n_elements']/older['n_elements'])/np.log(ratio),1.,3.))
-                last=levels[-1]
-                predicted=int(np.ceil(last['n_elements']*(last['maximum_element_size']/level_size)**exponent))
-                if predicted>options.max_elements:
-                    refinement_stop_reason=(f'Next CAD refinement is estimated at {predicted:,} elements; '
-                        f'limit is {options.max_elements:,}. Current analysis retained without a convergence pass.')
+        for level in range(1, (_MOST_MESHES if refine else 1) + 1):
+            if levels:
+                size *= body.second_mesh if level == 2 else _NEXT_MESH
+                expected = _elements_of_next_mesh(levels, size)
+                if expected > options.max_elements:
+                    stopped = (f"The next mesh would have about {expected:,} elements. The limit is "
+                               f"{options.max_elements:,}.")
                     break
-            if progress_callback is not None:
-                progress_callback('Refining lattice stress variations and hotspots' if lattice and level > 0 else
-                                  f'Meshing {target}, level {level+1} (maximum size {level_size:.4g} mm)')
-            mesher = lattice_tet_mesh if lattice else cad_tet_mesh_cli
-            marked = stress_refinement_elements(analysis) if lattice and level > 0 and analysis is not None else None
-            shareable = _shared_meshes is not None and (not lattice or level == 0)
-            mesh_key = (level, level_size)
-            shared_mesh = _shared_meshes.get(mesh_key) if shareable else None
-            try:
-                if shared_mesh is not None:
-                    mesh = shared_mesh
-                elif lattice and base_mesh is not None:
-                    mesh = reuse_lattice_mesh(
-                        base_mesh, element_order=options.element_order, max_elements=options.max_elements,
-                        refine=level > 0, marked_elements=marked,
-                    )
-                else:
-                    mesh = mesher(
-                        shape, size if lattice else level_size, directory,
-                        minimum_size=level_minimum, grading=options.mesh_grading,
-                        element_order=options.element_order, max_elements=options.max_elements,
-                        cancel_callback=cancel_callback,
-                        **({'refinement_level': level, 'surface_tolerance_mm': surface_tolerance} if lattice else {}),
-                    )
-            except ValueError as error:
-                if level>0 and analysis is not None and 'elements' in str(error) and ('limit' in str(error) or 'exceed' in str(error)):
-                    refinement_stop_reason=str(error)
+            if size not in meshes:
+                progress(f"Meshing, element size {size:.3g} mm")
+                try:
+                    meshes[size] = body.mesh(size, directory, cancel_callback)
+                except ElementLimitError as error:
+                    if not levels:
+                        raise
+                    stopped = str(error)
                     break
-                raise
-            if shareable and shared_mesh is None:
-                _shared_meshes[mesh_key] = mesh
-            if lattice and level == 0:
-                base_mesh = mesh
-            if cancelled():
+            mesh = meshes[size]
+            if cancel_callback():
                 return None
             mesh.enable_geometry_selection_cache = True
-            if not lattice:
-                mesh.geometry_selection_tolerance_mm = max(size*.05, float(np.max(spans))*1e-8)
-                mesh.cad_face_selection_by_facets=True
-                mesh.cad_face_corner_tolerance_mm=max(float(np.max(spans))*1e-8,1e-6)
-            if lattice:
-                recovery = shape.get('surface_recovery_report') or {}
-                accuracy = recovery.get('envelope_accuracy') or {}
-                preparation = mesh.surface_meshing_report['analysis_surface_preparation']
-                tolerance = (float(accuracy.get('contour_cell_half_diagonal') or 0.)
-                             + float(recovery.get('source_tessellation_tolerance') or 0.)
-                             + preparation['maximum_original_vertex_displacement_mm'])
-                mesh.geometry_selection_tolerance_mm = max(tolerance, size * 1e-3)
-                mesh.surface_meshing_report['CAD_face_selection'] = {
-                    'boundary_nodes_only': True,
-                    'distance_tolerance_mm': mesh.geometry_selection_tolerance_mm,
-                    'basis': 'Recorded contour/tessellation error plus bounded FEA preparation; coordinate conditions remain explicit',
-                }
-            if progress_callback is not None:
-                progress_callback(
-                    f"Solving linear solid FEA with CalculiX, level {level + 1} "
-                    f"({mesh.p.shape[1]:,} nodes, {mesh.t.shape[1]:,} elements)"
-                )
-            meshing_seconds = perf_counter() - meshing_started
-            solve_started = perf_counter()
-            analysis = run_calculix_static(
-                mesh, material, supports, loads,
-                ExternalRunConfig(
-                    run_solver=True,
-                    job_name=f"pylcss_topopt_cad_fea_L{level + 1}",
-                    cancel_callback=cancel_callback,
-                ),
-            )
-            meshing_report = getattr(mesh, 'surface_meshing_report' if lattice else 'cad_meshing_report', {})
-            native_warnings = meshing_report.get("native_warnings", [])
-            if native_warnings:
-                analysis.setdefault("warnings", []).extend(
-                    f"{target} mesh, level {level + 1}: {warning}" for warning in native_warnings
-                )
-            if cancelled():
+            elements = int(mesh.t.shape[1])
+            solver = body.equation_solver(mesh)
+            progress(f"Solving with CalculiX, {elements:,} elements" if solver == "Default" else
+                     f"Solving with CalculiX, {elements:,} elements, slower because little memory is free")
+            analysis = _solved(mesh, material, supports, loads, level, solver, cancel_callback)
+            if cancel_callback():
                 return None
-            if analysis.get("mesh") is None or any(
-                analysis.get(key) is None
-                or np.asarray(analysis[key]).size == 0
-                or not np.all(np.isfinite(analysis[key]))
-                for key in ("stress", "displacement")
-            ):
-                raise RuntimeError(
-                    analysis.get("message")
-                    or "CalculiX produced no stress/displacement results."
-                )
-            from .fea_hotspots import stress_hotspots
-            analysis['element_order']=options.element_order
-            analysis['stress_hotspots']=stress_hotspots(
-                {**analysis,'element_order':options.element_order},max(level_size,1e-12))
-            levels.append(
-                {
-                    "refine": level + 1,
-                    "n_nodes": int(mesh.p.shape[1]),
-                    "n_elements": int(mesh.t.shape[1]),
-                    "maximum_element_size": size if lattice else level_size,
-                    'refinement_strategy': ('Stress-guided local conforming refinement' if lattice and level > 0
-                                            else 'Native CAD remeshing with smaller elements' if level>0
-                                            else 'Initial volume mesh'),
-                    "minimum_element_size": level_minimum,
-                    ('surface_meshing' if lattice else 'cad_meshing'): meshing_report,
-                    "meshing": meshing_report,
-                    "mesh_reused_across_cases": shared_mesh is not None,
-                    "compliance": analysis.get("compliance"),
-                    "peak_von_mises": analysis.get(
-                        "peak_stress_nodal", analysis.get("max_stress_gauss")
-                    ),
-                    "solved": True,
-                    'meshing_seconds': meshing_seconds,
-                    'solve_seconds': perf_counter() - solve_started,
-                }
-            )
-            if lattice:
-                base_mesh=mesh
-            if level>0:
-                previous,current=levels[-2:]
-                compliance_pair=[previous.get('compliance'),current.get('compliance')]
-                stress_pair=[previous.get('peak_von_mises'),current.get('peak_von_mises')]
-                if (all(value is not None for value in compliance_pair+stress_pair)
-                        and np.isfinite(compliance_pair+stress_pair).all()
-                        and compliance_pair[1]>0 and stress_pair[1]>0
-                        and abs(compliance_pair[1]-compliance_pair[0])/compliance_pair[1]<=options.convergence_tolerance
-                        and abs(stress_pair[1]-stress_pair[0])/stress_pair[1]<=options.convergence_tolerance):
-                    break
-    change = None
-    stress_change = None
-    if len(levels) >= 2:
-        previous, current = (entry["compliance"] for entry in levels[-2:])
-        if (
-            previous is not None
-            and current is not None
-            and np.isfinite([previous, current]).all()
-            and current > 0
-        ):
-            change = abs(current - previous) / current
-        previous, current = (entry['peak_von_mises'] for entry in levels[-2:])
-        if previous is not None and current is not None and np.isfinite([previous, current]).all() and current > 0:
-            stress_change = abs(current-previous)/current
-    converged=(change<=options.convergence_tolerance and stress_change is not None
-               and stress_change<=options.convergence_tolerance) if change is not None else None
-    if quality=='Mesh Convergence' and not converged and refinement_stop_reason is None:
-        refinement_stop_reason='Maximum refinement levels reached without meeting both stress and compliance tolerances.'
+            levels.append({
+                "refine": level, "n_nodes": int(mesh.p.shape[1]), "n_elements": int(mesh.t.shape[1]),
+                "maximum_element_size": size, "compliance": analysis.get("compliance"),
+                "peak_von_mises": analysis.get("peak_stress_nodal", analysis.get("max_stress_gauss")),
+                "stress_in_volume": analysis["stress_in_volume"], "singular_peak": analysis.get("singular_peak"),
+                "solved": True,
+            })
+            if _converged(levels, options.convergence_tolerance):
+                break
     analysis.update(
-        analysis_geometry_sha256=geometry_hash,analysis_input_sha256=input_hash,
-        buckling_assessed=False,fatigue_assessed=False,
-        validation_scope='Resolved linear-elastic solid stress and displacement; no buckling or fatigue analysis',
-        analysis_target="Resolved lattice material" if lattice else "CAD solid",
-        source="topopt_lattice_fea" if lattice else "topopt_cad_fea",
-        element_order=options.element_order,
-        mesh_settings={**options.as_dict(), "resolved_element_size_mm": size,
-                       'resolved_surface_tolerance_mm': surface_tolerance if lattice else None},
-        elapsed_seconds=perf_counter() - started,
+        source=body.source, element_order=options.element_order, elapsed_seconds=perf_counter() - started,
         convergence_study={
-            "element_order": options.element_order,
-            "levels": levels,
-            'maximum_levels':maximum_levels,
-            'stop_reason':refinement_stop_reason,
-            "tolerance": options.convergence_tolerance,
-            "compliance_rel_change": change,
-            "stress_rel_change": stress_change,
-            'required_metrics':['compliance','peak_von_mises'],
-            "converged":converged,
+            "levels": levels, "stop_reason": stopped, "tolerance": options.convergence_tolerance,
+            "compliance_rel_change": _change(levels, "compliance"),
+            "stress_rel_change": _change(levels, _stress_measure(levels)),
+            "converged": _converged(levels, options.convergence_tolerance),
         },
     )
-    if lattice:
-        analysis.update(analysis_geometry_sha256=geometry_hash, analysis_input_sha256=input_hash,
-                        buckling_assessed=False, fatigue_assessed=False,
-                        validation_scope='Resolved linear-elastic lattice stress and displacement; no buckling or fatigue analysis')
     return analysis
+
+
+def run_topopt_fea(result, material, supports, loads, *, quality=DEFAULT_FEA_QUALITY, mesh_options=None,
+                   load_cases=None, progress_callback=None, cancel_callback=None):
+    """Solve the CAD body or the lattice of the result; returns None after a cancellation.
+
+    With ``load_cases`` every case is solved, and the one with the highest stress is returned with
+    a list of all cases. At a sharp inner edge and at the edge of a support the elastic stress has no limit.
+    If the maximum is there, another stress is checked: the highest one away from the supports, or the one
+    that ``CHECKED_VOLUME`` of the material stays below.
+    """
+    reason = topopt_fea_unavailable_reason(result)
+    if reason:
+        raise ValueError(reason)
+    if quality not in FEA_QUALITY_OPTIONS:
+        raise ValueError("Choose Standard or Mesh convergence as the analysis mode.")
+    settings = dict(mesh_options or {})
+    settings.pop("solver_backend", None)  # Older files contain a solver name.
+    options = CadFeaMeshOptions(**settings)
+    progress = progress_callback or (lambda _stage: None)
+    cancelled = cancel_callback or (lambda: False)
+    cases = [(case["name"], case["loads"]) for case in load_cases or ()] or [(None, loads)]
+    checked = [(name, *validate_boundary_definitions(material, supports, own_loads, context="FEA"))
+               for name, own_loads in cases]
+    body = (_GeneratedLattice if result.get("generated_lattice") else _CadBody)(result, options)
+
+    meshes, checks, governing = {}, [], None
+    for name, own_material, own_supports, own_loads in checked:
+        stage = progress if name is None else (lambda text, case=name: progress(f"{case}: {text}"))
+        analysis = _analyze(body, own_material, own_supports, own_loads, meshes, refine=quality == "Mesh Convergence",
+                            progress=stage, cancel_callback=cancelled)
+        if analysis is None:
+            return None
+        if name is None:
+            return analysis
+        if not checks or analysis["checked_stress"] > max(check["checked_stress"] for check in checks):
+            governing = dict(analysis, load_case=name)
+        checks.append({
+            "name": name, "peak_stress": analysis["peak_stress_nodal"], "checked_stress": analysis["checked_stress"],
+            "peak_displacement": analysis["peak_displacement"],
+            "compliance": analysis.get("compliance"), "equilibrium_balanced": analysis.get("equilibrium_balanced"),
+            "converged": analysis["convergence_study"]["converged"],
+        })
+    return dict(governing, case_checks=checks)
+
+
+__all__ = ["run_topopt_fea", "topopt_fea_unavailable_reason"]

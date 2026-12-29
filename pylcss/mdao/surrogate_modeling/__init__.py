@@ -1,70 +1,21 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 
-"""Surrogate data, Auto Mode, custom architectures, and validation."""
+"""Surrogates of slow functions: samples, training and accuracy."""
 
-from .active_learning import (
-    ACTIVE_LEARNING_STRATEGIES,
-    ActiveLearningConfig,
-    ActiveLearningError,
-    ActiveLearningSelector,
-)
-from .auto_surrogate import AutoSurrogateModel, AutoSurrogateStrategy
-from .data_importer import DataImporter
-from .mdao_algorithms import (
-    MdaoEnsembleOfSurrogates,
-    MdaoKPLSRegressor,
-    MdaoKrigingRegressor,
-    MdaoPolynomialRegressor,
-    MdaoRBFRegressor,
-    MdaoSVRRegressor,
-    compute_mdao_metrics,
-)
-from .torch_utils import TORCH_AVAILABLE
-from .training import SurrogateTrainer
-from .validation import (
-    CVResult,
-    CrossValidator,
-    FeatureImportanceAnalyzer,
-    ModelComparator,
-)
+from .adaptive_sampling import AdaptiveSamplingConfig, train_adaptively
+from .auto_surrogate import AutoSurrogateModel
+from .block_sampling import BlockSampling, RunOptions
+from .training import AUTOMATIC, METHODS, OWN_ARCHITECTURE, train_surrogate
 
 __all__ = [
-    "ACTIVE_LEARNING_STRATEGIES",
-    "ActiveLearningConfig",
-    "ActiveLearningError",
-    "ActiveLearningSelector",
+    "AUTOMATIC",
+    "METHODS",
+    "OWN_ARCHITECTURE",
+    "AdaptiveSamplingConfig",
     "AutoSurrogateModel",
-    "AutoSurrogateStrategy",
-    "CVResult",
-    "CrossValidator",
-    "DataImporter",
-    "FeatureImportanceAnalyzer",
-    "MdaoEnsembleOfSurrogates",
-    "MdaoKPLSRegressor",
-    "MdaoKrigingRegressor",
-    "MdaoPolynomialRegressor",
-    "MdaoRBFRegressor",
-    "MdaoSVRRegressor",
-    "ModelComparator",
-    "SurrogateTrainer",
-    "TORCH_AVAILABLE",
-    "compute_mdao_metrics",
+    "BlockSampling",
+    "RunOptions",
+    "train_adaptively",
+    "train_surrogate",
 ]
-
-if TORCH_AVAILABLE:
-    from .custom_architecture import (
-        CustomArchitectureModel,
-        CustomArchitectureStrategy,
-        CustomNeuralNet,
-        FourierFeatureEmbedding,
-        ResidualBlock,
-    )
-
-    __all__ += [
-        "CustomArchitectureModel",
-        "CustomArchitectureStrategy",
-        "CustomNeuralNet",
-        "FourierFeatureEmbedding",
-        "ResidualBlock",
-    ]

@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
-"""Normalization helpers for values received from node-graph and UI inputs."""
+"""Convert values that come from the node graph and from input fields."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ def flatten_inputs(items: Iterable[Any] | None) -> list[Any]:
 
 
 def as_bool(value: Any) -> bool:
-    """Interpret boolean-like UI values using the application's legacy rules."""
+    """Read a value such as "yes", 1 or True as a boolean."""
     if isinstance(value, str):
         return value.strip().lower() in {"1", "true", "yes", "on", "checked"}
     return bool(value)

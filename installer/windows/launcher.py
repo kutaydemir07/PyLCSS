@@ -1,115 +1,80 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
-"""Windows launcher and signed GitHub Release updater for PyLCSS.
+"""Windows launcher of PyLCSS, which also puts prepared updates in place.
 
 The launcher is frozen as ``PyLCSS.exe`` at the application root. In a source
-checkout it uses the repository's ``.venv`` and live Python sources. In an
-installed release it uses the isolated runtime provisioned beside the
-application and checks the official GitHub repository for a newer stable
-release before starting the GUI.
+checkout it uses the ``.venv`` and the sources of the repository. In an installed
+copy it uses the Python that setup placed beside the application.
 
-Updates are always performed by the normal, signed Windows setup program. This
-keeps application files, the embedded Python runtime, dependency locks,
-shortcuts, and uninstall metadata under one transactional installation path.
+``pylcss/updater.py`` makes an update ready in ``update/next`` while PyLCSS runs.
+Here its files are moved into place at the next start, because Windows does not
+replace the files of a running Python. Every step is a rename inside the
+installation folder and is noted in ``update/swap.json``, so an interrupted
+exchange is completed at the next start. The replaced files stay in
+``update/previous`` until the new version has shown its window. If it stops
+before that, they are put back.
+
+Only a new setup program replaces the launcher itself. Keep it small, and keep the
+meaning of the files in ``update`` that it shares with ``pylcss/updater.py``.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 import ctypes
 import ctypes.wintypes
-from dataclasses import dataclass
-import hashlib
 import json
 import os
 from pathlib import Path
-import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 from typing import Any
-import urllib.error
-import urllib.parse
-import urllib.request
 import uuid
 
 
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 CREATE_NO_WINDOW = 0x08000000
-GITHUB_LATEST_RELEASE_API = (
-    "https://api.github.com/repos/kutaydemir07/PyLCSS/releases/latest"
-)
-GITHUB_RELEASE_PATH = "/kutaydemir07/PyLCSS/releases/download/"
-UPDATE_CHECK_INTERVAL_SECONDS = 24 * 60 * 60
-UPDATE_DEFER_SECONDS = 24 * 60 * 60
-NETWORK_TIMEOUT_SECONDS = 5
-MAX_RELEASE_METADATA_BYTES = 1024 * 1024
-MAX_CHECKSUM_BYTES = 64 * 1024
-MAX_INSTALLER_BYTES = 1024 * 1024 * 1024
-FALLBACK_VERSION = "3.0.0"
 STARTUP_EVENT_ENV = "PYLCSS_STARTUP_EVENT"
 STARTUP_WAIT_MILLISECONDS = 3_000
+# The first start of a new version compiles it and can wait for a virus scanner.
+TRIAL_WAIT_MILLISECONDS = 180_000
+PREDECESSOR_WAIT_MILLISECONDS = 60_000
+MOVE_PATIENCE_SECONDS = 5.0
+# pylcss/main.py holds this mutex as long as PyLCSS runs.
+RUNNING_MUTEX = "PyLCSS-Running"
+SYNCHRONIZE = 0x00100000
 WAIT_OBJECT_0 = 0x00000000
 WAIT_FAILED = 0xFFFFFFFF
+IDYES = 6
 
-_VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$", re.IGNORECASE)
-_PROJECT_VERSION_RE = re.compile(
-    r'^version\s*=\s*["\']([^"\']+)["\']\s*$', re.MULTILINE
-)
-_INSTALLER_RE = re.compile(
-    r"^PyLCSS-(\d+\.\d+\.\d+)-Setup-x64\.exe$", re.IGNORECASE
-)
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 
 
-class UpdateError(RuntimeError):
-    """An update could not be safely discovered, downloaded, or started."""
-
-
-@dataclass(frozen=True)
-class ReleaseInfo:
-    version: str
-    installer_name: str
-    installer_url: str
-    installer_size: int
-    checksum_name: str
-    checksum_url: str
-    checksum_size: int
-    release_url: str
-
-
+# -- messages --------------------------------------------------------------------
 def _show_message(title: str, message: str, flags: int) -> int:
     return int(ctypes.windll.user32.MessageBoxW(0, message, title, flags))
 
 
 def _show_error(message: str) -> None:
+    _close_splash()
     _show_message("PyLCSS could not start", message, 0x10)
 
 
-def _show_update_error(message: str) -> None:
-    _show_message("PyLCSS update", message, 0x10)
-
-
 def _show_info(message: str) -> None:
+    _close_splash()
     _show_message("PyLCSS update", message, 0x40)
 
 
-def _ask_to_update(current_version: str, release: ReleaseInfo) -> bool:
-    response = _show_message(
-        "PyLCSS update available",
-        (
-            f"PyLCSS {release.version} is available. You currently have "
-            f"{current_version}.\n\n"
-            "Download and run the official Windows installer now? The setup "
-            "program will update PyLCSS and install any new or changed "
-            "dependencies.\n\n"
-            "Choose No to continue with the current version."
-        ),
-        0x00000004 | 0x00000040 | 0x00010000,
-    )
-    return response == 6  # IDYES
+def _ask(message: str) -> bool:
+    _close_splash()
+    return _show_message("PyLCSS update", message, 0x04 | 0x40) == IDYES
 
 
+# -- folders ---------------------------------------------------------------------
 def _installation_root() -> Path:
     executable = Path(sys.executable).resolve()
     return executable.parent
@@ -123,535 +88,311 @@ def _runtime_layout(root: Path) -> tuple[Path, Path, bool]:
     return root / "app", root / "runtime" / "python" / "pythonw.exe", False
 
 
-def _parse_version(value: str) -> tuple[int, int, int]:
-    match = _VERSION_RE.fullmatch(value.strip())
-    if match is None:
-        raise ValueError(f"Unsupported PyLCSS version: {value!r}")
-    return tuple(int(part) for part in match.groups())  # type: ignore[return-value]
-
-
-def _is_newer(candidate: str, current: str) -> bool:
-    return _parse_version(candidate) > _parse_version(current)
-
-
-def _read_current_version(root: Path, app_dir: Path) -> str:
-    receipt = root / "install" / "installation.json"
-    try:
-        value = json.loads(receipt.read_text(encoding="utf-8-sig")).get("version")
-        if isinstance(value, str):
-            _parse_version(value)
-            return value.removeprefix("v")
-    except (OSError, ValueError, TypeError, json.JSONDecodeError):
-        pass
-
-    try:
-        project_text = (app_dir / "pyproject.toml").read_text(encoding="utf-8")
-        match = _PROJECT_VERSION_RE.search(project_text)
-        if match is not None:
-            value = match.group(1)
-            _parse_version(value)
-            return value.removeprefix("v")
-    except (OSError, ValueError):
-        pass
-
-    return FALLBACK_VERSION
-
-
-def _validate_release_download_url(value: str) -> str:
-    parsed = urllib.parse.urlsplit(value)
-    if (
-        parsed.scheme.casefold() != "https"
-        or parsed.hostname is None
-        or parsed.hostname.casefold() != "github.com"
-        or not parsed.path.casefold().startswith(GITHUB_RELEASE_PATH.casefold())
-    ):
-        raise UpdateError("The release contains an unexpected download URL.")
-    return value
-
-
-def _read_url(url: str, *, maximum_bytes: int, accept: str) -> bytes:
-    request = urllib.request.Request(
-        url,
-        headers={
-            "Accept": accept,
-            "User-Agent": "PyLCSS-Windows-Updater",
-            "X-GitHub-Api-Version": "2022-11-28",
-        },
-    )
-    with urllib.request.urlopen(request, timeout=NETWORK_TIMEOUT_SECONDS) as response:
-        payload = response.read(maximum_bytes + 1)
-    if len(payload) > maximum_bytes:
-        raise UpdateError("The update server returned an unexpectedly large response.")
-    return payload
-
-
-def _fetch_latest_release() -> ReleaseInfo:
-    try:
-        payload = _read_url(
-            GITHUB_LATEST_RELEASE_API,
-            maximum_bytes=MAX_RELEASE_METADATA_BYTES,
-            accept="application/vnd.github+json",
-        )
-        document = json.loads(payload.decode("utf-8"))
-    except UpdateError:
-        raise
-    except urllib.error.HTTPError as exc:
-        if exc.code == 404:
-            raise UpdateError(
-                "No stable PyLCSS GitHub Release is published yet."
-            ) from exc
-        raise UpdateError(f"GitHub returned HTTP {exc.code}.") from exc
-    except Exception as exc:
-        raise UpdateError(f"Could not contact GitHub: {exc}") from exc
-
-    if not isinstance(document, dict):
-        raise UpdateError("GitHub returned invalid release metadata.")
-    if document.get("draft") or document.get("prerelease"):
-        raise UpdateError("GitHub did not return a stable published release.")
-
-    tag_name = document.get("tag_name")
-    if not isinstance(tag_name, str):
-        raise UpdateError("The GitHub release has no version tag.")
-    try:
-        version_tuple = _parse_version(tag_name)
-    except ValueError as exc:
-        raise UpdateError(str(exc)) from exc
-    version = ".".join(str(part) for part in version_tuple)
-
-    assets = document.get("assets")
-    if not isinstance(assets, list):
-        raise UpdateError("The GitHub release has no downloadable assets.")
-
-    installer_asset: dict[str, Any] | None = None
-    checksum_asset: dict[str, Any] | None = None
-    expected_installer_name = f"PyLCSS-{version}-Setup-x64.exe"
-    expected_checksum_name = f"{expected_installer_name}.sha256"
-    for asset in assets:
-        if not isinstance(asset, dict):
-            continue
-        if asset.get("name") == expected_installer_name:
-            installer_asset = asset
-        elif asset.get("name") == expected_checksum_name:
-            checksum_asset = asset
-
-    if installer_asset is None or checksum_asset is None:
-        raise UpdateError(
-            "The latest release does not contain the matching Windows setup "
-            "program and SHA-256 file."
-        )
-
-    name_match = _INSTALLER_RE.fullmatch(expected_installer_name)
-    if name_match is None or _parse_version(name_match.group(1)) != version_tuple:
-        raise UpdateError("The Windows setup filename does not match the release tag.")
-
-    def asset_value(asset: dict[str, Any], key: str) -> str:
-        value = asset.get(key)
-        if not isinstance(value, str):
-            raise UpdateError(f"A GitHub release asset has no {key} value.")
-        return value
-
-    def asset_size(asset: dict[str, Any], maximum: int) -> int:
-        value = asset.get("size")
-        if not isinstance(value, int) or value <= 0 or value > maximum:
-            raise UpdateError("A GitHub release asset has an invalid size.")
-        return value
-
-    release_url_value = document.get("html_url")
-    release_url = release_url_value if isinstance(release_url_value, str) else ""
-    return ReleaseInfo(
-        version=version,
-        installer_name=expected_installer_name,
-        installer_url=_validate_release_download_url(
-            asset_value(installer_asset, "browser_download_url")
-        ),
-        installer_size=asset_size(installer_asset, MAX_INSTALLER_BYTES),
-        checksum_name=expected_checksum_name,
-        checksum_url=_validate_release_download_url(
-            asset_value(checksum_asset, "browser_download_url")
-        ),
-        checksum_size=asset_size(checksum_asset, MAX_CHECKSUM_BYTES),
-        release_url=release_url,
-    )
-
-
-def _download_file(
-    url: str,
-    destination: Path,
-    *,
-    expected_size: int,
-    maximum_bytes: int,
-) -> None:
-    if expected_size <= 0 or expected_size > maximum_bytes:
-        raise UpdateError("The update asset has an invalid advertised size.")
-
-    request = urllib.request.Request(
-        url,
-        headers={
-            "Accept": "application/octet-stream",
-            "User-Agent": "PyLCSS-Windows-Updater",
-        },
-    )
-    partial = destination.with_name(f"{destination.name}.part")
-    try:
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        total = 0
-        with urllib.request.urlopen(
-            request, timeout=NETWORK_TIMEOUT_SECONDS
-        ) as response, partial.open("wb") as output:
-            while True:
-                chunk = response.read(1024 * 1024)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > maximum_bytes:
-                    raise UpdateError("The downloaded update is unexpectedly large.")
-                output.write(chunk)
-        if total != expected_size:
-            raise UpdateError(
-                f"The update download was incomplete (expected {expected_size} "
-                f"bytes, received {total})."
-            )
-        os.replace(partial, destination)
-    except UpdateError:
-        partial.unlink(missing_ok=True)
-        raise
-    except Exception as exc:
-        partial.unlink(missing_ok=True)
-        raise UpdateError(f"Could not download the update: {exc}") from exc
-
-
-def _parse_checksum(payload: str, expected_filename: str) -> str:
-    match = re.fullmatch(
-        r"\s*([0-9a-fA-F]{64})\s+[ *]?([^\r\n]+)\s*", payload
-    )
-    if match is None or Path(match.group(2).strip()).name != expected_filename:
-        raise UpdateError("The release SHA-256 file is invalid.")
-    return match.group(1).casefold()
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _authenticode_details(path: Path) -> dict[str, str]:
-    """Return normalized Authenticode status details for a Windows file."""
-    powershell = (
-        Path(os.environ.get("SystemRoot", r"C:\Windows"))
-        / "System32"
-        / "WindowsPowerShell"
-        / "v1.0"
-        / "powershell.exe"
-    )
-    if not powershell.is_file():
-        raise UpdateError("Windows PowerShell is required to verify the update signer.")
-
-    script = (
-        "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
-        "$s = Get-AuthenticodeSignature -LiteralPath "
-        "$env:PYLCSS_SIGNATURE_FILE; "
-        "$thumb = if ($null -ne $s.SignerCertificate) "
-        "{ $s.SignerCertificate.Thumbprint } else { '' }; "
-        "$subject = if ($null -ne $s.SignerCertificate) "
-        "{ $s.SignerCertificate.Subject } else { '' }; "
-        "[pscustomobject]@{Status=[string]$s.Status;Thumbprint=$thumb;"
-        "Subject=$subject} | "
-        "ConvertTo-Json -Compress"
-    )
-    try:
-        signature_environment = os.environ.copy()
-        signature_environment["PYLCSS_SIGNATURE_FILE"] = str(path)
-        result = subprocess.run(
-            [
-                str(powershell),
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                script,
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30,
-            creationflags=CREATE_NO_WINDOW,
-            env=signature_environment,
-        )
-        details = json.loads(result.stdout.strip())
-    except Exception as exc:
-        raise UpdateError(f"Could not verify the update's digital signature: {exc}") from exc
-    if not isinstance(details, dict):
-        raise UpdateError("Windows returned invalid digital-signature details.")
-    return {
-        "status": str(details.get("Status", "")),
-        "thumbprint": str(details.get("Thumbprint", "")),
-        "subject": str(details.get("Subject", "")),
-        "returncode": str(result.returncode),
-    }
-
-
-def _verify_authenticode(path: Path) -> str:
-    """Require a trusted signature and, when possible, the current publisher."""
-    details = _authenticode_details(path)
-    if (
-        details["returncode"] != "0"
-        or details["status"] != "Valid"
-        or not details["thumbprint"]
-        or not details["subject"]
-    ):
-        raise UpdateError(
-            "The downloaded setup program does not have a valid, trusted "
-            "Authenticode signature. It will not be run."
-        )
-
-    # A signed installed launcher establishes the expected publisher identity.
-    # Matching the certificate subject allows normal certificate renewal while
-    # preventing an installer signed by an unrelated trusted publisher.
-    if getattr(sys, "frozen", False):
-        try:
-            launcher_details = _authenticode_details(Path(sys.executable).resolve())
-        except UpdateError:
-            launcher_details = {}
-        expected_subject = (
-            launcher_details.get("subject")
-            if launcher_details.get("status") == "Valid"
-            else ""
-        )
-        if expected_subject and details["subject"] != expected_subject:
-            raise UpdateError(
-                "The setup program is signed by a different publisher than the "
-                "installed PyLCSS launcher. It will not be run."
-            )
-    return details["thumbprint"]
-
-
-def _update_cache_root(version: str) -> Path:
+def _user_data_root() -> Path:
+    """The same folder as ``USER_DATA_DIR`` in pylcss/config.py."""
     local_app_data = os.environ.get("LOCALAPPDATA")
     base = Path(local_app_data) if local_app_data else Path(tempfile.gettempdir())
-    return base / "PyLCSS" / "updates" / version
+    return base / "PyLCSS"
 
 
-def _prepare_installer(release: ReleaseInfo) -> tuple[Path, str]:
-    cache = _update_cache_root(release.version)
-    installer = cache / release.installer_name
-    checksum_file = cache / release.checksum_name
-    _download_file(
-        release.checksum_url,
-        checksum_file,
-        expected_size=release.checksum_size,
-        maximum_bytes=MAX_CHECKSUM_BYTES,
-    )
+def _documents_folder() -> Path:
+    if sys.platform == "win32":
+        buffer = ctypes.create_unicode_buffer(260)
+        # 5 is CSIDL_PERSONAL; the folder can be on another drive or in OneDrive.
+        if ctypes.windll.shell32.SHGetFolderPathW(None, 5, None, 0, buffer) == 0:
+            return Path(buffer.value)
+    return Path.home() / "Documents"
+
+
+def _read_json(path: Path) -> dict[str, Any]:
     try:
-        expected_hash = _parse_checksum(
-            checksum_file.read_text(encoding="ascii"), release.installer_name
-        )
-    except (OSError, UnicodeError) as exc:
-        raise UpdateError(f"Could not read the release SHA-256 file: {exc}") from exc
-
-    if not installer.is_file() or installer.stat().st_size != release.installer_size:
-        installer.unlink(missing_ok=True)
-        _download_file(
-            release.installer_url,
-            installer,
-            expected_size=release.installer_size,
-            maximum_bytes=MAX_INSTALLER_BYTES,
-        )
-
-    actual_hash = _sha256(installer)
-    if actual_hash != expected_hash:
-        installer.unlink(missing_ok=True)
-        raise UpdateError(
-            "The downloaded setup program failed SHA-256 verification. It was deleted."
-        )
-    signer_thumbprint = _verify_authenticode(installer)
-    return installer, signer_thumbprint
+        value = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
 
 
-def _state_path(root: Path) -> Path:
-    return root / "install" / "update-state.json"
+def _write_json(path: Path, value: dict[str, Any]) -> None:
+    temporary = path.with_name(f"{path.name}.tmp")
+    with temporary.open("w", encoding="utf-8") as stream:
+        json.dump(value, stream, indent=2)
+        # The note must be on the disk before the files that it describes move.
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
 
 
-def _user_state_path(root: Path) -> Path:
-    root_key = hashlib.sha256(str(root).casefold().encode("utf-8")).hexdigest()[:16]
-    return _update_cache_root("state") / f"installation-{root_key}.json"
+# -- putting an update in place --------------------------------------------------
+def _install_update(root: Path) -> dict[str, Any]:
+    """Move a prepared update into place, or complete an interrupted exchange.
 
-
-def _load_update_state(root: Path) -> dict[str, Any]:
-    for path in (_state_path(root), _user_state_path(root)):
+    Returns the update while the new version still has to show that it starts,
+    otherwise an empty dictionary. An ``OSError`` means that the files of two
+    versions are mixed, which the next call repairs.
+    """
+    folder = root / "update"
+    ready = folder / "ready.json"
+    swap = folder / "swap.json"
+    if not ready.is_file() and not swap.is_file():
+        return {}
+    with _one_at_a_time():
+        update = _read_json(swap)
+        if update.get("state") == "undo":
+            _undo(root, update)
+            update = {}
+        if update.get("state") == "trial":
+            if not ready.is_file():
+                return update
+            # The version on trial has prepared its successor, so it does start.
+            _finish_update(root, update)
+            update = {}
+        if not update:
+            prepared = _read_json(ready)
+            if not prepared or _is_running():
+                return {}
+            shutil.rmtree(folder / "previous", ignore_errors=True)
+            if (folder / "previous").exists():
+                return {}
+            update = {
+                "version": prepared["version"],
+                "replaces": prepared["replaces"],
+                "state": "move",
+                "entries": [
+                    {"path": path, "existed": (root / path).exists()}
+                    for path in prepared["entries"]
+                ],
+            }
+            _write_json(swap, update)
+        ready.unlink(missing_ok=True)
         try:
-            value = json.loads(path.read_text(encoding="utf-8-sig"))
-            if isinstance(value, dict):
-                return value
-        except (OSError, ValueError, TypeError, json.JSONDecodeError):
-            continue
-    return {}
-
-
-def _save_update_state(root: Path, state: dict[str, Any]) -> None:
-    for path in (_state_path(root), _user_state_path(root)):
-        temporary = path.with_name(f"{path.name}.tmp")
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            temporary.write_text(
-                json.dumps(state, indent=2, sort_keys=True), encoding="utf-8"
+            _move_in(root, update)
+        except OSError:
+            _undo(root, update)
+            _show_info(
+                f"PyLCSS {update['version']} is not installed yet, because another "
+                f"program uses files of PyLCSS.\n\nPyLCSS {update['replaces']} starts "
+                "now. The update is tried again at the next start."
             )
-            os.replace(temporary, path)
+            return {}
+        update["state"] = "trial"
+        _write_json(swap, update)
+        return update
+
+
+def _places(root: Path, path: str) -> tuple[Path, Path, Path]:
+    """Where an entry of an update is new, in use, and replaced."""
+    folder = root / "update"
+    return folder / "next" / path, root / path, folder / "previous" / path
+
+
+def _move(source: Path, target: Path) -> None:
+    """Rename a file or folder; a virus scanner can hold it for a moment."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + MOVE_PATIENCE_SECONDS
+    while True:
+        try:
+            os.rename(source, target)
             return
         except OSError:
-            temporary.unlink(missing_ok=True)
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.1)
 
 
-def _write_update_log(root: Path, message: str) -> None:
-    paths = (
-        root / "install" / "logs" / "updater.log",
-        _user_state_path(root).parent / "updater.log",
-    )
-    for path in paths:
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            if path.is_file() and path.stat().st_size > 512 * 1024:
-                previous = path.with_suffix(".previous.log")
-                previous.unlink(missing_ok=True)
-                path.replace(previous)
-            timestamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            with path.open("a", encoding="utf-8") as stream:
-                stream.write(f"{timestamp} {message}\n")
-            return
-        except OSError:
-            continue
+def _move_in(root: Path, update: dict[str, Any]) -> None:
+    for entry in update["entries"]:
+        new, used, old = _places(root, entry["path"])
+        if new.exists():  # otherwise it was moved before an interruption
+            if used.exists():
+                _move(used, old)
+            _move(new, used)
 
 
-def _automatic_updates_disabled() -> bool:
-    value = os.environ.get("PYLCSS_DISABLE_UPDATE_CHECK", "")
-    return value.strip().casefold() in _TRUE_VALUES
+def _undo(root: Path, update: dict[str, Any], *, reject: bool = False) -> None:
+    """Put the replaced files back.
+
+    A rejected version is deleted and not offered again; any other stays ready.
+    """
+    folder = root / "update"
+    update = {**update, "state": "undo", "reject": reject or update.get("reject", False)}
+    _write_json(folder / "swap.json", update)
+    for entry in reversed(update["entries"]):
+        new, used, old = _places(root, entry["path"])
+        if old.exists() or not entry["existed"]:
+            if used.exists():
+                _move(used, new)
+            if old.exists():
+                _move(old, used)
+    if update["reject"]:
+        _write_json(folder / "rejected.json", {"version": update["version"]})
+    else:
+        _write_json(folder / "ready.json", {
+            "version": update["version"],
+            "replaces": update["replaces"],
+            "entries": [entry["path"] for entry in update["entries"]],
+        })
+    (folder / "swap.json").unlink()
+    if update["reject"]:
+        shutil.rmtree(folder / "next", ignore_errors=True)
 
 
-def _update_check_due(
-    state: dict[str, Any], current_version: str, now: float, force: bool
-) -> bool:
-    if force:
-        return True
-    deferred_until = state.get("deferred_until")
-    deferred_version = state.get("deferred_version")
-    if (
-        isinstance(deferred_until, (int, float))
-        and deferred_until > now
-        and isinstance(deferred_version, str)
-    ):
-        try:
-            if _is_newer(deferred_version, current_version):
-                return False
-        except ValueError:
-            pass
+def _finish_update(root: Path, update: dict[str, Any]) -> None:
+    """The new version works: save what the user changed and delete the old one."""
+    folder = root / "update"
+    if _read_json(folder / "swap.json").get("version") != update["version"]:
+        return  # another launcher was faster
+    _keep_edited_examples(folder / "previous")
+    (folder / "swap.json").unlink(missing_ok=True)
+    (folder / "rejected.json").unlink(missing_ok=True)
+    for name in ("previous", "next"):
+        shutil.rmtree(folder / name, ignore_errors=True)
 
-    last_checked_at = state.get("last_checked_at")
-    latest_version = state.get("latest_version")
-    if not isinstance(last_checked_at, (int, float)):
-        return True
-    if now - last_checked_at >= UPDATE_CHECK_INTERVAL_SECONDS:
-        return True
-    if isinstance(latest_version, str):
-        try:
-            return _is_newer(latest_version, current_version)
-        except ValueError:
+
+def _keep_edited_examples(previous: Path) -> None:
+    """Copy examples that the user saved over, as the setup program does.
+
+    Setup and updater write the receipt last, so a newer file is from the user.
+    """
+    examples = previous / "app" / "data"
+    try:
+        installed = (previous / "install" / "installation.json").stat().st_mtime
+        edited = [
+            path for path in examples.rglob("*")
+            if path.is_file() and path.stat().st_mtime > installed
+        ]
+        target = _documents_folder() / "PyLCSS" / time.strftime("Edited examples %Y-%m-%d %H%M%S")
+        for path in edited:
+            copy = target / path.relative_to(examples)
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, copy)
+    except OSError as exc:
+        _show_info(f"Examples that you changed could not be copied to your documents.\n\n{exc}")
+        return
+    if edited:
+        _show_info(f"The examples that you changed were saved in\n{target}")
+
+
+def _reject_update(root: Path, update: dict[str, Any]) -> bool:
+    """Put the old version back after the new one did not start."""
+    with _one_at_a_time():
+        folder = root / "update"
+        current = _read_json(folder / "swap.json")
+        if current.get("version") == update["version"]:
+            _undo(root, current, reject=True)
             return True
-    return False
+        return _read_json(folder / "rejected.json").get("version") == update["version"]
 
 
-def _maybe_start_update(
-    root: Path, app_dir: Path, *, force: bool = False
-) -> bool:
-    """Check, prompt, and start setup. Return True when setup was launched."""
-    current_version = _read_current_version(root, app_dir)
-    state = _load_update_state(root)
-    now = time.time()
-    if not _update_check_due(state, current_version, now, force):
+def _prepare_newer_version(root: Path, app_dir: Path) -> bool:
+    """Offer the version on GitHub when the installed one does not start."""
+    if os.environ.get("PYLCSS_DISABLE_UPDATE_CHECK", "").strip().casefold() in _TRUE_VALUES:
         return False
 
-    try:
-        release = _fetch_latest_release()
-    except UpdateError as exc:
-        state["last_checked_at"] = now
-        state["last_error"] = str(exc)
-        state.pop("latest_version", None)
-        state.pop("release_url", None)
-        _save_update_state(root, state)
-        _write_update_log(root, f"Update check failed: {exc}")
-        if force:
-            _show_update_error(str(exc))
-        return False
-
-    state.update(
-        {
-            "last_checked_at": now,
-            "latest_version": release.version,
-            "release_url": release.release_url,
-        }
-    )
-    state.pop("last_error", None)
-    _save_update_state(root, state)
-    try:
-        update_available = _is_newer(release.version, current_version)
-    except ValueError as exc:
-        _write_update_log(root, f"Update version comparison failed: {exc}")
-        return False
-
-    if not update_available:
-        if force:
-            _show_info(f"PyLCSS {current_version} is up to date.")
-        return False
-
-    if not _ask_to_update(current_version, release):
-        state["deferred_version"] = release.version
-        state["deferred_until"] = now + UPDATE_DEFER_SECONDS
-        _save_update_state(root, state)
-        return False
-
-    try:
-        installer, signer_thumbprint = _prepare_installer(release)
-        subprocess.Popen(
-            [str(installer), "/CLOSEAPPLICATIONS", f"/DIR={root}"],
-            cwd=str(installer.parent),
-            creationflags=CREATE_NEW_PROCESS_GROUP,
-            close_fds=True,
+    def updater(command: str, timeout: float | None) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                str(root / "runtime" / "python" / "python.exe"), "-X", "utf8",
+                str(app_dir / "pylcss" / "updater.py"), command,
+            ],
+            cwd=str(root), capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=timeout, creationflags=CREATE_NO_WINDOW,
         )
-    except (OSError, UpdateError) as exc:
-        _write_update_log(root, f"Update preparation failed: {exc}")
-        _show_update_error(
-            f"PyLCSS {release.version} could not be installed.\n\n{exc}\n\n"
-            "The current version will start normally."
-        )
+
+    try:
+        found = json.loads(updater("check", 60).stdout)
+        latest = found["latest"]
+        rejected = _read_json(root / "update" / "rejected.json").get("version")
+        if not found["newer"] or latest == rejected or not _ask(
+            f"PyLCSS {found['installed']} stopped while it was starting.\n\n"
+            f"PyLCSS {latest} is available and may correct this. Install it now? "
+            "This can take several minutes. PyLCSS starts when it is ready."
+        ):
+            return False
+        done = updater("prepare", None)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return False
-
-    state.pop("deferred_version", None)
-    state.pop("deferred_until", None)
-    state["installer_started_at"] = time.time()
-    state["installer_version"] = release.version
-    _save_update_state(root, state)
-    _write_update_log(
-        root,
-        f"Started installer for {release.version}; signer SHA-1 {signer_thumbprint}.",
-    )
-    return True
+    if done.returncode != 0:
+        _show_info(f"PyLCSS {latest} could not be installed.\n\n{done.stderr.strip()}")
+    return done.returncode == 0
 
 
-def _split_launcher_arguments(arguments: list[str]) -> tuple[list[str], bool, bool]:
+# -- Windows ---------------------------------------------------------------------
+def _kernel32() -> Any:
+    """The functions with their types, because a handle does not fit into an int."""
+    types = ctypes.wintypes
+    library = ctypes.WinDLL("kernel32", use_last_error=True)
+    for name, result, arguments in (
+        ("CreateMutexW", types.HANDLE, (ctypes.c_void_p, types.BOOL, types.LPCWSTR)),
+        ("OpenMutexW", types.HANDLE, (types.DWORD, types.BOOL, types.LPCWSTR)),
+        ("ReleaseMutex", types.BOOL, (types.HANDLE,)),
+        ("OpenProcess", types.HANDLE, (types.DWORD, types.BOOL, types.DWORD)),
+        ("WaitForSingleObject", types.DWORD, (types.HANDLE, types.DWORD)),
+        ("CloseHandle", types.BOOL, (types.HANDLE,)),
+    ):
+        function = getattr(library, name)
+        function.restype, function.argtypes = result, arguments
+    return library
+
+
+@contextmanager
+def _one_at_a_time() -> Iterator[None]:
+    """Let one launcher move files while a second one, just started, waits."""
+    if sys.platform != "win32":
+        yield
+        return
+    kernel32 = _kernel32()
+    mutex = kernel32.CreateMutexW(None, False, "PyLCSS-Moving-Files")
+    kernel32.WaitForSingleObject(mutex, PREDECESSOR_WAIT_MILLISECONDS)
+    try:
+        yield
+    finally:
+        kernel32.ReleaseMutex(mutex)
+        kernel32.CloseHandle(mutex)
+
+
+def _is_running() -> bool:
+    """Whether a PyLCSS window is open, whose files must stay in place."""
+    if sys.platform != "win32":
+        return False
+    kernel32 = _kernel32()
+    mutex = kernel32.OpenMutexW(SYNCHRONIZE, False, RUNNING_MUTEX)
+    if mutex:
+        kernel32.CloseHandle(mutex)
+    return bool(mutex)
+
+
+def _wait_for_exit(process_id: int) -> None:
+    """Wait for the PyLCSS that starts this launcher to install its update."""
+    if sys.platform != "win32":
+        return
+    kernel32 = _kernel32()
+    process = kernel32.OpenProcess(SYNCHRONIZE, False, process_id)
+    if process:
+        kernel32.WaitForSingleObject(process, PREDECESSOR_WAIT_MILLISECONDS)
+        kernel32.CloseHandle(process)
+
+
+# -- starting PyLCSS -------------------------------------------------------------
+def _split_launcher_arguments(arguments: list[str]) -> tuple[list[str], int]:
+    """Separate ``--wait-for PROCESS`` from the arguments of the application.
+
+    The application starts in its own folder, so a file that was named relative
+    to the current folder is passed on with its full path.
+    """
     application_arguments: list[str] = []
-    skip_update = False
-    force_update = False
-    for argument in arguments:
-        if argument == "--skip-update-check":
-            skip_update = True
-        elif argument == "--check-for-updates":
-            force_update = True
+    predecessor = 0
+    remaining = iter(arguments)
+    for argument in remaining:
+        if argument == "--wait-for":
+            number = next(remaining, "")
+            predecessor = int(number) if number.isdecimal() else 0
+        elif not argument.startswith("-") and (
+            application_arguments[-1:] != ["--workspace"] and os.path.isfile(argument)
+        ):
+            application_arguments.append(os.path.abspath(argument))
         else:
             application_arguments.append(argument)
-    return application_arguments, skip_update, force_update
+    return application_arguments, predecessor
 
 
 def _close_splash() -> None:
@@ -689,52 +430,32 @@ def _close_startup_event(handle: int) -> None:
     close_handle(handle)
 
 
-def _wait_for_application_ready(process: subprocess.Popen[Any], handle: int) -> None:
+def _wait_for_application_ready(
+    process: subprocess.Popen[Any], handle: int, milliseconds: int
+) -> bool:
     """Keep the splash visible until Qt signals readiness, exits, or times out."""
     wait_for_single_object = ctypes.windll.kernel32.WaitForSingleObject
     wait_for_single_object.argtypes = [ctypes.wintypes.HANDLE, ctypes.wintypes.DWORD]
     wait_for_single_object.restype = ctypes.wintypes.DWORD
     started = time.monotonic()
     try:
-        while (time.monotonic() - started) * 1000 < STARTUP_WAIT_MILLISECONDS:
+        while (time.monotonic() - started) * 1000 < milliseconds:
             result = wait_for_single_object(handle, 100)
-            if result in (WAIT_OBJECT_0, WAIT_FAILED) or process.poll() is not None:
+            if result == WAIT_OBJECT_0:
+                return True
+            if result == WAIT_FAILED or process.poll() is not None:
                 break
+        return False
     finally:
         _close_startup_event(handle)
         _close_splash()
 
 
-def main() -> int:
-    root = _installation_root()
+def _start_application(
+    root: Path, arguments: list[str], milliseconds: int
+) -> tuple[subprocess.Popen[Any], bool]:
+    """Start PyLCSS and tell whether its window appeared within the given time."""
     app_dir, pythonw, development_mode = _runtime_layout(root)
-    application_arguments, skip_update, force_update = _split_launcher_arguments(
-        sys.argv[1:]
-    )
-
-    if not pythonw.is_file():
-        _show_error(
-            "No PyLCSS Python runtime was found.\n\n"
-            "For development, create the repository .venv and install "
-            "requirements.\nFor an installed copy, repair or reinstall PyLCSS."
-        )
-        return 2
-    if not (app_dir / "pylcss" / "main.py").is_file():
-        _show_error(
-            "The PyLCSS application files are missing.\n\n"
-            "Repair or reinstall PyLCSS, then try again."
-        )
-        return 3
-
-    if (
-        not development_mode
-        and not skip_update
-        and not _automatic_updates_disabled()
-        and _maybe_start_update(root, app_dir, force=force_update)
-    ):
-        _close_splash()
-        return 0
-
     environment = os.environ.copy()
     current_path = environment.get("PYTHONPATH", "")
     environment["PYTHONPATH"] = (
@@ -749,34 +470,87 @@ def main() -> int:
     startup_event = _create_startup_event()
     if startup_event is not None:
         environment[STARTUP_EVENT_ENV] = startup_event[0]
-
     try:
         process = subprocess.Popen(
-            [str(pythonw), "-m", "pylcss.main", *application_arguments],
+            [str(pythonw), "-m", "pylcss.main", *arguments],
             cwd=str(app_dir),
             env=environment,
             creationflags=CREATE_NEW_PROCESS_GROUP,
             close_fds=True,
         )
-    except OSError as exc:
+    except OSError:
         if startup_event is not None:
             _close_startup_event(startup_event[1])
+        raise
+    if startup_event is None:
         _close_splash()
-        _show_error(f"Windows could not launch PyLCSS.\n\n{exc}")
-        return 4
-    if startup_event is not None:
-        _wait_for_application_ready(process, startup_event[1])
-    else:
-        _close_splash()
+        return process, False
+    return process, _wait_for_application_ready(process, startup_event[1], milliseconds)
 
-    exit_code = process.poll()
-    if exit_code is not None and exit_code != 0:
-        log_file = app_dir / "pylcss.log"
-        log_hint = f"\n\nSee log file:\n{log_file}" if log_file.is_file() else ""
-        _show_error(f"PyLCSS exited unexpectedly (exit code {exit_code}).{log_hint}")
+
+def main() -> int:
+    root = _installation_root()
+    arguments, predecessor = _split_launcher_arguments(sys.argv[1:])
+    if predecessor:
+        _wait_for_exit(predecessor)
+    repaired = False
+    while True:
+        update: dict[str, Any] = {}
+        try:
+            if not _runtime_layout(root)[2]:
+                update = _install_update(root)
+        except (OSError, KeyError, TypeError) as exc:
+            _show_error(
+                "An update could not be completed because files of PyLCSS are in "
+                f"use.\n\nRestart the computer and start PyLCSS again.\n\n{exc}"
+            )
+            return 6
+
+        app_dir, pythonw, development_mode = _runtime_layout(root)
+        if not pythonw.is_file():
+            _show_error(
+                "The Python runtime of PyLCSS was not found.\n\n"
+                "Repair or reinstall PyLCSS. If you run it from source, create the "
+                ".venv of the repository and install the requirements."
+            )
+            return 2
+        if not (app_dir / "pylcss" / "main.py").is_file():
+            _show_error(
+                "The PyLCSS application files are missing.\n\n"
+                "Repair or reinstall PyLCSS."
+            )
+            return 3
+        try:
+            process, ready = _start_application(
+                root, arguments,
+                TRIAL_WAIT_MILLISECONDS if update else STARTUP_WAIT_MILLISECONDS,
+            )
+        except OSError as exc:
+            _show_error(f"Windows could not start PyLCSS.\n\n{exc}")
+            return 4
+
+        exit_code = process.poll()
+        if not exit_code:  # it runs, or the user has closed it already
+            if update and (ready or exit_code == 0):
+                _finish_update(root, update)
+            return 0
+
+        log_file = _user_data_root() / "logs" / "pylcss.log"
+        log_hint = f"\n\nLog file:\n{log_file}" if log_file.is_file() else ""
+        try:
+            if update and _reject_update(root, update):
+                _show_info(
+                    f"PyLCSS {update['version']} did not start on this computer, so "
+                    f"PyLCSS {update['replaces']} was put back.{log_hint}"
+                )
+                continue
+        except OSError:
+            continue  # the next round completes the exchange or says what to do
+        if not repaired and not development_mode and _prepare_newer_version(root, app_dir):
+            repaired = True
+            continue
+        _show_error(f"PyLCSS closed with an error (exit code {exit_code}).{log_hint}")
         return 5
-
-    return 0
 
 
 if __name__ == "__main__":

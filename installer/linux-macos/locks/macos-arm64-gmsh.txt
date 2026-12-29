@@ -1,0 +1,3 @@
+# Gmsh for macos-arm64
+# Written by installer/linux-macos/update_locks.py.
+gmsh==4.15.2 --hash=sha256:f6649b3e59f49272e7ee8ab282ecb4d1a6e0d627e86cf3e3b1a83fd07417e4f8
