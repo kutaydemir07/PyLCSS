@@ -209,6 +209,8 @@ class SurfaceRecovery:
         # The triangles around a sample that is exactly at the level would not close.
         at_level = np.abs(self.samples - level) < CLEARANCE
         samples = np.where(at_level, np.float32(level - CLEARANCE), self.samples)
+        # An extruded design goes on to the last samples. Void there closes its two ends.
+        samples = np.pad(samples[1:-1, 1:-1, 1:-1], 1, constant_values=np.float32(level - 1.0))
         vertices, faces, _, _ = marching_cubes(samples, level)
         # The faces of scikit-image turn inward.
         return self.without_small_shells(self.origin + vertices * self.step, faces[:, ::-1])

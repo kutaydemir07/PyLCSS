@@ -17369,7 +17369,7 @@ msgstr "Özgün parça: 2.03 kg. Yarışmanın birincisi: 0.327 kg, özgün küt
 #: data/cad_environment/topology_optimization/01_sloped_bracket.study
 msgctxt "message"
 msgid "0.31 kg, 15% of the original mass, converged after 43 iterations in less than a minute"
-msgstr "0.31 kg, özgün kütlenin %15'si; 43 iterasyonda, bir dakikadan kısa sürede yakınsadı"
+msgstr "0.31 kg, özgün kütlenin %15'i; 43 iterasyonda, bir dakikadan kısa sürede yakınsadı"
 
 #: data/cad_environment/topology_optimization/01_sloped_bracket.study
 msgctxt "message"
