@@ -9,7 +9,9 @@ from pylcss.translation import tr
 from ..forms import Field
 
 
-LARGE_DEFLECTION_TIP = tr("The stiffness follows the deformed shape (NLGEOM). Hyperelastic materials always use it.")
+LARGE_DEFLECTION_TIP = tr(
+    "The stiffness follows the deformed shape (NLGEOM). Hyperelastic materials and kinematic or combined "
+    "hardening always use it.")
 
 
 def solver_run_fields() -> list[Field]:

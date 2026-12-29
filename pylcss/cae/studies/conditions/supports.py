@@ -98,7 +98,7 @@ class SupportSettings(ConditionSettings):
         self.create_property("foundation_stiffness", 100.0, widget_type="float")
         self.create_property("foundation_stiffness_y", 0.0, widget_type="float")
         self.create_property("foundation_stiffness_z", 0.0, widget_type="float")
-        # Compression-only support (GAPUNI elements)
+        # Compression-only support (GAPUNI elements), stiffness in N/mm³
         self.create_property("gap_spring_stiffness", 1.0e7, widget_type="float")
         self.create_property("gap_clearance", 0.0, widget_type="float")
         # Fixed temperature support (DOF 11)

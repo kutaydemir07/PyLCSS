@@ -147,12 +147,14 @@ def emit_gap_elements(
     elset: str,
     element_start: int,
     node_start: int,
+    stiffness: np.ndarray,
+    tension: np.ndarray,
     clearance: float = 0.0,
-    spring_stiffness: float = 1e8,
     coords: np.ndarray | None = None,
 ) -> tuple[list[str], list[str], int, int]:
     """Return the ``GAPUNI`` elements of a compression-only support and their fixed backing nodes.
 
+    Each gap has its *stiffness* (N/mm) and the *tension* (N) that it carries when it is wide open.
     The gap direction and clearance come from the ``*GAP`` card, so a backing
     node may sit anywhere; given *coords* (one row per surface node) it sits
     on its surface node, which lets the results find the reaction there.
@@ -164,17 +166,17 @@ def emit_gap_elements(
     elem_id = int(element_start)
     nid_back = int(node_start)
 
-    # Group by rounded normal direction so parallel faces share one *GAP card.
-    groups: dict[tuple[float, float, float], list[tuple[int, int]]] = {}
+    # Gaps with the same rounded normal, stiffness and tension share one *GAP card.
+    groups: dict[tuple[float, float, float, str, str], list[tuple[int, int]]] = {}
     back_nodes_lines: list[str] = []
     back_nids: list[int] = []
 
     places = (
         np.zeros((len(node_ids_1based), 3)) if coords is None else np.asarray(coords, dtype=float).reshape(-1, 3)
     )
-    for nid, nrm, xyz in zip(node_ids_1based, np.asarray(normals, dtype=float), places):
+    for nid, nrm, xyz, stiff, pull in zip(node_ids_1based, np.asarray(normals, dtype=float), places, stiffness, tension):
         nvec = nrm / max(float(np.linalg.norm(nrm)), 1e-30)
-        key = (round(float(nvec[0]), 5), round(float(nvec[1]), 5), round(float(nvec[2]), 5))
+        key = (*(round(float(value), 5) for value in nvec), f"{stiff:.6e}", f"{pull:.6e}")
         back_nodes_lines.append(f"{nid_back}, {xyz[0]:.12g}, {xyz[1]:.12g}, {xyz[2]:.12g}")
         back_nids.append(nid_back)
         groups.setdefault(key, []).append((int(nid), nid_back))
@@ -189,7 +191,7 @@ def emit_gap_elements(
             model_lines.append(", ".join(str(v) for v in back_nids[i : i + 10]))
         boundary_lines.append(f"{bset}, 1, 3, 0.0")
 
-    for g_idx, (n_key, pairs) in enumerate(groups.items(), start=1):
+    for g_idx, ((nx, ny, nz, stiff, pull), pairs) in enumerate(groups.items(), start=1):
         sub_elset = f"{elset}_{g_idx}"[:72]
         model_lines.append(f"*ELEMENT, TYPE=GAPUNI, ELSET={sub_elset}")
         for surf_n, back_n in pairs:
@@ -198,7 +200,7 @@ def emit_gap_elements(
         model_lines.extend(
             [
                 f"*GAP, ELSET={sub_elset}",
-                f"{float(clearance):.12g}, {n_key[0]:.12g}, {n_key[1]:.12g}, {n_key[2]:.12g}, , {float(spring_stiffness):.12g}, 1.0e-3",
+                f"{float(clearance):.12g}, {nx:.12g}, {ny:.12g}, {nz:.12g}, , {stiff}, {pull}",
             ]
         )
 

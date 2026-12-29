@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +17,13 @@ from pylcss.cae.solver_backends.calculix_dat_reader import read_dat
 from pylcss.cae.solver_backends.calculix_increments import classify_increments, read_deck_steps
 from pylcss.cae.solver_backends.calculix_locale_fix import calculix_launch_path
 from pylcss.cae.solver_backends.calculix_runtime import calculix_thread_environment
-from pylcss.cae.solver_backends.execution import make_work_dir, resolve_executable, run_process, tail
+from pylcss.cae.solver_backends.execution import (
+    make_work_dir,
+    place_in_work_dir,
+    resolve_executable,
+    run_process,
+    tail,
+)
 from pylcss.cae.solver_backends.frd_reader import read_frd
 
 _NOT_FOUND = "CalculiX executable not found. Set it under Solver programs in the main menu."
@@ -163,10 +170,12 @@ def run_calculix(
     node_count: int,
     expanded: bool = False,
     serial_equation_solver: bool = False,
+    work_files: Mapping[str, Path] | None = None,
 ) -> dict[str, Any]:
     """Write the input file, solve it and read the results.
 
-    *expanded* also reads the solids that CalculiX makes of shells and beams.
+    *expanded* also reads the solids that CalculiX makes of shells and beams. *work_files* are the
+    files that the input file names, by their name in the run folder.
     With ``config.run_solver`` off the input file is all there is.
     """
     warnings: list[str] = []
@@ -177,6 +186,8 @@ def run_calculix(
         input_file.write_text(deck, encoding="utf-8")
     except OSError as exc:
         raise SolverBackendError(f"Could not write the CalculiX input file {input_file}: {exc}") from exc
+    for name, source in (work_files or {}).items():
+        place_in_work_dir(source, work_dir, name)
     executable = resolve_calculix_executable(config.executable)
     result: dict[str, Any] = {
         "type": "fea",

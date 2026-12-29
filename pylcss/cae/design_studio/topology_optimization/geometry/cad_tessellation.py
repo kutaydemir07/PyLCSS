@@ -41,7 +41,7 @@ def private_cad_mesh_copy(shape: Any):
 
 
 def tessellate_cad_absolute(shape: Any, tolerance: float, angular_tolerance: float = 0.5,
-                            *, return_face_ranges: bool = False,
+                            *, return_face_ranges: bool = False, return_normals: bool = False,
                             max_triangles: int | None = None, max_vertices: int | None = None,
                             missing_face_mesh_parameters: tuple[tuple[float, float], ...] = ()):
     """Mesh a CAD shape with a deflection in mm.
@@ -53,10 +53,13 @@ def tessellate_cad_absolute(shape: Any, tolerance: float, angular_tolerance: flo
     An isolated face smaller than the body is retried at the given deflection
     scaled by its size relative to the body's, so slivers keep the same
     relative accuracy instead of failing at a deflection wider than they are.
+
+    With *return_normals*, the last result has the outward normal of the CAD surface at each vertex.
     """
     from OCP.BRep import BRep_Tool
     from OCP.BRepMesh import BRepMesh_IncrementalMesh
     from OCP.BRepTools import BRepTools
+    from OCP.StdPrs import StdPrs_ToolTriangulatedShape
     from OCP.TopAbs import TopAbs_REVERSED
     from OCP.TopLoc import TopLoc_Location
 
@@ -124,7 +127,7 @@ def tessellate_cad_absolute(shape: Any, tolerance: float, angular_tolerance: flo
             or (max_vertices is not None and vertex_count > max_vertices)):
         raise ValueError(f'CAD tessellation exceeds the export mesh limit '
                          f'({vertex_count} vertices, {triangle_count} triangles).')
-    vertices, triangles, face_ranges = [], [], []
+    vertices, triangles, face_ranges, normals = [], [], [], []
     for face, location, triangulation in triangulated_faces:
         if triangulation is None:
             face_ranges.append((len(vertices), len(vertices), len(triangles), len(triangles)))
@@ -135,6 +138,11 @@ def tessellate_cad_absolute(shape: Any, tolerance: float, angular_tolerance: flo
         for index in range(1, triangulation.NbNodes() + 1):
             point = triangulation.Node(index).Transformed(transform)
             vertices.append((point.X(), point.Y(), point.Z()))
+        if return_normals:
+            StdPrs_ToolTriangulatedShape.ComputeNormals_s(face.wrapped, triangulation)
+            for index in range(1, triangulation.NbNodes() + 1):
+                normal = triangulation.Normal(index).Transformed(transform)
+                normals.append((normal.X(), normal.Y(), normal.Z()))
         reversed_face = face.wrapped.Orientation() == TopAbs_REVERSED
         for triangle in triangulation.Triangles():
             a, b, c = triangle.Get()
@@ -142,7 +150,25 @@ def tessellate_cad_absolute(shape: Any, tolerance: float, angular_tolerance: flo
                               offset + (b if reversed_face else c) - 1))
         face_ranges.append((offset, len(vertices), triangle_offset, len(triangles)))
     result = (np.asarray(vertices, dtype=float), np.asarray(triangles, dtype=np.int64))
-    return (*result, face_ranges) if return_face_ranges else result
+    if return_face_ranges:
+        result = (*result, face_ranges)
+    if return_normals:
+        result = (*result, _outward(np.asarray(normals, dtype=np.float32).reshape(-1, 3), *result[:2]))
+    return result
+
+
+def _outward(normals: np.ndarray, vertices: np.ndarray, triangles: np.ndarray) -> np.ndarray:
+    """The *normals* on the side of the triangles, which take their place where a surface has none."""
+    corners = vertices[triangles]
+    flat = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+    sums = np.zeros_like(vertices)
+    for corner in range(3):
+        np.add.at(sums, triangles[:, corner], flat)
+    length = np.linalg.norm(sums, axis=1, keepdims=True)
+    sums = np.divide(sums, length, out=np.zeros_like(sums), where=length > 0.0)
+    side = np.einsum("ij,ij->i", normals, sums)
+    usable = np.isfinite(side) & (np.abs(side) > 0.1)
+    return np.where(usable[:, None], normals * np.sign(side)[:, None], sums).astype(np.float32)
 
 
 def cad_body(shape: Any) -> Any:

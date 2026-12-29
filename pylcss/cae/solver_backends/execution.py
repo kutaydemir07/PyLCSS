@@ -177,6 +177,22 @@ def _prune_solver_runs(
             shutil.rmtree(old_run, ignore_errors=True)
 
 
+def place_in_work_dir(source: Path, work_dir: Path, name: str) -> None:
+    """Give the run in *work_dir* the file *source* under *name*, without a second copy where the disk can do that."""
+    target = work_dir / name
+    try:
+        if target.exists():
+            if target.samefile(source):
+                return
+            target.unlink()
+        try:
+            os.link(source, target)
+        except OSError:
+            shutil.copyfile(source, target)
+    except OSError as exc:
+        raise SolverBackendError(f"Could not copy {source} to {work_dir}: {exc}") from exc
+
+
 def make_work_dir(prefix: str, requested_dir: str | None, *, isolate: bool = False) -> Path:
     """Create a run folder, or use the given one."""
     if requested_dir:

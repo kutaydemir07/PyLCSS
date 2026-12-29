@@ -49,7 +49,10 @@ def topology_output(
         "design_goal": study.design_goal,
         "optimizer_used": result.optimizer_used,
         "source_cad_shape": design_domain_shape(study.part),
-        "passive_regions": {"explicit_solid_shapes": list(study.non_design_shapes)},
+        "passive_regions": {
+            "explicit_solid_shapes": list(study.non_design_shapes),
+            "part": recovered.part,
+            "sharp_faces": None if study.sharp_faces is None else list(study.sharp_faces)},
         "design_domain": part,
         "passive_solid_mask": problem.passive_solid_mask,
         "bounds": bounds_payload(study.bounds),

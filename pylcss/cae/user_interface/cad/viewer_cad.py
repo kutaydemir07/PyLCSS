@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import numpy as np
 import vtk
+from vtk.util.numpy_support import numpy_to_vtk
 
 from ...design_studio.topology_optimization.geometry.cad_tessellation import cad_body, display_mesh_of, edge_points
 from .vtk_mesh import build_surface_polydata, line_polydata, point_polydata, surface_with_normals
@@ -42,16 +43,23 @@ class CadRenderingMixin:
                 build_surface_polydata(mesh["vertices"][start:end], mesh["faces"][first:last] - start))
             self._face_map.update(dict.fromkeys(range(first, last), number))
 
-        if smooth_across_faces:
+        normals = mesh.get("normals")
+        if smooth_across_faces and normals is not None and len(normals) == len(mesh["vertices"]):
+            # The normals of the CAD surfaces are the same on both sides of a smooth seam. Those from the
+            # triangles would show the long triangles of a flat face that ends at a rounded edge.
+            surface.GetPointData().SetNormals(numpy_to_vtk(np.asarray(normals, dtype=np.float32), deep=True))
+        elif smooth_across_faces:
             # Each CAD face has its own points. Joined for the drawing only, they get one normal along
             # a seam, and the triangles keep their numbers for picking. CAD faces already point outward.
             joined = vtk.vtkCleanPolyData()
             joined.SetInputData(surface)
             joined.SetTolerance(1e-8)
             joined.Update()
-            surface = joined.GetOutput()
+            surface = surface_with_normals(joined.GetOutput(), 50.0, outward=False)
+        else:
+            surface = surface_with_normals(surface, 30.0, outward=False)
         mapper = vtk.vtkPolyDataMapper()
-        mapper.SetInputData(surface_with_normals(surface, 50.0 if smooth_across_faces else 30.0, outward=False))
+        mapper.SetInputData(surface)
         self.apply_cad_material(self._add_model(mapper))
         if self._section_enabled:
             self._update_section_cut()

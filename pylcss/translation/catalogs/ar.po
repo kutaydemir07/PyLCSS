@@ -6756,8 +6756,8 @@ msgid "99% of the volume"
 msgstr "99% من الحجم"
 
 #: pylcss/cae/user_interface/study/layouts/solver_run.py
-msgid "The stiffness follows the deformed shape (NLGEOM). Hyperelastic materials always use it."
-msgstr "تتبع الصلابة الشكل المشوه (NLGEOM). تستخدمه المواد فائقة المرونة دائمًا."
+msgid "The stiffness follows the deformed shape (NLGEOM). Hyperelastic materials and kinematic or combined hardening always use it."
+msgstr "تتبع الصلابة الشكل المشوه (NLGEOM). تستخدمه المواد فائقة المرونة والتصلد الحركي أو المركب دائمًا."
 
 #: pylcss/cae/user_interface/study/layouts/solver_run.py
 msgid "Working folder"
@@ -6796,8 +6796,8 @@ msgid "Given as"
 msgstr "طريقة التحديد"
 
 #: pylcss/cae/user_interface/study/layouts/supports.py
-msgid "Gap stiffness (N/mm)"
-msgstr "صلابة الخلوص (N/mm)"
+msgid "Gap stiffness (N/mm³)"
+msgstr "صلابة الخلوص (N/mm³)"
 
 #: pylcss/cae/user_interface/study/layouts/supports.py
 msgid "Initial clearance (mm)"
@@ -17500,8 +17500,8 @@ msgstr "ثقوب البراغي الأربعة مثبتة في كل حالات �
 
 #: data/cad_environment/topology_optimization/01_sloped_bracket.study
 msgctxt "message"
-msgid "Volume fraction 20% inside the original envelope (the clevis lugs and the bolt seats always stay)"
-msgstr "نسبة الحجم 20% داخل الغلاف الأصلي (تبقى دائمًا أذنا الشوكة ومقاعد البراغي)"
+msgid "Volume fraction 15% inside the original envelope (the clevis bores and the bolt seats always stay)"
+msgstr "نسبة الحجم 15% داخل الغلاف الأصلي (تبقى دائمًا ثقبا الشوكة ومقاعد البراغي)"
 
 #: data/cad_environment/topology_optimization/01_sloped_bracket.study
 msgctxt "message"
@@ -17520,13 +17520,13 @@ msgstr "القطعة الأصلية: 2.03 kg. التصميم الفائز في �
 
 #: data/cad_environment/topology_optimization/01_sloped_bracket.study
 msgctxt "message"
-msgid "0.41 kg, 20% of the original mass, converged after 49 iterations in less than a minute"
-msgstr "0.41 kg، أي 20% من الكتلة الأصلية، تقارب الحل بعد 49 تكرارًا في أقل من دقيقة"
+msgid "0.31 kg, 15% of the original mass, converged after 43 iterations in less than a minute"
+msgstr "0.31 kg، أي 15% من الكتلة الأصلية، تقارب الحل بعد 43 تكرارًا في أقل من دقيقة"
 
 #: data/cad_environment/topology_optimization/01_sloped_bracket.study
 msgctxt "message"
-msgid "Maximum displacement 0.89 mm (vertical load)"
-msgstr "الإزاحة القصوى 0.89 mm (الحمل الرأسي)"
+msgid "Maximum displacement 1.30 mm (vertical load)"
+msgstr "الإزاحة القصوى 1.30 mm (الحمل الرأسي)"
 
 #: data/cad_environment/topology_optimization/01_sloped_bracket.study
 msgctxt "message"
@@ -21026,10 +21026,25 @@ msgctxt "message"
 msgid "The upper frequency must be above the lower frequency."
 msgstr "يجب أن يكون التردد الأعلى فوق التردد الأدنى."
 
+#: pylcss/cae/solver_backends/calculix_study_steps.py
+msgctxt "message"
+msgid "{shifting}: solved with large deflection, because CalculiX gives wrong stresses for kinematic and combined hardening without it."
+msgstr "{shifting}: حُلّ بإزاحات كبيرة، لأن CalculiX يعطي بدونها إجهادات خاطئة للتصلد الحركي والمركب."
+
 #: pylcss/cae/solver_backends/calculix_study_supports.py
 msgctxt "message"
 msgid "{label}: a {support_type} support is made of gap or spring elements, which act in every step. Clear its Target step."
 msgstr "{label}: يتكوّن مسند من النوع {support_type} من عناصر فجوة أو نوابض تعمل في كل خطوة. أفرغ حقل «الخطوة المستهدفة»."
+
+#: pylcss/cae/solver_backends/calculix_study_supports.py
+msgctxt "message"
+msgid "{label}: choose the FRD file with the results of the global model."
+msgstr "{label}: اختر ملف FRD الذي يحتوي على نتائج النموذج الكامل."
+
+#: pylcss/cae/solver_backends/calculix_study_supports.py
+msgctxt "message"
+msgid "{label}: the FRD file of the global model does not exist: {source}"
+msgstr "{label}: ملف FRD للنموذج الكامل غير موجود: {source}"
 
 #: pylcss/cae/solver_backends/calculix_study_supports.py
 msgctxt "message"
@@ -21230,6 +21245,11 @@ msgstr "نظام الإحداثيات {name}: يجب ألا يكون المحو�
 msgctxt "message"
 msgid "Coordinate system {name}: the origin, P1 and P2 must not lie on one line."
 msgstr "نظام الإحداثيات {name}: يجب ألا تقع نقطة الأصل وP1 وP2 على خط واحد."
+
+#: pylcss/cae/solver_backends/execution.py
+msgctxt "message"
+msgid "Could not copy {source} to {work_dir}: {exc}"
+msgstr "تعذّر نسخ {source} إلى {work_dir}: {exc}"
 
 #: pylcss/cae/solver_backends/execution.py
 msgctxt "message"

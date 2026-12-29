@@ -6721,8 +6721,8 @@ msgid "99% of the volume"
 msgstr "99% 的体积"
 
 #: pylcss/cae/user_interface/study/layouts/solver_run.py
-msgid "The stiffness follows the deformed shape (NLGEOM). Hyperelastic materials always use it."
-msgstr "刚度随变形后的形状更新 (NLGEOM)。超弹性材料始终使用此选项。"
+msgid "The stiffness follows the deformed shape (NLGEOM). Hyperelastic materials and kinematic or combined hardening always use it."
+msgstr "刚度随变形后的形状更新 (NLGEOM)。超弹性材料以及随动或混合硬化始终使用此选项。"
 
 #: pylcss/cae/user_interface/study/layouts/solver_run.py
 msgid "Working folder"
@@ -6761,8 +6761,8 @@ msgid "Given as"
 msgstr "给定方式"
 
 #: pylcss/cae/user_interface/study/layouts/supports.py
-msgid "Gap stiffness (N/mm)"
-msgstr "间隙刚度 (N/mm)"
+msgid "Gap stiffness (N/mm³)"
+msgstr "间隙刚度 (N/mm³)"
 
 #: pylcss/cae/user_interface/study/layouts/supports.py
 msgid "Initial clearance (mm)"
@@ -17310,8 +17310,8 @@ msgstr "四个螺栓孔在所有工况下均固定"
 
 #: data/cad_environment/topology_optimization/01_sloped_bracket.study
 msgctxt "message"
-msgid "Volume fraction 20% inside the original envelope (the clevis lugs and the bolt seats always stay)"
-msgstr "原始包络内体积分数 20%（叉耳和螺栓座始终保留）"
+msgid "Volume fraction 15% inside the original envelope (the clevis bores and the bolt seats always stay)"
+msgstr "原始包络内体积分数 15%（叉耳孔和螺栓座始终保留）"
 
 #: data/cad_environment/topology_optimization/01_sloped_bracket.study
 msgctxt "message"
@@ -17330,13 +17330,13 @@ msgstr "原始零件：2.03 kg。竞赛获胜作品：0.327 kg，为原质量的
 
 #: data/cad_environment/topology_optimization/01_sloped_bracket.study
 msgctxt "message"
-msgid "0.41 kg, 20% of the original mass, converged after 49 iterations in less than a minute"
-msgstr "0.41 kg，为原质量的 20%，49 次迭代后收敛，用时不到一分钟"
+msgid "0.31 kg, 15% of the original mass, converged after 43 iterations in less than a minute"
+msgstr "0.31 kg，为原质量的 15%，43 次迭代后收敛，用时不到一分钟"
 
 #: data/cad_environment/topology_optimization/01_sloped_bracket.study
 msgctxt "message"
-msgid "Maximum displacement 0.89 mm (vertical load)"
-msgstr "最大位移 0.89 mm（竖直载荷）"
+msgid "Maximum displacement 1.30 mm (vertical load)"
+msgstr "最大位移 1.30 mm（竖直载荷）"
 
 #: data/cad_environment/topology_optimization/01_sloped_bracket.study
 msgctxt "message"
@@ -20836,10 +20836,25 @@ msgctxt "message"
 msgid "The upper frequency must be above the lower frequency."
 msgstr "频率上限必须大于频率下限。"
 
+#: pylcss/cae/solver_backends/calculix_study_steps.py
+msgctxt "message"
+msgid "{shifting}: solved with large deflection, because CalculiX gives wrong stresses for kinematic and combined hardening without it."
+msgstr "{shifting}：已按大变形求解，因为不启用大变形时，CalculiX 对随动硬化和混合硬化给出错误的应力。"
+
 #: pylcss/cae/solver_backends/calculix_study_supports.py
 msgctxt "message"
 msgid "{label}: a {support_type} support is made of gap or spring elements, which act in every step. Clear its Target step."
 msgstr "{label}：{support_type} 类型的支撑由间隙单元或弹簧单元构成，在每个分析步中都起作用。请清空其“目标分析步”。"
+
+#: pylcss/cae/solver_backends/calculix_study_supports.py
+msgctxt "message"
+msgid "{label}: choose the FRD file with the results of the global model."
+msgstr "{label}：请选择包含全局模型结果的 FRD 文件。"
+
+#: pylcss/cae/solver_backends/calculix_study_supports.py
+msgctxt "message"
+msgid "{label}: the FRD file of the global model does not exist: {source}"
+msgstr "{label}：全局模型的 FRD 文件不存在：{source}"
 
 #: pylcss/cae/solver_backends/calculix_study_supports.py
 msgctxt "message"
@@ -21040,6 +21055,11 @@ msgstr "坐标系 {name}：轴不能为零。"
 msgctxt "message"
 msgid "Coordinate system {name}: the origin, P1 and P2 must not lie on one line."
 msgstr "坐标系 {name}：原点、P1 和 P2 不能共线。"
+
+#: pylcss/cae/solver_backends/execution.py
+msgctxt "message"
+msgid "Could not copy {source} to {work_dir}: {exc}"
+msgstr "无法将 {source} 复制到 {work_dir}：{exc}"
 
 #: pylcss/cae/solver_backends/execution.py
 msgctxt "message"

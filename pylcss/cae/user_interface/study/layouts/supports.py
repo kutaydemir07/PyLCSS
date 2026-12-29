@@ -46,7 +46,7 @@ def _solid_support_fields() -> list[Field]:
         Field("stiffness_direction", tr("Direction"), elastic),
         Field("stiffness_mode", tr("Given as"), elastic),
         *_stiffness_fields(elastic),
-        Field("gap_spring_stiffness", tr("Gap stiffness (N/mm)"), compression_only, minimum=0.0),
+        Field("gap_spring_stiffness", tr("Gap stiffness (N/mm³)"), compression_only, minimum=0.0),
         Field("gap_clearance", tr("Initial clearance (mm)"), compression_only, minimum=0.0),
         Field("temperature_c", tr("Temperature (°C)"), one_of("support_type", "Fixed Temperature")),
         Field("submodel_global_frd", tr("Global FRD file"), submodel),

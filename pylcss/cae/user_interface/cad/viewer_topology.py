@@ -33,6 +33,33 @@ def _grid_geometry(data, shape):
     return -0.5 * np.asarray(shape, dtype=float), np.ones(3)
 
 
+def _with_separate_cad_faces(triangles):
+    """The surface with normals of their own for its CAD faces; None if these are not marked.
+
+    With the normals of the design next to them, the long triangles of a flat face would show. The design has
+    normals from its density field, because its triangles are too large for smooth normals.
+    """
+    on_cad = triangles.get("cad_triangles")
+    if on_cad is None or len(on_cad) != len(triangles["faces"]):
+        return None
+    vertices, faces = np.asarray(triangles["vertices"]), np.asarray(triangles["faces"])
+    on_cad, normals, joined = np.asarray(on_cad, dtype=bool), triangles.get("normals"), vtk.vtkAppendPolyData()
+    if on_cad.any():
+        part = build_surface_polydata(vertices, faces[on_cad])
+        joined.AddInputData(surface_with_normals(part, 25.0, outward=False, consistent=False))
+    if not on_cad.all():
+        design = build_surface_polydata(vertices, faces[~on_cad])
+        if normals is None or len(normals) != len(vertices):
+            design = surface_with_normals(design, 50.0, outward=False, consistent=False)
+        else:
+            array = numpy_to_vtk(np.asarray(normals, dtype=np.float32), deep=True)
+            array.SetName("Normals")
+            design.GetPointData().SetNormals(array)
+        joined.AddInputData(design)
+    joined.Update()
+    return joined.GetOutput()
+
+
 class TopologyRenderingMixin:
     """Topology results in the 3D view."""
 
@@ -111,7 +138,9 @@ class TopologyRenderingMixin:
             return False
         # The surface is oriented: shells that point inward bound pores, and turning them
         # outward would fill the pores in a section.
-        surface = surface_with_normals(boundary, 50.0, outward=False, consistent=not is_lattice)
+        surface = _with_separate_cad_faces(triangles)
+        if surface is None:
+            surface = surface_with_normals(boundary, 50.0, outward=False, consistent=not is_lattice)
         self._draw_smooth_body(surface, body)
         self.register_section_surface(self.current_actor, boundary)
         if not is_lattice and not body.get("_preview"):
@@ -151,8 +180,9 @@ class TopologyRenderingMixin:
 
     def _render_topopt_non_design_overlays(self, data):
         """Draw the outlines of the non-design regions."""
-        layers = (data.get("passive_regions") or {}).get("explicit_solid_shapes")
-        part = data.get("source_cad_shape")
+        regions = data.get("passive_regions") or {}
+        layers = regions.get("explicit_solid_shapes")
+        part = regions.get("part") or data.get("source_cad_shape")
         if not layers or part is None:
             return
         if self._layers_shown is None or self._layers_shown[0] is not layers:

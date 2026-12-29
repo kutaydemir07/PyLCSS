@@ -34,6 +34,8 @@ class RecoveredDesign:
     # voxels, largest first
     threshold: float
     body_sizes: list[int] = field(default_factory=list)
+    # The part that cuts the surface, which can have round outer edges
+    part: Any = None
     error: str = ""
     # The smooth field lost a connection of the design, so the projected densities were used.
     from_projected_density: bool = False
@@ -85,15 +87,17 @@ def recover_design(
                   else gaussian_filter(projected, STEP_SMOOTHING, mode="nearest"))
         threshold = 0.5 if fixed is None else fixed
         level = filtered_level(threshold, *projection) if smooth else threshold
-        surface, error = None, ""
+        surface, part, error = None, study.part, ""
         try:
             stage("Meshing the solid surface")
             recovery = SurfaceRecovery(
-                values, design_space, study.bounds, design_domain_shape(study.part), study.non_design_shapes)
+                values, design_space, study.bounds, design_domain_shape(study.part), study.non_design_shapes,
+                study.sharp_faces)
             if fixed is None:
                 level = recovery.level_with_volume(volume)
                 threshold = float(project(level, *projection)) if smooth else level
-            surface = recovery.smoothed(level).surface(0.0)
+            smooth = recovery.smoothed(level)
+            surface, part = smooth.surface(0.0), smooth.boundary.shape
         except InterruptedError:
             raise
         except Exception as exc:
@@ -101,7 +105,7 @@ def recover_design(
             error = str(exc) or type(exc).__name__
         return RecoveredDesign(
             surface, values, level, threshold,
-            material_body_sizes(projected, threshold, inside, problem.passive_solid_mask),
+            material_body_sizes(projected, threshold, inside, problem.passive_solid_mask), part,
             error, from_projected_density=not smooth)
 
     design = recover(smooth=True)

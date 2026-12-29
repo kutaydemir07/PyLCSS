@@ -162,7 +162,8 @@ def generate_lattice_geometry(result: dict[str, Any], settings: dict[str, Any], 
     body, body_report = lattice_base_geometry(source)
     zones = lattice_zones(source, body)
     options, cell = _cell_options(zones, body, values)
-    regions = dict(source.get("passive_regions") or {})
+    # The cells fill the original part, without the round edges of the optimized design.
+    regions = {name: value for name, value in (source.get("passive_regions") or {}).items() if name != "part"}
     solid_shapes = regions.get("explicit_solid_shapes") or ()
     optimized_volume = float(source.get("density_equivalent_volume") or 0.0)
     recovered = recover_geometry_lattice(

@@ -237,12 +237,13 @@ class Connections:
 
 @dataclass(frozen=True)
 class ContactSides:
-    """A contact interface: its parts, the faces of the slave and the friction coefficient."""
+    """A contact interface: its parts, the faces of the slave, the friction coefficient and the type of its pair."""
 
     slave: DeckPart
     master: DeckPart
     slave_faces: Faces
     friction: float
+    formulation: str
 
 
 def connect_parts(
@@ -430,7 +431,8 @@ class _ConnectionWriter:
                 self._face_surface(master, part, master_faces)
                 self._face_surface(slave, part, slave_faces)
                 contact = self._contact_pair(master, slave, self.friction)
-                self.result.contacts.append(ContactSides(part, part, slave_faces, self.friction))
+                self.result.contacts.append(
+                    ContactSides(part, part, slave_faces, self.friction, contact["formulation"]))
                 self.result.reports.append({
                     "component_a": part.name,
                     "component_b": part.name,
@@ -542,7 +544,7 @@ class _ConnectionWriter:
             report.update(self._contact_pair(
                 master_surface, slave_surface, friction, override,
                 matched_modulus=min(stiffness) if faces.same_mesh else None))
-            self.result.contacts.append(ContactSides(slave, master, slave_faces, friction))
+            self.result.contacts.append(ContactSides(slave, master, slave_faces, friction, report["formulation"]))
         self.result.reports.append(report)
 
     def _face_surface(self, name: str, part: DeckPart, faces: Faces) -> None:

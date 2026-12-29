@@ -6721,8 +6721,8 @@ msgid "99% of the volume"
 msgstr "체적의 99%"
 
 #: pylcss/cae/user_interface/study/layouts/solver_run.py
-msgid "The stiffness follows the deformed shape (NLGEOM). Hyperelastic materials always use it."
-msgstr "강성이 변형된 형상을 따릅니다(NLGEOM). 초탄성 재료에는 항상 적용됩니다."
+msgid "The stiffness follows the deformed shape (NLGEOM). Hyperelastic materials and kinematic or combined hardening always use it."
+msgstr "강성이 변형된 형상을 따릅니다(NLGEOM). 초탄성 재료와 이동 경화 또는 복합 경화에는 항상 적용됩니다."
 
 #: pylcss/cae/user_interface/study/layouts/solver_run.py
 msgid "Working folder"
@@ -6761,8 +6761,8 @@ msgid "Given as"
 msgstr "지정 방식"
 
 #: pylcss/cae/user_interface/study/layouts/supports.py
-msgid "Gap stiffness (N/mm)"
-msgstr "간극 강성 (N/mm)"
+msgid "Gap stiffness (N/mm³)"
+msgstr "간극 강성 (N/mm³)"
 
 #: pylcss/cae/user_interface/study/layouts/supports.py
 msgid "Initial clearance (mm)"
@@ -17310,8 +17310,8 @@ msgstr "볼트 구멍 네 개는 모든 하중 케이스에서 고정"
 
 #: data/cad_environment/topology_optimization/01_sloped_bracket.study
 msgctxt "message"
-msgid "Volume fraction 20% inside the original envelope (the clevis lugs and the bolt seats always stay)"
-msgstr "원래 윤곽 안에서 체적분율 20%(클레비스 귀와 볼트 자리는 항상 남김)"
+msgid "Volume fraction 15% inside the original envelope (the clevis bores and the bolt seats always stay)"
+msgstr "원래 윤곽 안에서 체적분율 15%(클레비스 구멍와 볼트 자리는 항상 남김)"
 
 #: data/cad_environment/topology_optimization/01_sloped_bracket.study
 msgctxt "message"
@@ -17330,13 +17330,13 @@ msgstr "원래 파트: 2.03 kg. 공모전 우승작: 0.327 kg, 원래 질량의 
 
 #: data/cad_environment/topology_optimization/01_sloped_bracket.study
 msgctxt "message"
-msgid "0.41 kg, 20% of the original mass, converged after 49 iterations in less than a minute"
-msgstr "0.41 kg, 원래 질량의 20%, 반복 49회, 1분 안에 수렴"
+msgid "0.31 kg, 15% of the original mass, converged after 43 iterations in less than a minute"
+msgstr "0.31 kg, 원래 질량의 15%, 반복 43회, 1분 안에 수렴"
 
 #: data/cad_environment/topology_optimization/01_sloped_bracket.study
 msgctxt "message"
-msgid "Maximum displacement 0.89 mm (vertical load)"
-msgstr "최대 변위 0.89 mm(수직 하중)"
+msgid "Maximum displacement 1.30 mm (vertical load)"
+msgstr "최대 변위 1.30 mm(수직 하중)"
 
 #: data/cad_environment/topology_optimization/01_sloped_bracket.study
 msgctxt "message"
@@ -20836,10 +20836,25 @@ msgctxt "message"
 msgid "The upper frequency must be above the lower frequency."
 msgstr "상한 진동수는 하한 진동수보다 커야 합니다."
 
+#: pylcss/cae/solver_backends/calculix_study_steps.py
+msgctxt "message"
+msgid "{shifting}: solved with large deflection, because CalculiX gives wrong stresses for kinematic and combined hardening without it."
+msgstr "{shifting}: 대변형으로 해석했습니다. 대변형 없이는 CalculiX가 이동 경화와 복합 경화에서 잘못된 응력을 계산하기 때문입니다."
+
 #: pylcss/cae/solver_backends/calculix_study_supports.py
 msgctxt "message"
 msgid "{label}: a {support_type} support is made of gap or spring elements, which act in every step. Clear its Target step."
 msgstr "{label}: {support_type} 구속은 간극 요소나 스프링 요소로 이루어져 모든 스텝에서 작용합니다. “대상 스텝”을 비우세요."
+
+#: pylcss/cae/solver_backends/calculix_study_supports.py
+msgctxt "message"
+msgid "{label}: choose the FRD file with the results of the global model."
+msgstr "{label}: 전체 모델의 결과가 들어 있는 FRD 파일을 선택하세요."
+
+#: pylcss/cae/solver_backends/calculix_study_supports.py
+msgctxt "message"
+msgid "{label}: the FRD file of the global model does not exist: {source}"
+msgstr "{label}: 전체 모델의 FRD 파일이 없습니다: {source}"
 
 #: pylcss/cae/solver_backends/calculix_study_supports.py
 msgctxt "message"
@@ -21040,6 +21055,11 @@ msgstr "좌표계 {name}: 축은 0일 수 없습니다."
 msgctxt "message"
 msgid "Coordinate system {name}: the origin, P1 and P2 must not lie on one line."
 msgstr "좌표계 {name}: 원점, P1, P2는 한 직선에 놓일 수 없습니다."
+
+#: pylcss/cae/solver_backends/execution.py
+msgctxt "message"
+msgid "Could not copy {source} to {work_dir}: {exc}"
+msgstr "{source}을(를) {work_dir}(으)로 복사할 수 없습니다: {exc}"
 
 #: pylcss/cae/solver_backends/execution.py
 msgctxt "message"

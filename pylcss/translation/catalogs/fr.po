@@ -6728,8 +6728,8 @@ msgid "99% of the volume"
 msgstr "99 % du volume"
 
 #: pylcss/cae/user_interface/study/layouts/solver_run.py
-msgid "The stiffness follows the deformed shape (NLGEOM). Hyperelastic materials always use it."
-msgstr "La raideur suit la forme déformée (NLGEOM). C'est toujours le cas pour les matériaux hyperélastiques."
+msgid "The stiffness follows the deformed shape (NLGEOM). Hyperelastic materials and kinematic or combined hardening always use it."
+msgstr "La raideur suit la forme déformée (NLGEOM). C'est toujours le cas pour les matériaux hyperélastiques et l'écrouissage cinématique ou combiné."
 
 #: pylcss/cae/user_interface/study/layouts/solver_run.py
 msgid "Working folder"
@@ -6768,8 +6768,8 @@ msgid "Given as"
 msgstr "Valeur donnée"
 
 #: pylcss/cae/user_interface/study/layouts/supports.py
-msgid "Gap stiffness (N/mm)"
-msgstr "Raideur du jeu (N/mm)"
+msgid "Gap stiffness (N/mm³)"
+msgstr "Raideur du jeu (N/mm³)"
 
 #: pylcss/cae/user_interface/study/layouts/supports.py
 msgid "Initial clearance (mm)"
@@ -17348,8 +17348,8 @@ msgstr "Les quatre trous de vis sont fixes dans tous les cas de charge"
 
 #: data/cad_environment/topology_optimization/01_sloped_bracket.study
 msgctxt "message"
-msgid "Volume fraction 20% inside the original envelope (the clevis lugs and the bolt seats always stay)"
-msgstr "Fraction volumique de 20 % dans l'enveloppe d'origine (les oreilles de la chape et les appuis de vis restent toujours)"
+msgid "Volume fraction 15% inside the original envelope (the clevis bores and the bolt seats always stay)"
+msgstr "Fraction volumique de 15 % dans l'enveloppe d'origine (les alésages de la chape et les appuis de vis restent toujours)"
 
 #: data/cad_environment/topology_optimization/01_sloped_bracket.study
 msgctxt "message"
@@ -17368,13 +17368,13 @@ msgstr "Pièce d'origine : 2.03 kg. Lauréat du concours : 0.327 kg, 16 % de la 
 
 #: data/cad_environment/topology_optimization/01_sloped_bracket.study
 msgctxt "message"
-msgid "0.41 kg, 20% of the original mass, converged after 49 iterations in less than a minute"
-msgstr "0.41 kg, 20 % de la masse d'origine, convergé après 49 itérations en moins d'une minute"
+msgid "0.31 kg, 15% of the original mass, converged after 43 iterations in less than a minute"
+msgstr "0.31 kg, 15 % de la masse d'origine, convergé après 43 itérations en moins d'une minute"
 
 #: data/cad_environment/topology_optimization/01_sloped_bracket.study
 msgctxt "message"
-msgid "Maximum displacement 0.89 mm (vertical load)"
-msgstr "Déplacement maximal de 0.89 mm (charge verticale)"
+msgid "Maximum displacement 1.30 mm (vertical load)"
+msgstr "Déplacement maximal de 1.30 mm (charge verticale)"
 
 #: data/cad_environment/topology_optimization/01_sloped_bracket.study
 msgctxt "message"
@@ -20874,10 +20874,25 @@ msgctxt "message"
 msgid "The upper frequency must be above the lower frequency."
 msgstr "La fréquence supérieure doit être au-dessus de la fréquence inférieure."
 
+#: pylcss/cae/solver_backends/calculix_study_steps.py
+msgctxt "message"
+msgid "{shifting}: solved with large deflection, because CalculiX gives wrong stresses for kinematic and combined hardening without it."
+msgstr "{shifting} : résolu en grands déplacements, car sans eux CalculiX donne des contraintes fausses avec un écrouissage cinématique ou combiné."
+
 #: pylcss/cae/solver_backends/calculix_study_supports.py
 msgctxt "message"
 msgid "{label}: a {support_type} support is made of gap or spring elements, which act in every step. Clear its Target step."
 msgstr "{label} : un appui de type {support_type} est fait d'éléments de jeu ou de ressort, qui agissent à chaque étape. Videz le champ « Étape cible »."
+
+#: pylcss/cae/solver_backends/calculix_study_supports.py
+msgctxt "message"
+msgid "{label}: choose the FRD file with the results of the global model."
+msgstr "{label} : choisissez le fichier FRD contenant les résultats du modèle global."
+
+#: pylcss/cae/solver_backends/calculix_study_supports.py
+msgctxt "message"
+msgid "{label}: the FRD file of the global model does not exist: {source}"
+msgstr "{label} : le fichier FRD du modèle global n'existe pas : {source}"
 
 #: pylcss/cae/solver_backends/calculix_study_supports.py
 msgctxt "message"
@@ -21078,6 +21093,11 @@ msgstr "Repère {name} : l'axe ne doit pas être nul."
 msgctxt "message"
 msgid "Coordinate system {name}: the origin, P1 and P2 must not lie on one line."
 msgstr "Repère {name} : l'origine, P1 et P2 ne doivent pas être alignés."
+
+#: pylcss/cae/solver_backends/execution.py
+msgctxt "message"
+msgid "Could not copy {source} to {work_dir}: {exc}"
+msgstr "Impossible de copier {source} dans {work_dir} : {exc}"
 
 #: pylcss/cae/solver_backends/execution.py
 msgctxt "message"

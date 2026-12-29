@@ -49,8 +49,7 @@ def build_cad_body(
     """The CAD body of a topology result, and a report about it.
 
     The optimized faces are a smooth surface through the density field, or an extruded profile if
-    the design is constant along an axis. The faces of the part and of
-    its non-design layers are the original CAD faces.
+    the design is constant along an axis. The faces of the part are the original CAD faces.
     """
     started = perf_counter()
     recovery, level, part, layers = _recovered_field(result)
@@ -104,18 +103,22 @@ def _smooth_solid(net: QuadNet, points: np.ndarray, target: SurfaceTarget,
 
 
 def _recovered_field(result: Mapping[str, Any]) -> tuple[SurfaceRecovery, float, cq.Shape, list[cq.Shape]]:
-    """The density field of the result, its level, the part and the non-design layers."""
+    """The density field of the result, its level, the part and the non-design layers that are not in the field."""
     needed = ("recovery_density", "recovery_cutoff", "design_domain", "bounds", "source_cad_shape")
     if any(result.get(key) is None for key in needed):
         raise CadBuildError("This result has no density field for a CAD body. Run the study again.")
     part = design_domain_shape(result["source_cad_shape"])
-    layers = list((result.get("passive_regions") or {}).get("explicit_solid_shapes") or ())
+    regions = result.get("passive_regions") or {}
+    layers = list(regions.get("explicit_solid_shapes") or ())
     design_space = np.asarray(result["design_domain"], dtype=bool)
     if result.get("passive_solid_mask") is not None:
         design_space = design_space & ~np.asarray(result["passive_solid_mask"], dtype=bool)
     bounds = result["bounds"]
-    recovery = SurfaceRecovery(result["recovery_density"], design_space, (bounds["min"], bounds["max"]), part, layers)
-    return recovery.smoothed(float(result["recovery_cutoff"])), 0.0, part, layers
+    recovery = SurfaceRecovery(result["recovery_density"], design_space, (bounds["min"], bounds["max"]), part, layers,
+                               regions.get("sharp_faces"))
+    recovery = recovery.smoothed(float(result["recovery_cutoff"]))
+    # The smoothed surface can have a part with round edges, and contains the layers.
+    return recovery, 0.0, recovery.boundary.shape, layers if recovery.boundary.layers else []
 
 
 def _smooth_faces(net: QuadNet, points: np.ndarray, target: SurfaceTarget,

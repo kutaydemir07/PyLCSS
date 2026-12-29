@@ -22,6 +22,7 @@ from pylcss.cae.solver_backends.calculix_missing_modes import (
     warn_of_missing_modes,
 )
 from pylcss.cae.solver_backends.calculix_modes import check_modes
+from pylcss.cae.solver_backends.calculix_nodal_results import correct_corner_stresses, undo_gap_averaging
 from pylcss.cae.solver_backends.calculix_reactions import (
     REACTION_STEP_TYPES,
     StepReactions,
@@ -89,7 +90,7 @@ def solve_study(
         submodels=support_cards.submodel_specs,
         keyword_edits=keyword_edits,
     )
-    run = partial(
+    solve = partial(
         run_calculix,
         config=settings.run_config(job_name, cancel_callback),
         mesh=model.viewer_mesh,
@@ -97,7 +98,15 @@ def solve_study(
         expanded=model.has_sections,
         # Several threads of the equation solver give modes that differ from run to run.
         serial_equation_solver=any(step.step_type in _VIBRATING_STEPS for step in steps),
+        work_files=support_cards.work_files,
     )
+
+    def run(text: str) -> dict[str, Any]:
+        solved = solve(text)
+        correct_corner_stresses(solved, connections.contacts)
+        undo_gap_averaging(solved, model.parts, support_cards.gap_nodes)
+        return solved
+
     at_rest = load_at_rest(steps)
     # Solved first: the files of the analysis itself replace those of this step.
     deflection = _deflection(run(deck(at_rest, keyword_edits=()))) if at_rest and _is_held(

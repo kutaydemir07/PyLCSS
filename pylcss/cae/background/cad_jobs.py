@@ -114,15 +114,15 @@ def cad_display_triangles(shape: Any) -> dict[str, Any]:
     # Small trimmed faces can stay without triangles at the usual deviation, so a finer one follows.
     levels = ((tolerance, 0.3), (tolerance / 5.0, 0.1))
     for deviation, angle in levels:
-        vertices, faces, face_ranges = tessellate_cad_absolute(
-            body, deviation, angle, return_face_ranges=True, max_triangles=_MOST_DISPLAY_TRIANGLES,
+        vertices, faces, face_ranges, normals = tessellate_cad_absolute(
+            body, deviation, angle, return_face_ranges=True, return_normals=True, max_triangles=_MOST_DISPLAY_TRIANGLES,
             max_vertices=_MOST_DISPLAY_TRIANGLES, missing_face_mesh_parameters=levels)
         ranges = np.asarray(face_ranges)
         if ranges.shape != (face_count, 4):
             raise RuntimeError("The display mesh does not match the faces of the CAD body")
         missing = np.flatnonzero((ranges[:, 1] <= ranges[:, 0]) | (ranges[:, 3] <= ranges[:, 2]))
         if not len(missing):
-            return {"vertices": vertices, "faces": faces, "face_ranges": face_ranges}
+            return {"vertices": vertices, "faces": faces, "face_ranges": face_ranges, "normals": normals}
     numbers = ", ".join(map(str, missing[:8])) + (", ..." if len(missing) > 8 else "")
     raise RuntimeError(
         f"{len(missing)} of {face_count} CAD faces could not be meshed for display, also with a "

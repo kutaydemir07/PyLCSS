@@ -20,7 +20,7 @@ from ..configuration.voxel_meshing import (
     available_voxel_memory_bytes,
     voxel_mesh_plan,
 )
-from ..geometry.non_design import non_design_layers
+from ..geometry.non_design import chosen_faces, non_design_layers
 from ..optimization.problem import TopologyOptVoxelProblem
 from .boundary_mapping import map_boundary_conditions
 from .geometry_mapping import Bounds, mesh_bounds, design_domain_volume
@@ -35,6 +35,9 @@ class PreparedTopologyStudy:
     # The part as the study gives it, and its non-design layers
     part: Any
     non_design_shapes: tuple[Any, ...]
+    # The faces with a load, a support or a non-design layer. The other edges of the part get rounded with
+    # the design. A lattice keeps all edges, so it has None.
+    sharp_faces: tuple[Any, ...] | None
     # Bounds of the voxel grid. They contain the bounds of the part.
     bounds: Bounds
     mesh: VoxelMeshPlan
@@ -84,6 +87,13 @@ def prepare_topology_study(settings: Any) -> PreparedTopologyStudy | None:
         return None
 
 
+def _condition_faces(conditions: list[dict[str, Any]]) -> list[Any]:
+    """The CAD faces that carry these supports and loads."""
+    shapes = [shape for condition in conditions
+              for shape in condition.get("geometries") or [condition.get("geometry")] if shape is not None]
+    return [shape for shape in shapes if shape.ShapeType() == "Face"]
+
+
 def _prepare(settings: Any) -> PreparedTopologyStudy:
     part = settings.get_input_value("design_domain", None)
     part_bounds = mesh_bounds(part)
@@ -115,7 +125,10 @@ def _prepare(settings: Any) -> PreparedTopologyStudy:
         settings, goal, material, mesh, length_scale, conditions, design_domain,
         non_design_mask(layers, bounds, design_domain), design_domain_volume(part))
     return PreparedTopologyStudy(
-        problem=problem, part=part, non_design_shapes=layers, bounds=bounds, mesh=mesh,
+        problem=problem, part=part, non_design_shapes=layers,
+        sharp_faces=None if problem.is_lattice else (
+            *chosen_faces(settings, part), *_condition_faces([*supports, *loads])),
+        bounds=bounds, mesh=mesh,
         length_scale=length_scale, material=material, design_goal=goal,
         conditions_without_area=sum(
             str(condition.get("selection_entity_type") or "").title() in {"Edge", "Vertex"}

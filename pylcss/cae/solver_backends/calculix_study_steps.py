@@ -15,15 +15,11 @@ from pylcss.cae.solver_backends.calculix_step_cards import (
     assemble_step_fragments,
     thermal_reset_keywords,
 )
-from pylcss.cae.solver_backends.calculix_steps import Step, with_supports_at_rest
+from pylcss.cae.solver_backends.calculix_steps import LARGE_DEFLECTION_STEPS, Step, with_supports_at_rest
 from pylcss.cae.solver_backends.calculix_study_loads import LoadCards, load_type
 from pylcss.cae.solver_backends.calculix_study_model import DeckModel, shell_plies
 from pylcss.cae.solver_backends.calculix_study_supports import SupportCards, is_compression_only
 
-# A GAPUNI gap opens and closes only with NLGEOM. In a linear step CalculiX keeps it closed, so it also pulls.
-_GAP_STEPS = frozenset({
-    "Static", "Dynamic", "Coupled Thermo-Mechanical", "Uncoupled Thermo-Mechanical", "Submodel", "Slip Wear",
-})
 _LOAD_STAGE = "Loads"
 
 
@@ -39,11 +35,15 @@ class StudySteps:
         self._warnings = model.warnings
         self._analysis = str(settings.get_property("analysis_type") or "Static Structural")
         self._large_deflection = bool(settings.get_property("large_deflection"))
-        self._gaps = any(is_compression_only(fragment.condition) for fragment in supports.fragments)
         materials = [part.material for part in model.parts]
         plastic = any(material.get("plastic") for material in materials)
-        self._iterates = contact or plastic or any(
-            material.get("elasticity_model") == "Hyperelastic" for material in materials)
+        hyperelastic = any(material.get("elasticity_model") == "Hyperelastic" for material in materials)
+        self._iterates = contact or plastic or hyperelastic
+        self._shifting = [part.name for part in model.parts if _yield_surface_shifts(part.material)]
+        # A GAPUNI gap opens and closes only with NLGEOM. In a linear step CalculiX keeps it closed, so it
+        # also pulls. CalculiX turns NLGEOM on for a hyperelastic material by itself.
+        self._needs_large_deflection = hyperelastic or bool(self._shifting) or any(
+            is_compression_only(fragment.condition) for fragment in supports.fragments)
         self._common = {
             "equation_solver": str(settings.get_property("equation_solver") or "Default"),
             "plastic": plastic,
@@ -179,7 +179,9 @@ class StudySteps:
         if steady_state is None:
             steady_state = bool(self._setting("steady_state"))
         nlgeom = self._large_deflection if large_deflection is None else large_deflection
-        nlgeom = nlgeom or (self._gaps and kind in _GAP_STEPS)
+        if not nlgeom and self._needs_large_deflection and kind in LARGE_DEFLECTION_STEPS:
+            nlgeom = True
+            self._warn_of_hardening()
         nonlinear = nlgeom or self._iterates
         # A load that this step cannot take stays as the step before left it: a temperature during buckling.
         fragments = [*self._supports.fragments, *(
@@ -220,6 +222,14 @@ class StudySteps:
                            rayleigh_beta=float(self._setting("rayleigh_beta")))
         return step
 
+    def _warn_of_hardening(self) -> None:
+        if self._shifting:
+            warning = (
+                f"{', '.join(self._shifting)}: solved with large deflection, because CalculiX gives wrong stresses "
+                "for kinematic and combined hardening without it.")
+            if warning not in self._warnings:
+                self._warnings.append(warning)
+
     def _damped(self, step: Step) -> Step:
         rayleigh = self._setting("damping_model") == "Rayleigh"
         return replace(
@@ -231,6 +241,16 @@ class StudySteps:
             max_freq_hz=float(self._setting("ssd_max_freq_hz")),
             harmonic_points=int(self._setting("ssd_data_points")),
         )
+
+
+def _yield_surface_shifts(material: dict[str, Any]) -> bool:
+    """Whether the material hardens kinematically, in full or in part.
+
+    CalculiX 2.23 solves that only with NLGEOM. Without it a bar with a yield strength of 250 MPa carries
+    242 MPa at a strain at which it should carry 258 MPa, and reversed in one increment it hardens isotropically.
+    """
+    rule = str(material.get("plastic_hardening") or "Isotropic").strip().upper()
+    return bool(material.get("plastic")) and rule != "ISOTROPIC"
 
 
 def _pretension(row: dict[str, Any], number: int, kind: str) -> dict[str, Any]:

@@ -29,6 +29,7 @@ THERMAL_STEPS = {
 }
 MODE_SUPERPOSITION_STEPS = frozenset({"Modal Dynamic", "Steady-State Dynamics", "Complex Frequency"})
 _INCREMENTED_STEPS = STATIC_STEPS | THERMAL_STEPS.keys() | {"Dynamic", "Modal Dynamic"}
+LARGE_DEFLECTION_STEPS = _INCREMENTED_STEPS - {"Heat Transfer", "Modal Dynamic"}  # Those that take NLGEOM.
 
 
 @dataclass
@@ -197,13 +198,16 @@ def _outputs(step: Step) -> list[str]:
     return lines
 
 
-def step_cards(step: Step, *, release: bool = False) -> list[str]:
-    """One step, from ``*STEP`` to ``*END STEP``. *release* removes the boundary conditions of the steps before."""
+def step_cards(step: Step, *, release: bool = False, straighten: bool = False) -> list[str]:
+    """One step, from ``*STEP`` to ``*END STEP``.
+
+    *release* removes the boundary conditions of the steps before, *straighten* turns off their large deflection.
+    """
     header = "*STEP"
     if step.perturbation:
         header += ", PERTURBATION"
-    elif step.nlgeom and step.step_type in _INCREMENTED_STEPS - {"Heat Transfer", "Modal Dynamic"}:
-        header += ", NLGEOM"
+    elif step.step_type in LARGE_DEFLECTION_STEPS:
+        header += ", NLGEOM" if step.nlgeom else ", NLGEOM=NO" if straighten else ""
     if step.step_type in _INCREMENTED_STEPS:
         header += f", INC={max(1, step.max_increments)}"
     return [header, *_procedure(step), *_conditions(step, release), *_outputs(step), "*END STEP"]
@@ -247,12 +251,16 @@ def all_step_cards(steps: list[Step]) -> list[str]:
 
     CalculiX 2.23 loses the held rotations of shells and beams, or never ends, once
     ``*BOUNDARY, OP=NEW`` removed them. Only a step that releases something gets that card.
+    NLGEOM stays on in all later steps until one turns it off.
     """
     lines: list[str] = []
     held: set[tuple[str, ...]] = set()
+    large_deflection = False
     for step in _with_mode_shapes(steps):
         holds = _held_directions(step)
         release = step.reset_loads and not held <= holds
-        lines.extend(step_cards(step, release=release))
+        lines.extend(step_cards(step, release=release, straighten=large_deflection))
         held = holds if release else held | holds
+        if step.step_type in LARGE_DEFLECTION_STEPS:
+            large_deflection = step.nlgeom
     return lines

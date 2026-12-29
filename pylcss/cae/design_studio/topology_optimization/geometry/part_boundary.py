@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from copy import copy
 from typing import Any
 
 import numpy as np
@@ -40,6 +41,7 @@ class PartBoundary:
     def __init__(self, part: Any, layers: Iterable[Any] = ()) -> None:
         low, high = mesh_bounds(part)
         self.tolerance = FACE_TOLERANCE * float(np.max(high - low))
+        self.shape = part
         self.part = self._solid(part, "The part")
         self.layers = [self._solid(layer, "A non-design region") for layer in layers]
 
@@ -47,8 +49,21 @@ class PartBoundary:
         # The bodies of an assembly may overlap.
         bodies = shape.Solids() if hasattr(shape, "Solids") else [shape]
         meshes = [geometry_triangle_mesh(body, self.tolerance) for body in bodies]
+        # As an original, its triangles can still be told from others after a Boolean operation.
         return Manifold.batch_boolean(
-            [solid_from_mesh(mesh.vertices, mesh.faces, name) for mesh in meshes], OpType.Add)
+            [solid_from_mesh(mesh.vertices, mesh.faces, name) for mesh in meshes], OpType.Add).as_original()
+
+    def with_part(self, part: Any) -> PartBoundary:
+        """The same layers in another *part* of about the same size."""
+        boundary = copy(self)
+        boundary.shape, boundary.part = part, self._solid(part, "The part")
+        return boundary
+
+    def without_layers(self) -> PartBoundary:
+        """The same part for a design that contains the layers already."""
+        boundary = copy(self)
+        boundary.layers = []
+        return boundary
 
     def kept(self) -> Manifold:
         """The non-design layers inside the part."""
@@ -57,6 +72,12 @@ class PartBoundary:
     def restore(self, solid: Manifold) -> Manifold:
         """Add the layers to *solid*, and cut it with the part."""
         return Manifold.batch_boolean([solid, *self.layers], OpType.Add) ^ self.part
+
+    def cad_triangles(self, solid: Manifold) -> np.ndarray:
+        """Marks the triangles of a restored *solid* that lie on the part or on its layers."""
+        mesh = solid.to_mesh64()
+        from_cad = np.isin(mesh.run_original_id, [shape.original_id() for shape in (self.part, *self.layers)])
+        return np.repeat(from_cad, np.diff(np.asarray(mesh.run_index, dtype=np.int64)) // 3)
 
     def is_material(self, solid: Manifold) -> bool:
         """Whether *solid* lies in the part."""

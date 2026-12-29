@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -21,6 +22,7 @@ from pylcss.cae.solver_backends.calculix_supports import (
     hold_in_local_axes,
     is_elastic_support,
     node_local_basis_matrices,
+    support_node_areas,
 )
 from pylcss.cae.solver_backends.selection import dict_geometries
 
@@ -28,6 +30,7 @@ from pylcss.cae.solver_backends.selection import dict_geometries
 _SECTION_DIRECTIONS = {
     "fixed": (0, 1, 2, 3, 4, 5), "symmetry x": (0, 4, 5), "symmetry y": (1, 3, 5), "symmetry z": (2, 3, 4),
 }
+_GAP_TENSION = 1e-3  # N that all open gaps of a compression-only support carry together.
 
 
 def support_kind(support: dict[str, Any]) -> str:
@@ -55,6 +58,9 @@ class SupportCards:
         self.bound_nodes: set[int] = set()  # Numbers of the nodes with a *BOUNDARY.
         self.reaction_sets: list[str] = []  # Node sets on shells and beams whose forces go to the .dat file.
         self.submodel_specs: list[dict[str, Any]] = []
+        # Results of a global model, by the name that they get in the run folder.
+        self.work_files: dict[str, Path] = {}
+        self.gap_nodes: list[np.ndarray] = []  # Nodes with a gap element, for each compression-only support.
         self.heat_nodes: dict[str, np.ndarray] = {}  # Nodes with a fixed temperature, by the card name of the support.
 
     def write(self, supports: list[dict[str, Any]], settings: Any) -> None:
@@ -106,27 +112,52 @@ class SupportCards:
         self.bound_nodes.update(nodes.tolist())
         source = str(support.get("submodel_global_frd") or settings.get_property("submodel_global_frd") or "").strip()
         step = int(support.get("submodel_step") or settings.get_property("submodel_step") or 1)
-        if source:
-            self.submodel_specs.append({"type": "NODE", "global_frd": source, "nset": name})
+        self.submodel_specs.append(
+            {"type": "NODE", "global_frd": self._global_results(source, settings, fragment.label), "nset": name})
         fragment.submodel_bcs.append({"nset": name, "global_step": step, "dof_start": 1, "dof_end": 3})
+
+    def _global_results(self, source: str, settings: Any, label: str) -> str:
+        """The name in the run folder of the result file *source*.
+
+        CalculiX drops the blanks of a path, even between quotes, and cuts a long one.
+        """
+        from pylcss.cae.studies.geometry import resolve_data_path
+
+        if not source:
+            raise SolverBackendError(f"{label}: choose the FRD file with the results of the global model.")
+        path = resolve_data_path(source, getattr(settings, "_project_dir", None))
+        if path is None:
+            raise SolverBackendError(f"{label}: the FRD file of the global model does not exist: {source}")
+        for name, known in self.work_files.items():
+            if known == path:
+                return name
+        name = f"pylcss_global_{len(self.work_files) + 1}.frd"
+        self.work_files[name] = path
+        return name
 
     def _gaps(
         self, number: int, support: dict[str, Any], fragment: StepFragment, part: DeckPart, nodes: np.ndarray,
     ) -> None:
         # Each node is held against moving along its own outward surface normal, so a curved
-        # face (a bore, a dome) is supported as well as a flat one.
-        model = self._model
-        local, normals = compression_only_normals(
-            part.mesh, nodes - part.node_start, dict_geometries(support), fragment.label, model.warnings)
+        # face (a bore, a dome) is supported as well as a flat one. The stiffness is per area, so
+        # the mesh does not change it, and an even pressure on the support gives an even stress.
+        model, geometries = self._model, dict_geometries(support)
+        surface, normals = compression_only_normals(
+            part.mesh, nodes - part.node_start, geometries, fragment.label, model.warnings)
+        held, areas = support_node_areas(part.mesh, nodes - part.node_start, geometries, fragment.label)
+        has_normal = np.isin(held, surface - 1)
+        held, areas = held[has_normal], areas[has_normal]
+        self.gap_nodes.append(held + part.node_start + 1)
         lines, boundaries, model.next_element, model.next_node = emit_gap_elements(
-            (local + part.node_start).tolist(),
-            normals,
+            (held + part.node_start + 1).tolist(),
+            normals[np.searchsorted(surface - 1, held)],
             elset=f"GAP_{number}",
             element_start=model.next_element,
             node_start=model.next_node,
+            stiffness=float(support.get("gap_spring_stiffness", 1e7) or 1e7) * areas,
+            tension=_GAP_TENSION * areas / areas.sum(),
             clearance=float(support.get("gap_clearance", 0.0) or 0.0),
-            spring_stiffness=float(support.get("gap_spring_stiffness", 1e7) or 1e7),
-            coords=part.points[local - 1],
+            coords=part.points[held],
         )
         model.lines.extend(lines)
         fragment.boundary_lines.extend(boundaries)
