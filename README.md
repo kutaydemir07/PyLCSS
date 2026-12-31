@@ -5,32 +5,16 @@ Licensed under the PolyForm Shield License 1.0.0. See LICENSE.
 
 # PyLCSS 4.0.0
 
-PyLCSS (Low-Code System Solutions) is a desktop program for engineering design,
-simulation and optimization. It has two parts, CAE and MDAO, which you can
-install together or separately. Both work on the same project.
+PyLCSS (Low-Code System Solutions) is a desktop application for CAE simulation
+and multidisciplinary design optimization (MDAO). CAE and MDAO share the same
+project format and can be installed together or separately.
 
-**CAE** builds or imports parts and runs structural, thermal, modal, crash and
-flow (CFD) analyses with CalculiX, OpenCourant and OpenFOAM. It also optimizes
-shape, size and topology, and generates lattices for additive manufacturing.
-**Generative design** compares materials and manufacturing methods for a common
-set of loads. Minimize mass under stress and displacement limits or maximize
-stiffness at specified masses. CalculiX checks the CAD body of every design. The
-results show which load case governs each limit.
-
-**MDAO** connects design variables and functions into a system model drawn as a
-block diagram. With that model it computes solution spaces, runs single- and
-multi-objective optimization, analyzes the sensitivity to each variable and
-trains surrogate models. A CAE study can be one of the functions.
-
-## Generative design
-
-Select **CAE** and **CalculiX** in setup. If CalculiX is already installed,
-set its path under **Solver programs**. Open the [bell crank](data/cad_environment/generative_design/03_bell_crank.study)
-to compare a free-form design, a milled part and a profile cut from plate.
-In **Results**, select two to four designs with Ctrl and click **Compare**.
-Check the peak stresses and refine the FEA mesh before using a design.
-The [guide](pylcss/user_interface/help/pages/generative_design.html) covers
-the assumptions, load cases and other examples.
+- **CAE:** CAD modeling/import (native and FreeCAD), structural, thermal,
+  modal, crash, and CFD analysis via CalculiX, OpenCourant, and OpenFOAM, plus
+  generative design and shape, size, topology, and lattice optimization.
+- **MDAO:** block-diagram system modeling, solution spaces, sensitivity
+  analysis, surrogate modeling, and single/multi-objective optimization (with
+  CAE studies usable as model functions).
 
 ## Installation
 
