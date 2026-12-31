@@ -18,6 +18,8 @@ from pylcss.cae.studies.settings import SettingsBlock
 from pylcss.cae.studies.shell_mesh import element_count
 from pylcss.cae.studies.solvers import THERMAL_ANALYSES
 from pylcss.cae.user_interface.cad.result_presentation import fea_result
+from pylcss.cae.user_interface.flow.tables import flow_setup_blocks
+from pylcss.cae.user_interface.generative.layout import criteria_layout
 from pylcss.cae.user_interface.lattice.infill_layout import infill_layout
 from pylcss.cae.user_interface.lattice.optimization_form import cell_layout
 from pylcss.cae.user_interface.entities import entity_count, entity_name, entity_plural
@@ -195,10 +197,29 @@ def _parameters(geometry: GeometrySettings) -> list[tuple[str, str]]:
             if sign and geometry.uses_parameter(name.strip())]
 
 
-def _part_blocks(study: Any) -> list[Facts | Table]:
+def _body_blocks(study: Any, material: Mapping[str, Any] | None) -> list[Facts | Table]:
+    """The bodies of a generative study with their roles, and the material of the reported design."""
+    blocks: list[Facts | Table] = [Table(tr("Bodies"), [tr("Body"), tr("Role"), tr("Geometry")], [
+        [tr_name(part.name), shown_value(part.role), geometry_text(study, part.geometry)] for part in study.parts])]
+    blocks += [Facts(tr("Parameters of {name}", name=tr_name(part.name)), values)
+               for part in study.parts if (values := _parameters(part.geometry))]
+    if material:
+        rows = [(tr("Material"), shown_value(material["name"])),
+                (tr("Young's modulus (MPa)"), number_text(material["E"])),
+                (tr("Poisson's ratio"), number_text(material["nu"])),
+                (tr("Density (kg/m³)"), number_text(material["rho"] * 1e12))]
+        if material.get("yield_strength"):
+            rows.append((tr("Yield strength (MPa)"), number_text(material["yield_strength"])))
+        blocks.append(Facts(tr("Material"), rows))
+    return blocks
+
+
+def _part_blocks(study: Any, design_material=None) -> list[Facts | Table]:
     parts = list(study.parts)
     if not parts:
         return []
+    if study.kind == "generative":
+        return _body_blocks(study, design_material)
     sections = [layouts.section_of(study, part) for part in parts] if study.uses_mesh else []
     titles = list(dict.fromkeys(section[0] for section in sections if section))
     headers = [tr("Part"), tr("Geometry"), *([tr("Material")] if study.uses_material else []),
@@ -313,7 +334,7 @@ def _condition_blocks(study: Any) -> list[Facts | Table]:
                 row.append(tr("All") if len(names) == len(cases) else "\n".join(names) or tr("None"))
         blocks.append(Table(tr("Loads"), headers, rows))
     if len(cases) > 1:
-        weighted = study.kind == "topopt"
+        weighted = study.kind in {"topopt", "generative"}
         blocks.append(Table(tr("Load cases"), [tr("Load case"), tr("Loads"), *([tr("Weight")] if weighted else [])], [
             [tr_name(case.name), listed(tr_message(case.load_text(name)) for name in case.loads) or "—",
              *([number_text(case.weight)] if weighted else [])] for case in cases]))
@@ -329,7 +350,8 @@ def _condition_blocks(study: Any) -> list[Facts | Table]:
 # -- solver -------------------------------------------------------------------
 
 def _topology_layout(study: Any) -> list[Field]:
-    kind, *others = [field for section in topology_layout(study) for field in section.fields]
+    kind, *others = [field for section in topology_layout(study)
+                     if section.visible is None or section.visible(study.solver) for field in section.fields]
     return [kind, *(cell_layout() if not is_solid(study.solver) else []), *others]
 
 
@@ -378,9 +400,12 @@ def _solver_blocks(study: Any) -> list[Facts | Table]:
         blocks = [Facts(tr("Optimization settings"), setting_rows(solver, layouts.shape_opt_solver_layout(study)))]
     elif kind == "topopt":
         blocks = [Facts(tr("Optimization settings"), setting_rows(solver, _topology_layout(study)))]
+    elif kind == "generative":
+        blocks = [Facts(tr("Design criteria"), setting_rows(solver, [
+            field for section in criteria_layout(study) for field in section.fields]))]
     else:
         blocks = [Facts(tr("Lattice settings"), setting_rows(solver, infill_layout()))]
-    if kind in {"topopt", "lattice"} and solver.get_property("non_design_enabled"):
+    if kind in {"topopt", "generative", "lattice"} and solver.get_property("non_design_enabled"):
         regions = read_non_design_regions(solver.get_property("non_design_regions") or "[]")
         blocks += _table_of(tr("Non-design regions"), [tr("Region"), tr("Layer thickness"), tr("Faces")], (
             [tr_name(region.get("name") or f"Region {index}"), number_text(region["thickness_mm"], "mm"),
@@ -399,5 +424,7 @@ def setup_blocks(study: Any, payload: Mapping[str, Any]) -> list[Facts | Table]:
     """Parts, materials, mesh, supports, loads and solver settings of *study*."""
     if study is None:
         return []
+    if study.kind == "cfd":
+        return flow_setup_blocks(study)
     mesh = _mesh_facts(study, payload)
-    return [*_part_blocks(study), *([mesh] if mesh else []), *_condition_blocks(study), *_solver_blocks(study)]
+    return [*_part_blocks(study, payload.get("design_material")), *([mesh] if mesh else []), *_condition_blocks(study), *_solver_blocks(study)]

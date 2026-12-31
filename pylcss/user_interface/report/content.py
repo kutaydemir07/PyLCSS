@@ -69,6 +69,11 @@ class ColorScale:
     colors: Sequence[str]
     labels: Sequence[str]
     above: str = ""  # color of the values above the scale
+    above_label: str = ""  # beside that color, such as "max 1900"
+    mark: float | None = None  # where an arrow points at the scale, from 0 at its lower end to 1
+    note: str = ""  # below the scale: what the arrow stands for
+    below: str = ""  # color of the values below the scale
+    below_label: str = ""
 
 
 @dataclass(frozen=True)

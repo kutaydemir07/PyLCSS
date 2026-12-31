@@ -153,3 +153,20 @@ class MaterialFraction(pym.Module):
 
     def _sensitivity(self, derivative: object) -> list[np.ndarray]:
         return [float(np.asarray(derivative, dtype=float).reshape(-1)[0]) * self.weights]
+
+
+class VolumeLimit(pym.Module):
+    """``10 (fraction / limit - 1)``, which is at most zero. The limit can change during the run.
+
+    The factor gives the constraint about the size of the goal.
+    """
+
+    def __init__(self, limit: float) -> None:
+        super().__init__()
+        self.limit = float(limit)
+
+    def __call__(self, fraction: object) -> float:
+        return 10.0 * (float(np.asarray(fraction, dtype=float).reshape(-1)[0]) / self.limit - 1.0)
+
+    def _sensitivity(self, derivative: object) -> list[float]:
+        return [float(np.asarray(derivative, dtype=float).reshape(-1)[0]) * 10.0 / self.limit]

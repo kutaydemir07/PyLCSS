@@ -9,7 +9,7 @@ import vtk
 from vtk.util.numpy_support import numpy_to_vtk
 
 from ...design_studio.topology_optimization.geometry.cad_tessellation import cad_body, display_mesh_of, edge_points
-from .vtk_mesh import build_surface_polydata, line_polydata, point_polydata, surface_with_normals
+from .vtk_mesh import build_surface_polydata, face_borders, line_polydata, point_polydata, surface_with_normals
 
 __all__ = ["CadRenderingMixin"]
 
@@ -20,17 +20,19 @@ class CadRenderingMixin:
         if shape is None:
             return
         self.clear()
-        self._draw_shape(shape, shows_edges=self._show_edges)
+        self._draw_shape(shape)
 
-    def _draw_shape(self, shape, *, shows_edges, smooth_across_faces=False, display_mesh=None):
+    def _draw_shape(self, shape, *, smooth_across_faces=False, display_mesh=None):
         """Add the shape to the empty view."""
-        body = cad_body(shape)
+        body, borders, shows_edges = cad_body(shape), None, self._show_edges
         if body.Faces():
-            self._draw_faces(display_mesh or display_mesh_of(shape), body.Faces(), smooth_across_faces)
+            mesh = display_mesh or display_mesh_of(shape)
+            self._draw_faces(mesh, body.Faces(), smooth_across_faces)
+            borders = face_borders(mesh["vertices"], mesh["faces"])
         else:
             self._draw_curves(shape, body)
             shows_edges = False
-        self._add_edges(body.Edges(), shows_edges)
+        self._add_edges(body.Edges(), shows_edges, borders)
         self._add_vertices(body.Vertices())
         self._show_drawn_model()
         self._refresh_render_quality()
@@ -60,6 +62,9 @@ class CadRenderingMixin:
             surface = surface_with_normals(surface, 30.0, outward=False)
         mapper = vtk.vtkPolyDataMapper()
         mapper.SetInputData(surface)
+        # The faces are drawn a little farther away, or they would cover parts of their edges.
+        mapper.SetResolveCoincidentTopologyToPolygonOffset()
+        mapper.SetRelativeCoincidentTopologyPolygonOffsetParameters(2.0, 2.0)
         self.apply_cad_material(self._add_model(mapper))
         if self._section_enabled:
             self._update_section_cut()
@@ -83,17 +88,21 @@ class CadRenderingMixin:
             camera.SetFocalPoint(0, 0, 0)
             camera.SetViewUp(0, 1, 0)
 
-    def _add_edges(self, edges, visible):
-        """Add the edges as lines. A click finds an edge along the points in ``_edge_pd_list``."""
+    def _add_edges(self, edges, visible, borders=None):
+        """Add the edges as lines. A click finds an edge along the points in ``_edge_pd_list``.
+
+        The drawn lines are the *borders* of the triangles, if there are any. Other points of an edge can
+        lie below the triangles, and parts of the line would not show.
+        """
         if not edges:
             return
         self._all_occ_edges = edges
         curves = [edge_points(edge) for edge in edges]
         self._edge_pd_list = [_joined_lines([points]) for points in curves]
-        self._edge_actor = self._add_overlay(_joined_lines(curves), visible)
+        self._edge_actor = self._add_overlay(_joined_lines(curves) if borders is None else borders, visible)
         look = self._edge_actor.GetProperty()
         look.SetColor(0.12, 0.12, 0.12)
-        look.SetLineWidth(1.5)
+        look.SetLineWidth(1.5 * self._pixel_ratio())
 
     def _add_vertices(self, vertices):
         """Add the vertices as points with the same numbers, shown only while they are picked."""

@@ -263,6 +263,18 @@ def _views(viewer: Any, payload: Mapping[str, Any], frames: Sequence[Any],
             deformed = "" if mode_shape else _deformation_text(getattr(viewer, "_shown_deformation_scale", None))
             figures.append(Figure(title, png, dotted(*captions, deformed), scale))
 
+    if payload.get("type") == "cfd":
+        scene = viewer.flow_scene()
+        if scene is None or not scene.is_result:
+            return []
+        before = scene.view.values()
+        try:
+            for title, caption, settings in scene.pictures():
+                take(lambda settings=settings: scene.apply({**before, **settings}), title, caption)
+        finally:
+            scene.apply(before)
+        return figures
+
     if payload.get("type") == "crash" and frames:
         viewer.player.pause()
         field = str((getattr(viewer, "_crash_base_data", None) or {}).get("visualization_mode") or "Von Mises Stress")
@@ -342,6 +354,13 @@ def _build_viridis_like_lut(lo: float, hi: float) -> Any:
     lut.SetRange(lo, hi)
     lut.Build()
     return lut
+
+
+def _whole_range(values: Any) -> tuple[float, float] | None:
+    """The lowest and the highest value, also of the nodes inside, which a surface does not have."""
+    known = np.asarray(values, dtype=float)
+    known = known[np.isfinite(known)]
+    return (float(known.min()), float(known.max())) if known.size else None
 
 
 def _draw_surface(polydata: Any, *, scalar_title: str = "", scalar_range: tuple[float, float] | None = None,
@@ -580,7 +599,7 @@ def _draw_views(payload: Mapping[str, Any], add: Callable[..., None]) -> None:
             scale = _auto_disp_scale(check["mesh"], check.get("displacement"))
             add(tr("Verification FEA: von Mises stress"), _skfem_mesh_to_surface_polydata(
                 check["mesh"], scalars=check["stress"], displacement=check.get("displacement"), disp_scale=scale,
-            ), _deformation_text(scale), scalar_title=stress_title)
+            ), _deformation_text(scale), scalar_title=stress_title, scalar_range=_whole_range(check["stress"]))
         return
     if mesh is None:
         return
@@ -641,7 +660,7 @@ def _draw_views(payload: Mapping[str, Any], add: Callable[..., None]) -> None:
         if values is not None:
             add(title, _skfem_mesh_to_surface_polydata(
                 mesh, scalars=values, displacement=displacement, disp_scale=scale,
-            ), drawn if displacement is not None else "", scalar_title=legend)
+            ), drawn if displacement is not None else "", scalar_title=legend, scalar_range=_whole_range(values))
     if payload.get("shape_change_mm") is not None:
         add(tr("Shape change"), _skfem_mesh_to_surface_polydata(mesh, scalars=payload["shape_change_mm"]),
-            scalar_title=tr("Shape change (mm)"))
+            scalar_title=tr("Shape change (mm)"), scalar_range=_whole_range(payload["shape_change_mm"]))

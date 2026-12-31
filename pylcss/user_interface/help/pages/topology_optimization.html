@@ -15,7 +15,7 @@
 <p><b>Stop</b> ends the optimization and keeps the last design. Click it again to discard that design.</p>
 <ul>
 <li><b>Export</b> and then <b>Geometry&hellip;</b> saves the shape. The recovered surface can be saved as STL right away.</li>
-<li><b>Build CAD</b> converts the surface into a CAD body with smooth faces for STEP.</li>
+<li>A CAD body with smooth faces for STEP is built automatically in the background once the optimization finishes.</li>
 <li><b>Verify with FEA</b> meshes the CAD body and solves it in CalculiX. At a rigid support and at a sharp inner edge, the stress grows with every finer mesh. If the maximum is there, PyLCSS compares the stress away from the supports, or the stress that 99.9% of the volume does not exceed, with the limit.</li>
 </ul>
 <p>The optimization uses an interpolated material and a mesh with stepped surfaces, so its stresses are estimates. Use the results of the verification to assess the design.</p>
@@ -33,7 +33,7 @@
 <tr><td></td><td>K. Svanberg, <a href="https://doi.org/10.1137/S1052623499362822">A Class of Globally Convergent Optimization Methods Based on Conservative Convex Separable Approximations</a>, SIAM Journal on Optimization 12 (2002), 555&ndash;573</td></tr>
 <tr><td>Solver</td><td>O. Amir, N. Aage and B. S. Lazarov, <a href="https://doi.org/10.1007/s00158-013-1015-5">On multigrid-CG for efficient topology optimization</a>, Structural and Multidisciplinary Optimization 49 (2014), 815&ndash;829</td></tr>
 <tr><td></td><td>M. Kronbichler and K. Kormann, <a href="https://doi.org/10.1016/j.compfluid.2012.04.012">A generic interface for parallel cell-based finite element operator application</a>, Computers &amp; Fluids 63 (2012), 135&ndash;147</td></tr>
-<tr><td>Build CAD</td><td>G. M. Nielson, <a href="https://doi.org/10.1109/VISUAL.2004.28">Dual marching cubes</a>, IEEE Visualization (2004), 489&ndash;496</td></tr>
+<tr><td>CAD body</td><td>G. M. Nielson, <a href="https://doi.org/10.1109/VISUAL.2004.28">Dual marching cubes</a>, IEEE Visualization (2004), 489&ndash;496</td></tr>
 <tr><td></td><td>D. Eppstein, M. T. Goodrich, E. Kim and R. Tamstorf, <a href="https://doi.org/10.1111/j.1467-8659.2008.01288.x">Motorcycle Graphs: Canonical Quad Mesh Partitioning</a>, Computer Graphics Forum 27 (2008), 1477&ndash;1486</td></tr>
 <tr><td></td><td>C. Loop and S. Schaefer, <a href="https://doi.org/10.1145/1330511.1330519">Approximating Catmull-Clark subdivision surfaces with bicubic patches</a>, ACM Transactions on Graphics 27 (2008), 1&ndash;11</td></tr>
 <tr><td></td><td>O. Gourmel, L. Barthe, M.-P. Cani, B. Wyvill, A. Bernhardt, M. Paulin and H. Grasberger, <a href="https://doi.org/10.1145/2451236.2451238">A gradient-based implicit blend</a>, ACM Transactions on Graphics 32 (2013), 1&ndash;12</td></tr>

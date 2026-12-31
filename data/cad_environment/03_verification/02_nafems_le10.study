@@ -127,8 +127,8 @@
     ],
     "sources": [
       {
-        "name": "NAFEMS LE10, test definition and results",
-        "url": "https://www.seamplex.com/fino/cases/012-nafems-le10"
+        "name": "The Standard NAFEMS Benchmarks (1990)",
+        "url": "https://www.nafems.org/publications/resource_center/p18/"
       }
     ]
   }

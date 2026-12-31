@@ -19,6 +19,7 @@ from .problem import MMA_FAMILY, TopologyOptVoxelProblem
 from .projection import grey_fraction, volume_preserving_eta
 from .pymoto_runtime import import_pymoto
 from .results import TopologyOptVoxelResult
+from .size_control import SizeControl, least_volume, voxels_with_conditions
 from .stopping import MAXIMUM_GREY_FRACTION, ConvergenceTest, ProjectionSchedule
 
 # Called after every iteration with its number, the result so far, the smooth densities before the
@@ -58,6 +59,7 @@ class TopologyOptVoxelSolver:
         self.problem = problem
         self.stop_callback = stop_callback
         self.stop_requested = False
+        self._continue: Callable[[IterationCallback | None], TopologyOptVoxelResult] | None = None
         # The report of a stopped design still needs its solves.
         self._reporting = False
 
@@ -75,6 +77,41 @@ class TopologyOptVoxelSolver:
         with kernel_threads():
             return self._run(callback)
 
+    def set_volume(self, share: float, callback: IterationCallback | None = None) -> TopologyOptVoxelResult:
+        """Go on from the last design to this *share* of the part, and return the new one.
+
+        For the lightest design. An analysis of the finished shape can ask for more material than the voxels, or less.
+        """
+        if self._continue is None or self._control is None:
+            raise RuntimeError("Only a finished run for the lightest design can go on.")
+        self._control.target = min(1.0, max(share, self._least_volume))
+        return self._go_on(callback)
+
+    def add_volume(self, share: float, callback: IterationCallback | None = None) -> TopologyOptVoxelResult:
+        """Go on from the last design with this much more material, as a share of the part, and return the new one.
+
+        For the stiffest design of a given mass. The finished shape can be a little heavier than the voxels.
+        """
+        if self._continue is None or self._control is not None:
+            raise RuntimeError("Only a finished run for a given mass can go on.")
+        self._volume.limit = min(1.0, max(self._volume.limit + share, self._least_volume))
+        return self._go_on(callback)
+
+    def _go_on(self, callback: IterationCallback | None) -> TopologyOptVoxelResult:
+        self._reporting = False
+        with kernel_threads():
+            return self._continue(callback)
+
+    @property
+    def volume_limit(self) -> float:
+        """Current fraction of active and prescribed voxels after mass corrections."""
+        return self._volume.limit
+
+    @property
+    def least_volume(self) -> float:
+        """Share of the part that no design can go below."""
+        return self._least_volume
+
     def _run(self, callback: IterationCallback | None) -> TopologyOptVoxelResult:
         from .design_update import make_design_update
         from ..manufacturing.cell_material import lattice_law
@@ -87,16 +124,29 @@ class TopologyOptVoxelSolver:
         region = design_region(domain, problem)
         fixed = supported_dofs(domain, problem.bc)
         cases = structural_cases(domain, problem, fixed)
+        self.with_conditions = np.any(voxels_with_conditions(domain, cases, fixed), axis=0)
         optimizer = choose_optimizer(problem, gravity=any(c.gravity is not None for c in cases))
         law = lattice_law(problem.lattice_family, problem.nu, problem.lattice_min_density,
                           problem.lattice_max_density) if problem.is_lattice else None
         net = build_network(problem, domain, region, cases, fixed, law=law, cancel=self._cancelled)
         net.network.response()
 
-        run = _Run(problem, domain, region, net, optimizer)
-        self._iterate(run, make_design_update(optimizer, problem, region, net), callback)
-        self._reporting = True
-        run.describe(cases)
+        control = None if problem.limits is None else SizeControl(
+            problem.limits, problem, domain, region, net, cases, fixed)
+        run = _Run(problem, domain, region, net, optimizer, control)
+        update_design = make_design_update(optimizer, problem, region, net)
+        schedule = ProjectionSchedule(problem)
+
+        def optimize(progress: IterationCallback | None) -> TopologyOptVoxelResult:
+            self._iterate(run, update_design, schedule, progress)
+            self._reporting = True
+            run.describe(cases)
+            return run.result
+
+        optimize(callback)
+        if not problem.is_lattice:
+            self._control, self._continue = control, optimize
+            self._volume, self._least_volume = net.volume_module, least_volume(net)
         if problem.is_lattice:
             run.describe_lattice(law, cases)
         run.result.performance = {
@@ -107,13 +157,17 @@ class TopologyOptVoxelSolver:
         }
         return run.result
 
-    def _iterate(self, run: _Run, update_design: Callable[[], None],
+    def _iterate(self, run: _Run, update_design: Callable[[], None], schedule: ProjectionSchedule,
                  callback: IterationCallback | None) -> None:
-        problem, result = self.problem, run.result
-        schedule, convergence = ProjectionSchedule(problem), ConvergenceTest(problem)
+        problem, result, control = self.problem, run.result, run.control
+        convergence = ConvergenceTest(problem)
+        result.converged = False
         # A stop can interrupt a solve half way. The result is then the last complete iteration.
         accepted = None
-        for iteration in range(1, problem.max_iter + 1):
+        # The lightest complete design that keeps its limits, for a search that does not end
+        lightest, smallest = None, 0.0
+        first = result.n_iter + 1
+        for iteration in range(first, first + problem.max_iter):
             if self.stop_requested:
                 break
             previous = [signal.state.copy() for signal in run.net.variables]
@@ -134,13 +188,26 @@ class TopologyOptVoxelSolver:
             if callback is not None:
                 callback(iteration, result, run.grid(run.net.smooth.state), run.retained_share())
             if convergence.update(
-                iteration, result.objective_history[-1], change,
-                iterations_at_level=iteration - schedule.last_step if schedule.complete else 0,
-                acceptable=run.acceptable(),
+                result.objective_history[-1], change,
+                final_level=schedule.complete, acceptable=run.acceptable(),
             ):
                 result.converged = True
                 result.message = f"Converged in {iteration} iterations"
                 return
+            if control is None or not schedule.complete:
+                continue
+            if control.target is None:
+                if control.connected and control.use <= 1.02 and (lightest is None or run.volume_fraction() < smallest):
+                    lightest, smallest = accepted, run.volume_fraction()
+                if control.impossible():
+                    result.message = "The full design space does not keep the limits"
+                    return
+                if lightest is not None and control.exhausted():
+                    run.restore(lightest)
+                    result.converged = True
+                    result.message = f"Converged in {iteration} iterations"
+                    return
+            control.adjust()
         if self.stop_requested:
             result.stopped = True
             result.message = f"Stopped by user after {result.n_iter} iterations"
@@ -148,6 +215,8 @@ class TopologyOptVoxelSolver:
                 run.restore(accepted)
             return
         result.message = f"Maximum iterations ({problem.max_iter}) reached"
+        if lightest is not None:
+            run.restore(lightest)
         grey = grey_fraction(run.net.projected.state, run.region)
         if grey > MAXIMUM_GREY_FRACTION:
             result.message += f"; {grey:.0%} of the design space is still at intermediate density"
@@ -157,8 +226,8 @@ class _Run:
     """The present design of a run and its history."""
 
     def __init__(self, problem: TopologyOptVoxelProblem, domain: Any, region: DesignRegion,
-                 net: Any, optimizer: str) -> None:
-        self.problem, self.region, self.net = problem, region, net
+                 net: Any, optimizer: str, control: SizeControl | None = None) -> None:
+        self.problem, self.region, self.net, self.control = problem, region, net, control
         self.elements = domain.elements
         self.result = TopologyOptVoxelResult(
             density=self.material_grid(),
@@ -204,7 +273,25 @@ class _Run:
         if net.stress_squared is not None:
             squared = float(np.asarray(net.stress_squared.state).reshape(-1)[0])
             result.stress_history.append(float(np.sqrt(max(squared, 0.0))))
+        result.volume_history.append(self.volume_fraction())
+        if self.control is not None:
+            self.control.measure()
+            result.measured_stress_history.append(self.control.stress)
+            result.displacement_history.append(self.control.displacement)
         return change
+
+    def volume_fraction(self) -> float:
+        """The material as a share of the voxels of the part."""
+        return float(np.mean(self.net.material.state[self.region.part]))
+
+    def volume_reached(self) -> bool:
+        """Whether the design keeps the volume limit and uses all of it.
+
+        More material is always stiffer, so a compliance optimum is on the limit. A minimum mass has no
+        volume to reach.
+        """
+        fraction, limit = self.volume_fraction(), self.net.volume_module.limit
+        return volume_within(fraction, limit) and (self.problem.minimizes_mass or fraction >= 0.99 * limit)
 
     def acceptable(self) -> bool:
         """Whether the present design meets the limits and could be an optimum."""
@@ -213,12 +300,9 @@ class _Run:
             allowed = problem.allowable_stress * (1.0 + max(problem.tol, 0.005))
             if self.result.stress_history[-1] > allowed:
                 return False
-        fraction = float(np.mean(self.net.material.state[region.part]))
-        limit = region.fraction_limit
-        if not volume_within(fraction, limit):
+        if not self.volume_reached():
             return False
-        # More material is always stiffer, so an optimum uses nearly all of it.
-        if not problem.minimizes_mass and fraction < limit - max(0.01, 0.03 * limit):
+        if self.control is not None and not self.control.settled():
             return False
         # A penalized design that stays mostly grey is a search that got stuck.
         return problem.penal <= 1.0 or (
@@ -230,6 +314,18 @@ class _Run:
             signal.state = state
         self.net.projection.beta = self.result.beta_history[-1]
         self.net.projection.eta = self.result.projection_eta_history[-1]
+        if self.control is not None:
+            # This can be an earlier design than the last one in the histories.
+            self.net.volume_module.limit = self.volume_fraction()
+            self.control.measure()
+            result = self.result
+            for history, value in (
+                    (result.compliance_history, float(self.net.compliance.state)),
+                    (result.objective_history, float(self.net.goal.state)),
+                    (result.volume_history, self.volume_fraction()),
+                    (result.measured_stress_history, self.control.stress),
+                    (result.displacement_history, self.control.displacement)):
+                history[-1] = value
 
     def describe(self, cases: list[Any]) -> None:
         """Write the fields and the load cases of the present design to the result."""

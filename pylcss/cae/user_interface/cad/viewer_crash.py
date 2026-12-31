@@ -15,11 +15,6 @@ from .result_fields import CRASH_FIELDS, available_result_fields
 
 __all__ = ["CrashPlaybackMixin"]
 
-# A few badly distorted elements reach many times the strain of the folds around them. The colors end
-# at this percentile of the nodes if the maximum lies far above it; the legend names what is higher.
-_TOP_PERCENTILE = 99.0
-_FAR_ABOVE = 1.3
-
 
 def _drawn_shift(frame: dict, scale: float) -> np.ndarray:
     """Displacement (nodes, 3) as it is drawn."""
@@ -33,7 +28,6 @@ class CrashPlaybackMixin:
         self._crash_frames: list[dict] = []
         self._crash_base_data: dict | None = None  # the result they belong to
         self._crash_scalar_range = (0.0, 1.0)
-        self._crash_goes_above = False
         self._crash_scene: CrashScene | None = None  # its rigid wall and spot welds
         self._motion_bounds: np.ndarray | None = None  # extent of all frames
 
@@ -135,17 +129,12 @@ class CrashPlaybackMixin:
 
     def _set_crash_colors(self, field: str) -> None:
         """One range of colors for all frames, so that a color means the same at every time."""
-        self._crash_goes_above = False
         values = [self._crash_field_for_frame(frame, field) for frame in self._crash_frames]
         values = [array for array in values if array is not None and np.size(array)]
         if not values:
             self._crash_scalar_range = (0.0, 1.0)
             return
         low, high = min(float(np.min(array)) for array in values), max(float(np.max(array)) for array in values)
-        if field not in ("Displacement", "Failed Elements"):
-            most = max(float(np.percentile(array, _TOP_PERCENTILE)) for array in values)
-            if high - low > _FAR_ABOVE * (most - low) > 0.0:
-                high, self._crash_goes_above = most, True
         self._crash_scalar_range = (low, high if high - low > 1e-10 else low + 1.0)
 
     def _render_crash_frame(self, index: int) -> None:
@@ -165,7 +154,6 @@ class CrashPlaybackMixin:
             "failed_cell": frame.get("failed_cell"),
             "visualization_mode": field,
             "_scalar_range": self._crash_scalar_range,
-            "_goes_above_range": self._crash_goes_above,  # in some frame, so the legend stays the same
             # The view was fitted to the whole motion and stays during the animation.
             "_reset_camera": False,
         })

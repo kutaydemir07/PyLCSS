@@ -1,0 +1,234 @@
+{
+  "format": "pylcss-study",
+  "version": 1,
+  "kind": "generative",
+  "name": "Jet engine bracket",
+  "description": "A bracket on a jet engine carries the engine while it is lifted. The original milled part weighs 2.03 kg. Find out how light it can be in titanium, with a free shape and milled from a block.",
+  "parts": [
+    {
+      "name": "Design space",
+      "geometry": {
+        "description": "Rectangular design envelope, 178 by 108 by 60 mm.",
+        "source": "CadQuery Script",
+        "code": "# The outer dimensions of the bracket in the challenge. Units: mm. The base is at z = 0.\nresult = cq.Workplane('XY', origin=(0, -2, 0)).box(178, 108, 60, centered=(True, True, False))\n",
+        "parameters": ""
+      },
+      "material": {
+        "name": "Material",
+        "settings": {
+          "preset": "Titanium Ti-6Al-4V",
+          "youngs_modulus": 113800.0,
+          "poissons_ratio": 0.34,
+          "density": 4.43e-09,
+          "yield_strength": 903.0,
+          "thermal_expansion": 8.9e-06,
+          "thermal_conductivity": 6.8,
+          "specific_heat": 560000000.0
+        }
+      },
+      "shell_section": {
+        "shell_thickness": 0.0
+      }
+    },
+    {
+      "name": "Bolt seats and lugs",
+      "geometry": {
+        "description": "Seats of the four bolts and two lugs for the pin.",
+        "source": "CadQuery Script",
+        "code": "# The interfaces of the challenge: four bolts and a pin of 19 mm. Units: mm.\nbolts = [(-74.0, -13.2), (-74.0, 38.9), (74.0, -17.7), (74.0, 20.4)]\nseats = cq.Workplane('XY').pushPoints(bolts).circle(11).circle(5.3).extrude(8)\nlugs = cq.Workplane('YZ', origin=(9.5, 0, 0)).center(-36.4, 44.7).circle(15).circle(9.525).extrude(9)\nlugs = lugs.union(lugs.mirror('YZ'))\nresult = seats.union(lugs)\nwalls = [f for f in result.faces().vals() if f.geomType() == 'CYLINDER']\nresult.newObject([f for f in walls if f.Center().z < 8 and f.BoundingBox().xlen < 10.7]).tag('bolts')\nbores = [f for f in walls if f.Center().z > 30 and f.BoundingBox().ylen < 19.1]\nresult.newObject(bores).tag('pin')\nresult.newObject([f for f in bores if f.Center().x > 0]).tag('lug_right')\nresult.newObject([f for f in bores if f.Center().x < 0]).tag('lug_left')\n",
+        "parameters": ""
+      },
+      "material": {
+        "name": "Material",
+        "settings": {}
+      },
+      "shell_section": {
+        "shell_thickness": 0.0
+      },
+      "role": "Preserved"
+    },
+    {
+      "name": "Pin, eye and bolts",
+      "geometry": {
+        "description": "Clearances for the lifting pin, hoist eye, mounting bolts and wrench.",
+        "source": "CadQuery Script",
+        "code": "# Space for the pin, the eye of the hoist between the lugs, the bolts and the wrench. Units: mm.\nbolts = [(-74.0, -13.2), (-74.0, 38.9), (74.0, -17.7), (74.0, 20.4)]\nresult = cq.Workplane('YZ').center(-36.4, 44.7).circle(9.525).extrude(40, both=True)\nresult = result.union(cq.Workplane('YZ').center(-36.4, 44.7).circle(20).extrude(9.5, both=True))\nresult = result.union(cq.Workplane('XY').pushPoints(bolts).circle(5.3).extrude(8))\nresult = result.union(cq.Workplane('XY', origin=(0, 0, 8)).pushPoints(bolts).circle(11).extrude(60))\n",
+        "parameters": ""
+      },
+      "material": {
+        "name": "Material",
+        "settings": {}
+      },
+      "shell_section": {
+        "shell_thickness": 0.0
+      },
+      "role": "Obstacle"
+    }
+  ],
+  "solver": {
+    "validation_yield_safety_factor": 1.0,
+    "methods": [
+      "Unrestricted",
+      "3-axis milling"
+    ],
+    "tool_directions": [
+      "+X",
+      "-X",
+      "+Y",
+      "-Y",
+      "+Z",
+      "-Z"
+    ],
+    "tool_length": 60.0
+  },
+  "supports": [
+    {
+      "name": "Bolt holes",
+      "settings": {},
+      "selection": {
+        "description": "Walls of the four bolt holes",
+        "part": "Bolt seats and lugs",
+        "selector_type": "Tag",
+        "tag": "bolts"
+      }
+    }
+  ],
+  "loads": [
+    {
+      "name": "Vertical 35.6 kN",
+      "settings": {
+        "description": "8,000 lbf straight up.",
+        "load_type": "Bearing Load",
+        "force_y": 0.0,
+        "force_z": 35586.0
+      },
+      "selection": {
+        "part": "Bolt seats and lugs",
+        "selector_type": "Tag",
+        "tag": "pin"
+      }
+    },
+    {
+      "name": "Horizontal 37.8 kN",
+      "settings": {
+        "description": "8,500 lbf along -Y.",
+        "load_type": "Bearing Load",
+        "force_y": -37810.0
+      },
+      "selection": {
+        "part": "Bolt seats and lugs",
+        "selector_type": "Tag",
+        "tag": "pin"
+      }
+    },
+    {
+      "name": "42° 42.3 kN",
+      "settings": {
+        "description": "9,500 lbf at 42° from vertical, toward -Y.",
+        "load_type": "Bearing Load",
+        "force_y": -28276.0,
+        "force_z": 31404.0
+      },
+      "selection": {
+        "part": "Bolt seats and lugs",
+        "selector_type": "Tag",
+        "tag": "pin"
+      }
+    },
+    {
+      "name": "Torsion, right lug",
+      "settings": {
+        "description": "Half of the pair of forces for 5,000 lbf·in about the vertical axis.",
+        "load_type": "Bearing Load",
+        "force_y": 20176.0
+      },
+      "selection": {
+        "part": "Bolt seats and lugs",
+        "selector_type": "Tag",
+        "tag": "lug_right"
+      }
+    },
+    {
+      "name": "Torsion, left lug",
+      "settings": {
+        "description": "The other half of the pair.",
+        "load_type": "Bearing Load",
+        "force_y": -20176.0
+      },
+      "selection": {
+        "part": "Bolt seats and lugs",
+        "selector_type": "Tag",
+        "tag": "lug_left"
+      }
+    }
+  ],
+  "load_cases": [
+    {
+      "name": "Vertical",
+      "loads": [
+        "Vertical 35.6 kN"
+      ]
+    },
+    {
+      "name": "Horizontal",
+      "loads": [
+        "Horizontal 37.8 kN"
+      ]
+    },
+    {
+      "name": "42° from vertical",
+      "loads": [
+        "42° 42.3 kN"
+      ]
+    },
+    {
+      "name": "Torsion",
+      "loads": [
+        "Torsion, right lug",
+        "Torsion, left lug"
+      ]
+    }
+  ],
+  "info": {
+    "copyright": "Copyright (c) 2026 Kutay Demir.",
+    "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+    "group": "Engineering",
+    "title": "Jet engine bracket",
+    "problem": "A bracket on a jet engine carries the engine while it is lifted. The original milled part weighs 2.03 kg. Find out how light it can be in titanium, with a free shape and milled from a block.",
+    "loads": [
+      "Vertical: 35.6 kN on the pin",
+      "Horizontal: 37.8 kN on the pin",
+      "Inclined: 42.3 kN at 42° from the vertical",
+      "Torsion: 565 N·m about the vertical axis",
+      "The four bolt holes are fixed"
+    ],
+    "design_variables": [
+      "Method: unrestricted, or 3-axis milling from six sides with a 60 mm long tool"
+    ],
+    "limits": [
+      "Smallest mass with a safety factor of at least 1 in all four load cases (Ti-6Al-4V, yield 903 MPa)",
+      "The bolt seats and the two lugs stay. The pin, the eye and the bolts keep their space."
+    ],
+    "result": [
+      "The unrestricted design weighs 222.8 g and the milled one 263.5 g. On the standard mesh their safety factors are 1.05 and 1.01, respectively.",
+      "After mesh refinement, the highest design stress is 892.3 MPa under horizontal load for the free shape and 890.9 MPa under vertical load for the milled part. Both are close to the 903 MPa limit.",
+      "The winner of the design competition weighed 327 g.",
+      "This run took 675 s on a 16-core computer while other studies were running."
+    ],
+    "simplifications": [
+      "The design space is a plain block and not the exact envelope of the competition",
+      "Bearing loads and fixed bolt holes replace the pin and the bolts, no contact",
+      "No fatigue. Do not use the result as proof for a real bracket."
+    ],
+    "sources": [
+      {
+        "name": "Carter et al., The GE Aircraft Engine Bracket Challenge, Solid Freeform Fabrication Symposium (2014)",
+        "url": "https://utw10945.utweb.utexas.edu/sites/default/files/2014-110-Carter.pdf"
+      },
+      {
+        "name": "Technical University of Munich, bracket load cases",
+        "url": "https://www.cee.ed.tum.de/fileadmin/w00cbe/st/masterarbeiten/MA_Geiser_jet_engine_bracket.pdf"
+      }
+    ]
+  }
+}

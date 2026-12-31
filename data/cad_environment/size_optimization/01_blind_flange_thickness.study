@@ -25,7 +25,6 @@
   ],
   "solver": {
     "stress_limit_mpa": 163.0,
-    "budget": 12,
     "design_variables": [
       {
         "name": "Flange thickness",

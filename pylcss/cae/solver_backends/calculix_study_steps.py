@@ -144,7 +144,8 @@ class StudySteps:
         motion = self._step("Motion", "Slip Wear", number=2)
         if with_supports_at_rest(motion) == motion:
             return [self._step("Slip Wear", "Slip Wear")]
-        return [with_supports_at_rest(self._step("Pressing", "Slip Wear", number=1)), motion]
+        pressing = with_supports_at_rest(self._step("Pressing", "Slip Wear", number=1))
+        return [replace(pressing, supports_at_rest=True), motion]
 
     def _modal(self) -> list[Step]:
         low, high = self._band()

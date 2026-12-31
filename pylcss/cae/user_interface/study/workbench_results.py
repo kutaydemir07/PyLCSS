@@ -150,7 +150,10 @@ class ResultsMixin:
         return payload if self.study is not None and isinstance(payload, dict) and payload else None
 
     def export_results(self) -> None:
-        self._export_simulation_results()
+        if self.study is not None and self.study.kind == "cfd":
+            self.export_flow_field()
+        else:
+            self._export_simulation_results()
 
     def _export_simulation_results(self) -> None:
         payload = self.result_to_export()
@@ -222,6 +225,10 @@ class ResultsMixin:
         worker.finished.connect(worker.deleteLater)
         worker.start()
 
+    def _hides_symbols_on_results(self) -> bool:
+        """Whether the edges and the symbols of supports and loads start switched off on a result of this study."""
+        return self.study.uses_calculix or self.study.kind == "generative"
+
     @contextmanager
     def _result_in_view(self, payload: dict):
         """Draw the result while its pictures are taken, whatever the open step shows before and after."""
@@ -230,8 +237,11 @@ class ResultsMixin:
             yield
             return
         drawn, part_name = self._last_rendered_geom, self._displayed_part_name
-        viewer.set_fea_result_display(self.study.uses_calculix)
-        self._render_object(payload)
+        viewer.set_fea_result_display(self._hides_symbols_on_results())
+        if payload.get("type") == "cfd":
+            viewer.show_flow(self.flow_scene_of(payload))
+        else:
+            self._render_object(payload)
         try:
             yield
         finally:
@@ -253,6 +263,7 @@ class ResultsMixin:
             self.statusBar().showMessage(tr("A report is already being written."))
             return
 
+        from pylcss.cae.user_interface.generative.report import designs_picture
         from pylcss.user_interface.report import ask_pdf_path, save_pdf
 
         from .report_export import build_report, capture_viewer_snapshots, reported_increment
@@ -269,11 +280,12 @@ class ResultsMixin:
         try:
             with self._result_in_view(payload):
                 snapshots = capture_viewer_snapshots(self.viewer, payload)
+            designs = designs_picture(result.results, payload["bounds"]) if payload.get("design") else []
         finally:
             QtWidgets.QApplication.restoreOverrideCursor()
 
         worker = TaskWorker(
-            lambda: build_report(study, payload, study_result=result, probe=probe, snapshots=snapshots),
+            lambda: build_report(study, payload, study_result=result, probe=probe, snapshots=snapshots, designs=designs),
             self,
         )
         self._pdf_report_worker = worker

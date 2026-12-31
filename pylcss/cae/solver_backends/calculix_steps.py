@@ -62,6 +62,7 @@ class Step:
     reset_loads: bool = False
     reset_keywords: list[str] = field(default_factory=list)
     preparation: bool = False  # Runs before the time of the analysis starts.
+    supports_at_rest: bool = False  # Supports that a later step moves are held.
     # Boundary conditions and loads of this step
     boundary_lines: list[str] = field(default_factory=list)
     boundary_blocks: list[list[str]] = field(default_factory=list)

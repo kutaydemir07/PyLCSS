@@ -42,6 +42,11 @@ class SelectionMixin:
         """Draw every support, load and the impact on the shown model."""
         if not self._overlay_applies():
             return
+        if self.study.kind == "cfd" and isinstance(self._last_rendered_geom, dict):
+            # Arrows on the openings would cover the colors of a result or the cells of a mesh.
+            self.viewer.set_bc_overlay_data()
+            self.viewer.render_bc_overlays()
+            return
         if self._overlay is None:
             self._compute_overlay()
             return
@@ -155,7 +160,7 @@ class SelectionMixin:
                 name=tr_name(part.name)))
             return
         mesh_settings = self._shape_mesh_settings(part)
-        pages_with_selection = {"support", "load", "impact", "mesh", "selection_set"}
+        pages_with_selection = {"support", "load", "impact", "boundary", "mesh", "selection_set"}
         if include_solver:
             pages_with_selection.add("solver")
 
@@ -166,7 +171,7 @@ class SelectionMixin:
                     or part.name in self._session.hidden_geometry_parts):
                 return
             kind, condition = self._current_key
-            if kind in {"support", "load", "impact"} and condition.selection is not selection:
+            if kind in {"support", "load", "impact", "boundary"} and condition.selection is not selection:
                 return
             if kind == "selection_set" and study.selection_sets.get(condition) is not selection:
                 return
@@ -360,7 +365,11 @@ class SelectionMixin:
         list after Cancel.
         """
         self._end_pick_session()
-        self._prepare_selection_view(lambda: self._start_design_space_pick(owner, chosen, done))
+        start = lambda: self._start_design_space_pick(owner, chosen, done)  # noqa: E731
+        if self._has_body_roles():
+            self._show_design_space(start)
+        else:
+            self._prepare_selection_view(start)
 
     def _start_design_space_pick(self, owner, chosen, done) -> None:
         try:
@@ -377,10 +386,12 @@ class SelectionMixin:
 
         def finished(picked) -> None:
             self._end_pick_session()
+            self._show_all_bodies()
             done(sorted({faces[id(face)] for face in picked if id(face) in faces}))
 
         def cancelled() -> None:
             self._end_pick_session()
+            self._show_all_bodies()
             done([])
 
         def changed(_indices) -> None:

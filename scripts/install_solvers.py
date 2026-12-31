@@ -2,7 +2,8 @@
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
 """Download and install the external programs that PyLCSS can run.
 
-CalculiX (``ccx``), OpenCourant (``starter_*`` / ``engine_*``),
+CalculiX (``ccx``), OpenCourant (``starter_*`` / ``engine_*``), OpenFOAM (``blockMesh``)
+with Microsoft MPI (``mpiexec``, for several processor cores on Windows),
 FreeCAD (``FreeCAD.exe``, for drawing parts) and Gmsh (the ``gmsh`` command, for
 meshes) are separate programs, so ``requirements.txt`` does not contain them.
 This script downloads the release archives of their projects, unpacks them under
@@ -17,6 +18,8 @@ Usage
     python scripts/install_solvers.py --only opencourant # OpenCourant only
     python scripts/install_solvers.py --only freecad     # FreeCAD only
     python scripts/install_solvers.py --only gmsh        # Gmsh only
+    python scripts/install_solvers.py --only openfoam    # OpenFOAM only
+    python scripts/install_solvers.py --only msmpi       # Microsoft MPI only (Windows)
     python scripts/install_solvers.py --list             # show the download addresses
 
 PyLCSS reads the paths from ``external_solvers/solver_paths.json``, which this
@@ -27,6 +30,7 @@ script writes. These environment variables replace them:
     PYLCSS_OPENCOURANT_ENGINE       -> full path to ``engine_*``
     PYLCSS_FREECAD_EXE              -> full path to ``FreeCAD.exe`` / ``FreeCAD`` / ``FreeCAD.AppImage``
     PYLCSS_GMSH_EXE                 -> full path to ``gmsh.exe`` / ``gmsh``
+    PYLCSS_OPENFOAM                 -> full path to ``blockMesh.exe`` / ``blockMesh``
 
 A working installation is only replaced with ``--force``. Every download is checked against its
 fixed SHA-256 value before it is unpacked or started, also when the archive is
@@ -152,7 +156,7 @@ def update_from(installed: Path) -> int:
         return 0
     executables: dict[str, str] = {}
     failed = False
-    for key in ("ccx", "opencourant"):
+    for key in ("ccx", "opencourant", "openfoam"):
         release = SOLVERS[key].get(platform_name())
         path = Path(str(known.get(release.env_var, ""))) if release else Path()
         if path.is_absolute() and path.is_relative_to(installed):

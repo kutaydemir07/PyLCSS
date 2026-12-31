@@ -58,7 +58,7 @@ class WorkbenchFrameMixin:
         self.viewer = CQ3DViewer()
         self.viewer.placement_face_clicked.connect(self._place_condition_on_face)
         self.viewer.picking_cancelled.connect(self._end_condition_placement)
-        self.viewer.probes_changed.connect(lambda: self._refresh_result_tables(self.results.data))
+        self.viewer.probes_changed.connect(lambda: self._refresh_result_tables(self._result_for_tables()))
         self.viewer.probe_table_requested.connect(lambda: self.show_result_tables("probe"))
         self.viewer.setMinimumWidth(320)
         self.viewer.result_field_changed.connect(self._on_viewer_result_field_changed)
@@ -152,11 +152,17 @@ class WorkbenchFrameMixin:
             self.view_splitter.addWidget(tables)
             self.result_tables = tables
         self.result_tables.show()
-        self._refresh_result_tables(self.results.data)
+        self._refresh_result_tables(self._result_for_tables())
         self.result_tables.select_tab(tab)
         if opened:
             height = max(self.view_splitter.height(), 400)
             self.view_splitter.setSizes([height * 11 // 20, height * 9 // 20])
+
+    def _result_for_tables(self) -> dict | None:
+        """The result that the tables show; a flow does not go through the result panel."""
+        if self.study is not None and self.study.kind == "cfd":
+            return self.result.primary if self.result is not None else None
+        return self.results.data
 
     def _refresh_result_tables(self, data) -> None:
         tables = self.result_tables
@@ -299,6 +305,8 @@ class WorkbenchFrameMixin:
     def _mesh_counts(self) -> tuple[int, int] | None:
         """Elements and nodes of the meshes that are ready; never meshes."""
         study = self.study
+        if study is not None and study.kind == "cfd":
+            return self.flow_mesh_counts()
         if study is None or not study.uses_mesh or not study.parts:
             return None
         elements = nodes = 0
@@ -343,9 +351,12 @@ class WorkbenchFrameMixin:
             running=self.worker is not None and self._execution_is_active(),
         )
         self.top_bar.set_attention(len(issues), "\n".join(issues))
-        self.facts_label.setText(
-            tr("{value:,} elements, {value_2:,} nodes, mm, N, MPa", value=counts[0], value_2=counts[1]) if counts else "mm, N, MPa"
-        )
+        if self.study.kind == "cfd":
+            self.facts_label.setText(tr("{count:,} cells, mm, m/s, Pa", count=counts[0]) if counts else "mm, m/s, Pa")
+        else:
+            self.facts_label.setText(
+                tr("{value:,} elements, {value_2:,} nodes, mm, N, MPa", value=counts[0], value_2=counts[1])
+                if counts else "mm, N, MPa")
         return steps
 
     def refresh_outline(self) -> None:
@@ -452,9 +463,10 @@ class WorkbenchFrameMixin:
 
     def _only_condition(self, key: tuple) -> tuple | None:
         """A step with a single support or load opens that one."""
-        conditions = {"supports": self.study.supports, "loads": self.study.loads}.get(key[0])
-        if conditions is not None and len(conditions) == 1:
-            return key[0][:-1], conditions[0]
+        kind, conditions = {"supports": ("support", self.study.supports), "loads": ("load", self.study.loads),
+                            }.get(key[0], ("", ()))
+        if len(conditions) == 1:
+            return kind, conditions[0]
         return None
 
     def _follow_current_key(self) -> None:
@@ -478,6 +490,7 @@ class WorkbenchFrameMixin:
             "part": self.add_part,
             "support": self.add_support,
             "load": self.add_load,
+            "boundary": self.add_boundary,
             "selection_set": self.add_selection_set,
         }[kind]()
 
@@ -506,7 +519,9 @@ class WorkbenchFrameMixin:
             menu.addAction(tr("Delete"), lambda: self.remove_selection_set(obj))
         elif kind == "coordinate_system":
             menu.addAction(tr("Delete"), lambda: self.remove_coordinate_system(obj))
-        elif kind in {"support", "load"}:
+        elif kind == "boundaries":
+            menu.addAction(tr("Add boundary condition"), self.add_boundary)
+        elif kind in {"support", "load", "boundary"}:
             menu.addAction(tr("Rename…"), lambda: self._rename_condition_dialog(obj))
             menu.addAction(tr("Duplicate"), lambda: self.duplicate_condition(obj))
             menu.addAction(tr("Unsuppress") if not obj.is_enabled() else tr("Suppress"),
@@ -592,6 +607,14 @@ class WorkbenchFrameMixin:
     def _setting_commands(self) -> Iterator[Command]:
         study = self.study
         groups = []
+        if study.kind == "cfd":
+            from pylcss.cae.user_interface.flow import layouts as flow_layouts
+
+            groups += [
+                (tr("Flow region"), ("region", None), study.solver, flow_layouts.region_layout),
+                (tr("Fluid"), ("fluid", None), study.solver, lambda _study: flow_layouts.fluid_layout()),
+                (tr("Mesh"), ("mesh", None), study.solver, lambda _study: flow_layouts.mesh_layout()),
+                (tr("Analysis"), ("solver", None), study.solver, lambda _study: flow_layouts.solver_layout())]
         if study.uses_mesh:
             groups.append((tr("Mesh"), ("mesh", None), study.mesh, layouts.mesh_layout))
         if study.kind == "fea":
@@ -645,3 +668,4 @@ class WorkbenchFrameMixin:
         self.viewer.apply_theme(theme_name)
         if self.result_tables is not None:
             self.result_tables.apply_theme(theme_name)
+        self._flow_theme_changed(theme_name)

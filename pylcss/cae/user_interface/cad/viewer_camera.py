@@ -56,7 +56,8 @@ class CameraMixin:
         self._camera_clock = QtCore.QElapsedTimer()
         self._camera_timer = QtCore.QTimer(self)
         self._camera_timer.setInterval(16)
-        self._faces_plane = False
+        self._faced_axis = None  # of a flat model that is looked at straight on
+        self._framed_part = None  # the part of the scene that the view is fitted to; None for all of it
         self._camera_timer.timeout.connect(self._step_camera_animation)
         self._mark_timer = QtCore.QTimer(self)
         self._mark_timer.setInterval(_MARK_MS)
@@ -73,6 +74,8 @@ class CameraMixin:
         The hidden half of a section belongs to it, so that the turning center does not
         move with the section plane.
         """
+        if self._framed_part is not None:
+            return self._framed_part
         extents = [self.renderer.ComputeVisiblePropBounds(), *more]
         if self._section_is_cut():
             extents.append(self._section_bounds)
@@ -142,8 +145,24 @@ class CameraMixin:
             self._update_scene_scale()
             self._camera_moved()
 
+    def frame_part(self, bounds):
+        """Fit the view to a part of the scene, ``(low, high)`` along each axis; None for all of it."""
+        self._framed_part = None if bounds is None else np.asarray(bounds, dtype=float)
+
+    def look_away_from(self, side):
+        """Stand on the other side if the camera is on this *side* of the model, a direction along an axis."""
+        camera = self.renderer.GetActiveCamera()
+        side, focal = np.asarray(side, dtype=float), np.asarray(camera.GetFocalPoint())
+        arm, up = np.asarray(camera.GetPosition()) - focal, np.asarray(camera.GetViewUp())
+        if arm @ side <= 1e-6 * camera.GetDistance():
+            return
+        self._stop_camera_animation()
+        camera.SetPosition(*(focal + arm - 2.0 * (arm @ side) * side))
+        camera.SetViewUp(*(up - 2.0 * (up @ side) * side))
+
     def forget_view(self):
         """Fit the view to the next model that is drawn."""
+        self._framed_part = None
         self._view_is_fitted = True
         self._chosen_pivot = None
 
@@ -164,14 +183,16 @@ class CameraMixin:
         end = CameraPose.of(camera)
         self._animate_camera(lambda share: start.toward(end, share).apply(camera))
 
-    def face_plane(self, flat):
-        """Look straight at a 2D model, and from a corner again at the body that follows one."""
-        if flat == self._faces_plane:
+    def face_plane(self, axis):
+        """Look along *axis* at a 2D model, and from a corner again at the body that follows one (None)."""
+        if axis == self._faced_axis:
             return
-        self._faces_plane = flat
+        self._faced_axis = axis
         self._stop_camera_animation()
         camera = self.renderer.GetActiveCamera()
-        direction, view_up = ((0.0, 0.0, 1.0), (0.0, 1.0, 0.0)) if flat else ((1.0, -1.0, 1.0), (0.0, 0.0, 1.0))
+        direction, view_up = {
+            0: ((1.0, 0.0, 0.0), (0.0, 0.0, 1.0)), 1: ((0.0, -1.0, 0.0), (0.0, 0.0, 1.0)),
+            2: ((0.0, 0.0, 1.0), (0.0, 1.0, 0.0))}.get(axis, ((1.0, -1.0, 1.0), (0.0, 0.0, 1.0)))
         camera.SetPosition(*(np.asarray(camera.GetFocalPoint()) + camera.GetDistance() * np.asarray(direction)))
         camera.SetViewUp(*view_up)
         self._show_drawn_model()

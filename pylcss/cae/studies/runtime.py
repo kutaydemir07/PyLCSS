@@ -13,6 +13,7 @@ function          study type                  backend
 ``cad.impact``    Crash                       OpenCourant (explicit)
 ``cad.topopt``    Topology optimization       Density (SIMP)
 ``cad.lattice``   Lattice infill              Level fields of the cells
+``cad.cfd``       CFD                         OpenFOAM (finite volumes)
 ================  ==========================  ==========================
 
 Keyword inputs set named geometry parameters (CadQuery script or FreeCAD
@@ -44,7 +45,7 @@ from .materials import PRESET_OWNED_PROPERTIES
 logger = logging.getLogger(__name__)
 
 __all__ = [
-    "fea", "impact", "crash", "topopt", "lattice", "CadResult", "clear_cache",
+    "fea", "impact", "crash", "topopt", "lattice", "cfd", "CadResult", "clear_cache",
     "discover_override_controls",
     "stoppable",
 ]
@@ -57,6 +58,7 @@ _KINDS = {
     # Models made before ``cad.lattice`` run their lattice studies with ``cad.topopt``.
     "topopt": ("topopt", "lattice"),
     "lattice": ("lattice",),
+    "cfd": ("cfd",),
 }
 
 # Numeric settings an optimizer may drive, per study item kind.
@@ -110,6 +112,24 @@ NUMERIC_CONTROLS: dict[str, dict[str, str]] = {
         "infill_grading_min_density": "Lowest density", "infill_grading_max_density": "Highest density",
         "infill_cell_size_mm": "Cell size", "infill_skin_thickness_mm": "Skin thickness",
     },
+    "cfd": {
+        "stream_speed": "Velocity",
+        "stream_x": "Velocity X", "stream_y": "Velocity Y", "stream_z": "Velocity Z",
+        "ground_clearance": "Gap to the part", "temperature": "Temperature",
+        "density": "Density", "viscosity": "Viscosity", "heat_capacity": "Heat capacity",
+        "conductivity": "Thermal conductivity", "expansion": "Thermal expansion",
+        "cell_size": "Cell size in the flow", "wall_cell_size": "Cell size at the walls", "end_time": "End time",
+    },
+    "flow boundary": {
+        "velocity": "Velocity",
+        "velocity_x": "Velocity X", "velocity_y": "Velocity Y", "velocity_z": "Velocity Z",
+        "volume_flow": "Volume flow", "mass_flow": "Mass flow", "pressure": "Pressure",
+        "fluid_temperature": "Fluid temperature",
+        "wall_velocity_x": "Velocity X", "wall_velocity_y": "Velocity Y", "wall_velocity_z": "Velocity Z",
+        "rotation_speed": "Rotation speed", "roughness": "Roughness",
+        "wall_temperature": "Temperature", "heat_flux": "Heat flux", "heat_power": "Heat power",
+        "heat_transfer": "Heat transfer coefficient", "outside_temperature": "Outside temperature",
+    },
 }
 
 #: The choice that a number of the settings belongs to, and the value with which it counts.
@@ -122,6 +142,7 @@ _GROUPS = {
     "geometry": "Geometry", "material": "Material", "shell_section": "Shell section", "mesh": "Mesh",
     "support": "Support", "load": "Load", "impact": "Impact",
     "crash_solver": "Solver", "topopt": "Topology optimization", "lattice": "Lattice infill",
+    "cfd": "CFD", "flow boundary": "Boundary conditions",
 }
 
 
@@ -140,10 +161,24 @@ def _study_items(study) -> list[tuple[str, str, Any]]:
         items.append((f"support:{support.name()}", support.name(), support))
     for load in study.loads:
         items.append((f"load:{load.name()}", load.name(), load))
+    for boundary in study.boundaries:
+        if boundary.is_enabled():
+            items.append((f"boundary:{boundary.name()}", boundary.name(), boundary))
     if study.impact is not None:
         items.append(("impact", "Impact", study.impact))
-    items.append(("solver", "Solver", study.solver))
+    items.append(("solver", "Flow" if study.kind == "cfd" else "Solver", study.solver))
     return items
+
+
+def _counts(study, settings, prop: str) -> bool:
+    """Whether a number has an effect with the choices that were made."""
+    if study.kind == "crash" and settings.KIND == "material":
+        return settings.reads_in_crash(prop)
+    if settings.KIND in {"lattice", "cfd"}:
+        return settings.uses_number(prop)
+    if settings.KIND == "flow boundary":
+        return settings.uses_number(prop, heat=study.solver.has_heat)
+    return True
 
 
 def _load_study(data: Mapping[str, Any], project_dir: str | None = None):
@@ -163,9 +198,7 @@ def discover_override_controls(study_data: Mapping[str, Any]) -> list[dict[str, 
         if settings.KIND == "geometry":
             allowed = {name: allowed[name] for name in PRIMITIVE_DIMENSIONS.get(settings.source, ())}
         for prop, label in allowed.items():
-            if study.kind == "crash" and settings.KIND == "material" and not settings.reads_in_crash(prop):
-                continue
-            if settings.KIND == "lattice" and not settings.uses_number(prop):
+            if not _counts(study, settings, prop):
                 continue
             value = settings.get_property(prop)
             if not isinstance(value, (bool, int, float)):
@@ -182,7 +215,7 @@ def discover_override_controls(study_data: Mapping[str, Any]) -> list[dict[str, 
 
 
 def study_analysis(study_data: Mapping[str, Any]) -> str:
-    """Return the ``cad`` entry point for a study file: fea, impact, topopt or lattice."""
+    """Return the ``cad`` entry point for a study file: fea, impact, topopt, lattice or cfd."""
     kind = str(study_data.get("kind") or "")
     return {
         "fea": "fea",
@@ -191,6 +224,7 @@ def study_analysis(study_data: Mapping[str, Any]) -> str:
         "shape_opt": "fea",
         "size_opt": "fea",
         "lattice": "lattice",
+        "cfd": "cfd",
     }.get(kind, "")
 
 
@@ -333,6 +367,11 @@ def _standardize(kind: str, raw: Mapping[str, Any]) -> Dict[str, Any]:
             copy(field)
         std["quality_status"] = str(raw.get("quality_status") or "")
 
+    elif kind == "cfd":
+        from .flow_results import flow_numbers
+
+        std.update(flow_numbers(dict(raw)))
+
     elif raw.get("study_kind") == "lattice_infill":
         _standardize_lattice(std, raw)
 
@@ -415,6 +454,11 @@ def lattice(study_path: str, _settings: Mapping[str, Any] | None = None, **input
     return _evaluate(study_path, inputs, "lattice", _settings)
 
 
+def cfd(study_path: str, _settings: Mapping[str, Any] | None = None, **inputs) -> CadResult:
+    """Run a CFD study. ``values`` of the result holds the numbers of each boundary condition."""
+    return _evaluate(study_path, inputs, "cfd", _settings)
+
+
 def _resolve_path(study_path: str) -> str:
     from pylcss.project.links import find_study
 
@@ -485,6 +529,8 @@ def _apply_settings(study, settings: Mapping[str, float]) -> None:
                              f"because the hardening law is {law!r}.")
         if block.KIND == "lattice" and not block.uses_number(prop):
             raise ValueError(f"{NUMERIC_CONTROLS['lattice'][prop]} has no effect with the settings of the lattice.")
+        if study.kind == "cfd" and not _counts(study, block, prop):
+            raise ValueError(f"{prefix}: {NUMERIC_CONTROLS[block.KIND][prop]} has no effect with the settings of the study.")
         if prop in _CHOICE_OF_NUMBER:
             block.set_property(*_CHOICE_OF_NUMBER[prop])
         # A material preset owns its values; overriding one makes it custom.
@@ -556,7 +602,7 @@ def _evaluate(study_path, inputs, kind, settings=None, case=None) -> CadResult:
         logger.warning("%s: %s", Path(path).name, warning)
 
     def usable(data: Mapping[str, Any]) -> bool:
-        return study.kind != "fea" or data.get("converged") is not False
+        return study.kind not in {"fea", "cfd"} or data.get("converged") is not False
 
     if not usable(payload):
         raise StudyError(

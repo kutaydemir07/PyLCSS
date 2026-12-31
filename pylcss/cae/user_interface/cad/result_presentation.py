@@ -29,7 +29,7 @@ def analysis_label(data: dict[str, Any]) -> str:
             return tr("Lattice optimization")
         return tr("Topology optimization")
     return {"fea": tr("FEA"), "external_solver": tr("FEA"),
-            "modal": tr("Modal analysis"), "crash": tr("Crash")}.get(kind, "Results")
+            "modal": tr("Modal analysis"), "crash": tr("Crash"), "cfd": tr("Flow")}.get(kind, "Results")
 
 
 def run_status(data: dict[str, Any]) -> str:

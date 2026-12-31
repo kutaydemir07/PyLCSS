@@ -13,8 +13,10 @@ import numpy as np
 
 from ..geometry.export_formats import topopt_export_formats
 from ..geometry.non_design import design_domain_shape
+from ..optimization.manufacturing_filter import Printing, wrong_voxels
 from ..optimization.problem import TopologyOptVoxelProblem
 from ..optimization.results import TopologyOptVoxelResult
+from ..optimization.shape_controls import has_cross_holes
 from ..verification.fea_limits import judge_fea
 from ..verification.result_checks import check_topology_result
 from .execution_setup import PreparedTopologyStudy
@@ -46,6 +48,7 @@ def topology_output(
 
     output = {
         "type": "topopt_voxel",
+        **({"surface_recovery": recovered.recovery} if problem.keeps_member_volume else {}),
         "design_goal": study.design_goal,
         "optimizer_used": result.optimizer_used,
         "source_cad_shape": design_domain_shape(study.part),
@@ -55,6 +58,7 @@ def topology_output(
             "sharp_faces": None if study.sharp_faces is None else list(study.sharp_faces)},
         "design_domain": part,
         "passive_solid_mask": problem.passive_solid_mask,
+        "keeps_member_volume": problem.keeps_member_volume,
         "bounds": bounds_payload(study.bounds),
         "grid_shape": density.shape,
         "voxel_size": study.mesh.pitch,
@@ -89,6 +93,10 @@ def topology_output(
     output["export_formats"] = list(topopt_export_formats(output))
     checks = check_topology_result(
         output, study, result, recovered, part_bodies=len(material_body_sizes(part, 0.5)))
+    if problem.manufacturing is not None:
+        _check_manufacturing(checks, problem, density >= recovered.threshold)
+    if problem.draw_direction != "None" and has_cross_holes(density >= recovered.threshold, problem.draw_direction):
+        checks.advise("Some holes run across the draw direction. They need a core, or are drilled after the casting.")
     output["quality_gate"] = {"failed_checks": checks.failed}
     output["warnings"] = checks.messages
     return judge_fea(
@@ -97,6 +105,18 @@ def topology_output(
         safety_factor=settings.get_property("validation_yield_safety_factor"),
         displacement_limit=settings.get_property("validation_displacement_limit_mm"),
     )
+
+
+def _check_manufacturing(checks: Any, problem: TopologyOptVoxelProblem, solid: np.ndarray) -> None:
+    """The filter leaves only shapes that the machine can make, except where the non-design material needs more."""
+    wrong = np.count_nonzero(wrong_voxels(problem.manufacturing, solid, problem.design_domain, problem.edges))
+    if wrong <= 0.002 * np.count_nonzero(solid & problem.design_domain):
+        return
+    volume = wrong * float(np.prod(problem.edges))
+    if isinstance(problem.manufacturing, Printing):
+        checks.advise(f"About {volume:,.0f} mm\u00b3 of the preserved material hangs over empty space and needs supports.")
+    else:
+        checks.block("tool_access", f"No tool direction reaches about {volume:,.0f} mm\u00b3 of the space to clear.")
 
 
 def _volumes(study: PreparedTopologyStudy, result: TopologyOptVoxelResult,
@@ -130,8 +150,10 @@ def _volumes(study: PreparedTopologyStudy, result: TopologyOptVoxelResult,
         "density_equivalent_mass": volume * specific_mass,
         "recovered_design_volume": design_volume,
         "recovered_design_mass": None if design_volume is None else design_volume * specific_mass,
+        # The transitions to the preserved material come on top of members that keep their volume.
         "recovery_volume_delta_pct": (
-            100.0 * (surface_volume / reference - 1.0) if surface_volume and reference > 0.0 else None),
+            100.0 * (surface_volume / reference - 1.0)
+            if surface_volume and reference > 0.0 and not problem.keeps_member_volume else None),
     }
 
 
@@ -148,6 +170,10 @@ def course_of_run(problem: TopologyOptVoxelProblem, result: TopologyOptVoxelResu
         "change_history": list(result.change_history),
         "stress_history": list(result.stress_history),
         "beta_history": list(result.beta_history),
+        # The volume of a study with a given one is on its limit from the start.
+        "volume_history": [problem.cad_fraction(value) for value in result.volume_history],
+        "limits": None if problem.limits is None else {
+            "stress": problem.limits.stress, "displacement": problem.limits.displacement},
     }
 
 

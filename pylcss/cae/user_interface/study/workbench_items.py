@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from PySide6 import QtWidgets
 
-from pylcss.cae.studies.conditions import LoadSettings, SupportSettings
+from pylcss.cae.studies.conditions import FlowBoundarySettings, LoadSettings, SupportSettings
 from pylcss.cae.studies.coordinate_systems import system_users
 from pylcss.cae.studies.model import Part
 from pylcss.cae.studies.selection import SelectionSettings
@@ -21,7 +21,7 @@ class ItemsMixin:
     def add_part(self) -> None:
         study = self.study
         try:
-            part = study.add_part("Part")
+            part = study.add_part("Body" if study.kind == "generative" else "Part")
         except StudyError as exc:
             QtWidgets.QMessageBox.information(self, tr("Add part"), tr_message(exc))
             return
@@ -33,6 +33,11 @@ class ItemsMixin:
 
     def add_load(self) -> None:
         self._start_condition_placement("load")
+
+    def add_boundary(self, kind: str = "") -> None:
+        """Add a boundary condition of a flow on the face that is clicked next."""
+        self._new_boundary_type = kind or self._likely_boundary_type()
+        self._start_condition_placement("boundary")
 
     def add_selection_set(self) -> None:
         name, ok = QtWidgets.QInputDialog.getText(self, tr("Add selection set"), tr("Name"))
@@ -149,7 +154,8 @@ class ItemsMixin:
                 self.statusBar().showMessage(tr("Show a part with faces first."), 8000)
                 return
             self.statusBar().clearMessage()
-            self.viewer.enable_face_placement(tr("Add support") if kind == "support" else tr("Add load"))
+            self.viewer.enable_face_placement({
+                "support": tr("Add support"), "load": tr("Add load")}.get(kind) or tr("Add boundary condition"))
 
         self._prepare_selection_view(ready)
 
@@ -192,6 +198,15 @@ class ItemsMixin:
 
     def _create_condition(self, kind: str, part: Part | None, face_index: int | None = None) -> None:
         study = self.study
+        if kind == "boundary":
+            condition = study.add_boundary(self._new_boundary_type, self._new_boundary_type)
+            if part is not None:
+                condition.selection.set_property("part", part.name)
+            if face_index is not None:
+                condition.selection.set_picked_entities([face_index])
+            self.mark_dirty("condition")
+            self._select((kind, condition), keep_placement=face_index is not None)
+            return
         if kind == "support":
             conditions, settings, default_name = study.supports, SupportSettings, "Fixed support"
         else:
@@ -214,7 +229,12 @@ class ItemsMixin:
     def duplicate_condition(self, condition) -> None:
         study = self.study
         copy = condition.copy()
-        if isinstance(condition, SupportSettings):
+        if isinstance(condition, FlowBoundarySettings):
+            copy.set_name(study.unique_name(condition.name(), (item.name() for item in study.boundaries)))
+            copy.selection.set_picked_entities([])  # a face takes one condition
+            study.boundaries.append(copy)
+            key = ("boundary", copy)
+        elif isinstance(condition, SupportSettings):
             copy.set_name(study.unique_name(condition.name(), (s.name() for s in study.supports)))
             study.supports.append(copy)
             key = ("support", copy)
@@ -243,6 +263,10 @@ class ItemsMixin:
                 study.solver.remove_contact_part(obj.name)
             self.mark_dirty("parts")
             self._select(("parts", None))
+        elif isinstance(obj, FlowBoundarySettings):
+            study.boundaries.remove(obj)
+            self.mark_dirty("condition")
+            self._select(("boundaries", None))
         elif isinstance(obj, SupportSettings):
             study.supports.remove(obj)
             self.mark_dirty("condition")
@@ -293,7 +317,8 @@ class ItemsMixin:
         name = text.strip()
         if not name or name == condition.name():
             return
-        siblings = study.loads if isinstance(condition, LoadSettings) else study.supports
+        siblings = (study.boundaries if isinstance(condition, FlowBoundarySettings)
+                    else study.loads if isinstance(condition, LoadSettings) else study.supports)
         name = study.unique_name(name, (c.name() for c in siblings if c is not condition))
         if isinstance(condition, LoadSettings):
             for case in study.load_cases:

@@ -29,7 +29,7 @@ _PIN_REACH = 9.0  # logical pixels
 class DrawnField(NamedTuple):
     """The nodal values that color the model."""
 
-    mesh: Any
+    mesh: Any  # with its nodes in p; one that finds its cells itself has shares() and read(), as MeshSampler
     quantity: str
     unit: str
     values: np.ndarray
@@ -171,6 +171,8 @@ class ProbeMixin:
     def _sampler(self) -> MeshSampler:
         """Reads the mesh without its deformation."""
         mesh = self._probed.mesh
+        if hasattr(mesh, "shares"):
+            return mesh
         if self._mesh_sampler is None or self._mesh_sampler[0] is not mesh:
             self._mesh_sampler = mesh, MeshSampler(mesh)
         return self._mesh_sampler[1]
@@ -182,6 +184,9 @@ class ProbeMixin:
     # -- under the pointer ---------------------------------------------------------
     def _shares_under(self, x: float, y: float) -> tuple[np.ndarray, np.ndarray] | None:
         """The nodes around the drawn point at a pixel and their shares in its value."""
+        if self._probed is not None and self._flow_scene is not None:
+            point = self._flow_scene.point_under(x, y)
+            return None if point is None else self._sampler().shares(point)
         surface = self._drawn_surface()
         if self._probed is None or surface is None:
             return None
@@ -197,7 +202,8 @@ class ProbeMixin:
 
     def _show_value_under(self, place: QtCore.QPointF) -> None:
         """Say the value next to the pointer."""
-        shares = None if self._animation_timer.isActive() else self._shares_under(place.x(), place.y())
+        moves = self._animation_timer.isActive() or self._particle_timer.isActive()
+        shares = None if moves else self._shares_under(place.x(), place.y())
         if shares is None:
             QtWidgets.QToolTip.hideText()
         else:

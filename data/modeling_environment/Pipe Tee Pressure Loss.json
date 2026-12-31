@@ -1,0 +1,358 @@
+{
+  "_copyright": "Copyright (c) 2026 Kutay Demir.",
+  "_license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+  "_group": "Engineering",
+  "_title": "Pipe tee: bore and pressure loss",
+  "_problem": "Which bore keeps the pressure loss of the pipe tee below 1 kPa? The model runs the CFD study of the tee for each bore and flow rate and weighs the loss against the mass of the pipe.",
+  "_loads": [
+    "Water at 20 °C, 6 to 14 m³/h at the inlet",
+    "3 m³/h leave through the branch"
+  ],
+  "_design_variables": [
+    "bore: inner diameter of the main pipe, 36 to 60 mm",
+    "flow: volume flow at the inlet, 6 to 14 m³/h"
+  ],
+  "_limits": [
+    "Total pressure loss at most 1000 Pa",
+    "Minimum mass per metre of pipe"
+  ],
+  "_result": [
+    "At 14 m³/h: 36 mm loses 1537 Pa, 40 mm 1015 Pa, 42 mm 819 Pa. About 41 mm is the smallest bore within the limit.",
+    "A pipe of 42 mm has 4.5 kg per metre, one of 60 mm 6.3 kg."
+  ],
+  "_simplifications": [
+    "Same model as the CAE example \"Quick start: pipe tee\": k-omega SST, coarse mesh, smooth walls",
+    "Each design is one OpenFOAM run of about half a minute. Train a surrogate before the solution space and the sensitivity"
+  ],
+  "product_name": "Pipe tee",
+  "systems": [
+    {
+      "name": "Pipe tee",
+      "graph": {
+        "graph": {
+          "layout_direction": 0,
+          "acyclic": true,
+          "pipe_collision": false,
+          "pipe_slicing": true,
+          "pipe_style": 1,
+          "accept_connection_types": "{}",
+          "reject_connection_types": "{}"
+        },
+        "nodes": {
+          "0x1000000002": {
+            "type_": "com.pfd.input.InputNode",
+            "icon": null,
+            "name": "Bore",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 205.0,
+            "height": 250.0,
+            "pos": [
+              0.0,
+              -80.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [],
+            "output_ports": [
+              {
+                "name": "bore",
+                "multi_connection": true,
+                "display_name": true
+              }
+            ],
+            "custom": {
+              "var_name": "bore",
+              "unit": "mm",
+              "min": "36",
+              "max": "60"
+            }
+          },
+          "0x1000000003": {
+            "type_": "com.pfd.input.InputNode",
+            "icon": null,
+            "name": "Inlet flow",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 205.0,
+            "height": 250.0,
+            "pos": [
+              0.0,
+              14.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [],
+            "output_ports": [
+              {
+                "name": "flow",
+                "multi_connection": true,
+                "display_name": true
+              }
+            ],
+            "custom": {
+              "var_name": "flow",
+              "unit": "m^3/h",
+              "min": "6",
+              "max": "14"
+            }
+          },
+          "0x1000000004": {
+            "type_": "com.pfd.custom_block.CustomBlockNode",
+            "icon": null,
+            "name": "Pipe Tee CFD",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 445.0,
+            "height": 420.0,
+            "pos": [
+              266.0,
+              -33.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [
+              {
+                "name": "bore",
+                "multi_connection": false,
+                "display_name": true
+              },
+              {
+                "name": "flow",
+                "multi_connection": false,
+                "display_name": true
+              }
+            ],
+            "output_ports": [
+              {
+                "name": "loss",
+                "multi_connection": true,
+                "display_name": true
+              },
+              {
+                "name": "mass",
+                "multi_connection": true,
+                "display_name": true
+              }
+            ],
+            "custom": {
+              "func_name": "Pipe_Tee",
+              "num_inputs": "2",
+              "num_outputs": "2",
+              "surrogate_controls": false,
+              "surrogate_model_path": "",
+              "use_surrogate": false,
+              "surrogate_status": "Not Trained",
+              "surrogate_train_trigger": 0.0,
+              "code_content": "# OpenFOAM run of the pipe tee example. 3 m³/h leave through the branch at every flow rate.\n_study = cad.cfd(\n    'data/cad_environment/cfd/00_quick_pipe_tee.study',\n    _settings={\n        'boundary:Inlet::volume_flow': flow,\n    },\n    bore=bore,\n)\nloss = _study.pressure_loss\n\n# Steel pipe with a wall of 4 mm, density 7850 kg/m³\nwall = 4.0\nmass = 7850.0 * math.pi * (bore + wall) * wall * 1e-6  # kg per metre\n"
+            }
+          },
+          "0x1000000005": {
+            "type_": "com.pfd.output.OutputNode",
+            "icon": null,
+            "name": "Pressure loss",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 221.0,
+            "height": 332.0,
+            "pos": [
+              532.0,
+              -80.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [
+              {
+                "name": "loss",
+                "multi_connection": false,
+                "display_name": true
+              }
+            ],
+            "output_ports": [],
+            "custom": {
+              "var_name": "loss",
+              "unit": "Pa",
+              "req_min": "-inf",
+              "req_max": "1000",
+              "minimize": false,
+              "maximize": false
+            }
+          },
+          "0x1000000006": {
+            "type_": "com.pfd.output.OutputNode",
+            "icon": null,
+            "name": "Mass per metre",
+            "color": [
+              13,
+              18,
+              23,
+              255
+            ],
+            "border_color": [
+              74,
+              84,
+              85,
+              255
+            ],
+            "text_color": [
+              255,
+              255,
+              255,
+              180
+            ],
+            "disabled": false,
+            "selected": false,
+            "visible": true,
+            "width": 221.0,
+            "height": 332.0,
+            "pos": [
+              532.0,
+              14.0
+            ],
+            "layout_direction": 0,
+            "port_deletion_allowed": true,
+            "subgraph_session": {},
+            "input_ports": [
+              {
+                "name": "mass",
+                "multi_connection": false,
+                "display_name": true
+              }
+            ],
+            "output_ports": [],
+            "custom": {
+              "var_name": "mass",
+              "unit": "kg/m",
+              "req_min": "-inf",
+              "req_max": "inf",
+              "minimize": true,
+              "maximize": false
+            }
+          }
+        },
+        "connections": [
+          {
+            "out": [
+              "0x1000000002",
+              "bore"
+            ],
+            "in": [
+              "0x1000000004",
+              "bore"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000003",
+              "flow"
+            ],
+            "in": [
+              "0x1000000004",
+              "flow"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000004",
+              "loss"
+            ],
+            "in": [
+              "0x1000000005",
+              "loss"
+            ]
+          },
+          {
+            "out": [
+              "0x1000000004",
+              "mass"
+            ],
+            "in": [
+              "0x1000000006",
+              "mass"
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

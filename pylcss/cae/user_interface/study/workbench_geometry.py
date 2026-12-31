@@ -14,10 +14,12 @@ from PySide6 import QtCore, QtWidgets
 from pylcss.cae.design_studio.topology_optimization.geometry.cad_tessellation import display_mesh_of
 from pylcss.cae.studies.body_split import selections_to_split, split_part
 from pylcss.cae.studies.cad_selection import cad_entities
+from pylcss.cae.studies.generative_design.bodies import design_part
 from pylcss.cae.studies.geometry import cad_solids, is_cad_shape
 from pylcss.cae.studies.meshing import suggested_element_size
 from pylcss.cae.studies.model import Part, Study
 from pylcss.cae.studies.settings import StudyError
+from pylcss.cae.studies.study_items import DESIGN_SPACE, PRESERVED
 from pylcss.cae.user_interface.cad.viewer_mesh_faces import MeshFace
 from pylcss.cae.user_interface.entities import viewer_entities
 from pylcss.translation import tr, tr_message, tr_n, tr_name
@@ -197,10 +199,10 @@ class GeometryMixin:
         """What waits for the shapes: the element size of a new study, and the design space of a density study."""
         self._suggest_element_size()
         study = self.study
-        if study is None or study.kind not in {"topopt", "lattice"} or not study.parts:
+        if study is None or study.kind not in {"topopt", "generative", "lattice"} or not study.parts:
             return
         if study.solver.inputs.get("design_domain") is None:
-            shape = self._cached_shape(study.part())
+            shape = self.design_domain()
             if shape is not None:
                 study.solver.inputs = {"design_domain": shape}
 
@@ -208,7 +210,7 @@ class GeometryMixin:
         study = self.study
         if study is None or not study.parts:
             return None
-        return self._cached_shape(study.part())
+        return self._cached_shape(design_part(study))
 
     def request_multibody_split(self, part: Part) -> None:
         """Mark *part* to split into one Part per solid once its CAD file loads."""
@@ -269,6 +271,8 @@ class GeometryMixin:
                     pass
                 self.cache.put_shape(new_part, body_shape, self._shape_mesh_settings(new_part))
 
+        if study.kind == "generative" and part.role == DESIGN_SPACE:
+            _largest_is_design_space(created, [body.get("shape") for body in bodies])
         source_label = resolved.name if resolved is not None else old_name
         note = tr_n("Split {source} into {count} part.", "Split {source} into {count} parts.", len(created),
                     source=tr_name(source_label))
@@ -448,6 +452,8 @@ class GeometryMixin:
                     and self._last_rendered_geom is not None)
 
     def _render_geometry_parts(self, parts: list[Part]) -> None:
+        if self._has_body_roles():
+            parts = self._pickable_parts(parts)
         shapes = [self._cached_shape(part) for part in parts]
         if any(shape is None for shape in shapes):
             return
@@ -530,7 +536,8 @@ class GeometryMixin:
                 return
             if self._current_key is None or self._current_key[0] == "part":
                 return
-            if not include_conditions and self._current_key[0] in {"support", "load", "impact", "selection_set"}:
+            if not include_conditions and self._current_key[0] in {
+                    "support", "load", "impact", "boundary", "selection_set"}:
                 return
             self._render_geometry_parts(parts)
             page = self.page_scroll.widget()
@@ -564,6 +571,12 @@ class GeometryMixin:
         self._last_rendered_geom = obj
         if not (isinstance(obj, dict) and obj.get("type") == "topopt_voxel"):
             self.viewer.render_regions([])
+        if self._has_body_roles():
+            if is_cad_shape(obj):
+                self._show_body_roles([self.study.part(part_name)] if part_name else
+                                      self._pickable_parts(self._visible_geometry_parts()))
+            else:
+                self._draw_obstacles()
         self._push_overlay()
 
     def import_geometry(self, path: str = "") -> None:
@@ -602,6 +615,13 @@ def _is_simulation_result(obj) -> bool:
             or (obj.get("type") == "crash" and bool(obj.get("frames")))
         )
     return False
+
+
+def _largest_is_design_space(parts: list[Part], shapes: list[Any]) -> None:
+    """Of the bodies of a file, the largest is the space around the others."""
+    sizes = [sum(solid.Volume() for solid in cad_solids(shape)) if shape is not None else 0.0 for shape in shapes]
+    for part, size in zip(parts, sizes):
+        part.role = DESIGN_SPACE if size == max(sizes) else PRESERVED
 
 
 def _compound(shapes):

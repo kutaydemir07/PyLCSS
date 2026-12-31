@@ -6,7 +6,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from pylcss.cae.solver_backends.acting_loads import HEAT_LOADS, SECTION_LOADS, STEP_LOADS, acts_in, step_type_of
+from pylcss.cae.solver_backends.acting_loads import (
+    HEAT_LOADS,
+    SECTION_LOADS,
+    STEP_LOADS,
+    acts_in,
+    step_type_of,
+    support_acts_in,
+)
 from pylcss.cae.solver_backends.calculix_step_cards import parse_step_targets
 
 from .conditions import (
@@ -34,7 +41,7 @@ _ELEMENT_SUPPORTS = {
 
 def load_types(study: Study) -> tuple[str, ...]:
     """The loads that the study can have."""
-    if study.kind == "topopt":
+    if study.kind in {"topopt", "generative"}:
         return _TOPOPT_LOADS
     kinds = set().union(*(STEP_LOADS.get(step, ()) for step in _step_types(study)))
     elements = _section_elements(study)
@@ -49,10 +56,10 @@ def support_types(study: Study) -> tuple[str, ...]:
     """The supports that the study can have."""
     if study.kind == "crash":
         return CRASH_SUPPORT_TYPES
-    if study.kind == "topopt":
+    if study.kind in {"topopt", "generative"}:
         return TOPOPT_SUPPORT_TYPES
     names = _ELEMENT_SUPPORTS.get(_section_elements(study), FEA_SUPPORT_TYPES)
-    return tuple(name for name in names if any(_support_acts(name, step) for step in _step_types(study)))
+    return tuple(name for name in names if any(support_acts_in(name, step) for step in _step_types(study)))
 
 
 def acts(study: Study, condition: Any) -> bool:
@@ -60,8 +67,8 @@ def acts(study: Study, condition: Any) -> bool:
     name, steps = condition.type_name(), _step_types(study, condition)
     if condition.KIND == "support":
         # The checks of crash and topology name the supports that they do not take.
-        return study.kind in {"crash", "topopt"} or (
-            name in support_types(study) and any(_support_acts(name, step) for step in steps))
+        return study.kind in {"crash", "topopt", "generative"} or (
+            name in support_types(study) and any(support_acts_in(name, step) for step in steps))
     if study.kind == "fea" and study.solver.is_modal and not study.solver.get_property("prestressed_modal"):
         return False
     return name in load_types(study) and any(acts_in(condition.kind, step) for step in steps)
@@ -90,7 +97,7 @@ def misfit_issues(study: Study) -> list[str]:
 def _misfit(study: Study, condition: Any) -> list[str]:
     label, name, steps = condition.name(), condition.type_name(), _step_types(study, condition)
     is_load, elements = condition.KIND == "load", _section_elements(study)
-    if study.kind == "topopt":
+    if study.kind in {"topopt", "generative"}:
         return [f"{label}: a topology optimization does not take it. Change its type."]
     if condition.kind in HEAT_LOADS if is_load else name == "Fixed Temperature":
         if THERMAL_ANALYSES.isdisjoint(steps):
@@ -128,11 +135,3 @@ def _section_elements(study: Study) -> str:
     if study.is_plane:
         return "2D"
     return elements if elements in SECTION_MESH_TYPES else ""
-
-
-def _support_acts(name: str, step: str) -> bool:
-    if name == "Fixed Temperature":
-        return step in THERMAL_ANALYSES
-    if name == "Submodel":
-        return step == "Submodel"
-    return step != "Heat Transfer"

@@ -33,7 +33,7 @@ def increment_axis(data: dict[str, Any], choices: list[tuple[int, str]]) -> tupl
 
 
 class IncrementPlaybackMixin:
-    """The player shows a crash or, with ``_played_result``, the increments of another result."""
+    """The player shows a crash, a flow or, with ``_played_result``, the increments of another result."""
 
     def _build_player(self) -> PlaybackBar:
         """The player below the view, hidden until a result has something to play."""
@@ -48,12 +48,14 @@ class IncrementPlaybackMixin:
     def _show_player_frame(self, frame: int) -> None:
         if self._crash_frames:
             self._render_crash_frame(frame)
+        elif self._flow_times:
+            self._show_flow_frame(frame)
         elif self._played_result is not None:
             self._show_increment(self._played_increments[frame])
 
     def _offer_increments(self, data: Any) -> None:
         """Bring the player for a result with several increments, and put it away for anything else."""
-        if self._crash_frames:
+        if self._crash_frames or self._flow_times:
             return
         result = data.get("_whole_result", data) if isinstance(data, dict) else {}
         mode_shape = str((data if result else {}).get("visualization_mode") or "").startswith("Mode ")
@@ -83,8 +85,8 @@ class IncrementPlaybackMixin:
             view = dict(increment_view(view, index), _whole_result=result)
         self.render_simulation(dict(view, _reset_camera=False))
 
-    def _range_over_time(self, field: str, skin: np.ndarray, nodes: np.ndarray | None) -> tuple | None:
-        """``(low, high, note)`` over all increments, so that a color means the same at every time.
+    def _range_over_time(self, field: str, shown: np.ndarray) -> tuple[float, float] | None:
+        """The lowest and the highest value of all increments, so that a color means the same at every time.
 
         A harmonic response is no course of time: next to a resonance every other frequency would be blue.
         The error estimate would take a second for each increment of a large model.
@@ -93,10 +95,10 @@ class IncrementPlaybackMixin:
         snaps = [result["increments"][index] for index in self._played_increments]
         if field.startswith("Mode ") or field == STRESS_ERROR_FIELD or any(snap.get("kind") == "frequency" for snap in snaps):
             return None
-        key = field, self._stress_scale_choice, frozenset(self._hidden_result_parts), self._shown_ply
+        key = field, frozenset(self._hidden_result_parts), self._shown_ply
         if key not in self._increment_ranges:
             views = (nodal_values(increment_view(result, index), field) for index in self._played_increments)
-            ranges = [self._field_range(result, field, view.values, skin, nodes) for view in views if view is not None]
+            ranges = [self._field_range(view.values, shown) for view in views if view is not None]
             self._increment_ranges[key] = None if not ranges else (
-                min(low for low, _high, _note in ranges), *max(((high, note) for _low, high, note in ranges)))
+                min(low for low, _high in ranges), max(high for _low, high in ranges))
         return self._increment_ranges[key]

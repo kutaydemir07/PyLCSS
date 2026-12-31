@@ -30,11 +30,12 @@ class RunsMixin:
         self._update_history_actions()
         running = self._execution_is_active()
         sub_running = self.topology_jobs.running()
+        sub_blocking = self.topology_jobs.blocking()
         task_running = self._task is not None and self._task.isRunning()
         has_study = self.study is not None
         is_lattice = has_study and self.study.kind == "lattice"
         self.run_action.setText(tr("Generate lattice") if is_lattice else tr("Run study"))
-        self.run_action.setEnabled(has_study and not running and not sub_running)
+        self.run_action.setEnabled(has_study and not running and not sub_blocking)
         self.stop_action.setEnabled(running or sub_running or task_running)
         # The Results step says while the study runs.
         QtCore.QTimer.singleShot(0, self, self._refresh_outline_labels)
@@ -62,6 +63,7 @@ class RunsMixin:
             self.statusBar().showMessage(tr("The study starts when the geometry is ready…"))
             return
         self._end_pick_session()
+        self.topology_jobs.cancel_background()
         if study.kind == "crash" and self.result is not None:
             self.viewer.stop_crash_playback()
             self.results.clear_results()
@@ -70,7 +72,12 @@ class RunsMixin:
         self.active_case = None
         self.live_run = None
         self._last_render_data = None
-        if study.kind in {"topopt", "lattice"}:
+        self._running_designs = None
+        if study.kind == "cfd":
+            self._flow_setup_changed("run")
+            if isinstance(self._last_rendered_geom, dict):  # the flow of the last run
+                self._render_geometry_parts(self._visible_geometry_parts())
+        if study.kind in {"topopt", "generative", "lattice"}:
             study.solver._last_result = None
         worker = StudyRunWorker(study, self.cache, self)
         self.worker = worker
@@ -88,9 +95,9 @@ class RunsMixin:
         self.statusBar().showMessage(tr("Fix the listed problems first."))
 
     def write_input_file(self) -> None:
-        """Write the solver input of the FEA or crash study without solving."""
+        """Write the solver input of the FEA, crash or CFD study without solving."""
         study = self.study
-        if study is None or study.kind not in {"fea", "crash"} or self._execution_is_active():
+        if study is None or study.kind not in {"fea", "crash", "cfd"} or self._execution_is_active():
             return
         flush_pending_edits(self)
         if self.study_issues():
@@ -248,6 +255,9 @@ class RunsMixin:
     def _on_input_written(self, result) -> None:
         files = []
         for payload in result.results.values():
+            if payload.get("type") == "cfd":
+                files.append(str(payload["work_dir"]))
+                continue
             for key in ("input_file", "engine_file"):
                 if payload.get(key):
                     files.append(str(payload[key]))
@@ -261,7 +271,11 @@ class RunsMixin:
         message = tr("Stopping…")
         if self._execution_is_active():
             if self.worker.finish_early():
-                message = (tr("Stopping and keeping the last design. Press Stop again to discard it.")
+                message = (tr("Ending the run and keeping its result. Press Stop again to discard it.")
+                           if self.study.kind == "cfd" else
+                           tr("Stopping and keeping the finished designs. Press Stop again to discard them.")
+                           if self.study.kind == "generative" else
+                           tr("Stopping and keeping the last design. Press Stop again to discard it.")
                            if self.study.kind == "topopt" else
                            tr("Stopping and keeping the best design. Press Stop again to discard it."))
             stopped_any = True
@@ -281,6 +295,7 @@ class RunsMixin:
         Its thread ends in the background; its late results are discarded.
         """
         self._run_when_idle = False
+        self.topology_jobs.cancel_background()
         worker = self.worker
         if worker is None:
             return
@@ -308,15 +323,18 @@ class RunsMixin:
         self._clear_progress()
         self._update_actions()
         self._prepare_solver()
+        self._maybe_auto_build_cad()
         QtCore.QTimer.singleShot(0, self, self._next_task)
 
     def _end_live_run(self) -> None:
         shown, self.live_run = self.live_run is not None, None
+        self._running_designs = None
+        self._hide_run_charts()
         if shown and self.result is None and self._current_key == ("results", None):
             self.refresh_current_page()
 
     def _follow_run(self, run) -> None:
-        """Show on the Results page what a running optimization has found so far."""
+        """Show on the Results page what a running optimization has found, or how far a flow has settled."""
         started, self.live_run = self.live_run is None, run
         if started:
             self._current_key = ("results", None)
@@ -337,10 +355,23 @@ class RunsMixin:
         if isinstance(info, dict) and info.get("shape_opt"):
             self._show_best_design(info)
             return
+        if isinstance(info, dict) and info.get("designs"):
+            self._follow_designs(info, step, total)
+            return
         if isinstance(info, dict) and info.get("status_only"):
             stage = str(info.get("stage") or "").strip()
+            if flow := info.get("flow"):
+                steady = flow["steady"]
+                self._set_progress(tr_message(stage), int(flow["now"] if steady else 1000 * flow["now"] / flow["end"]),
+                                   int(flow["end"]) if steady else 1000)
+                self._show_run_charts(flow)
+                self._follow_run(flow)
+                return
             if stage:
-                self._set_progress(tr_message(stage), step, total if total > 0 else None)
+                text = tr_message(stage)
+                if info.get("cells"):
+                    text = dotted(text, tr("{count:,} cells", count=info["cells"]))
+                self._set_progress(text, step, total if total > 0 else None)
                 return
             self._set_progress(tr("Iteration {step} of {total}", step=step + 1, total=total), step + 1, total)
             if info.get("topology_run"):
@@ -365,14 +396,16 @@ class RunsMixin:
             if study.kind == "lattice" else tr("{title} finished in {elapsed_s:.1f} s.",
                                                title=tr(study.title), elapsed_s=result.elapsed_s)
         )
-        if (result.primary or {}).get("stopped"):
+        if study.kind == "generative":
+            message = self._designs_message(result.elapsed_s)
+        elif (result.primary or {}).get("stopped"):
             message = tr("{study} stopped after {count} iterations. Showing the last design.",
                          study=tr(study.title), count=result.primary["iterations"])
         if verification is not None:
             message += " " + tr("STEP verification: {status}.", status=tr_message(verification["status"]))
         self.statusBar().showMessage(tr_message(message), 15000)
         self.timeline.add_event(tr_message(message))
-        self.results.setVisible(True)
+        self.results.setVisible(study.kind != "cfd")
         self._current_key = ("results", None)
         self.refresh_outline()
 

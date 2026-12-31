@@ -27,6 +27,11 @@ from pylcss.cae.studies.study_result import StudyResult
 from pylcss.cae.studies.settings import StudyError
 from pylcss.cae.studies.study_file import STUDY_SUFFIX
 from pylcss.cae.user_interface.cad.panels import EventLog
+from pylcss.cae.user_interface.flow.pages import FLOW_PAGES, BoundaryPage
+from pylcss.cae.user_interface.flow.results_page import FlowResultsPage
+from pylcss.cae.user_interface.flow.texts import flow_status
+from pylcss.cae.user_interface.generative.criteria_page import CriteriaPage
+from pylcss.cae.user_interface.generative.results_page import DesignResultsPage
 from pylcss.cae.user_interface.lattice.infill_page import LatticeInfillPage
 from pylcss.cae.user_interface.topology.jobs import TopologyJobs
 from pylcss.cae.user_interface.topology.non_design import NonDesignPreview
@@ -51,8 +56,10 @@ from .selection_editor import SelectionSetPage
 from .sessions import StudySession, make_paths_absolute, read_session, unapproved_scripts
 from .solver_page import ConnectionsPage, SolverPage
 from .study_page import CollectionPage, StudyPage
+from .workbench_flow import FlowMixin
 from .workbench_frame import WorkbenchFrameMixin
 from .workbench_freecad import FreeCadMixin
+from .workbench_generative import GenerativeMixin
 from .workbench_geometry import GeometryMixin
 from .workbench_items import ItemsMixin
 from .workbench_mesh import MeshMixin
@@ -77,8 +84,10 @@ class StudyWorkbench(
     FreeCadMixin,
     SelectionMixin,
     MeshMixin,
+    FlowMixin,
     RunsMixin,
     TopologyMixin,
+    GenerativeMixin,
     ShapeResultMixin,
     ResultsMixin,
     WorkbenchFrameMixin,
@@ -139,8 +148,8 @@ class StudyWorkbench(
     @staticmethod
     def _blank_study(kind: str) -> Study:
         study = Study(kind)
-        part = study.add_part("Design space" if kind == "topopt" else "Part")
-        if kind in {"topopt", "lattice"}:
+        part = study.add_part("Design space" if kind in {"topopt", "generative"} else "Part")
+        if kind in {"topopt", "generative", "lattice"}:
             part.geometry.update({"source": "Box", "length_x": 120.0, "width_y": 40.0, "height_z": 30.0})
         elif kind == "crash":  # folds a third of the tube and stops within the run
             study.impact.set_property("impactor_mass_kg", 100.0)
@@ -202,6 +211,7 @@ class StudyWorkbench(
         if hasattr(self, "_preview_timer"):
             self._preview_timer.stop()
         self._end_pick_session()
+        self.topology_jobs.cancel_background()
         self._study_generation += 1
         self._task_queue.clear()
         self._pending_multibody_split.clear()
@@ -211,21 +221,27 @@ class StudyWorkbench(
         study = session.study if session is not None else None
         self.study = study
         self.result = session.result if session is not None else None
-        if study is not None and study.kind in {"topopt", "lattice"} and self.result and self.result.primary:
-            study.solver._last_result = self.result.primary
+        if study is not None and study.kind in {"topopt", "generative", "lattice"} and self.result and self.result.primary:
+            study.solver._last_result = self.result.case(session.active_case)
+        self._running_designs, self.design_in_view = None, False
+        if self._is_generative:
+            from pylcss.cae.studies.generative_design.exploration import remember
+
+            remember(study.solver, self.result)
         self.active_case = session.active_case if session is not None else None
         self.cache = session.cache if session is not None else GeometryCache()
         self._modified = bool(session.modified) if session is not None else False
         self._last_render_data = self._last_rendered_geom = None
         self._displayed_part_name = None
         self._overlay = None
+        self._forget_flow_views()
         self.results.clear_results()
         self.results.setVisible(False)
         self.viewer.set_hidden_result_parts((), rerender=False)
         self.viewer.clear()
         self.viewer.clear_probes()
         self.viewer.forget_view()
-        self.viewer.face_plane(study is not None and study.is_plane)
+        self.viewer.face_plane(self.faced_axis())
         self.viewer.show_turning_axis(None)
         self.viewer.render_regions([])
         if study is None:
@@ -241,7 +257,7 @@ class StudyWorkbench(
     def _prepare_solver(self) -> None:
         """Start the process of a topology optimization early, so that a run begins at once."""
         def start() -> None:
-            if self.study is not None and self.study.kind in {"topopt", "lattice"}:
+            if self.study is not None and self.study.kind in {"topopt", "generative", "lattice"}:
                 from pylcss.cae.background.job_process import prepare_shared_process
 
                 prepare_shared_process()
@@ -379,8 +395,9 @@ class StudyWorkbench(
 
     def _move_history(self, *, redo: bool) -> None:
         session = self._session
-        if session is None or self.worker is not None or self.topology_jobs.running():
+        if session is None or self.worker is not None or self.topology_jobs.blocking():
             return
+        self.topology_jobs.cancel_background()
         flush_pending_edits(self)
         source, target = session.undo_stack, session.redo_stack
         if redo:
@@ -392,20 +409,23 @@ class StudyWorkbench(
         # Outline keys refer to the old model's objects. Show the same item of the new model, or its
         # group if it is gone.
         kind, obj = self._current_key or ("study", None)
-        if kind in {"part", "support", "load"}:
-            old = getattr(self.study, kind + "s")
-            new = getattr(study, kind + "s")
+        groups = {"part": "parts", "support": "supports", "load": "loads", "boundary": "boundaries"}
+        if kind in groups:
+            old = getattr(self.study, groups[kind])
+            new = getattr(study, groups[kind])
             index = next((i for i, item in enumerate(old) if item is obj), len(new))
             if index < len(new):
                 obj = new[index]
             else:
-                kind, obj = kind + "s", None
+                kind, obj = groups[kind], None
         elif kind == "impact":
             obj = study.impact
         elif kind == "coordinate_system" and all(entry["name"] != obj for entry in study.coordinate_systems):
             kind, obj = "parts", None
         target.append(session.revision)
         source.pop()
+        if study.kind == "generative":  # designs of the earlier criteria need no second run
+            study.solver.finished = self.study.solver.finished
         session.study = study
         session.key = (kind, obj)
         session.result = session.last_solution if revision.solution == session.solution_number else None
@@ -442,6 +462,15 @@ class StudyWorkbench(
     # ======================================================================
     # Pages
     # ======================================================================
+    def faced_axis(self) -> int | None:
+        """The axis across a two-dimensional model, which is looked at straight on."""
+        study = self.study
+        if study is None:
+            return None
+        if study.kind == "cfd":
+            return study.solver.flat_axis()
+        return 2 if study.is_plane else None
+
     def shows_page(self, kind: str) -> bool:
         return self._current_key is not None and self._current_key[0] == kind
 
@@ -449,11 +478,14 @@ class StudyWorkbench(
         if self.study is None or key is None:
             return
         kind, obj = key
+        self._show_center()
         self.viewer.hide_axes()
+        if kind != "region":
+            self.viewer.show_region_box(None)
         shows_result = kind == "results" and self.result is not None
         self._parts_menu.menuAction().setVisible(kind != "results" and bool(self.study.parts))
-        self.viewer.show_result_field_combo(shows_result)
-        self.viewer.set_fea_result_display(self.study.uses_calculix and kind == "results"
+        self.viewer.show_result_field_combo(shows_result and self.study.kind != "cfd")
+        self.viewer.set_fea_result_display(self._hides_symbols_on_results() and kind == "results"
                                            and (self.result is not None or self.live_run is not None))
         if kind == "results":
             self._show_results_column()
@@ -470,8 +502,8 @@ class StudyWorkbench(
         self.editor_stack.setCurrentWidget(self.page_scroll)
         page.shown()
         if kind in {"study", "parts", "mesh", "supports", "loads", "load_cases", "selection_sets", "solver",
-                    "connections", "coordinate_system"}:
-            picking_page = kind in {"mesh", "supports", "loads", "selection_sets"}
+                    "connections", "coordinate_system", "region", "fluid", "boundaries"}:
+            picking_page = kind in {"mesh", "supports", "loads", "selection_sets", "boundaries"}
             if not (picking_page and self._shows_selectable_geometry()):
                 self.show_all_parts()
 
@@ -485,21 +517,33 @@ class StudyWorkbench(
             layout.removeWidget(old)
             old.hide()
             old.deleteLater()
-        page = (TopologyResultsPage if self.study.kind in {"topopt", "lattice"} else ResultsPage)(self)
+        kind = self.study.kind
+        page = (FlowResultsPage if kind == "cfd" else TopologyResultsPage if kind in {"topopt", "lattice"}
+                else DesignResultsPage if kind == "generative" else ResultsPage)(self)
         layout.removeWidget(self.results)
         page.body.insertWidget(page.display_index, self.results)
         layout.insertWidget(0, page)
         self._results_header = page
-        self.results.setVisible(self.result is not None)
+        self.results.setVisible(self.result is not None and kind != "cfd")  # a flow has view settings of its own
         self.editor_stack.setCurrentWidget(self.results_scroll)
-        if self.result is None:
+        if kind == "generative":
+            self._show_designs()
+        elif self.result is None:
             self.show_all_parts()
+        elif kind == "cfd":
+            page.align_label_columns()
+            page.shown()
         else:
             self.show_case(self.active_case)
 
     def _make_page(self, kind: str, obj) -> Page:
         if kind == "part":
             return PartPage(self, obj)
+        if self.study.kind == "cfd":
+            if kind == "boundary":
+                return BoundaryPage(self, obj)
+            if kind in FLOW_PAGES:
+                return FLOW_PAGES[kind](self)
         if kind == "mesh":
             return MeshPage(self)
         if kind in {"support", "load", "impact"}:
@@ -511,6 +555,8 @@ class StudyWorkbench(
         if kind == "coordinate_system":
             return CoordinateSystemPage(self, obj)
         if kind == "solver":
+            if self.study.kind == "generative":
+                return CriteriaPage(self)
             if self.study.kind == "topopt":
                 return TopologyPage(self)
             if self.study.kind == "lattice":
@@ -521,7 +567,8 @@ class StudyWorkbench(
         collections = {
             "supports": (tr("Supports"), tr("Add support"), self.add_support),
             "loads": (tr("Loads"), tr("Add load"), self.add_load),
-            "parts": (tr("Parts"), tr("Add part"), self.add_part),
+            "parts": (tr("Bodies"), tr("Add body"), self.add_part) if self.study.kind == "generative" else (
+                tr("Parts"), tr("Add part"), self.add_part),
             "selection_sets": (tr("Named selections"), tr("Name a selection…"), self.add_selection_set),
         }
         if kind in collections:
@@ -543,26 +590,31 @@ class StudyWorkbench(
         if what not in {"display"}:
             self._last_render_data = None
         if self.result is not None and what not in {"display"}:
+            self.topology_jobs.cancel_background()
             self.result = None
             self.active_case = None
             self._session.finer_runs = []
             self.results.clear_results()
             self.results.setVisible(False)
             self.viewer.set_hidden_result_parts((), rerender=False)
-            if self.study is not None and self.study.kind in {"topopt", "lattice"}:
+            if self.study is not None and self.study.kind in {"topopt", "generative", "lattice"}:
                 self.study.solver._last_result = None
         self._set_modified()
         # The marks follow the pitch while the user looks at them.
         if self.viewer.clear_spot_welds() and what == "solver" and self.study.solver.get_property("spot_welds"):
             self.show_spot_welds()
+        if self.study is not None and self.study.kind == "cfd":
+            self._flow_setup_changed(what)
         if what in {"geometry", "parts"} and self.study is not None:
-            if self.study.kind in {"topopt", "lattice"}:
+            if self.study.kind in {"topopt", "generative", "lattice"}:
                 self.study.solver.inputs = {}
             if what == "geometry" and part is not None:
                 self._schedule_preview(part)
-        # "analysis": the analysis type changed which conditions take part.
+        # "analysis": the analysis type changed which conditions take part. In FEA the names of the steps
+        # and what a time curve applies to are settings of the solver.
         if what in {"condition", "selection", "mesh", "parts", "geometry", "load_cases", "analysis",
-                    "coordinate_systems"}:
+                    "coordinate_systems"} or (
+                what == "solver" and self.study is not None and self.study.kind == "fea"):
             self._overlay = None
             self._overlay_revision += 1
             QtCore.QTimer.singleShot(0, self._push_overlay)
@@ -574,7 +626,11 @@ class StudyWorkbench(
         """What the Results step says besides the numbers, and whether to look at it."""
         if self.result is None:
             return "", False
-        primary = self.result.primary or {}
+        primary = self.result.case(self.active_case) or {}
+        if self.study.kind == "generative":
+            return self._designs_note()
+        if self.study.kind == "cfd":
+            return (tr("See the checks"), True) if flow_status(primary) != "good" else ("", False)
         if primary.get("stopped"):
             return tr("Stopped early"), True
         gate = primary.get("quality_gate") or {}
@@ -624,5 +680,7 @@ class StudyWorkbench(
         super().closeEvent(event)
         if event.isAccepted():
             self.viewer.shutdown()
+            if self.explorer is not None:
+                self.explorer.shutdown()
 
 

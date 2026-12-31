@@ -37,7 +37,7 @@ def fea_mesh_options_from_node(node):
 
 def is_topopt_fea_setting(node, name):
     """A change of these settings leaves the optimized topology valid."""
-    return getattr(node, "KIND", "") == "topopt" and name in {
+    return getattr(node, "KIND", "") in {"topopt", "generative"} and name in {
         *FEA_MESH_DEFAULTS,
         "fea_quality",
         "validation_yield_safety_factor",

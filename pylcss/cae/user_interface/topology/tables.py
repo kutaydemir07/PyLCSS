@@ -32,7 +32,8 @@ def result_sections(result: Mapping[str, Any]) -> list[tuple[str, list[tuple[str
     sections = []
     if not result.get("lattice_infill"):
         run = _optimized(result)
-        rows = [objective(run), *design_rows(run),
+        # A generative study has the values of its designs in a list of their own.
+        rows = [*([] if result.get("design") else (objective(run), *design_rows(run))),
                 (tr("Iterations"), listed((str(int(run.get("iterations") or 0)), mid_sentence(run_outcome(run)[0]))))]
         if not is_lattice(result):
             rows.append((tr("CAD body"), cad_text(result)))

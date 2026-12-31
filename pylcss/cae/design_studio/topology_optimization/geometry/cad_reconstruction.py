@@ -12,14 +12,17 @@ from .export_formats import topopt_export_formats
 
 
 def build_topology_cad(
-    result: dict[str, Any], stage: Callable[[str], None] = lambda label: None,
+    result: dict[str, Any], stage: Callable[[str], None] = lambda label: None, recovery: Any = None,
 ) -> tuple[cq.Shape, dict[str, Any]]:
-    """The CAD body of a topology result, and a report about it."""
+    """The CAD body of a topology result, and a report about it.
+
+    With the *recovery* that its surface was made from, it does not have to be calculated again.
+    """
     if 'STEP' not in topopt_export_formats(result):
         raise ValueError('A lattice has no CAD body with smooth faces. Export it as STL or 3MF.')
     from .cad_body.build import build_cad_body
 
-    return build_cad_body(result, stage)
+    return build_cad_body(result, stage, recovery)
 
 
 def built_cad(result: Any) -> Any:

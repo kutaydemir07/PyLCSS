@@ -4,11 +4,12 @@
 
 from __future__ import annotations
 
+from pylcss.cae.design_studio.topology_optimization.optimization.problem import CONVERGENCE_WINDOW
 from pylcss.cae.user_interface.study.forms import Field, Section
 from pylcss.translation import tr
 
 MINIMUM_MASS = "Minimum Mass Under Stress"
-_MIRROR_PLANES = {
+MIRROR_PLANES = {
     "X": tr("YZ plane"), "Y": tr("XZ plane"), "Z": tr("XY plane"),
     "XY": tr("YZ and XZ planes"), "XZ": tr("YZ and XY planes"), "YZ": tr("XZ and XY planes"),
     "XYZ": tr("All three planes"),
@@ -50,7 +51,7 @@ def topology_layout(study) -> list[Section]:
         Section(tr("Manufacturing"), [
             Field("topology_minimum_solid_size_mm", tr("Minimum member size (mm)"), minimum=0.0,
                   special_zero=tr("Automatic"), tooltip=tr("Ribs and walls get about this thick or thicker. Automatic is three elements.")),
-            Field("symmetry_axes", tr("Mirror symmetry"), labels=_MIRROR_PLANES,
+            Field("symmetry_axes", tr("Mirror symmetry"), labels=MIRROR_PLANES,
                   tooltip=tr("The planes go through the middle of the design space.")),
             Field("extrusion_axis", tr("Extrusion axis"),
                   tooltip=tr("The design has the same cross-section along this axis.")),
@@ -70,6 +71,7 @@ def topology_layout(study) -> list[Section]:
                   tooltip=tr("A higher value leaves fewer intermediate densities. 3 is usual.")),
             Field("max_iter", tr("Maximum iterations"), minimum=1, maximum=10000),
             Field("tol", tr("Convergence tolerance (%)"), minimum=1e-7, maximum=1.0, scale=100.0,
-                  tooltip=tr("Largest change of the objective in each of the last three iterations.")),
+                  tooltip=tr("The run ends when the objective has changed by less than this over the last "
+                             "{count} iterations.", count=CONVERGENCE_WINDOW)),
         ], collapsed=True),
     ]

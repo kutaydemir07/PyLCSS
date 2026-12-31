@@ -145,7 +145,10 @@ def shown_field(field):
             return tr(whole, field=shown_field(str(field)[len(prefix):]))
     if text == "Density":  # the share of material in an element, not the density of a material
         return tr_c("field", "Density")
-    return tr(text)
+    shown = tr(text)
+    name, bracket, unit = text.rpartition(" (")
+    # The title "Displacement Z (mm)" is put together when it is drawn; the catalogs have the name alone.
+    return f"{tr(name)} ({unit}" if bracket and shown == text else shown
 
 
 def result_field_name(data, field):
@@ -339,7 +342,7 @@ def derived_nodal_field(data, field):
             from pylcss.cae.solver_backends.calculix_increments import displacement_amplitude
 
             return displacement_amplitude(real, imag), "HarmonicDispAmp", (
-                "Displacement amplitude (mm)\nLargest magnitude in a cycle"
+                "Displacement amplitude (mm)\n" + tr("Largest in a cycle")
             )
         from pylcss.cae.solver_backends.calculix_post import harmonic_magnitude_and_phase
 
@@ -349,7 +352,7 @@ def derived_nodal_field(data, field):
         amplitude, phase = harmonic_magnitude_and_phase(real[:, column], imag[:, column])
         still = amplitude <= 1e-6 * float(np.max(np.hypot(real, imag), initial=0.0))
         return np.where(still, np.nan, phase), f"HarmonicPhase{axis}", (
-            f"Phase of the {axis} displacement (°)\nA cos(ωt + phase), load cos(ωt)"
+            f"{field} (°)\nA cos(ωt + phase), load cos(ωt)"
         )
     if field == SHAPE_CHANGE_FIELD:
         values = np.asarray(data.get("shape_change_mm") if data.get("shape_change_mm") is not None else [], dtype=float).reshape(-1)
@@ -381,7 +384,7 @@ def derived_nodal_field(data, field):
             "Middle Principal Stress": (middle, "MidPrincipal", "Middle Principal Stress (MPa)"),
             "Minimum Principal Stress": (smallest, "MinPrincipal", "Minimum Principal Stress (MPa)"),
             "Stress Intensity (Tresca)": (
-                largest - smallest, "StressIntensity", "Stress Intensity, Tresca (MPa)"
+                largest - smallest, "StressIntensity", "Stress Intensity (Tresca) (MPa)"
             ),
         }[field]
         return values, name, title + in_phase

@@ -26,6 +26,7 @@ from .geometry import sources_for
 from .plane_model import plane_issues
 from .settings import StudyError
 from .solvers import THERMAL_ANALYSES
+from .study_items import DESIGN_SPACE
 from .time_curves import time_curve_issues
 from .topology_checks import topology_issues
 
@@ -50,15 +51,19 @@ class StudyCheck:
 
     def issues(self) -> list[str]:
         checks = [self._parts(), self._geometry(), self._materials()]
-        if self.kind in {*_FEA_KINDS, "topopt"}:
+        if self.kind in {*_FEA_KINDS, "topopt", "generative"}:
             checks += [misfit_issues(self.study)]
         if self.kind == "fea":
             checks += [solver_issues(self.study, self.supports, self.loads)]
         checks += [self._missing_supports_and_loads()]
         if self.kind in _FEA_KINDS:
             checks += [self._mesh_controls(), self._face_conditions(), self._contacts()]
-        if self.kind == "topopt":
+        if self.kind in {"topopt", "generative"}:
             checks += [topology_issues(self.study, self.supports, self.loads)]
+        if self.kind == "generative" and self.study.parts:
+            from .generative_design.plan import plan_issues
+
+            checks += [plan_issues(self.study)]
         if self.kind == "crash":
             checks += [crash_issues(self.study, self.supports)]
         checks += [self._selections()]
@@ -99,7 +104,8 @@ class StudyCheck:
 
     def _materials(self) -> Iterator[str]:
         """The rules that the run would apply only after the first part is meshed."""
-        for part in self.study.parts if self.study.uses_material else ():
+        # An obstacle has no material, and a preserved body gets that of the design space.
+        for part in (part for part in self.study.parts if self.study.uses_material and part.role == DESIGN_SPACE):
             try:
                 if self.kind == "crash":
                     isotropic_constants(part.material), part.material.density()
@@ -122,7 +128,7 @@ class StudyCheck:
             self.modal or self.analysis == "Complex Frequency" or study.has_prescribed_motion() or "Submodel" in kinds
             or ("Fixed Temperature" in kinds and self.analysis in THERMAL_ANALYSES))
         if study.uses_loads and not self.loads and needs_load:
-            if self.kind != "topopt":
+            if self.kind not in {"topopt", "generative"}:
                 yield "Add a load or a non-zero prescribed displacement."
             elif not study.load_cases:
                 yield "Add a load."
@@ -160,7 +166,8 @@ class StudyCheck:
             selection = condition.selection
             owner = selection.get_property("part")
             if owner not in names and (owner or len(names) > 1):
-                yield f"{condition.name()}: choose a part for this selection."
+                yield (f"{condition.name()}: choose a body for this selection." if self.kind == "generative"
+                       else f"{condition.name()}: choose a part for this selection.")
             elif selection.lacks_picks():
                 yield f"{condition.name()}: pick the {plural(selection.entity())} in the viewer."
 
@@ -195,7 +202,7 @@ class StudyCheck:
         active = {load.name() for load in self.loads}
         moves = self.study.has_prescribed_motion()
         for case in cases:
-            if self.kind == "topopt" and not is_positive(case.weight):
+            if self.kind in {"topopt", "generative"} and not is_positive(case.weight):
                 yield f"Load case {case.name}: enter an objective weight greater than zero."
             unknown = [name for name in case.loads if name not in defined]
             unreadable = [name for name in case.loads if not math.isfinite(case.factors.get(name, 1.0))]
@@ -212,7 +219,7 @@ class StudyCheck:
 def missing_solver(kind: str) -> str | None:
     """Say which solver program a study of this *kind* would miss."""
     where = "Set it under Solver programs in the main menu."
-    if kind in _FEA_KINDS:
+    if kind in _FEA_KINDS or kind == "generative":
         from pylcss.cae.solver_backends.calculix import resolve_calculix_executable
 
         return None if resolve_calculix_executable(None) else f"CalculiX executable not found. {where}"

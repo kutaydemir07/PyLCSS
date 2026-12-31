@@ -62,11 +62,12 @@ def _check_optimization(checks: ResultChecks, output: dict[str, Any], problem: A
             if result.stopped
             else f"Not converged after {result.n_iter} iterations. Raise the maximum iterations.")
     fraction, limit = output["final_vol_frac"], output["target_vol_frac"]
-    if not volume_within(fraction, limit):
+    # The lightest design has no volume limit; its limits are checked by the FEA.
+    if problem.limits is None and not problem.keeps_member_volume and not volume_within(fraction, limit):
         checks.block(
             "topology_volume_constraint",
             f"The design fills {fraction:.1%} of the design space, and {limit:.1%} is allowed.")
-    if result.min_source_volfrac > problem.volfrac + 1e-6:
+    if problem.limits is None and result.min_source_volfrac > problem.volfrac + 1e-6:
         checks.block(
             "passive_material_exceeds_budget",
             "The non-design regions alone exceed the maximum volume fraction. Make them smaller or raise "
@@ -79,6 +80,9 @@ def _check_optimization(checks: ResultChecks, output: dict[str, Any], problem: A
             "required yield safety factor."
             + (" The optimizer MMA can also lose the load path under a stress limit; set it to Automatic."
                if result.optimizer_used == "MMA" else ""))
+    if problem.keeps_member_volume:
+        # The mass and the FEA of this design are those of its surface, so the voxels need no further check.
+        return
     grey = output["intermediate_density_fraction"]
     # Intermediate densities of a lattice are its cells.
     if grey > 0.10 and not problem.is_lattice:

@@ -20,6 +20,7 @@ from .density_modules import (
     ConeFilter,
     ElementProduct,
     MaterialFraction,
+    VolumeLimit,
     Projection,
     SimpInterpolation,
 )
@@ -27,6 +28,7 @@ from .design_region import MINIMUM_DENSITY, DesignRegion, empty_surroundings
 from .lattice_material import LatticeInterpolation
 from .load_cases import StructuralCase
 from .matrix_free import cubic_constitutive_basis, make_elastic_solve_module
+from .manufacturing_filter import ManufacturingFilter
 from .problem import PROJECTION_BETA_FIRST, TopologyOptVoxelProblem
 from .pymoto_runtime import import_pymoto
 from .shape_controls import DrawDirection, LinearControls
@@ -60,6 +62,10 @@ class DensityNetwork:
     goal: Any
     scaled_goal: Any
     volume_limit: Any
+    # The module of the volume limit, whose value can change during the run
+    volume_module: Any = None
+    # Share of the part that is there even when the design is empty
+    least_fraction: float = 0.0
     case_compliances: list[Any] = field(default_factory=list)
     displacements: list[Any] = field(default_factory=list)
     solvers: list[Any] = field(default_factory=list)
@@ -200,6 +206,10 @@ def build_network(
         if problem.draw_direction != "None":
             smooth = DrawDirection(domain.elements, problem.draw_direction)(filtered)
             filtered = Clamp(region.active, region.prescribed)(smooth)
+        if problem.manufacturing is not None:
+            part, kept = (mask[domain.elements] for mask in (region.part, region.part & ~region.active))
+            smooth = ManufacturingFilter(domain.elements, problem.manufacturing, part, kept, problem.edges)(filtered)
+            filtered = Clamp(region.active, region.prescribed)(smooth)
         projection = Projection(PROJECTION_BETA_FIRST, 0.5)
         projected = Clamp(region.active, region.prescribed)(projection(filtered))
         net = DensityNetwork(
@@ -212,9 +222,8 @@ def build_network(
             net.material = ElementProduct()(projected, net.cell_density)
         net.compliance = _compliance(net, problem, domain, cases, fixed, law, cancel)
         fraction = MaterialFraction(region.part)(net.material)
-        # The factor gives the limit about the size of the goal.
-        net.volume_limit = pym.MathExpression(
-            expression=f"10.0*(inp0/{region.fraction_limit} - 1.0)")(fraction)
+        net.volume_module = VolumeLimit(region.fraction_limit)
+        net.volume_limit = net.volume_module(fraction)
         net.volume_limit.tag = "volume limit"
         if problem.minimizes_mass:
             net.goal = fraction
@@ -224,20 +233,31 @@ def build_network(
         net.scaled_goal.tag = "goal"
         if problem.stress_constraint_enabled:
             _add_stress_limit(net, problem, domain)
-    if problem.draw_direction != "None":
+    net.least_fraction = region.minimum_fraction
+    if problem.draw_direction != "None" or problem.manufacturing is not None:
+        net.least_fraction = _fraction_at(net, region, MINIMUM_DENSITY)
+        if problem.limits is None and net.least_fraction > region.fraction_limit:
+            raise ValueError(
+                f"The non-design material and what no tool can remove around it fill "
+                f"{problem.cad_fraction(net.least_fraction):.1%} of the design space, and "
+                f"{problem.cad_fraction(region.fraction_limit):.1%} is allowed. Allow more, or change the tool.")
         _start_at_the_volume_limit(net, region)
     return net
 
 
+def _fraction_at(net: DensityNetwork, region: DesignRegion, density: float) -> float:
+    """The material as a share of the part when all design variables have this value."""
+    net.design.state = region.clamp(np.full(region.active.size, density))
+    net.stage_until(net.material).response()
+    return float(np.mean(net.material.state[region.part]))
+
+
 def _start_at_the_volume_limit(net: DensityNetwork, region: DesignRegion) -> None:
-    """Lower the uniform start, because a draw direction fills most of a uniform design."""
-    densities_only = net.stage_until(net.material)
+    """Lower the uniform start when dies or tools, which leave material behind, fill the design beyond its limit."""
     low, high = MINIMUM_DENSITY, region.active_fraction
     for _ in range(20):
         middle = 0.5 * (low + high)
-        net.design.state = region.clamp(np.full(region.active.size, middle))
-        densities_only.response()
-        if float(np.mean(net.material.state[region.part])) > region.fraction_limit:
+        if _fraction_at(net, region, middle) > region.fraction_limit:
             high = middle
         else:
             low = middle

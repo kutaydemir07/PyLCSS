@@ -72,13 +72,15 @@ def design_region(domain: PyMotoDomain, problem: TopologyOptVoxelProblem) -> Des
     active_count = np.count_nonzero(active)
     fixed_sum = float(np.sum(prescribed[part & ~active]))
     minimum = (fixed_sum + MINIMUM_DENSITY * active_count) / count
-    if minimum > problem.volfrac + 1e-9:
+    # The volume of the lightest design is not given, and the search needs some free material to start with.
+    volume = problem.volfrac if problem.limits is None else min(1.0, max(problem.volfrac, 1.3 * minimum + 0.05))
+    if minimum > volume + 1e-9:
         raise ValueError(
             f"Maximum volume fraction {problem.cad_fraction(problem.volfrac):.1%} is below the "
             f"minimum {problem.cad_fraction(minimum):.1%} that the non-design material needs. "
             "Raise it or make the non-design regions smaller."
         )
-    active_sum = min(problem.volfrac * count - fixed_sum, float(active_count))
+    active_sum = min(volume * count - fixed_sum, float(active_count))
     return DesignRegion(
         part=part,
         active=active,

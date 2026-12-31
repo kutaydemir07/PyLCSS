@@ -51,7 +51,7 @@ class OptimizationRun:
                  stop_callback: Callable[[], bool] = lambda: False):
         settings = study.solver
         self.evaluator = evaluator
-        self.budget = max(2, int(settings.get_property("budget")))
+        self.budget = settings.most_trials()
         self.stall_limit = max(0, int(settings.get_property("stall_limit") or 0))
         self._progress, self._stop_requested = progress_callback, stop_callback
         variables = evaluator.variables

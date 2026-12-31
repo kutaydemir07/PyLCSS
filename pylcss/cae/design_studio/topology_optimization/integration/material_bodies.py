@@ -10,6 +10,28 @@ from scipy import ndimage, sparse
 from scipy.sparse.csgraph import connected_components
 
 
+# A larger piece without supports and loads is a sign of a design that has not converged, and stays visible.
+LARGEST_LOOSE_PIECE = 0.05
+
+
+def loose_pieces(density: np.ndarray, needed: np.ndarray) -> np.ndarray | None:
+    """The voxels around small pieces that touch none of the *needed* voxels, or None if there are none.
+
+    A thin member that the optimization gave up can leave them behind. They carry no load.
+    """
+    solid = np.asarray(density) >= 0.5
+    labels, count = ndimage.label(solid)
+    sizes = np.bincount(labels.ravel(), minlength=count + 1)
+    small = sizes <= LARGEST_LOOSE_PIECE * np.count_nonzero(solid)
+    small[0] = False
+    small[np.unique(labels[needed & solid])] = False
+    loose = small[labels]
+    if not loose.any():
+        return None
+    # The grey voxels between a loose piece and the design go to the closer one.
+    return ndimage.distance_transform_edt(~loose) < ndimage.distance_transform_edt(~(solid & ~loose))
+
+
 def material_body_sizes(density: np.ndarray, cutoff: float, part: np.ndarray | None = None,
                         non_design: np.ndarray | None = None) -> list[int]:
     """Number of voxels of every separate body, largest first, without specks.

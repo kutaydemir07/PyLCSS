@@ -18,15 +18,17 @@ from pylcss.cae.user_interface.study.forms import Field, SettingsForm
 from pylcss.translation import tr
 
 
-
-def verification_layout(*, lattice: bool) -> list[Field]:
+def verification_layout(*, lattice: bool, limits: bool = True) -> list[Field]:
+    """The fields of the FEA. The *limits* of a generative study are among its design criteria."""
     def converges(settings) -> bool:
         return settings.get_property("fea_quality") == "Mesh Convergence"
 
     return [
-        Field("validation_yield_safety_factor", tr("Required yield safety factor"), minimum=1.0),
-        Field("validation_displacement_limit_mm", tr("Displacement limit (mm)"), minimum=0.0,
-              special_zero=tr("No limit")),
+        *([
+            Field("validation_yield_safety_factor", tr("Required yield safety factor"), minimum=1.0),
+            Field("validation_displacement_limit_mm", tr("Displacement limit (mm)"), minimum=0.0,
+                  special_zero=tr("No limit")),
+        ] if limits else []),
         Field("fea_quality", tr("Meshes"), labels={
             "Standard": tr("One mesh"), "Mesh Convergence": tr("Until the results converge")},
               tooltip=tr("Up to four meshes, each finer than the one before.")),
@@ -51,22 +53,24 @@ class VerificationForm(SectionPanel):
 
     changed = QtCore.Signal()
 
-    def __init__(self, settings, result: dict[str, Any]) -> None:
+    def __init__(self, settings, result: dict[str, Any], *, limits: bool = True) -> None:
         super().__init__(tr("Settings of the FEA"), collapsed=True)
-        self._settings, self._result = settings, result
-        self.form = SettingsForm(settings, verification_layout(lattice=is_lattice(result)))
+        self._settings = settings
+        self.result = result
+        self.form = SettingsForm(settings, verification_layout(lattice=is_lattice(result), limits=limits))
         self.form.changed.connect(self._changed)
         self.body_layout.addWidget(self.form)
 
     def _changed(self, name: str, _value) -> None:
-        if self._result.get("validation"):
+        result = self.result
+        if result.get("validation"):
             if name in VERIFICATION_DEFAULTS:
                 judge_fea(
-                    self._result, safety_factor=self._settings.get_property("validation_yield_safety_factor"),
+                    result, safety_factor=self._settings.get_property("validation_yield_safety_factor"),
                     displacement_limit=self._settings.get_property("validation_displacement_limit_mm"))
             else:
-                self._result["fea_analysis_status"] = "settings_changed"
-                judge_fea(self._result)
+                result["fea_analysis_status"] = "settings_changed"
+                judge_fea(result)
         self.changed.emit()
 
 

@@ -83,9 +83,11 @@ class LoadCasesPage(Page):
         name = QtWidgets.QLineEdit(tr_name(case.name))
         name.editingFinished.connect(lambda: self._rename(case, name) if name.isModified() else None)
         fields.add_row(tr("Name"), name)
-        if self.study.kind == "topopt":
+        if self.study.kind in {"topopt", "generative"}:
             weight = NumberEdit(case.weight, minimum=0.001, maximum=1000.0)
-            weight.setToolTip(tr("Weight of this case in the weighted sum of the compliances."))
+            weight.setToolTip(
+                tr("Weight of this case in the weighted sum of the compliances.") if self.study.kind == "topopt" else
+                tr("The designs get stiffer under a case with a higher weight. The limits hold for every case."))
             weight.committed.connect(lambda value: self._set_weight(case, value))
             fields.add_row(tr("Objective weight"), weight)
         column.addWidget(fields)
@@ -94,7 +96,7 @@ class LoadCasesPage(Page):
 
     def _loads(self, case: LoadCase) -> QtWidgets.QGridLayout:
         """A row for each load: whether it acts in the case, and its factor."""
-        scaled = self.study.kind != "topopt"
+        scaled = self.study.kind not in {"topopt", "generative"}
         grid = QtWidgets.QGridLayout()
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(6)

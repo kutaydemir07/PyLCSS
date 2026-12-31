@@ -156,6 +156,8 @@ class CustomBlockNode(_Block):
             return tr("Topology study")
         if "cad.lattice(" in code:
             return tr("Lattice study")
+        if "cad.cfd(" in code:
+            return tr("CFD study")
         return tr("Python")
 
     def fact(self) -> str:

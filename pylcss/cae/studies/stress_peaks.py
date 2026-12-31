@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -153,3 +154,68 @@ def singular_peak(data: dict[str, Any]) -> dict[str, Any] | None:
         return {"site": "support"}
     angle = max((edge.angle for edge in edges if edge.angle > 180.0 + edge.sharp_turn), default=None)
     return None if angle is None else {"site": "inner edge", "angle_deg": angle}
+
+
+def far_from_singular_places(analysis: Mapping[str, Any], from_supports: float, from_edges: float) -> np.ndarray:
+    """The nodes that are farther than these distances in mm from the supports and from sharp inner edges.
+
+    The elastic stress has no limit at both places. A distance in mm leaves out the same region in every mesh,
+    so the stress that remains converges. The tetrahedra need straight edges inside the mesh.
+
+    The mesh shows an inner edge only where it turns more than a coarse mesh does at a fillet. The *analysis* can have
+    those of the CAD body in addition, as pieces [piece, end, xyz].
+    """
+    from scipy.spatial import cKDTree
+
+    mesh = analysis["mesh"]
+    nodes, points = np.asarray(getattr(mesh, "doflocs", mesh.p), dtype=float).T, np.asarray(mesh.p, dtype=float).T
+    supports = analysis.get("support_nodes") or {}
+    held = np.zeros(len(nodes), dtype=bool)
+    held[np.asarray(supports.get("faces", ()), dtype=int)] = True
+    held[np.asarray(supports.get("sliding", ()), dtype=int)] = False
+    held[np.asarray(supports.get("lines", ()), dtype=int)] = True
+    faces = np.asarray(mesh.facets)[:3, mesh.boundary_facets()].T
+    inner_edges = points[_sharp_inner_edges(mesh, points)]
+    if analysis.get("sharp_inner_edges") is not None:
+        inner_edges = np.concatenate([inner_edges, analysis["sharp_inner_edges"]])
+    places = ((np.concatenate([nodes[held], _points_on(points[faces[held[faces].all(axis=1)]], 0.5 * from_supports)]),
+               from_supports),
+              (_points_on(inner_edges, 0.5 * from_edges), from_edges))
+    far = np.ones(len(nodes), dtype=bool)
+    for there, distance in places:
+        if len(there):
+            far &= np.isinf(cKDTree(there).query(nodes, distance_upper_bound=distance)[0])
+    return far
+
+
+def _points_on(corners: np.ndarray, spacing: float) -> np.ndarray:
+    """Points on edges or triangles, given by their corners, that are no farther apart than *spacing*."""
+    if not len(corners):
+        return np.empty((0, 3))
+    longest = float(np.linalg.norm(corners - np.roll(corners, 1, axis=1), axis=2).max())
+    steps = max(1, int(np.ceil(longest / spacing)))
+    shares = np.array([share for share in np.ndindex(*(steps + 1,) * corners.shape[1]) if sum(share) == steps]) / steps
+    return np.einsum("sc,ncx->nsx", shares, corners).reshape(-1, 3)
+
+
+def _sharp_inner_edges(mesh: Any, points: np.ndarray, turn: float = _SHARP_TURN_LINEAR) -> np.ndarray:
+    """The corner nodes of the inner edges at which the surface of the tetrahedra turns by more than *turn* degrees."""
+    tetrahedra = np.asarray(mesh.t)[:4].T
+    outside = mesh.boundary_facets()
+    faces = np.asarray(mesh.facets)[:3, outside].T
+    inside = points[tetrahedra[np.asarray(mesh.f2t)[0, outside]]].mean(axis=1)
+    corners = points[faces]
+    normals = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+    normals /= np.maximum(np.linalg.norm(normals, axis=1), 1e-300)[:, None]
+    middles = corners.mean(axis=1)
+    normals[np.einsum("ij,ij->i", normals, middles - inside) < 0.0] *= -1.0
+    edges = np.sort(np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]), axis=1)
+    owners = np.tile(np.arange(len(faces)), 3)
+    order = np.lexsort((edges[:, 1], edges[:, 0]))
+    edges, owners = edges[order], owners[order]
+    pairs = np.flatnonzero((edges[1:] == edges[:-1]).all(axis=1))
+    first, second = owners[pairs], owners[pairs + 1]
+    turned = np.degrees(np.arccos(np.clip(np.einsum("ij,ij->i", normals[first], normals[second]), -1.0, 1.0)))
+    # At an inner edge, the middle of the one face lies on the outer side of the other.
+    inner = np.einsum("ij,ij->i", normals[first], middles[second] - middles[first]) > 0.0
+    return edges[pairs[inner & (turned > turn)]]

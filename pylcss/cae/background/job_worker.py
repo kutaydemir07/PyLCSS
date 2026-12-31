@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE.
-"""The program of a job process: ``python -m pylcss.cae.background.job_worker``.
+"""The program of a job process: ``python -m pylcss.cae.background.job_worker <process number of PyLCSS>``.
 
 It reads the folder of each job from its standard input, one per line.
 """
@@ -13,22 +13,42 @@ import json
 import logging
 import os
 import sys
+import threading
+import time
 import traceback
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+import psutil
+
 from .job_files import JobFolder
+
+# How often a job looks whether PyLCSS still runs, in seconds
+_LOOK = 3.0
 
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    if sys.argv[1:] and sys.argv[1].isdigit():  # not from a PyLCSS that was open during an update
+        threading.Thread(target=_end_with, args=(int(sys.argv[1]),), daemon=True).start()
     if "--prepare" in sys.argv[1:]:
         _load_solvers()
     for line in sys.stdin:
         run_job_of(JobFolder(json.loads(line)))
         gc.collect()
+
+
+def _end_with(number: int) -> None:
+    """End this process when PyLCSS ends. A job could go on for minutes, and nobody would read its result."""
+    try:
+        program = psutil.Process(number)
+        while program.is_running():
+            time.sleep(_LOOK)
+    except psutil.Error:
+        pass
+    os._exit(1)
 
 
 def run_job_of(folder: JobFolder) -> None:

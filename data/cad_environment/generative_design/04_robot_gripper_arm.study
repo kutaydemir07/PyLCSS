@@ -1,0 +1,174 @@
+{
+  "format": "pylcss-study",
+  "version": 1,
+  "kind": "generative",
+  "name": "Robot gripper arm",
+  "description": "The arm of a robot gripper presses a workpiece with 600 N. Its pad may move by 0.3 mm at most. Find out how light the arm can be, printed and milled.",
+  "parts": [
+    {
+      "name": "Design space",
+      "geometry": {
+        "description": "Block between the flange and the jaw pad.",
+        "source": "CadQuery Script",
+        "code": "# All the space that the arm may take up. Units: mm. The flange is at x = 0.\nresult = cq.Workplane('XY').box(150, 50, 70, centered=(False, True, False))\n",
+        "parameters": ""
+      },
+      "material": {
+        "name": "Material",
+        "settings": {
+          "preset": "Aluminum 7075-T6",
+          "youngs_modulus": 71700.0,
+          "poissons_ratio": 0.33,
+          "density": 2.81e-09,
+          "yield_strength": 503.0,
+          "thermal_expansion": 2.3e-05,
+          "thermal_conductivity": 130.0,
+          "specific_heat": 870000000.0
+        }
+      },
+      "shell_section": {
+        "shell_thickness": 0.0
+      }
+    },
+    {
+      "name": "Flange and pad",
+      "geometry": {
+        "description": "A 5 mm flange joins the four screw seats. The jaw pad is 5 mm thick.",
+        "source": "CadQuery Script",
+        "code": "# The arm touches the robot and the rubber pad here. Units: mm.\nscrews = [(y, z) for y in (-15, 15) for z in (15, 55)]\nseats = cq.Workplane('YZ').pushPoints(screws).circle(7.5).circle(3.3).extrude(10)\nflange = cq.Workplane('XY').box(5, 50, 70, centered=(False, True, False))\nbores = cq.Workplane('YZ').pushPoints(screws).circle(3.3).extrude(10)\nseats = seats.union(flange.cut(bores))\n# The sides of the pad start at 45 degrees, so it prints without supports when the arm stands on the flange.\noutline = [(110, -6), (124, -20), (150, -20), (150, 20), (124, 20), (110, 6)]\npad = cq.Workplane('XY').polyline(outline).close().extrude(5)\nresult = seats.union(pad)\nholes = [f for f in result.faces().vals() if f.geomType() == 'CYLINDER' and f.BoundingBox().ylen < 6.7]\nresult.newObject(holes).tag('screws')\nunder = [f for f in result.faces('<Z').vals() if f.Center().x > 100]\nresult.newObject(under).tag('pad')\n",
+        "parameters": ""
+      },
+      "material": {
+        "name": "Material",
+        "settings": {}
+      },
+      "shell_section": {
+        "shell_thickness": 0.0
+      },
+      "role": "Preserved"
+    },
+    {
+      "name": "Screws",
+      "geometry": {
+        "description": "Clearance for four M6 screws, their heads and the driver.",
+        "source": "CadQuery Script",
+        "code": "# M6 screws, their heads and the screwdriver. Units: mm.\nscrews = [(y, z) for y in (-15, 15) for z in (15, 55)]\nresult = cq.Workplane('YZ').pushPoints(screws).circle(3.3).extrude(10)\nresult = result.union(cq.Workplane('YZ', origin=(10, 0, 0)).pushPoints(screws).circle(6).extrude(50))\n",
+        "parameters": ""
+      },
+      "material": {
+        "name": "Material",
+        "settings": {}
+      },
+      "shell_section": {
+        "shell_thickness": 0.0
+      },
+      "role": "Obstacle"
+    }
+  ],
+  "solver": {
+    "validation_displacement_limit_mm": 0.3,
+    "goal": "Maximize stiffness",
+    "mass_targets": "140, 170, 200",
+    "mass_unit": "g",
+    "voxel_size": 2.0,
+    "methods": [
+      "Additive",
+      "3-axis milling"
+    ],
+    "build_directions": [
+      "+X"
+    ],
+    "tool_directions": [
+      "+Y",
+      "-Y",
+      "+Z"
+    ],
+    "tool_length": 60.0
+  },
+  "supports": [
+    {
+      "name": "Screw holes",
+      "settings": {},
+      "selection": {
+        "description": "Walls of the four holes",
+        "part": "Flange and pad",
+        "selector_type": "Tag",
+        "tag": "screws"
+      }
+    }
+  ],
+  "loads": [
+    {
+      "name": "Grip 600 N",
+      "settings": {
+        "description": "Force of the closed gripper on the pad.",
+        "force_y": 0.0,
+        "force_z": 600.0
+      },
+      "selection": {
+        "part": "Flange and pad",
+        "selector_type": "Tag",
+        "tag": "pad"
+      }
+    },
+    {
+      "name": "Side 200 N",
+      "settings": {
+        "description": "Inertia of the workpiece in a sideways move.",
+        "force_y": 200.0
+      },
+      "selection": {
+        "part": "Flange and pad",
+        "selector_type": "Tag",
+        "tag": "pad"
+      }
+    }
+  ],
+  "load_cases": [
+    {
+      "name": "Grip",
+      "loads": [
+        "Grip 600 N"
+      ]
+    },
+    {
+      "name": "Grip and side move",
+      "loads": [
+        "Grip 600 N",
+        "Side 200 N"
+      ]
+    }
+  ],
+  "info": {
+    "copyright": "Copyright (c) 2026 Kutay Demir.",
+    "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+    "group": "Engineering",
+    "title": "Robot gripper arm",
+    "problem": "The arm of a robot gripper presses a workpiece with 600 N. Its pad may move by 0.3 mm at most. Find out how light the arm can be, printed and milled.",
+    "loads": [
+      "Grip: 600 N on the pad",
+      "Grip and side move: 600 N on the pad and 200 N sideways",
+      "The four screw holes in the flange are fixed"
+    ],
+    "design_variables": [
+      "Mass: 140, 170 or 200 g of aluminum 7075-T6",
+      "Method: printing along +X, or milling from +Y, -Y and +Z with a 60 mm long tool"
+    ],
+    "limits": [
+      "Highest stiffness for each mass",
+      "At most 0.3 mm and a safety factor of at least 2 in both load cases",
+      "The screws and the screwdriver keep their space"
+    ],
+    "result": [
+      "140 g: 0.276 mm printed, 0.321 mm milled",
+      "170 g: 0.163 mm printed, 0.191 mm milled",
+      "200 g: 0.112 mm printed, 0.135 mm milled",
+      "At 140 g only the printed arm stays below 0.3 mm.",
+      "This run took 718 s on a 16-core computer while other studies were running."
+    ],
+    "simplifications": [
+      "The flange is bolted to a rigid robot",
+      "The impact when the gripper closes is left out"
+    ]
+  }
+}

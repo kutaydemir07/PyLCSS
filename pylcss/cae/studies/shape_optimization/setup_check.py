@@ -42,7 +42,7 @@ def setup_issues(study: Any) -> list[str]:
     for name in settings.get_property("protected_selection_sets") or []:
         if name not in study.selection_sets:
             issues.append(f"Optimization: the protected selection {name!r} no longer exists.")
-    if int(settings.get_property("budget") or 0) < 2:
+    if int(settings.get_property("budget") or 0) == 1:
         issues.append("Optimization: the number of trials must be at least 2.")
     return issues
 

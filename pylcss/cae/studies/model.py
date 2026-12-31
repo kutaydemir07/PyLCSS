@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator
 
 from .acting_conditions import acts
-from .conditions import LoadSettings, SupportSettings
+from .conditions import INLET, FlowBoundarySettings, LoadSettings, SupportSettings
 from .crash_impact import ImpactSettings
 from .crash_solver import CrashSolverSettings
 from .geometry import GeometrySettings
@@ -29,7 +29,7 @@ from .study_file import (
     study_to_dict,
     write_study_file,
 )
-from .study_items import ONLY_LOAD_CASE, LoadCase, MeshControl, Part
+from .study_items import ONLY_LOAD_CASE, PRESERVED, LoadCase, MeshControl, Part
 
 if TYPE_CHECKING:
     from .study_result import StudyResult
@@ -39,7 +39,9 @@ STUDY_FILE_FILTER = "PyLCSS studies (*.study);;All files (*)"
 STUDY_KINDS = {
     "fea": "FEA",
     "crash": "Crash",
+    "cfd": "CFD",
     "topopt": "Topology optimization",
+    "generative": "Generative design",
     "shape_opt": "Shape optimization",
     "size_opt": "Size optimization",
     "lattice": "Lattice infill",
@@ -48,22 +50,32 @@ STUDY_KINDS = {
 STUDY_SHORT_NAMES = {
     "fea": "FEA",
     "crash": "Crash",
+    "cfd": "CFD",
     "topopt": "TopOpt",
+    "generative": "Generative",
     "shape_opt": "Shape",
     "size_opt": "Size",
     "lattice": "Lattice",
 }
 # Study types that analyze exactly one body.
-SINGLE_PART_KINDS = frozenset({"topopt", "lattice"})
+SINGLE_PART_KINDS = frozenset({"topopt", "lattice", "cfd"})
 # Study types that change the dimensions or the mesh of the part.
 SHAPE_SIZE_KINDS = frozenset({"shape_opt", "size_opt"})
 
 
 def solver_settings_class(kind: str) -> type[SettingsBlock]:
+    if kind == "cfd":
+        from .cfd import CFDSettings
+
+        return CFDSettings
     if kind == "fea":
         return FEASolverSettings
     if kind == "crash":
         return CrashSolverSettings
+    if kind == "generative":
+        from .generative_design import GenerativeSettings
+
+        return GenerativeSettings
     if kind == "topopt":
         from pylcss.cae.design_studio.topology_optimization.integration.topology_settings import (
             TopologyOptimizationSettings,
@@ -106,6 +118,7 @@ class Study:
         self.selection_sets: dict[str, SelectionSettings] = {}
         self.supports: list[SupportSettings] = []
         self.loads: list[LoadSettings] = []
+        self.boundaries: list[FlowBoundarySettings] = []  # of a CFD study
         self.impact: ImpactSettings | None = ImpactSettings() if kind == "crash" else None
         self.load_cases: list[LoadCase] = []
         self.solver: SettingsBlock = solver_settings_class(kind)()
@@ -184,6 +197,15 @@ class Study:
         self.steps = [*self.steps, entry]
         return entry
 
+    def _default_condition_part(self) -> str:
+        """The body a new support or load defaults to; in generative design, never an obstacle."""
+        if self.kind == "generative":
+            for role in (PRESERVED, "Design space"):
+                for part in self.parts:
+                    if part.role == role:
+                        return part.name
+        return self.parts[0].name
+
     def add_support(self, name: str = "", support_type: str = "Fixed") -> SupportSettings:
         """Create, append, and return a ``SupportSettings`` of *support_type*."""
         sup = SupportSettings(name or support_type, {"support_type": support_type})
@@ -192,7 +214,7 @@ class Study:
         else:
             sup.set_name(self.unique_name(name, (s.name() for s in self.supports)))
         if self.parts:
-            sup.selection.set_property("part", self.parts[0].name)
+            sup.selection.set_property("part", self._default_condition_part())
         self.supports.append(sup)
         return sup
 
@@ -200,13 +222,22 @@ class Study:
         """Create, append, and return a ``LoadSettings`` of *load_type*."""
         ld = LoadSettings(name or load_type, {"load_type": load_type})
         if not name:
-            ld.set_name(self.unique_name(ld.default_name(load_type), (l.name() for l in self.loads)))
+            ld.set_name(self.unique_name(ld.default_name(load_type), (load.name() for load in self.loads)))
         else:
-            ld.set_name(self.unique_name(name, (l.name() for l in self.loads)))
+            ld.set_name(self.unique_name(name, (load.name() for load in self.loads)))
         if self.parts and ld.needs_selection():
-            ld.selection.set_property("part", self.parts[0].name)
+            ld.selection.set_property("part", self._default_condition_part())
         self.loads.append(ld)
         return ld
+
+    def add_boundary(self, name: str = "", boundary_type: str = INLET) -> FlowBoundarySettings:
+        """Create, append and return a boundary condition of a CFD study."""
+        item = FlowBoundarySettings(name or boundary_type, {"boundary_type": boundary_type})
+        item.set_name(self.unique_name(name or item.default_name(), (other.name() for other in self.boundaries)))
+        if self.parts:
+            item.selection.set_property("part", self.parts[0].name)
+        self.boundaries.append(item)
+        return item
 
     # -- what this study type uses ----------------------------------------
     @property
@@ -219,7 +250,7 @@ class Study:
 
     @property
     def uses_material(self) -> bool:
-        return self.kind != "lattice"
+        return self.kind not in {"lattice", "cfd"}
 
     def fea_is_nonlinear(self) -> bool:
         """A static FEA with large deflection, hyperelasticity, or plastic material."""
@@ -281,11 +312,16 @@ class Study:
 
     @property
     def uses_supports(self) -> bool:
-        return self.kind in {"fea", "crash", "topopt", "shape_opt", "size_opt"}
+        return self.kind in {"fea", "crash", "topopt", "generative", "shape_opt", "size_opt"}
 
     @property
     def uses_loads(self) -> bool:
-        return self.kind in {"fea", "topopt", "shape_opt", "size_opt"}
+        return self.kind in {"fea", "topopt", "generative", "shape_opt", "size_opt"}
+
+    @property
+    def uses_boundaries(self) -> bool:
+        """Whether its conditions are the inlets, outlets and walls of a flow."""
+        return self.kind == "cfd"
 
     @property
     def single_part(self) -> bool:
@@ -316,6 +352,8 @@ class Study:
             raise StudyError("A 2D model has one part." if self.is_plane else f"A {self.title} study has one part.")
         name = self.unique_name(name, (p.name for p in self.parts))
         part = Part(name, geometry or GeometrySettings(name))
+        if self.kind == "generative" and self.parts:
+            part.role = PRESERVED
         if self.kind == "crash":
             if geometry is None:  # thin walls that fold, hit along their axis
                 part.geometry.update({"source": "Tube", "length": 200.0})
@@ -344,7 +382,7 @@ class Study:
         return [load for load in self.loads if load.is_enabled() and acts(self, load)]
 
     def conditions(self) -> list[SettingsBlock]:
-        items: list[SettingsBlock] = [*self.supports, *self.loads]
+        items: list[SettingsBlock] = [*self.supports, *self.loads, *self.boundaries]
         if self.impact is not None:
             items.append(self.impact)
         return items
@@ -381,13 +419,13 @@ class Study:
 
     def load_case_list(self) -> list[LoadCase]:
         """Defined load cases, or one case with every load that acts."""
-        if self.kind not in {"fea", "topopt", "shape_opt", "size_opt"} or not self.load_cases:
+        if self.kind not in {"fea", "topopt", "generative", "shape_opt", "size_opt"} or not self.load_cases:
             return [LoadCase(ONLY_LOAD_CASE, [load.name() for load in self.acting_loads()])]
         return list(self.load_cases)
 
     def topology_case_load_names(self) -> set[str] | None:
         """Filter topology inputs when the study has named load cases."""
-        if self.kind != "topopt" or not self.load_cases:
+        if self.kind not in {"topopt", "generative"} or not self.load_cases:
             return None
         return {name for case in self.load_cases for name in case.loads if case.applies(name)}
 
@@ -417,6 +455,8 @@ class Study:
 
     def issues(self) -> list[str]:
         """Missing inputs that keep the study from running."""
+        if self.kind == "cfd":
+            return self.solver.issues(self)
         return StudyCheck(self).issues()
 
     def solver_issue(self) -> str | None:
@@ -425,6 +465,8 @@ class Study:
         Not part of :meth:`issues`: a study is complete, and its input file can
         be written, on a computer without the solver.
         """
+        if self.kind == "cfd":
+            return self.solver.installation_issue()
         return missing_solver(self.kind)
 
     # -- study file ---------------------------------------------------------

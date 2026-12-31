@@ -13,6 +13,7 @@ from pylcss.cae.solver_backends.execution import resolve_executable, run_process
 
 from .cad_body.brep import solid_volume
 from .self_intersection import crossing_faces
+from .short_edges import FLAT, clean_tetrahedra, quadratic_mesh
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +28,10 @@ _LARGEST_VOLUME_ERROR = 0.01
 
 class ElementLimitError(ValueError):
     """The mesh has more elements than the user allows."""
+
+
+class TooCoarseError(ValueError):
+    """The mesh failed, or it does not follow the curved surface. Smaller elements can help."""
 
 
 def resolve_gmsh_executable(explicit=None):
@@ -74,21 +79,29 @@ def cad_tet_mesh_cli(shape, element_size: float, directory, *, minimum_size: flo
         raise ElementLimitError(
             f"The mesh has {len(tetrahedra):,} elements, more than the limit of {max_elements:,}.")
     volume = _filled_volume(points, faces, tetrahedra)
+    surface, cleaned = clean_tetrahedra(points, faces, tetrahedra)
+    changed = len(cleaned) != len(tetrahedra)
+    if changed:
+        volume = _filled_volume(points, surface, cleaned)
+        if len(crossing_faces(points, surface)):
+            raise TooCoarseError("The surface mesh of the CAD body crosses itself. Use smaller elements.")
+        logger.info("Removed %d tetrahedra by collapsing short edges.", len(tetrahedra) - len(cleaned))
     if quadratic:
-        mesh = from_meshio(data)
+        mesh = quadratic_mesh(points, cleaned, data.cells_dict["tetra10"]) if changed else from_meshio(data)
         straightened, _ = straighten_folded_tet10(mesh.doflocs.T, tet10_connectivity(mesh).T)
         if straightened:
             logger.info("%s of %s curved elements were folded. Their edges are straight now.",
-                        straightened, len(tetrahedra))
+                         straightened, len(cleaned))
         volume = float(tet10_volumes(mesh.p.T, tet10_connectivity(mesh).T).sum())
     else:
-        mesh = MeshTet(points.T, tetrahedra.T).remove_unused_nodes()
-    if not attach_mesh_quality(mesh)["solver_ready"]:
-        raise ValueError("The mesh of the CAD body has collapsed elements. Use smaller elements.")
+        mesh = MeshTet(points.T, cleaned.T).remove_unused_nodes()
+    report = attach_mesh_quality(mesh)
+    if not report["solver_ready"] or report["min_mean_ratio"] < FLAT:
+        raise TooCoarseError("The mesh of the CAD body has collapsed elements. Use smaller elements.")
     change = volume / solid_volume(shape.wrapped, 1e-4) - 1.0
     if abs(change) > _LARGEST_VOLUME_ERROR:
-        raise ValueError(f"The volume of the mesh differs from that of the CAD body by {change:+.1%}. "
-                         "Use smaller elements.")
+        raise TooCoarseError(f"The volume of the mesh differs from that of the CAD body by {change:+.1%}. "
+                             "Use smaller elements.")
     return mesh
 
 
@@ -98,7 +111,8 @@ def _commands(largest: float, smallest: float, grading: float, quadratic: bool) 
     settings = {
         "General.AbortOnError": 4, "General.NoPopup": 1, "General.NumThreads": 4, "General.Terminal": 1,
         "Geometry.OCCAutoFix": 0, "Geometry.OCCAutoEmbed": 0,
-        "Mesh.MaxNumThreads1D": 4, "Mesh.MaxNumThreads2D": 4, "Mesh.MaxNumThreads3D": 4,
+        # With several threads for the faces, Gmsh crashes when two of them split the edge between them.
+        "Mesh.MaxNumThreads1D": 4, "Mesh.MaxNumThreads2D": 1, "Mesh.MaxNumThreads3D": 4,
         "Mesh.Algorithm": 6, "Mesh.Algorithm3D": 1,
         "Mesh.AngleToleranceFacetOverlap": _SMALLEST_ANGLE_DEGREES,
         "Mesh.MeshSizeFromCurvature": 0, "Mesh.MeshSizeMin": smallest, "Mesh.MeshSizeMax": at_surface,
@@ -126,8 +140,8 @@ def _explain_failure(folder: Path, exit_code: int) -> None:
     if (folder / "surface.msh").is_file():
         points, faces, _ = _mesh_arrays(folder / "surface.msh")
         if len(crossing_faces(points, faces)):
-            raise ValueError("The surface mesh of the CAD body crosses itself. Use smaller elements.")
-    raise ValueError(f"Gmsh could not mesh the CAD body (exit {exit_code}).")
+            raise TooCoarseError("The surface mesh of the CAD body crosses itself. Use smaller elements.")
+    raise TooCoarseError(f"Gmsh could not mesh the CAD body (exit {exit_code}).")
 
 
 def _mesh_arrays(data, *, volume=False, quadratic=False):
@@ -143,7 +157,7 @@ def _mesh_arrays(data, *, volume=False, quadratic=False):
     triangles, tetrahedra = corners("triangle6" if quadratic else "triangle", 3), corners(
         "tetra10" if quadratic else "tetra", 4)
     if not len(triangles) or (volume and not len(tetrahedra)):
-        raise ValueError("Gmsh returned no elements.")
+        raise TooCoarseError("Gmsh returned no elements.")
     return np.asarray(data.points[:, :3], dtype=float), triangles, tetrahedra
 
 
@@ -153,7 +167,7 @@ def _closed_volume(points, triangles) -> float:
 
     boundary = trimesh.Trimesh(points, triangles, process=False)
     if not boundary.is_watertight or not boundary.is_winding_consistent or not boundary.volume > 0.0:
-        raise ValueError("The surface mesh is not closed.")
+        raise TooCoarseError("The surface mesh is not closed.")
     return float(boundary.volume)
 
 
@@ -163,10 +177,10 @@ def _filled_volume(points, triangles, tetrahedra) -> float:
     volumes = np.einsum("ij,ij->i", corners[:, 1] - corners[:, 0],
                         np.cross(corners[:, 2] - corners[:, 0], corners[:, 3] - corners[:, 0])) / 6.0
     if not (volumes > 0.0).all():
-        raise ValueError("Gmsh returned inverted or collapsed tetrahedra.")
+        raise TooCoarseError("Gmsh returned inverted or collapsed tetrahedra.")
     volume = float(volumes.sum())
     if not math.isclose(volume, _closed_volume(points, triangles), rel_tol=1e-6):
-        raise ValueError("The tetrahedra do not fill the surface mesh.")
+        raise TooCoarseError("The tetrahedra do not fill the surface mesh.")
     return volume
 
 

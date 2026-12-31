@@ -29,11 +29,13 @@ AWAY_FROM_SUPPORTS = "Away From Supports"
 SHAPE_OPT_STRESS_METRICS = (
     "Peak Nodal",
     AWAY_FROM_SUPPORTS,
-    "P99.5 (Robust)",
-    "P99 (Robust)",
 )
 
 SYMMETRY_OPTIONS = ("None", "X", "Y", "Z")
+
+# The search ends by itself after 10 to 25 analyses per variable; this leaves some room.
+TRIALS_PER_VARIABLE = 30
+MOST_TRIALS = 500
 
 
 class ShapeOptSolverSettings(SettingsBlock):
@@ -42,13 +44,21 @@ class ShapeOptSolverSettings(SettingsBlock):
     KIND = "shape_opt"
     TITLE = "Optimization"
 
+    def migrate_saved_settings(self, _saved: dict[str, Any]) -> list[str]:
+        """Older files can take the stress at a percentile of the volume."""
+        if self.get_property("stress_metric") in SHAPE_OPT_STRESS_METRICS:
+            return []
+        self.set_property("stress_metric", "Peak Nodal", push_undo=False)
+        return ["The stress limit now applies to all nodes. It can no longer leave out a part of the volume."]
+
     def declare(self) -> None:
         # Goal and constraints
         self.create_property("objective", "Minimize Mass", widget_type="combo", items=SHAPE_OPT_OBJECTIVES)
         self.create_property("stress_limit_mpa", 0.0, widget_type="float")
         # The optimizer aims this far below the stress limit; the exported design is then
-        # verified against the limit itself (remeshing changes the peak by a few percent).
-        self.create_property("stress_design_margin_pct", 0.0, widget_type="float")
+        # verified against the limit itself. Another or a finer mesh changes the peak by 1 to 3 percent,
+        # and without a margin the best design lies on the limit.
+        self.create_property("stress_design_margin_pct", 3.0, widget_type="float")
         self.create_property("stress_metric", "Peak Nodal", widget_type="combo", items=SHAPE_OPT_STRESS_METRICS)
         self.create_property("displacement_limit_mm", 0.0, widget_type="float")
         self.create_property("safety_factor_min", 0.0, widget_type="float")
@@ -57,7 +67,7 @@ class ShapeOptSolverSettings(SettingsBlock):
         self.create_property("mass_limit_kg", 0.0, widget_type="float")
         self.create_property("response_limits", [], widget_type="response_limits")
         # Search
-        self.create_property("budget", 24, widget_type="int")
+        self.create_property("budget", 0, widget_type="int")  # 0: from the number of variables
         self.create_property("stall_limit", 0, widget_type="int")
         # Morphing, and protection of the support and load faces
         self.create_property("freeze_supports", True, widget_type="bool")
@@ -108,6 +118,13 @@ class ShapeOptSolverSettings(SettingsBlock):
 
     def enabled_variables(self) -> list[dict[str, Any]]:
         return [v for v in self.design_variables() if v.get("enabled", True)]
+
+    def most_trials(self) -> int:
+        """How many designs the search may analyze: the given number, or enough for the variables."""
+        given = int(self.get_property("budget") or 0)
+        if given > 0:
+            return max(2, given)
+        return min(MOST_TRIALS, TRIALS_PER_VARIABLE * max(1, len(self.enabled_variables())))
 
     def rename_contact_part(self, old: str, new: str) -> None:
         pairs = []

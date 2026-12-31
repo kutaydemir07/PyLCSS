@@ -35,7 +35,7 @@ def material_layout(study: Study) -> list[Field | Section]:
     density = Field("density", tr("Density (kg/m³)"), minimum=0.0, scale=1e12)
     if study.kind == "lattice":
         return [preset, *_isotropic(), density]
-    if study.kind == "topopt":
+    if study.kind in {"topopt", "generative"}:
         return [preset, *_isotropic(), density, _yield_strength()]
     return [preset, *_elasticity(study), density, *_failure(), *_plasticity(), *_thermal(study)]
 

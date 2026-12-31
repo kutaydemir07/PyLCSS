@@ -15,7 +15,6 @@ from .codegen import block_function_source
 from .findings import Findings
 from .units import (
     STUDY_RESULT_UNITS,
-    STUDY_SETTING_UNITS,
     UnitError,
     check_unit,
     conversion_assumption,
@@ -23,6 +22,8 @@ from .units import (
     is_ratio,
     is_specified_unit,
     mismatch,
+    study_result_unit,
+    study_setting_unit,
     units_compatible,
 )
 
@@ -118,7 +119,7 @@ def _check_study_units(block: Any, findings: Findings) -> None:
                 f"number as {expected}. Convert it in the code or use {expected}.", block)
     for name, unit in _connected_units(block.output_ports()):
         result = returned.get(name)
-        expected = STUDY_RESULT_UNITS[result] if result else None
+        expected = study_result_unit(result) if result else None
         if expected and not _same_unit(expected, unit):
             findings.warning(
                 f"{block.name()!r} returns {result} of a CAE study, which is in {expected}, as "
@@ -147,13 +148,18 @@ def _study_values(tree: ast.AST) -> tuple[dict[str, str], dict[str, str]]:
                     _note_name(sent, keyword.value, "mm")
                 elif isinstance(keyword.value, ast.Dict):
                     for key, value in zip(keyword.value.keys, keyword.value.values):
-                        setting = str(getattr(key, "value", "")).rpartition("::")[2]
-                        _note_name(sent, value, STUDY_SETTING_UNITS.get(setting))
+                        setting = str(getattr(key, "value", ""))
+                        _note_name(sent, value, study_setting_unit(item.func.attr, setting))
         elif isinstance(item, ast.Assign):
             value = _bare(item.value)
             if isinstance(value, ast.Attribute) and value.attr in STUDY_RESULT_UNITS:
-                for target in item.targets:
-                    _note_name(returned, target, value.attr)
+                result = value.attr
+            elif isinstance(value, ast.Subscript) and isinstance(value.value, ast.Attribute) and value.value.attr == "values":
+                result = f"values[{ast.unparse(value.slice)}]"
+            else:
+                continue
+            for target in item.targets:
+                _note_name(returned, target, result)
     return (sent, returned) if has_study else ({}, {})
 
 

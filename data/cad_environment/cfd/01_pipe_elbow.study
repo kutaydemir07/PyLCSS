@@ -1,0 +1,90 @@
+{
+  "format": "pylcss-study",
+  "version": 1,
+  "kind": "cfd",
+  "name": "Pipe elbow",
+  "description": "Turbulent flow through a 90° elbow, compared with a published pressure loss.",
+  "parts": [
+    {
+      "name": "Part",
+      "geometry": {
+        "source": "CadQuery Script",
+        "code": "# 90 degree elbow with straight pipes, dimensions in mm. bore is the inner diameter.\nwall = 3\nbefore, after = 70, 350\n\npath = (cq.Workplane(\"XZ\").moveTo(-before, 0).lineTo(0, 0)\n        .radiusArc((bend_radius, bend_radius), -bend_radius).lineTo(bend_radius, bend_radius + after))\nresult = (cq.Workplane(\"YZ\", origin=(-before, 0, 0)).circle(bore / 2 + wall).circle(bore / 2).sweep(path))\n",
+        "parameters": "bore = 35.5\nbend_radius = 50",
+        "inner_space": true
+      },
+      "material": {
+        "name": "Material",
+        "settings": {}
+      },
+      "shell_section": {
+        "shell_thickness": 0.0
+      }
+    }
+  ],
+  "solver": {
+    "region": "Space inside the part",
+    "fluid": "Custom",
+    "density": 965.35,
+    "viscosity": 0.3145,
+    "fineness": "Coarse",
+    "iterations": 1500
+  },
+  "boundaries": [
+    {
+      "name": "Inlet",
+      "settings": {
+        "velocity": 5.0,
+        "developed": true
+      },
+      "selection": {
+        "part": "Part",
+        "selector_type": "Direction",
+        "direction": "<X"
+      }
+    },
+    {
+      "name": "Outlet",
+      "settings": {
+        "boundary_type": "Outlet"
+      },
+      "selection": {
+        "part": "Part",
+        "selector_type": "Direction"
+      }
+    }
+  ],
+  "info": {
+    "copyright": "Copyright (c) 2026 Kutay Demir.",
+    "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+    "group": "Engineering",
+    "title": "Pressure loss of a pipe elbow",
+    "problem": "Hot water flows through a 90° elbow with an inner diameter of 35.5 mm. Calculate the pressure loss and the pressure difference between the outside and the inside of the bend.",
+    "loads": [
+      "Inlet: 5 m/s with the velocity profile of a long pipe, Reynolds number 543,000",
+      "Outlet: ambient pressure",
+      "Water at 90 °C: 965 kg/m³, 0.3145 mPa·s"
+    ],
+    "design_variables": [
+      "bore: inner diameter, 35.5 mm",
+      "bend_radius: radius of the bend at the middle of the pipe, 50 mm"
+    ],
+    "published": [
+      "Pressure coefficient between outside and inside at 45°: 1.42 from a correlation, 1.36 in the simulation of the source"
+    ],
+    "result": [
+      "Pressure loss 3.86 kPa, pressure coefficient at 45° 1.56",
+      "Medium fineness needs four times as long and gives 3.82 kPa and 1.57."
+    ],
+    "simplifications": [
+      "Smooth walls",
+      "Straight pipes of 70 mm before and 350 mm after the bend"
+    ],
+    "sources": [
+      {
+        "name": "Homicz, Computational Fluid Dynamic Simulations of Pipe Elbow Flow, Sandia National Laboratories (2004)",
+        "url": "https://doi.org/10.2172/919140"
+      }
+    ]
+  }
+}

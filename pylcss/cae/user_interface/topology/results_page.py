@@ -41,18 +41,11 @@ class TopologyResultsPage(Page):
         self._payload: dict[str, Any] = {}
         result = workbench.result
         if result is None:
-            if workbench.live_run is not None:
-                self.overview = DesignOverview()
-                self.body.addWidget(self.overview)
-                self.show_run(workbench.live_run)
-            else:
-                self.body.addWidget(field_hint(
-                    tr("Generate the lattice to see results.") if self.study.kind == "lattice"
-                    else tr("Run the study to see results.")))
+            self._add_run()
             return
         self._payload = result.case(workbench.active_case) or result.primary or {}
         self._elapsed_s = result.elapsed_s
-        self._optimized = self.study.kind == "topopt"
+        self._optimized = self.study.kind != "lattice"
         self._lattice = is_lattice(self._payload)
         self._add_design()
         self.warnings = Notice()
@@ -66,6 +59,17 @@ class TopologyResultsPage(Page):
         self.update_summary(self._payload)
 
     # -- sections ------------------------------------------------------------------------
+
+    def _add_run(self) -> None:
+        """The page before there is a result."""
+        if self.workbench.live_run is not None:
+            self.overview = DesignOverview()
+            self.body.addWidget(self.overview)
+            self.show_run(self.workbench.live_run)
+        else:
+            self.body.addWidget(field_hint(
+                tr("Generate the lattice to see results.") if self.study.kind == "lattice"
+                else tr("Run the study to see results.")))
 
     def _add_design(self) -> None:
         if self._optimized:
@@ -94,12 +98,8 @@ class TopologyResultsPage(Page):
             self.lattice.generate.clicked.connect(lambda: self.workbench.run_topology_job("lattice"))
             self.body.addWidget(self.lattice)
         self.cad_section = SectionPanel(tr("Envelope of the lattice") if self._lattice else tr("CAD body"))
-        self.build_cad = QtWidgets.QPushButton()
-        self.build_cad.setToolTip(tr("Create a CAD body with smooth faces for STEP export and FEA."))
-        self.build_cad.clicked.connect(lambda: self.workbench.run_topology_job("cad"))
         self.cad_status = field_hint("")
         self.cad_section.body_layout.addWidget(self.cad_status)
-        self.cad_section.body_layout.addWidget(self.build_cad)
         self.body.addWidget(self.cad_section)
 
     def _add_verification(self) -> None:
@@ -156,7 +156,7 @@ class TopologyResultsPage(Page):
         if not self._payload:
             return
         payload, jobs = self._payload, self.workbench.topology_jobs
-        busy = self.workbench._execution_is_active() or jobs.running()
+        busy = self.workbench._execution_is_active() or jobs.blocking()
         formats = topopt_export_formats(payload)
         self.export_geometry.setEnabled(not busy and bool(formats))
         self.export_geometry.setToolTip(tr("Save the result geometry as {formats}.", formats=either(
@@ -172,17 +172,15 @@ class TopologyResultsPage(Page):
             self.lattice.show_result(payload)
             self.lattice.generate.setEnabled(not busy and not missing)
             self.lattice.generate.setToolTip(tr_message(missing))
-        self._refresh_cad(payload, busy, offered=not self._lattice or bool(missing and not generated))
+        self._refresh_cad(payload, offered=not self._lattice or bool(missing and not generated))
         self._refresh_verification(payload, busy, offered=not self._lattice or generated)
 
-    def _refresh_cad(self, payload: Mapping[str, Any], busy: bool, *, offered: bool) -> None:
-        built = built_cad(payload) is not None
-        self.cad_section.setVisible(offered)
-        self.cad_status.setText(cad_text(payload))
-        self.cad_status.setVisible(bool(self.cad_status.text()))
-        self.build_cad.setText(tr("Draw again") if built else tr("Build CAD"))
-        self.build_cad.setVisible(not built or bool(payload.get("_cad_display_error")))
-        self.build_cad.setEnabled(not busy)
+    def _refresh_cad(self, payload: Mapping[str, Any], *, offered: bool) -> None:
+        building = self.workbench.topology_jobs.building_cad_for(payload)
+        text = f"{tr('Building CAD')}…" if building else cad_text(payload)
+        self.cad_section.setVisible(offered and bool(text))
+        self.cad_status.setText(text)
+        self.cad_status.setVisible(bool(text))
 
     def _refresh_verification(self, payload: Mapping[str, Any], busy: bool, *, offered: bool) -> None:
         self.fea_section.setVisible(offered)

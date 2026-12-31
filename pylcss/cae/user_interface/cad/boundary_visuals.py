@@ -4,7 +4,7 @@ it can be tested without OpenGL.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 
 import numpy as np
 
@@ -25,6 +25,11 @@ BC_PALETTE = {
     "velocity": (0.00, 0.90, 1.00),
     "impact": (1.00, 0.46, 0.12),
     "joint": (1.00, 0.62, 0.11),
+    "inlet": (0.25, 0.62, 1.00),
+    "outlet": (1.00, 0.50, 0.25),
+    "opening": (0.35, 0.80, 0.55),
+    "wall": (0.72, 0.76, 0.84),
+    "symmetry": (0.72, 0.46, 1.00),
     "keep_material": (0.41, 0.94, 0.68),
     "keep_void": (1.00, 0.32, 0.32),
 }
@@ -97,6 +102,20 @@ def merge_magnitude_range(minimum: str, maximum: str) -> str:
     if len(low_parts) == 2 and len(high_parts) == 2 and low_parts[1] == high_parts[1]:
         return tr("{low} to {high} {unit}", low=low_parts[0], high=high_parts[0], unit=high_parts[1])
     return f"{low}–{high}"
+
+
+def value_range(low: float, high: float, write: Callable[[float], str]) -> str:
+    """One value, or two as "-500 N to 1.25 kN". *write* gives a positive value with or without its unit."""
+    def signed(value: float) -> str:
+        return ("-" if value < 0.0 else "") + write(abs(value))
+
+    if low == high:
+        return signed(low)
+    texts = [signed(value) if value else "0" for value in (low, high)]
+    (first, *first_unit), (second, *second_unit) = (text.split(" ", 1) for text in texts)
+    if first_unit and first_unit == second_unit:
+        return tr("{low} to {high} {unit}", low=first, high=second, unit=second_unit[0])
+    return tr("{low} to {high}", low=texts[0], high=texts[1])
 
 
 def direction_from_label(label: str | None) -> np.ndarray:

@@ -20,8 +20,13 @@ from skimage.measure import marching_cubes
 
 from ..configuration.length_scale import MIN_FEATURE_ELEMENTS
 from .edge_rounding import with_round_edges
+from .member_volume import with_least_thickness, with_member_volume, without_waves
 from .part_boundary import PartBoundary, mesh_from_solid, solid_from_mesh
-from .surface_smoothing import Transition, depth_in_layers, distance_to_level, half_width, without_steps
+from .rolled_edges import RolledEdges
+from .surface_smoothing import (
+    SMALL_UNION_SIZE, UNION_SIZE, Transition, beside_design, depth_in_layers, distance_to_level, ending_in_layers,
+    without_narrow_gaps, without_steps,
+)
 
 # Voxels around the grid, and voxels by which the densities are continued past the design space
 MARGIN = 3
@@ -47,12 +52,15 @@ FILLED_CAVITY = 0.01
 # the largest move, its accuracy and the largest difference that is left in the volume.
 FIRST_MOVE = -0.1
 LARGEST_MOVE = 1.0
+# Times that the rounded edges are made. They move a little with the surface.
+ROUNDINGS = 2
 MOVE_TOLERANCE = 0.01
 VOLUME_TOLERANCE = 5e-3
 # Radius of the outer edges of the part in voxels, about that of the edges of the design
 EDGE_RADIUS = 1.0
-# Material that was this deep inside, in voxels, and is this far outside now was a thin member, which is lost.
-MEMBER_DEPTH, LOST_MEMBER = 0.5, 1.0
+# Material that was this deep inside, in voxels, and is this far outside now was a thin member, which is lost. Up to
+# this many such voxels are only the end of an edge.
+MEMBER_DEPTH, LOST_MEMBER, END_OF_EDGE = 0.5, 1.0, 4
 # A design is extruded if its densities differ less than this along an axis.
 CONSTANT = 0.05
 # The surface may move by this share of a voxel when flat areas get fewer triangles.
@@ -74,13 +82,23 @@ class SurfaceRecovery:
 
     def __init__(self, values: np.ndarray, design_space: np.ndarray,
                  bounds: tuple[np.ndarray, np.ndarray], part: Any,
-                 non_design_shapes: Sequence[Any] = (), sharp_faces: Sequence[Any] | None = None) -> None:
-        """*design_space* marks the voxels of the part outside the non-design layers."""
+                 non_design_shapes: Sequence[Any] = (), sharp_faces: Sequence[Any] | None = None,
+                 material: np.ndarray | None = None) -> None:
+        """*design_space* marks the voxels of the part outside the non-design layers.
+
+        With the *material* of the voxels, every member of the smoothed surface keeps its volume, and the
+        transitions to the non-design layers come on top. Otherwise only the whole design keeps its volume, and
+        the members get thinner by what the transitions need.
+        """
         lower, upper = (np.asarray(value, dtype=float) for value in bounds)
         self.spacing = (upper - lower) / np.asarray(values.shape)
         self.smallest_shell = SMALLEST_SHELL * float(np.prod(self.spacing))
         self.boundary = PartBoundary(part, non_design_shapes)
         self.sharp_faces = sharp_faces
+        self.material = material
+        # Whether the samples are distances in voxels to a surface whose members keep their own volume
+        self.keeps_members = False
+        self.exact_faces = [] if material is None else [face for shape in non_design_shapes for face in shape.Faces()]
         self.lower = lower
         self.values, self.design_space = np.asarray(values, dtype=float), np.asarray(design_space, dtype=bool)
         self.constant_axis = _constant_axis(self.values, self.design_space)
@@ -127,12 +145,14 @@ class SurfaceRecovery:
         recovered = self.shells(level)
         volume, (bodies, holes) = sum(shell.volume() for shell in recovered), _bodies_and_holes(recovered)
         round_part = None if self.sharp_faces is None else with_round_edges(
-            self.boundary.shape, self.sharp_faces, EDGE_RADIUS * float(np.max(self.spacing)), self.constant_axis)
+            self.boundary.shape, [*self.sharp_faces, *self.exact_faces], EDGE_RADIUS * float(np.max(self.spacing)),
+            self.constant_axis)
         for boundary in (*([] if round_part is None else [self.boundary.with_part(round_part)]), self.boundary):
             smooth = self._smoothed(level, volume, boundary)
             if smooth is not None:
                 found = _bodies_and_holes(smooth._shells(0.0))
-                if found[0] == bodies and found[1] <= holes:
+                # With members of the right size a new hole does no harm; the other surface has thin ones.
+                if found[0] == bodies and (found[1] <= holes or self.material is not None):
                     return smooth
         exact = copy(self)
         exact.samples = self.samples - np.float32(level)
@@ -140,50 +160,85 @@ class SurfaceRecovery:
 
     def _smoothed(self, level: float, volume: float, boundary: PartBoundary) -> SurfaceRecovery | None:
         smooth = copy(self)
-        smooth.boundary = boundary.without_layers()
+        smooth.keeps_members = self.material is not None
+        # Layers that are joined with members of their own volume stay exactly as they are.
+        smooth.boundary = boundary.without_layers() if self.material is None else boundary
         voxel = float(np.max(self.spacing))
         smooth._sample(self._extruded(
             _continued(self.values, self.design_space, SMOOTH_MARGIN, SMOOTH_REACH)), SMOOTH_MARGIN)
         centers = [start + step * (np.arange(-SMOOTH_MARGIN, count + SMOOTH_MARGIN) + 0.5)
                    for start, step, count in zip(self.lower, self.spacing, self.values.shape)]
         part = mesh_from_solid(boundary.part)
-        before = distance_to_level(*smooth.contour(level), centers, voxel)
-        values = self._extruded(without_steps(before))
+        vertices, triangles = smooth.contour(level)
+        before = distance_to_level(vertices, triangles, centers, voxel)
         inside = np.pad(self.design_space, SMOOTH_MARGIN)
-        # As many voxels of the design space are above the new level as before.
-        level = float(np.quantile(values[inside], np.mean(self.values[self.design_space] < level)))
-        smooth._sample(values, SMOOTH_MARGIN)
+        if self.material is None:
+            values = self._extruded(without_steps(before))
+            # As many voxels of the design space are above the new level as before.
+            level = float(np.quantile(values[inside], np.mean(self.values[self.design_space] < level)))
+            smooth._sample(values, SMOOTH_MARGIN)
+            vertices, triangles = smooth.contour(level)
+        else:
+            vertices = without_waves(vertices, triangles, voxel)
         axes = [start + step * np.arange(count)
                 for start, step, count in zip(smooth.origin, smooth.step, smooth.samples.shape)]
-        design = distance_to_level(*smooth.contour(level), axes, voxel)
+        design = distance_to_level(vertices, triangles, axes, voxel)
+        if self.material is not None:
+            if self.constant_axis is not None:
+                # The filter rounds the two ends of an extruded design, which lie outside of the part.
+                middle = [design.shape[self.constant_axis] // 2]
+                design = np.broadcast_to(np.take(design, middle, axis=self.constant_axis), design.shape)
+            design = with_member_volume(design, self._extruded(
+                _continued(self.material, self.design_space, SMOOTH_MARGIN, SMOOTH_REACH)), inside)
         step = float(np.max(smooth.step)) / voxel
-        to_part = distance_to_level(*part, axes, voxel)
-        layers = None
+        to_part = whole_part = distance_to_level(*part, axes, voxel)
+        if self.constant_axis is not None:
+            whole_part = distance_to_level(self._without_ends(part[0]), part[1], axes, voxel)
+        kept = layers = None
         if boundary.layers:
             kept = depth_in_layers(mesh_from_solid(boundary.kept()), part, to_part, axes, voxel,
-                                   2.0 * boundary.tolerance, self.constant_axis)
-            # The edges of the layers are made of their collar, so they are narrow.
-            kept = Transition(kept, to_part, step, self.constant_axis).intersection(kept)
-            layers = Transition(design, kept, step, self.constant_axis)
+                                   2.0 * boundary.tolerance, self.constant_axis, collar=self.material is None)
+        if self.material is not None:
+            design = with_least_thickness(design, whole_part, kept, step, extruded=self.constant_axis is not None)
+        beside = 1.0 if self.material is None else beside_design(design)
+        if boundary.layers:
+            if self.material is not None:
+                kept = ending_in_layers(kept, design)
+            layers = Transition(design, kept, step, self.constant_axis,
+                                UNION_SIZE if self.material is None else SMALL_UNION_SIZE)
         to_sharp = None
         if self.sharp_faces:
             to_sharp = np.abs(distance_to_level(*_mesh_of_faces(self.sharp_faces, boundary.tolerance), axes, voxel))
-        if self.constant_axis is not None:
-            to_part = distance_to_level(self._without_ends(part[0]), part[1], axes, voxel)
-        edges, width = Transition(design, to_part, step, self.constant_axis), half_width(design, step)
+        to_part = without_narrow_gaps(whole_part, step)
+        faces, edges = Transition(design, to_part, step, self.constant_axis), RolledEdges(to_part, step)
 
-        def excess(move: float) -> float:
-            moved = design + np.float32(move)
-            cut = edges.flat_intersection(moved, width, to_sharp)
-            smooth.samples = (cut if layers is None else layers.union(cut)).astype(np.float32)
-            return sum(shell.volume() for shell in smooth._shells(0.0)) - volume
+        def moved(move: float) -> np.ndarray:
+            result = faces.on_faces(design + np.float32(move))
+            return result if layers is None else layers.union(result)
 
-        search = root_scalar(excess, method="secant", x0=0.0, x1=FIRST_MOVE, xtol=MOVE_TOLERANCE, maxiter=10)
-        if abs(search.root) > LARGEST_MOVE or abs(excess(search.root)) > VOLUME_TOLERANCE * volume:
+        move = 0.0
+        for _ in range(ROUNDINGS):
+            rounding = edges.rounding(moved(move), kept)
+
+            def excess(move: float) -> float:
+                whole = moved(move)
+                cut = np.minimum(whole, to_part) + rounding
+                smooth.samples = faces.sharp_near(cut, whole, to_sharp, 1.0 - beside).astype(np.float32)
+                return sum(shell.volume() for shell in smooth._shells(0.0)) - volume
+
+            if self.material is not None:
+                excess(move)
+                break
+            search = root_scalar(excess, method="secant", x0=move, x1=move + FIRST_MOVE, xtol=MOVE_TOLERANCE,
+                                 maxiter=10)
+            move = search.root
+            if abs(move) > LARGEST_MOVE:
+                return None
+        if self.material is None and abs(excess(move)) > VOLUME_TOLERANCE * volume:
             return None
         at_centers = (slice(1, -1, round(float(np.max(self.spacing / smooth.step)))),) * 3
         lost = smooth.samples[at_centers][inside & (before > MEMBER_DEPTH)] < -LOST_MEMBER
-        return None if np.any(lost) else smooth
+        return None if np.count_nonzero(lost) > END_OF_EDGE else smooth
 
     def _without_ends(self, vertices: np.ndarray) -> np.ndarray:
         """The vertices of the part, stretched until its two ends are far outside the samples. Only the part

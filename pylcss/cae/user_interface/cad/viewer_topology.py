@@ -16,6 +16,8 @@ from pylcss.cae.design_studio.topology_optimization.geometry.non_design import l
 from .result_colors import density_colors
 from .result_fields import topopt_view_mode, topopt_view_result
 from .viewer_prepared import cad_body, cad_display_mesh
+from .viewer_quality import CAD_COLOR
+from .viewer_scene import REGION_COLOR
 from .vtk_mesh import build_surface_polydata, surface_with_normals
 
 logger = logging.getLogger(__name__)
@@ -58,6 +60,33 @@ def _with_separate_cad_faces(triangles):
         joined.AddInputData(design)
     joined.Update()
     return joined.GetOutput()
+
+
+def design_surface(triangles, *, consistent=True):
+    """The surface of a design ready to draw, and the same triangles as they are for picking; None without triangles.
+
+    The surface is oriented: shells that point inward bound pores, and turning them outward would fill the pores in a
+    section. *consistent* turns triangles like their neighbors.
+    """
+    boundary = build_surface_polydata(triangles.get("vertices"), triangles.get("faces"))
+    if boundary is None:
+        return None
+    surface = _with_separate_cad_faces(triangles)
+    if surface is None:
+        _color_non_design(boundary, triangles.get("non_design"))
+        surface = surface_with_normals(boundary, 50.0, outward=False, consistent=consistent)
+    return surface, boundary
+
+
+def _color_non_design(surface, share):
+    """Give the non-design regions their color. *share* is between 0 and 1 at each vertex."""
+    if share is None or len(share) != surface.GetNumberOfPoints():
+        return
+    share = np.asarray(share, dtype=float)[:, None]
+    colors = numpy_to_vtk(
+        np.round(255.0 * (np.multiply(1.0 - share, CAD_COLOR) + share * REGION_COLOR)).astype(np.uint8), deep=True)
+    colors.SetName("Colors")
+    surface.GetPointData().SetScalars(colors)
 
 
 class TopologyRenderingMixin:
@@ -133,14 +162,10 @@ class TopologyRenderingMixin:
             return False
         is_lattice = lattice_cell_result(body)
         triangles = displayed_surface(body) if is_lattice else body["recovered_shape"]
-        boundary = build_surface_polydata(triangles.get("vertices"), triangles.get("faces"))
-        if boundary is None:
+        drawn = design_surface(triangles, consistent=not is_lattice)
+        if drawn is None:
             return False
-        # The surface is oriented: shells that point inward bound pores, and turning them
-        # outward would fill the pores in a section.
-        surface = _with_separate_cad_faces(triangles)
-        if surface is None:
-            surface = surface_with_normals(boundary, 50.0, outward=False, consistent=not is_lattice)
+        surface, boundary = drawn
         self._draw_smooth_body(surface, body)
         self.register_section_surface(self.current_actor, boundary)
         if not is_lattice and not body.get("_preview"):
@@ -164,9 +189,8 @@ class TopologyRenderingMixin:
             self._wait_for_display(body, view)
             self._prepare_topopt_cad_display(body, shape)
             return False
-        # Most borders of the CAD faces are seams in a smooth surface, so their edges are hidden.
         # Each triangle keeps its CAD face for picking.
-        self._draw_shape(shape, shows_edges=False, smooth_across_faces=True, display_mesh=mesh)
+        self._draw_shape(shape, smooth_across_faces=True, display_mesh=mesh)
         self._render_topopt_non_design_overlays(body)
         self._request_render()
         return True

@@ -17,6 +17,11 @@ class TopologyOptVoxelResult:
     objective_history: list[float] = field(default_factory=list)
     change_history: list[float] = field(default_factory=list)
     stress_history: list[float] = field(default_factory=list)  # sigma_pn per iteration
+    # Material as a share of the voxels of the part
+    volume_history: list[float] = field(default_factory=list)
+    # Only for the lightest design: the high stresses in MPa and the largest displacement in mm on the voxels
+    measured_stress_history: list[float] = field(default_factory=list)
+    displacement_history: list[float] = field(default_factory=list)
     case_compliances: dict[str, float] = field(default_factory=dict)
     case_max_displacements: dict[str, float] = field(default_factory=dict)
     solve_time_s: float = 0.0

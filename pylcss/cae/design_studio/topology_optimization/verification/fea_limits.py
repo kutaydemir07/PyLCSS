@@ -33,7 +33,8 @@ def judge_fea(result: dict[str, Any], *, yield_strength: float | None = None, sa
     earlier = set(gate.get("verification_warnings") or ())
     messages = list(_volume_messages(result))
     if result.get("validation") and result.get("fea_analysis_status") in (None, "completed"):
-        messages += _fea_messages(result["validation"], limits, _stress_remedy(result))
+        # A generative study compares its designs with the limits itself.
+        messages += _fea_messages(result["validation"], limits, _stress_remedy(result), has_limits="measures" not in result)
     result["verification_criteria"] = limits
     # Older versions had the checks of the FEA among the failed ones.
     result["quality_gate"] = {"failed_checks": gate.get("base_failed_checks", gate.get("failed_checks", [])),
@@ -59,12 +60,15 @@ def _stress_remedy(result: Mapping[str, Any]) -> str:
     return "Raise the maximum volume fraction or limit the von Mises stress in the optimization."
 
 
-def _fea_messages(analysis: Mapping[str, Any], limits: Mapping[str, float], stress_remedy: str) -> Iterator[str]:
+def _fea_messages(analysis: Mapping[str, Any], limits: Mapping[str, float], stress_remedy: str, *,
+                  has_limits: bool = True) -> Iterator[str]:
     cases = analysis.get("case_checks") or [{**analysis, "converged": analysis["convergence_study"]["converged"]}]
     if any(case.get("converged") is False for case in cases):
         yield "The results of the FEA still change with a finer mesh. Use smaller elements."
     if not all(case.get("equilibrium_balanced") for case in cases):
         yield "In the FEA, the loads and the reaction forces are not in equilibrium."
+    if not has_limits:
+        return
     strength = limits.get("yield_strength", 0.0)
     stress = max(case["checked_stress"] for case in cases)
     allowed = strength / limits.get("safety_factor", 1.0)

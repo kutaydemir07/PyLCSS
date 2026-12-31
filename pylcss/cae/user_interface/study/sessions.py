@@ -51,6 +51,7 @@ class StudySession:
     verification_report: dict[str, Any] | None = None
     hidden_geometry_parts: set[str] = field(default_factory=set)
     shown_field: str = ""  # the result field that the user chose
+    flow_view: dict[str, Any] = field(default_factory=dict)  # how the last flow was drawn
     undo_stack: list[_Revision] = field(default_factory=list)
     redo_stack: list[_Revision] = field(default_factory=list)
     revision: _Revision = field(init=False)

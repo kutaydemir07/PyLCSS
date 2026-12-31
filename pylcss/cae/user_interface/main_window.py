@@ -40,11 +40,11 @@ class CAEMainWindow(WorkspaceWindow):
         add(tr("Examples\u2026"), bench.choose_example)
         menu.addSeparator()
         add(tr("Import CAD\u2026"), bench.import_geometry)
-        results = [add(tr("Export results\u2026"), bench._export_simulation_results),
+        results = [add(tr("Export results\u2026"), bench.export_results),
                    add(tr("Export report (PDF)\u2026"), bench.export_report_pdf)]
         menu.addSeparator()
         add(tr("Solver programs\u2026"), self._show_solver_programs,
-            tr("CalculiX and OpenCourant programs used by every study."))
+            tr("Paths to CalculiX, OpenCourant and OpenFOAM."))
         self.add_window_commands(menu)
 
         def offer_exports() -> None:

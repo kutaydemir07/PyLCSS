@@ -134,7 +134,8 @@ class ConditionPayloads:
                 continue  # the nodes touch this body only along an edge or in a point
             if record.get("type") in _TOTAL_LOADS:
                 record = scale_load(record, size / total)
-            records.append({**record, "name": f"{condition.name()} ({body.name})"})
+            records.append(
+                {**record, "name": f"{condition.name()} ({body.name})", "condition_name": condition.name()})
         return records
 
 

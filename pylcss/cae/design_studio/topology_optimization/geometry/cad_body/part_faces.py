@@ -11,6 +11,7 @@ import cadquery as cq
 from OCP.BOPAlgo import BOPAlgo_CellsBuilder
 from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeSolid
 from OCP.BRepClass3d import BRepClass3d
+from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
 from OCP.TopoDS import TopoDS
 from OCP.TopTools import TopTools_ListOfShape
 
@@ -48,7 +49,18 @@ def with_part_faces(smooth: cq.Shape, part: cq.Shape, layers: Iterable[cq.Shape]
               if (body := _with_cavities(solid, smallest, cavities)) is not None]
     if not bodies:
         raise RuntimeError("Nothing is left of the smooth body inside the part.")
+    if layers:
+        bodies = [_with_whole_faces(body) for body in bodies]
     return bodies[0] if len(bodies) == 1 else cq.Compound.makeCompound(bodies)
+
+
+def _with_whole_faces(body: cq.Shape) -> cq.Shape:
+    """The body without the lines that the smooth faces leave inside the faces of a layer."""
+    unify = ShapeUpgrade_UnifySameDomain(body.wrapped, True, True, False)
+    unify.Build()
+    result = cq.Shape.cast(unify.Shape())
+    same = result.isValid() and abs(solid_volume(result.wrapped, ROUGH) / solid_volume(body.wrapped, ROUGH) - 1.0) < ROUGH
+    return result if same else body
 
 
 def _shape_list(*shapes: cq.Shape) -> TopTools_ListOfShape:

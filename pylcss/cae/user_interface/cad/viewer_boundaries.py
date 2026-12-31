@@ -15,6 +15,7 @@ from pylcss.translation import tr
 
 from .boundary_visuals import BC_PALETTE, bounds_diagonal, pole_surface
 from .condition_marks import Mark, load_marks, merge_alternative_forces, support_marks
+from .condition_moment import entries_at
 from .condition_symbols import SYMBOL_PIXELS, ConditionSymbolLayer
 
 __all__ = ["BoundaryOverlayMixin"]
@@ -37,7 +38,16 @@ _LOAD_STYLES = {
     "heat": ("heat", tr("HEAT")),
     "exchange": ("heat", tr("HEAT")),
     "temperature": ("heat", tr("TEMPERATURE")),
+    # Boundary conditions of a flow
+    "stream": ("inlet", tr("STREAM")),
+    "inlet": ("inlet", tr("INLET")),
+    "outlet": ("outlet", tr("OUTLET")),
+    "opening": ("opening", tr("OPENING")),
+    "wall": ("wall", tr("WALL")),
+    "warm_wall": ("heat", tr("WALL WITH HEAT")),
+    "symmetry": ("symmetry", tr("SYMMETRY")),
 }
+_FLOW_KINDS = frozenset({"stream", "inlet", "outlet", "opening", "wall", "warm_wall", "symmetry"})
 _FILL_OPACITY = {"support": 0.24, "load": 0.16}
 
 
@@ -76,6 +86,7 @@ class BoundaryOverlayMixin:
         self._bc_overlay_actors = []
         self._bc_symbols = None  # keeps the symbols in size, see render_bc_overlays
         self._cached_bc_data = None  # (supports, load faces, load vectors), drawn again on a result
+        self._bc_moment = None  # the increment of the drawn result, see condition_moment
 
     def set_bc_overlay_data(
         self, constraint_faces=None, load_faces=None, load_vectors=None
@@ -99,11 +110,13 @@ class BoundaryOverlayMixin:
         """Draw the supports, loads and the impact over CAD, a mesh or a result.
 
         The lists hold the entries of ``study.overlay``. Faces and symbols can be hidden by the
-        model; outlines, names and a faint copy of each symbol are always in front.
+        model; outlines, names and a faint copy of each symbol are always in front. On a result the
+        symbols show what acts at the drawn increment.
         """
         self._clear_bc_overlays()
-        supports = [entry for entry in constraint_faces or [] if entry]
-        loads = merge_alternative_forces([entry for entry in load_vectors or [] if entry])
+        supports = entries_at([entry for entry in constraint_faces or [] if entry], self._bc_moment)
+        loads = merge_alternative_forces(
+            entries_at([entry for entry in load_vectors or [] if entry], self._bc_moment))
         layer = ConditionSymbolLayer()
         paints = {}
         for entry in supports:
@@ -200,7 +213,7 @@ class BoundaryOverlayMixin:
         """Add the symbols of a condition and its name."""
         for mark in marks:
             layer.add(mark.kind, mark.points, mark.directions, color,
-                      lift=mark.lift, ratio=mark.ratio, on_top=mark.on_top)
+                      lift=mark.lift, ratio=mark.ratio, on_top=mark.on_top, faint=mark.faint)
         if not entry.get("label"):
             return
         if marks:
@@ -356,7 +369,8 @@ class BoundaryOverlayMixin:
             rows.append((tr("IMPACT"), "impact"))
         if not rows:
             return
-        title = self._bc_screen_text(tr("Supports and loads"), (0.015, 0.975), 15,
+        of_flow = any(entry["kind"] in _FLOW_KINDS for entry in loads)
+        title = self._bc_screen_text(tr("Boundary conditions") if of_flow else tr("Supports and loads"), (0.015, 0.975), 15,
                                      self._scalar_text_color, 0.92)
         title._bc_legend = True
         for index, (label, color) in enumerate(dict.fromkeys(rows)):

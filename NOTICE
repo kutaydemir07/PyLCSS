@@ -1,7 +1,7 @@
 # PyLCSS third-party notices
 
 Document version: 4.0.0
-Last updated: 2026-12-29
+Last updated: 2026-12-30
 
 This file lists the third-party software that PyLCSS 4.0.0 includes, installs
 or can download. It does not replace the license texts of that software.
@@ -24,6 +24,8 @@ Setup installs them in these folders:
   `INDEX.json` and `INDEX.txt` list the license files of each package.
 - `app/THIRD_PARTY_LICENSES/libraries/`: libraries that setup added on Linux.
 - `app/external_solvers/gmsh/`: the license files of Gmsh, next to the program.
+- `LICENSES.txt` in the folder `quadriflow` of the PyLCSS source: the licenses of the
+  QuadriFlow library, next to it.
 
 Downloaded solvers keep their upstream notices next to their programs. If this
 file and a packaged license file differ, the packaged license file applies.
@@ -53,6 +55,24 @@ PyTorch on Linux, from download.pytorch.org. Gmsh comes from PyPI. CalculiX, if 
 select it, and on Linux the X11, xkbcommon, GLU, OpenGL and OpenMP libraries that
 the system lacks come from conda-forge. Setup unpacks these with micromamba, which
 it deletes afterwards.
+
+## Libraries included in the PyLCSS source
+
+| Component | Version | License | Project |
+|---|---:|---|---|
+| QuadriFlow | commit 810b7a0 | BSD-3-Clause | https://github.com/hjwdzh/QuadriFlow |
+| LEMON, inside QuadriFlow | 1.3.1 | BSL-1.0 | https://lemon.cs.elte.hu/ |
+| pcg32, inside QuadriFlow | 2015 | Apache-2.0 | https://www.pcg-random.org/ |
+| Eigen | 3.4.0 | MPL-2.0 | https://gitlab.com/libeigen/eigen/-/tree/3.4.0 |
+
+PyLCSS uses QuadriFlow to divide the surface of a topology result into the faces of
+the CAD body. The library is built for Windows, Linux and macOS and lies in
+`pylcss/cae/design_studio/topology_optimization/geometry/cad_body/quadriflow`,
+with the license texts in `LICENSES.txt`. QuadriFlow was changed: it uses LEMON
+instead of Boost, always has the same random numbers, and cannot start another
+program. The changes and the build script are in `installer/quadriflow` of the
+source code. Eigen is unchanged, and the parts of it with other licenses than the
+MPL-2.0 or a permissive one are not included.
 
 ## Software included in the setup files for Linux and macOS
 
@@ -129,6 +149,34 @@ PyLCSS starts the OpenCourant Starter, Engine and conversion programs as separat
 processes. The archive includes `COPYRIGHT.md`, `licenses/` and further material
 in `extlib/`. These files stay next to the installed solver and must be kept when
 the solver is redistributed.
+
+### OpenFOAM v2606
+
+- Purpose: flow (CFD) analysis.
+- Copyright: Copyright (C) OpenFOAM Foundation, OpenCFD Ltd. and
+  contributors identified in the source files.
+- License: GNU General Public License version 3 or later.
+- Binary for Windows: https://dl.openfoam.com/source/v2606/OpenFOAM-v2606-windows-mingw.exe
+- Corresponding source: https://dl.openfoam.com/source/v2606/OpenFOAM-v2606.tgz
+- Project: https://www.openfoam.com/
+
+PyLCSS writes the input files of a case, starts the unmodified OpenFOAM programs as
+separate processes and reads the files that they write. The install script takes the
+OpenFOAM programs from the installer above, without MSYS2 and the tutorials, and
+keeps `LICENSE.md` and `META-INFO`. PyLCSS is not approved or endorsed by OpenCFD
+Limited, producer and distributor of the OpenFOAM software via www.openfoam.com and
+owner of the OPENFOAM and OpenCFD trade marks.
+
+### Microsoft MPI 10.1.3
+
+- Purpose: lets OpenFOAM use several processor cores on Windows.
+- Copyright: Copyright (c) Microsoft Corporation.
+- License: MIT License.
+- Download: https://www.microsoft.com/en-us/download/details.aspx?id=105289
+- Source: https://github.com/microsoft/Microsoft-MPI
+
+PyLCSS starts the official installer, which asks for administrator rights, and
+later runs `mpiexec`. PyLCSS does not include Microsoft MPI.
 
 ### FreeCAD 26.3
 

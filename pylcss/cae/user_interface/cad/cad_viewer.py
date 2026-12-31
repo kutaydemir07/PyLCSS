@@ -17,6 +17,7 @@ from .viewer_cad import CadRenderingMixin
 from .viewer_camera import CameraMixin
 from .viewer_crash import CrashPlaybackMixin
 from .viewer_extrema import ResultExtremaMixin
+from .viewer_flow import FlowViewMixin
 from .viewer_hover import HoverMixin
 from .viewer_increments import IncrementPlaybackMixin
 from .viewer_legend import LegendMixin
@@ -44,6 +45,7 @@ __all__ = ["CQ3DViewer"]
 class CQ3DViewer(
     ViewerToolsMixin,
     CrashPlaybackMixin,
+    FlowViewMixin,
     IncrementPlaybackMixin,
     PickingMixin,
     MeasureMixin,
@@ -100,6 +102,7 @@ class CQ3DViewer(
         self._init_section()
         self._init_axes()
         self._init_crash_playback()
+        self._init_flow_view()
         self._init_result_settings()
         self._init_result_animation()
         self._init_prepared_display()

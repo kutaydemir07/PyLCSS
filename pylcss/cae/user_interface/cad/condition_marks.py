@@ -9,7 +9,8 @@ the solver pushes or holds the part.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -17,7 +18,9 @@ import numpy as np
 from pylcss.cae.solver_backends.calculix_supports import node_local_basis_matrices
 from pylcss.translation import tr
 
-from .boundary_visuals import dof_caption, format_force, format_moment, format_number, merge_magnitude_range
+from .boundary_visuals import (
+    dof_caption, format_force, format_moment, format_number, merge_magnitude_range, value_range,
+)
 from .condition_patches import Patch, sample_patch
 
 __all__ = [
@@ -40,6 +43,7 @@ class Mark:
     lift: np.ndarray | None = None  # shift off the surface, in symbol lengths
     ratio: Any = 1.0
     on_top: bool = False
+    faint: bool = False  # a load that is zero at the shown time
 
 
 def _unit(vector: Any) -> np.ndarray:
@@ -128,8 +132,17 @@ def _held_marks(entry: dict[str, Any], points: np.ndarray, normals: np.ndarray) 
     for kind, part in (("arrow", slice(0, 3)), ("moment", slice(3, 6))):
         local = np.where(held[part], values[part], 0.0)
         if np.any(local != 0.0):
-            marks.extend(_vector_marks(points, normals, basis @ local, kind))
+            marks.extend(_at_shown_time(entry, _vector_marks(
+                points, normals, (-1.0 if entry.get("reversed") else 1.0) * (basis @ local), kind)))
     return marks
+
+
+def _at_shown_time(entry: dict[str, Any], marks: list[Mark]) -> list[Mark]:
+    """The marks in the length that the load has at the shown time."""
+    length, faint = float(entry.get("length", 1.0)), bool(entry.get("faint"))
+    if length == 1.0 and not faint:
+        return marks
+    return [replace(mark, ratio=length * np.asarray(mark.ratio, dtype=float), faint=faint) for mark in marks]
 
 
 def support_marks(entry: dict[str, Any]) -> list[Mark]:
@@ -167,10 +180,11 @@ def support_label(entry: dict[str, Any]) -> str:
         given = list(entry.get("displacement") or [])
         parts = []
         for dof in dofs:
-            value = float(given[dof]) if dof < len(given) else 0.0
+            low, high = _values_over_time(entry, float(given[dof]) if dof < len(given) else 0.0)
             name = ("U" if dof < 3 else "R") + axes[dof % 3]
-            unit = " mm" if dof < 3 else " rad"
-            parts.append(f"{name} {format_number(value)}{unit if value else ''}")
+            unit = "mm" if dof < 3 else "rad"
+            parts.append(f"{name} " + (value_range(low, high, lambda value: f"{format_number(value)} {unit}")
+                                       if low or high else "0"))
         return "  ".join(parts)
     if lowered == "cylindrical":
         directions = (tr("RADIAL"), tr("TANGENTIAL"), tr("AXIAL"))
@@ -186,7 +200,8 @@ def support_label(entry: dict[str, Any]) -> str:
     if lowered == "elastic support":
         return tr("ELASTIC")
     if lowered == "fixed temperature":
-        return f"T {format_number(entry.get('temperature') or 0.0)} °C"
+        low, high = _values_over_time(entry, float(entry.get("temperature") or 0.0))
+        return f"T {value_range(low, high, format_number)} °C"
     return tr(kind.upper())
 
 
@@ -259,8 +274,35 @@ def _pretension_marks(entry: dict[str, Any]) -> list[Mark]:
     return marks
 
 
+FLOW_KINDS = frozenset({"stream", "inlet", "outlet", "opening", "wall", "warm_wall", "symmetry"})
+
+
+def _flow_marks(entry: dict[str, Any]) -> list[Mark]:
+    """Arrows with the fluid at an opening, and how a wall moves or gives off heat."""
+    kind, vector = entry["kind"], entry.get("vector")
+    if kind == "stream":
+        return [Mark("arrow", np.asarray(entry["origin"], dtype=float)[None], _unit(vector)[None], ratio=1.3, on_top=True)]
+    if entry.get("axis") is not None:
+        return [Mark("rotation", np.asarray(entry["origin"], dtype=float)[None], _unit(entry["axis"])[None], on_top=True)]
+    marks: list[Mark] = []
+    for points, normals in _places(entry, 3):
+        if vector is not None:  # a given direction, or the motion of a wall
+            marks.extend(_vector_marks(points, normals, vector))
+        elif kind in ("inlet", "opening"):
+            marks.append(Mark("arrow", points, -normals))
+        if kind in ("outlet", "opening"):
+            marks.append(Mark("pull", points, normals))
+        elif kind == "warm_wall" and vector is None:
+            marks.append(Mark("wave", points, normals))
+    return marks
+
+
 def load_marks(entry: dict[str, Any]) -> list[Mark]:
     """The symbols of a load; empty for one that only has a name."""
+    return _at_shown_time(entry, _full_load_marks(entry))
+
+
+def _full_load_marks(entry: dict[str, Any]) -> list[Mark]:
     kind = entry["kind"]
     turn = -1.0 if entry.get("reversed") else 1.0
     if kind in ("pressure", "heat"):
@@ -269,6 +311,8 @@ def load_marks(entry: dict[str, Any]) -> list[Mark]:
         return [Mark("wave", points, normals) for points, normals in _places(entry, 4)]
     if kind == "temperature":
         return []
+    if kind in FLOW_KINDS:
+        return _flow_marks(entry)
     if kind == "pretension":
         return _pretension_marks(entry)
     vector = turn * np.asarray(entry["vector"], dtype=float)
@@ -301,32 +345,73 @@ def load_marks(entry: dict[str, Any]) -> list[Mark]:
 _LOAD_NAMES = {"force": "F", "bearing": "F", "moment": "M", "pretension": tr("PRETENSION")}
 
 
+def _values_over_time(entry: dict[str, Any], *values: float) -> tuple[float, float]:
+    """The smallest and the largest of *values* under the ``factors`` of the entry: those of the shown time
+    or the limits of a time curve."""
+    start = None if entry.get("time_curve") else entry.get("start")
+
+    def under(value: float, factor: float) -> float:
+        if entry["kind"] == "rotation":  # The factor belongs to the load, which goes with the speed squared.
+            return value * abs(factor) ** 0.5
+        # Without a curve a temperature grows from the one that the part starts with.
+        return value * factor if start is None else start + factor * (value - start)
+
+    found = [under(value, factor) for value in values for factor in entry.get("factors") or (1.0,)]
+    return min(found), max(found)
+
+
 def load_label(entry: dict[str, Any]) -> str:
-    """The value of a load with its unit."""
-    kind, value = entry["kind"], abs(float(entry.get("magnitude") or 0.0))
+    """The value of a load with its unit, and the phase of a load that vibrates."""
+    kind, value = entry["kind"], float(entry.get("magnitude") or 0.0)
+    low, high = _values_over_time(entry, *(entry.get("range") or (value,)))
+    if low == high and kind not in ("heat", "exchange", "temperature"):
+        low = high = abs(low)  # The arrow shows the direction.
+
+    def text_of(write: Callable[[float], str]) -> str:
+        return value_range(low, high, write)
+
     if kind in ("force", "bearing", "pretension"):
-        text = f"{_LOAD_NAMES[kind]} {format_force(value)}"
+        text = f"{_LOAD_NAMES[kind]} {text_of(format_force)}"
     elif kind == "moment":
-        text = f"M {format_moment(value)}"
+        text = f"M {text_of(format_moment)}"
     elif kind == "edge":
-        text = f"q {format_number(value)} N/mm"
+        text = f"q {text_of(format_number)} N/mm"
     elif kind == "pressure":
-        low, high = entry.get("range") or (value, value)
-        if entry.get("field") and abs(high - low) > 1e-6 * max(abs(low), abs(high), 1e-300):
+        if abs(high - low) > 1e-6 * max(abs(low), abs(high), 1e-300):
             text = tr("P {low} to {high} MPa", low=format_number(low), high=format_number(high))
         else:
             text = f"P {format_number(max(abs(low), abs(high)))} MPa"
     elif kind == "gravity":
-        text = f"g {format_number(value / 1000.0)} m/s²"
+        text = f"g {text_of(lambda value: format_number(value / 1000.0))} m/s²"
     elif kind == "body_force":
-        text = f"f {format_number(value)} N/mm³"
+        text = f"f {text_of(format_number)} N/mm³"
     elif kind == "rotation":
-        text = tr("{speed} rpm", speed=format_number(value))
+        text = tr("{speed} rpm", speed=text_of(format_number))
     elif kind == "velocity":
         text = f"v {format_number(value)} m/s"
     else:
-        text = str(entry.get("text") or tr(kind.upper()))
+        text = _heat_label(entry, text_of)
+    phase = float(entry.get("phase") or 0.0)
+    if phase:
+        text = tr("{value}, phase {angle}°", value=text, angle=format_number(phase))
     return text + str(entry.get("case_note") or "")
+
+
+def _heat_label(entry: dict[str, Any], text_of: Callable[[Callable[[float], str]], str]) -> str:
+    quantity = entry.get("quantity")
+    if quantity == "heat_flux":
+        return f"q {text_of(format_number)} kW/m²"
+    if quantity == "concentrated_heat_flux":
+        return f"Q {text_of(lambda value: format_number(1e-3 * value))} W"
+    if quantity == "convection":
+        return tr("CONVECTION {sink_temperature} °C", sink_temperature=text_of(format_number))
+    if quantity == "radiation":
+        return tr("RADIATION {ambient_temperature} °C", ambient_temperature=text_of(format_number))
+    if quantity == "body_temperature":
+        return tr("BODY {temperature} °C", temperature=text_of(format_number))
+    if quantity == "heat_generation":
+        return tr("HEAT {magnitude} kW/m³", magnitude=text_of(lambda value: format_number(1e3 * value)))
+    return tr(entry["kind"].upper())
 
 
 def merge_alternative_forces(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -337,7 +422,7 @@ def merge_alternative_forces(entries: list[dict[str, Any]]) -> list[dict[str, An
     """
     groups: dict[Any, list[dict[str, Any]]] = {}
     for entry in entries:
-        if entry.get("kind") == "force" and entry.get("load_cases"):
+        if entry.get("kind") == "force" and entry.get("load_cases") and not entry.get("time_curve"):
             groups.setdefault(tuple(sorted(id(patch) for patch in entry["patches"])), []).append(entry)
     replaced: dict[int, dict[str, Any] | None] = {}
     for group in groups.values():

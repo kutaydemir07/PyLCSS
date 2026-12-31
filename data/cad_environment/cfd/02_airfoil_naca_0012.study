@@ -1,0 +1,67 @@
+{
+  "format": "pylcss-study",
+  "version": 1,
+  "kind": "cfd",
+  "name": "Airfoil NACA 0012",
+  "description": "Lift and drag of an airfoil at 10°, compared with NASA's results.",
+  "parts": [
+    {
+      "name": "Part",
+      "geometry": {
+        "source": "CadQuery Script",
+        "code": "# NACA 0012 with a sharp trailing edge, dimensions in mm. angle is the angle of attack in degrees.\nchord = 1750\npoints = 80\n\ndef half_thickness(x):\n    return 0.594689181 * (0.298222773 * x ** 0.5 - 0.127125232 * x - 0.357907906 * x ** 2\n                          + 0.291984971 * x ** 3 - 0.105174606 * x ** 4)\n\nplaces = [(1 - math.cos(math.pi * i / points)) / 2 for i in range(points + 1)]\nupper = [(chord * x, chord * half_thickness(x)) for x in places[1:-1]]\nlower = [(x, -y) for x, y in reversed(upper)]\nsection = cq.Workplane(\"XY\").moveTo(chord, 0).spline(\n    upper[::-1] + [(0, 0)] + lower[::-1] + [(chord, 0)], includeCurrent=True).close()\nresult = section.extrude(100).rotate((0, 0, 0), (0, 0, 1), -angle)\n",
+        "parameters": "angle = 10"
+      },
+      "material": {
+        "name": "Material",
+        "settings": {}
+      },
+      "shell_section": {
+        "shell_thickness": 0.0
+      }
+    }
+  ],
+  "solver": {
+    "region": "Space around the part",
+    "two_dimensional": true,
+    "stream_speed": 51.5,
+    "stream_intensity": 0.052,
+    "stream_viscosity_ratio": 0.01,
+    "reference_area_by": "Planform area",
+    "fineness": "Fine",
+    "iterations": 3000
+  },
+  "boundaries": [],
+  "info": {
+    "copyright": "Copyright (c) 2026 Kutay Demir.",
+    "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+    "group": "Engineering",
+    "title": "Airfoil NACA 0012 at 10°",
+    "problem": "Calculate the lift and the drag of a NACA 0012 airfoil at an angle of attack of 10° and compare them with the results of NASA's flow solvers.",
+    "loads": [
+      "Air at 51.5 m/s and 20 °C, chord 1750 mm: Reynolds number 5.9 million, Mach number 0.15"
+    ],
+    "design_variables": [
+      "angle: angle of attack, 10°"
+    ],
+    "published": [
+      "NASA CFL3D with the same turbulence model: lift coefficient 1.078, drag coefficient 0.0124",
+      "NASA FUN3D: lift coefficient 1.084"
+    ],
+    "result": [
+      "Lift coefficient 1.086, 0.7% above CFL3D",
+      "Drag coefficient 0.0156, a quarter above CFL3D. The drag of a slender airfoil needs a much finer mesh: with 87,000 cells it falls to 0.0136."
+    ],
+    "simplifications": [
+      "Two-dimensional flow",
+      "Turbulent from the leading edge on",
+      "Wall functions; NASA resolves the boundary layer"
+    ],
+    "sources": [
+      {
+        "name": "NASA Turbulence Modeling Resource: NACA 0012, SST",
+        "url": "https://tmbwg.github.io/turbmodels/naca0012_val_sst.html"
+      }
+    ]
+  }
+}

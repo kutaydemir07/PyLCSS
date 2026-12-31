@@ -13,10 +13,12 @@ __all__ = ["LegendMixin"]
 
 
 class LegendMixin:
-    def _show_legend(self, title, low, high, lut):
-        """Show the colors of *lut*, which run from *low* to *high*."""
+    def _show_legend(self, title, low, high, lut, *, lowest=None, highest=None, strength=0.0):
+        """Show the colors of *lut*, which run from *low* to *high*. See ``color_scale`` for the rest."""
         first, *rest = str(title).split("\n")
-        self.legend.show(color_scale("\n".join([shown_field(first), *rest]), low, high, lut))
+        self.legend.show(color_scale(
+            "\n".join([shown_field(first), *rest]), low, high, lut,
+            lowest=lowest, highest=highest, strength=strength))
 
     def color_scale(self) -> ColorScale | None:
         """The shown legend, for a report that draws it beside the picture."""

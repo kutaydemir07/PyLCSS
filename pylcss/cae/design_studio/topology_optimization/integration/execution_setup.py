@@ -59,12 +59,12 @@ def topology_length_scale(settings: Any, mesh: VoxelMeshPlan) -> LengthScale:
         mesh.bounds, mesh.shape, settings.get_property("topology_minimum_solid_size_mm"))
 
 
-def plan_topology_voxel_mesh(settings: Any, bounds: Bounds) -> VoxelMeshPlan:
-    """The voxel grid of these settings. The panel uses it for its estimate."""
+def plan_topology_voxel_mesh(settings: Any, bounds: Bounds, voxel_size: float | None = None) -> VoxelMeshPlan:
+    """The voxel grid of these settings, or with another *voxel_size*. The panel uses it for its estimate."""
     plan = voxel_mesh_plan(
         bounds,
         settings.get_property("voxel_mesh_quality"),
-        voxel_size=float(settings.get_property("voxel_size") or 0),
+        voxel_size=float((settings.get_property("voxel_size") if voxel_size is None else voxel_size) or 0),
         minimum_member_size=float(settings.get_property("topology_minimum_solid_size_mm") or 0),
         available_memory_bytes=available_voxel_memory_bytes(),
     )
@@ -95,7 +95,11 @@ def _condition_faces(conditions: list[dict[str, Any]]) -> list[Any]:
 
 
 def _prepare(settings: Any) -> PreparedTopologyStudy:
-    part = settings.get_input_value("design_domain", None)
+    drawn = part = settings.get_input_value("design_domain", None)
+    # A generative study puts its design space together from several bodies.
+    bodies = settings.get_input_value("design_bodies")
+    if bodies:
+        part = bodies["body"]
     part_bounds = mesh_bounds(part)
     if part_bounds is None:
         raise ValueError("The design space has no valid CAD solid.")
@@ -114,11 +118,14 @@ def _prepare(settings: Any) -> PreparedTopologyStudy:
     if not any(case.has_load() for case in conditions.load_cases):
         raise ValueError("Topology optimization needs at least one load that is not zero.")
 
+    layers = non_design_layers(settings, drawn).shapes
+    faces = chosen_faces(settings, drawn) if settings.get_property("optimization_type") != "Lattice" else ()
+    if bodies:
+        layers = (*layers, *bodies["preserved"])
     design_domain = design_domain_grid(part, bounds, mesh.shape)
     if design_domain is None or not np.any(design_domain):
         raise ValueError("The design space could not be voxelized. Close the gaps of the imported "
                          "surface or use a valid CAD solid.")
-    layers = non_design_layers(settings, part).shapes
     material = settings.get_input_value("material", None) or {}
     goal = normalize_design_goal(settings.get_property("design_goal"))
     problem = _build_problem(
@@ -127,7 +134,7 @@ def _prepare(settings: Any) -> PreparedTopologyStudy:
     return PreparedTopologyStudy(
         problem=problem, part=part, non_design_shapes=layers,
         sharp_faces=None if problem.is_lattice else (
-            *chosen_faces(settings, part), *_condition_faces([*supports, *loads])),
+            *faces, *_condition_faces([*supports, *loads])),
         bounds=bounds, mesh=mesh,
         length_scale=length_scale, material=material, design_goal=goal,
         conditions_without_area=sum(
@@ -178,9 +185,12 @@ def _build_problem(
         grid_to_cad_volume=grid_to_part,
         rmin=length_scale.filter_radius,
         minimum_solid_size=length_scale.minimum_solid_size,
+        keeps_member_volume=bool(settings.get_input_value("keeps_member_volume")),
         symmetry_axes=settings.get_property("symmetry_axes"),
         extrusion_axis=settings.get_property("extrusion_axis"),
         draw_direction=settings.get_property("draw_direction"),
+        manufacturing=settings.get_input_value("manufacturing"),
+        limits=settings.get_input_value("design_limits"),
         objective_mode="minimum_mass" if minimum_mass else "compliance",
         load_aggregation=settings.get_property("load_aggregation"),
         stress_constraint_enabled=stress_limit,

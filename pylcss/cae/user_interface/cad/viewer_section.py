@@ -182,6 +182,7 @@ class SectionMixin:
         followers = [
             self._edge_actor, self._vertex_actor, self._undeformed_actor, *self._highlight_actors,
             *self._edge_highlight_actors, *self._vertex_highlight_actors, *self._region_actors,
+            *self._companion_actors,
             *self._result_extrema_actors, self._crash_scene and self._crash_scene.weld_actor,
             *(mark["props"][0] for mark in self._pin_marks),
             *(actor for actor in self._bc_overlay_actors if getattr(actor, "_bc_on_model", False))]

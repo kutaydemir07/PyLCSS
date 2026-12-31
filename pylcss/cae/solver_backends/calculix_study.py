@@ -12,6 +12,7 @@ import numpy as np
 
 from pylcss.cae.solver_backends.base import SolverBackendError
 from pylcss.cae.solver_backends.calculix import run_calculix
+from pylcss.cae.solver_backends.calculix_acting_shares import attach_acting_shares
 from pylcss.cae.solver_backends.calculix_buckling import solve_buckling
 from pylcss.cae.solver_backends.calculix_connections import Connections, connect_parts
 from pylcss.cae.solver_backends.calculix_deck import study_deck
@@ -137,6 +138,8 @@ def solve_study(
     added_steps = len(result["deck_steps"]) - len(steps)
     volumes = [part.nodal_volume() for part in model.parts]
     if analysis not in MODE_SHAPE_ANALYSES:
+        # Before the reactions, which count the time from the end of a preparing step.
+        attach_acting_shares(result, steps, added_steps, support_cards.fragments, load_cards.fragments)
         StepReactions(
             result,
             steps=steps,

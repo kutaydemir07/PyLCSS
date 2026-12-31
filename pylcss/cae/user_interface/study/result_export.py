@@ -73,6 +73,10 @@ def topopt_export_payload(study_name: str, result: dict, *, include_json: bool =
         value = result.get(key)
         if isinstance(value, (int, float, np.integer, np.floating)):
             summary[key] = float(value)
+    if result.get("design"):
+        summary.update({f"design_{key}": value for key, value in result["design"].items() if value is not None})
+        for group in ("cost", "process_check"):
+            summary.update({f"{group}_{key}": value for key, value in result.get(group, {}).items() if value is not None})
     summary["converged"] = bool(result.get("converged"))
     summary["message"] = str(result.get("message") or "")
     summary["design_goal"] = str(result.get("design_goal") or "")

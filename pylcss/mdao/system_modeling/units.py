@@ -271,7 +271,46 @@ STUDY_SETTING_UNITS = {
     "impactor_mass_kg": "kg",
 }
 
-# Units of the results of ``cad.fea``, ``cad.impact``, ``cad.topopt`` and ``cad.lattice``.
+# Some settings of a CFD study have the name of another setting, but not its unit.
+_FLOW_SETTING_UNITS = {
+    **dict.fromkeys(("velocity", "velocity_x", "velocity_y", "velocity_z", "wall_velocity_x", "wall_velocity_y",
+                     "wall_velocity_z", "stream_speed", "stream_x", "stream_y", "stream_z"), "m/s"),
+    **dict.fromkeys(("temperature", "fluid_temperature", "wall_temperature", "outside_temperature"), "degC"),
+    **dict.fromkeys(("roughness", "ground_clearance", "cell_size", "wall_cell_size"), "mm"),
+    "volume_flow": "m**3/h",
+    "mass_flow": "kg/s",
+    "pressure": "Pa",
+    "rotation_speed": "rpm",
+    "heat_flux": "W/m**2",
+    "heat_power": "W",
+    "heat_transfer": "W/(m**2*K)",
+    "density": "kg/m**3",
+    "viscosity": "mPa*s",
+    "heat_capacity": "J/(kg*K)",
+    "conductivity": "W/(m*K)",
+    "expansion": "1/K",
+    "end_time": "s",
+}
+_BOUNDARY_VALUE_UNITS = {  # of the values that a CFD study gives for a boundary condition
+    "Mass flow": "kg/s", "Mean pressure": "Pa", "Mean temperature": "degC", "Heat into the fluid": "W",
+    "Mean wall temperature": "degC", "Torque": "N*m", "Force X": "N", "Force Y": "N", "Force Z": "N",
+}
+
+
+def study_setting_unit(analysis: str, key: str) -> str | None:
+    """The unit of ``item::setting`` in a study that ``cad.<analysis>`` runs."""
+    units = _FLOW_SETTING_UNITS if analysis == "cfd" and not key.startswith("geometry:") else STUDY_SETTING_UNITS
+    return units.get(key.rpartition("::")[2])
+
+
+def study_result_unit(result: str) -> str | None:
+    """The unit of a result, also of ``values['Mean pressure, Inlet']``."""
+    if result.startswith("values["):
+        return _BOUNDARY_VALUE_UNITS.get(result[len("values["):].strip("'\"").partition(",")[0])
+    return STUDY_RESULT_UNITS.get(result)
+
+
+# Units of the results of ``cad.fea``, ``cad.impact``, ``cad.topopt``, ``cad.lattice`` and ``cad.cfd``.
 STUDY_RESULT_UNITS = {
     "max_stress": "MPa",
     "peak_disp": "mm",
@@ -297,12 +336,19 @@ STUDY_RESULT_UNITS = {
     "surface_area": "mm**2",
     "pore_diameter": "mm",
     "hydraulic_diameter": "mm",
+    "pressure_loss": "Pa",
+    "min_pressure": "Pa",
+    "max_velocity": "m/s",
+    "mass_flow": "kg/s",
+    "heat": "W",
+    "drag": "N",
+    "lift": "N",
+    "side_force": "N",
 }
 
 
 __all__ = [
     "STUDY_RESULT_UNITS",
-    "STUDY_SETTING_UNITS",
     "UNIT_REGISTRY",
     "UnitError",
     "check_unit",
@@ -313,5 +359,7 @@ __all__ = [
     "is_ratio",
     "is_specified_unit",
     "mismatch",
+    "study_result_unit",
+    "study_setting_unit",
     "units_compatible",
 ]

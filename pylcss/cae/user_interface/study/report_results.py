@@ -34,6 +34,9 @@ from pylcss.cae.user_interface.cad.result_presentation import (
     run_status,
     shown_increment,
 )
+from pylcss.cae.user_interface.flow.tables import flow_blocks, flow_cards, flow_run_blocks
+from pylcss.cae.user_interface.generative.report import design_cards
+from pylcss.cae.user_interface.generative.values import described
 from pylcss.cae.user_interface.lattice.results import geometry_rows
 from pylcss.cae.user_interface.study.mesh_convergence_view import convergence_table
 from pylcss.cae.user_interface.study.mesh_summary import quality_rows
@@ -73,10 +76,14 @@ def result_cards(payload: Mapping[str, Any]) -> list[Card]:
     """The values that answer the question of this analysis."""
     data = dict(payload)
     kind = str(data.get("type") or "").lower()
+    if kind == "cfd":
+        return flow_cards(data)
     if data.get("shape_opt"):
         return _optimization_cards(data)
     if kind == "crash" or str(data.get("backend") or "").lower() == "opencourant":
         return _crash_cards(data)
+    if data.get("design"):
+        return design_cards(data["design"])
     if kind == "topopt_voxel":
         return _lattice_cards(data) if data.get("study_kind") == "lattice_infill" else _topology_cards(data)
     return _fea_cards(data)
@@ -151,6 +158,8 @@ def result_blocks(payload: Mapping[str, Any], *, study_result: Any = None,
     data = dict(payload)
     detail = fea_result(data) or data
     crash = str(data.get("type") or "").lower() == "crash" or str(data.get("backend") or "").lower() == "opencourant"
+    if data.get("type") == "cfd":
+        return flow_blocks(data) + _probe_tables(probe)
     blocks: list[Facts | Table] = []
     run = _mapping(data.get("shape_opt"))
     if run:
@@ -169,11 +178,16 @@ def result_blocks(payload: Mapping[str, Any], *, study_result: Any = None,
     blocks += _mesh_tables(data, detail)
     if run:
         blocks += _trial_tables(run)
-    if probe is not None:
-        blocks.append(Table(tr("Probe"), [tr("Point"), "X (mm)", "Y (mm)", "Z (mm)", probe.title], [
-            [f"P{number}", *_position(point), _known(value)]
-            for number, (point, value) in enumerate(zip(probe.points, probe.values), start=1)]))
+    blocks += _probe_tables(probe)
     return [block for block in blocks if block.rows]
+
+
+def _probe_tables(probe: ProbeReading | None) -> list[Table]:
+    if probe is None:
+        return []
+    return [Table(tr("Probe"), [tr("Point"), "X (mm)", "Y (mm)", "Z (mm)", probe.title], [
+        [f"P{number}", *_position(point), _known(value)]
+        for number, (point, value) in enumerate(zip(probe.points, probe.values), start=1)])]
 
 
 def _position(point: Sequence[float]) -> list[str]:
@@ -239,6 +253,8 @@ def _trial_tables(stored: Mapping[str, Any]) -> list[Table]:
 def _case_tables(data: Mapping[str, Any], study_result: Any) -> list[Table]:
     cases = _rows(data.get("case_comparison"))
     results = getattr(study_result, "results", None) or {}
+    if data.get("design"):  # the other results are designs, not load cases
+        return []
     if not cases and len(results) > 1:
         cases = [{
             "name": name,
@@ -387,6 +403,8 @@ def solver_history(payload: Mapping[str, Any]) -> list[Table]:
     """
     if payload.get("type") == "topopt_voxel":
         return iteration_tables(payload)
+    if payload.get("type") == "cfd":
+        return flow_run_blocks(payload)
     detail = fea_result(dict(payload)) or payload
     rows = _rows(detail.get("step_summary"))
     if len(rows) < 2:
@@ -418,6 +436,8 @@ def _mesh_tables(data: Mapping[str, Any], analysis: Mapping[str, Any]) -> list[F
 def run_blocks(payload: Mapping[str, Any], *, study_result: Any = None) -> list[Facts | Table]:
     """What the head of the report does not say about the run: its state, and the checks of its numbers."""
     data = dict(payload)
+    if data.get("type") == "cfd":
+        return flow_run_blocks(data)
     rows = [(name, str(value)) for name, value in result_state_rows(data) if name != tr("Study")]
     run = _mapping(data.get("shape_opt"))
     if run:
@@ -433,12 +453,16 @@ def header_facts(payload: Mapping[str, Any], *, case: str = "", study_result: An
     """Load case, state, solver and run time, for the head of the first page."""
     data = dict(payload)
     facts = []
+    if data.get("design"):
+        facts.append((tr("Design"), described(data["design"])))
     if data.get("is_envelope"):
         facts.append((tr("Load case"), tr("Envelope of all load cases")))
     elif case:
         facts.append((tr("Load case"), case))
     facts.append((tr("Status"), run_status(data)))
-    if data.get("backend"):
+    if data.get("type") == "cfd":
+        facts.append((tr("Solver"), f"OpenFOAM, {data['solver']}"))
+    elif data.get("backend"):
         facts.append((tr("Solver"), str(data["backend"])))
     if getattr(study_result, "elapsed_s", None) is not None:
         facts.append((tr("Run time"), _text(study_result.elapsed_s, "s")))

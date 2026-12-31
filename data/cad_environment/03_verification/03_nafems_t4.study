@@ -81,8 +81,8 @@
     ],
     "sources": [
       {
-        "name": "NAFEMS T4 in the Abaqus Benchmarks Guide",
-        "url": "https://docs.software.vt.edu/abaqusv2023/English/SIMACAEBMKRefMap/simabmk-c-t4.htm"
+        "name": "The Standard NAFEMS Benchmarks (1990)",
+        "url": "https://www.nafems.org/publications/resource_center/p18/"
       }
     ]
   }

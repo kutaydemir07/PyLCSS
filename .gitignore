@@ -5,6 +5,7 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.so
+!/pylcss/**/quadriflow/*.so
 .Python
 build/
 develop-eggs/

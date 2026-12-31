@@ -8,26 +8,43 @@ from PySide6 import QtCore, QtWidgets
 
 from pylcss.cae.studies.geometry import BUILT_SOURCES, DEFAULT_CADQUERY_PARAMETERS
 from pylcss.cae.studies.model import Part
+from pylcss.cae.studies.study_items import BODY_ROLES, DESIGN_SPACE, OBSTACLE, PRESERVED
 from pylcss.translation import tr, tr_name
+from pylcss.user_interface.common.choices import shown_value
+from pylcss.user_interface.common.ui_kit import field_hint
 
 from . import layouts
-from .form_rows import SectionPanel
+from .entries import ChoiceEntry
+from .form_rows import FieldGrid, SectionPanel
 from .forms import SettingsForm
 from .page_base import Page
 
 
+_ROLE_HINTS = {
+    DESIGN_SPACE: tr("The designs grow inside this body."),
+    PRESERVED: tr("This body stays as it is and becomes one piece with every design. Bolt seats, bearing rings and "
+                  "other faces with supports and loads belong here."),
+    OBSTACLE: tr("The designs stay out of this body, for example a screw with its tool or a moving part."),
+}
+
+
 class PartPage(Page):
     def __init__(self, workbench, part: Part) -> None:
-        super().__init__(workbench, tr("Design space") if workbench.study.kind == "topopt" else tr("Part"))
+        kind = workbench.study.kind
+        super().__init__(workbench, tr("Body") if kind == "generative"
+                         else tr("Design space") if kind == "topopt" else tr("Part"))
         self.part = part
         study = self.study
         self.name_edit(tr_name(part.name), self._rename)
+        if kind == "generative":
+            self._add_role()
         self._add_geometry()
-        if study.uses_material:
+        if study.uses_material and part.role == DESIGN_SPACE:
             self._add_material()
         self._add_section()
         if len(study.parts) > 1:
-            self._button(self.body, tr("Remove part"), lambda: workbench.remove_item(part))
+            self._button(self.body, tr("Remove body") if kind == "generative" else tr("Remove part"),
+                         lambda: workbench.remove_item(part))
 
     @staticmethod
     def _button(layout, text: str, action) -> QtWidgets.QPushButton:
@@ -35,6 +52,21 @@ class PartPage(Page):
         button.clicked.connect(lambda _checked=False: action())
         layout.addWidget(button)
         return button
+
+    def _add_role(self) -> None:
+        """What the body is in a generative study."""
+        role = ChoiceEntry(BODY_ROLES, self.part.role)
+        role.setAccessibleName(tr("Role"))
+        role.committed.connect(self._set_role)
+        row = FieldGrid()
+        row.add_row(tr("Role"), role)
+        self.body.addWidget(row)
+        self.body.addWidget(field_hint(_ROLE_HINTS[self.part.role]))
+
+    def _set_role(self, role: str) -> None:
+        self.part.role = role
+        self.workbench.mark_dirty("parts")
+        QtCore.QTimer.singleShot(0, self.workbench.refresh_outline)
 
     def _add_geometry(self) -> None:
         workbench, part = self.workbench, self.part

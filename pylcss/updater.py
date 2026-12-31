@@ -493,7 +493,8 @@ def _run(command: list, root: Path, failure: str) -> None:
 # -- testing ---------------------------------------------------------------------
 _PACKAGES = {
     "mdao": ("torch", "sklearn"),
-    "cae": ("cadquery", "pymoto", "vtk"),
+    "cae": ("cadquery", "pymoto", "vtk", "pylcss.cae.user_interface.generative.explorer",
+            "pylcss.cae.studies.generative_design.job"),
 }
 
 
@@ -518,6 +519,15 @@ def test(workspaces: list[str]) -> None:
         for workspace in workspaces:
             for module in (*_PACKAGES[workspace], WINDOW_MODULES[workspace]):
                 importlib.import_module(module)
+        if "cae" in workspaces:
+            from pylcss.cae.studies.generative_design.plan import design_list
+            from pylcss.cae.studies.model import Study
+
+            example = app_dir / "data" / "cad_environment" / "generative_design" / "03_bell_crank.study"
+            study = Study.load(example)
+            if study.kind != "generative" or len(design_list(study)) != 3 or study.issues():
+                raise UpdateError("The generative design example could not be loaded. Reinstall the CAE workspace.")
+            print("Generative design example loaded. Three manufacturing options available.", flush=True)
         print(f"PyLCSS {pylcss.__version__} starts", flush=True)
         import logging
 

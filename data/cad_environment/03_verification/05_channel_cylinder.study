@@ -1,0 +1,95 @@
+{
+  "format": "pylcss-study",
+  "version": 1,
+  "kind": "cfd",
+  "name": "Cylinder in a channel, DFG 2D-1",
+  "description": "Drag, lift and pressure difference of a cylinder in laminar channel flow.",
+  "parts": [
+    {
+      "name": "Part",
+      "geometry": {
+        "source": "CadQuery Script",
+        "code": "# Channel 2.2 m long and 0.41 m high with a cylinder of 0.1 m, dimensions in mm\nresult = (cq.Workplane(\"XY\").rect(2200, 410, centered=False).extrude(20)\n          .cut(cq.Workplane(\"XY\").center(200, 200).circle(50).extrude(20)))\n",
+        "parameters": ""
+      },
+      "material": {
+        "name": "Material",
+        "settings": {}
+      },
+      "shell_section": {
+        "shell_thickness": 0.0
+      }
+    }
+  ],
+  "solver": {
+    "two_dimensional": true,
+    "fluid": "Custom",
+    "density": 1.0,
+    "viscosity": 1.0,
+    "turbulence": "Laminar",
+    "fineness": "Fine",
+    "iterations": 3000
+  },
+  "boundaries": [
+    {
+      "name": "Inlet",
+      "settings": {
+        "velocity": 0.2,
+        "developed": true
+      },
+      "selection": {
+        "part": "Part",
+        "selector_type": "Direction",
+        "direction": "<X"
+      }
+    },
+    {
+      "name": "Outlet",
+      "settings": {
+        "boundary_type": "Outlet"
+      },
+      "selection": {
+        "part": "Part",
+        "selector_type": "Direction",
+        "direction": ">X"
+      }
+    },
+    {
+      "name": "Cylinder",
+      "settings": {
+        "boundary_type": "Wall"
+      },
+      "selection": {
+        "part": "Part",
+        "picked_entity_indices": "6"
+      }
+    }
+  ],
+  "info": {
+    "copyright": "Copyright (c) 2026 Kutay Demir.",
+    "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+    "group": "Verification",
+    "title": "DFG benchmark: cylinder in a channel",
+    "problem": "A cylinder stands slightly below the middle of a channel. Calculate its drag at Reynolds number 20 and compare it with the DFG benchmark 2D-1.",
+    "loads": [
+      "Inlet: parabolic velocity profile, 0.2 m/s on average",
+      "Outlet: ambient pressure",
+      "Fluid of the benchmark: 1 kg/m³, 1 mPa·s"
+    ],
+    "published": [
+      "Drag coefficient 5.58, which is 0.223 mN on the depth of 20 mm"
+    ],
+    "result": [
+      "Drag 0.225 mN, coefficient 5.62, 0.8% above the benchmark"
+    ],
+    "simplifications": [
+      "Two-dimensional, laminar, steady flow"
+    ],
+    "sources": [
+      {
+        "name": "FeatFlow: DFG benchmark 2D-1",
+        "url": "https://wwwold.mathematik.tu-dortmund.de/~featflow/en/benchmarks/cfdbenchmarking/flow/dfg_benchmark1_re20.html"
+      }
+    ]
+  }
+}

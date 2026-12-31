@@ -13,7 +13,7 @@ from collections.abc import Sequence
 import numpy as np
 import vtk
 
-__all__ = ["SAFETY_FACTOR_TOP", "density_colors", "result_colors", "safety_factor_colors"]
+__all__ = ["CONTOUR_BANDS", "SAFETY_FACTOR_TOP", "density_colors", "result_colors", "safety_factor_colors"]
 
 _Stops = Sequence[tuple[float, tuple[float, float, float]]]
 
@@ -39,6 +39,7 @@ _VIRIDIS: _Stops = (
     (0.875, (0.678, 0.864, 0.190)),
     (1.000, (0.993, 0.906, 0.144)),
 )
+CONTOUR_BANDS = 12  # until the user chooses another number or a smooth scale
 SAFETY_FACTOR_TOP = 5.0
 # By the factor itself: red below 1, then orange, green from 2.5 and blue from 4.
 _SAFETY_FACTOR: _Stops = tuple((factor / SAFETY_FACTOR_TOP, color) for factor, color in (
@@ -76,15 +77,18 @@ def _table(stops: _Stops, bands: int | None) -> vtk.vtkLookupTable:
     return table
 
 
-def result_colors(bands: int | None = None, *, uniform: bool = False, clipped: bool = False) -> vtk.vtkLookupTable:
+def result_colors(
+    bands: int | None = None, *, uniform: bool = False, below: bool = False, above: bool = False,
+) -> vtk.vtkLookupTable:
     """The colors of a result field.
 
-    *clipped* says that the scale ends below the largest value. What lies above then has a color
-    of its own, so that it does not read as the top of the scale.
+    *below* and *above* say that there are values outside the scale. These have a color of their
+    own, so that they do not read as an end of the scale.
     """
     table = _table(_VIRIDIS if uniform else _RAINBOW, bands)
     table.SetAboveRangeColor(*_ABOVE, 1.0)
-    table.SetUseAboveRangeColor(clipped)
+    table.SetUseAboveRangeColor(above)
+    table.SetUseBelowRangeColor(below)
     table.Build()
     return table
 

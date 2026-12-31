@@ -1,0 +1,87 @@
+{
+  "format": "pylcss-study",
+  "version": 1,
+  "kind": "cfd",
+  "name": "Heated cavity, Rayleigh number 100,000",
+  "description": "Natural convection between a hot and a cold wall.",
+  "parts": [
+    {
+      "name": "Part",
+      "geometry": {
+        "source": "CadQuery Script",
+        "code": "# Square space between a hot and a cold wall, dimensions in mm\nside = 45.7\nresult = cq.Workplane(\"XY\").rect(side, side, centered=False).extrude(2)\n",
+        "parameters": ""
+      },
+      "material": {
+        "name": "Material",
+        "settings": {}
+      },
+      "shell_section": {
+        "shell_thickness": 0.0
+      }
+    }
+  ],
+  "solver": {
+    "two_dimensional": true,
+    "heat_transfer": true,
+    "gravity_direction": "-Y",
+    "turbulence": "Laminar",
+    "fineness": "Fine",
+    "iterations": 3000
+  },
+  "boundaries": [
+    {
+      "name": "Hot wall",
+      "settings": {
+        "boundary_type": "Wall",
+        "heat": "Temperature",
+        "wall_temperature": 25.0
+      },
+      "selection": {
+        "part": "Part",
+        "selector_type": "Direction",
+        "direction": "<X"
+      }
+    },
+    {
+      "name": "Cold wall",
+      "settings": {
+        "boundary_type": "Wall",
+        "heat": "Temperature",
+        "wall_temperature": 15.0
+      },
+      "selection": {
+        "part": "Part",
+        "selector_type": "Direction",
+        "direction": ">X"
+      }
+    }
+  ],
+  "info": {
+    "copyright": "Copyright (c) 2026 Kutay Demir.",
+    "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+    "group": "Verification",
+    "title": "Natural convection in a square cavity",
+    "problem": "Air rises at a hot wall and sinks at a cold wall. Calculate the heat that it carries and compare it with the benchmark of de Vahl Davis.",
+    "loads": [
+      "Hot wall 25 °C, cold wall 15 °C, side 45.7 mm: Rayleigh number 100,000",
+      "Upper and lower wall insulated",
+      "Gravity"
+    ],
+    "published": [
+      "Mean Nusselt number 4.519, which is 2.32 mW on the depth of 2 mm"
+    ],
+    "result": [
+      "2.34 mW, 0.6% above the benchmark"
+    ],
+    "simplifications": [
+      "Two-dimensional, laminar, steady flow"
+    ],
+    "sources": [
+      {
+        "name": "Benchmark values of de Vahl Davis",
+        "url": "https://arxiv.org/pdf/physics/0305049"
+      }
+    ]
+  }
+}

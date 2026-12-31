@@ -190,6 +190,14 @@ def decode_result(section: dict, kind: str) -> tuple[StudyResult, str]:
             case.pop("mesh_convergence", None)
     active = section.get("active_case")
     warnings = list(section["warnings"])
+    if kind == "generative":
+        from .generative_design.comparison import compare, judge
+
+        for case in cases.values():
+            if "requirements" not in (case.get("design") or {}):
+                raise StudyError("These designs predate surface verification. Run the study to recalculate them.")
+            judge(case["design"], case)
+        compare(cases)
     if kind == "crash":
         from ..crash.evaluation import update_saved_crash_result
 

@@ -77,10 +77,11 @@ class ViewerToolsMixin:
         self._btn_animate = self._tool(
             tr("Animate"),
             tr("Animate the deformed shape: a mode shape swings between its two "
-               "extremes, a static result grows from no load to the full load."),
+               "extremes, a static result grows from no load to the full load. "
+               "In a flow, particles follow the streamlines."),
             checkable=True,
         )
-        self._btn_animate.toggled.connect(self.set_result_animation)
+        self._btn_animate.toggled.connect(self._play_animation)
         self._tools_row.addWidget(self._btn_animate)
         self._btn_animate.hide()
 
@@ -115,10 +116,10 @@ class ViewerToolsMixin:
         self._contour_menus = []
         self._contour_bands_choice = self._choice(
             tr("Contour bands"), tr("Draw a result in steps of one color each, or as a smooth blend."),
-            ((tr("Smooth"), None), ("8", 8), ("10", 10), ("12", 12), ("16", 16)))
+            ((tr("Smooth"), None), ("8", 8), ("10", 10), ("12", 12), ("16", 16)), self._contour_bands)
         self._contour_colors_choice = self._choice(
             tr("Contour colors"), tr("The colors that stand for low and high values."),
-            ((tr("Blue to red"), False), (tr("Uniform, color-blind safe"), True)))
+            ((tr("Blue to red"), False), (tr("Uniform, color-blind safe"), True)), self._uniform_colors)
         self.display_menu.aboutToShow.connect(self._refresh_contour_choices)
         self.display_menu.addSeparator()
         self._switch(
@@ -127,6 +128,12 @@ class ViewerToolsMixin:
                "(perspective)."),
             self.set_parallel_view)
         return bar
+
+    def _play_animation(self, playing: bool) -> None:
+        if self._flow_scene is not None:
+            self.animate_particles(playing)
+        else:
+            self.set_result_animation(playing)
 
     # -- helpers ---------------------------------------------------------------
     def _view_command(self, text: str, key: str, slot) -> QtGui.QAction:
@@ -156,7 +163,7 @@ class ViewerToolsMixin:
         action.toggled.connect(slot)
         return action
 
-    def _choice(self, text: str, tooltip: str, entries) -> QtGui.QActionGroup:
+    def _choice(self, text: str, tooltip: str, entries, chosen) -> QtGui.QActionGroup:
         """A submenu of the Display menu with one checked entry, which sets the look of the contours."""
         menu = self.display_menu.addMenu(text)
         menu.menuAction().setToolTip(tooltip)
@@ -166,8 +173,8 @@ class ViewerToolsMixin:
             action = group.addAction(label)
             action.setCheckable(True)
             action.setData(value)
+            action.setChecked(value == chosen)
             menu.addAction(action)
-        group.actions()[0].setChecked(True)
         group.triggered.connect(lambda _action: self.set_contour_style(
             self._contour_bands_choice.checkedAction().data(),
             self._contour_colors_choice.checkedAction().data()))

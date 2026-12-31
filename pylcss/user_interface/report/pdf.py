@@ -40,6 +40,8 @@ _RULE = "#dcdfe2"
 _PANEL = "#f4f5f6"
 _BRAND = "#17365d"
 _WARNING, _WARNING_PANEL = "#c77d0a", "#fdf6e9"
+_ARROW = "#d13438"
+_SWATCH = 7.5 * _PT  # height of the color of the values above or below a scale
 
 _NORMAL, _BOLD = QtGui.QFont.Weight.Normal, QtGui.QFont.Weight.DemiBold
 _START, _END = QtCore.Qt.AlignmentFlag.AlignLeft, QtCore.Qt.AlignmentFlag.AlignRight
@@ -132,6 +134,15 @@ class _Canvas:
         self.painter.setPen(QtCore.Qt.PenStyle.NoPen)
         self.painter.setBrush(QtGui.QColor(color))
         self.painter.drawRoundedRect(self._place(x, y, width, height), radius, radius)
+
+    def arrow(self, x: float, y: float, size: float, color: str) -> None:
+        """An arrow whose tip is at a place and points away from the side where the text begins."""
+        place = self._place(x - size, y - 0.6 * size, size, 1.2 * size)
+        tip, back = (place.left(), place.right()) if self._mirrored else (place.right(), place.left())
+        self.painter.setPen(QtCore.Qt.PenStyle.NoPen)
+        self.painter.setBrush(QtGui.QColor(color))
+        self.painter.drawPolygon(QtGui.QPolygonF([
+            QtCore.QPointF(tip, y), QtCore.QPointF(back, place.top()), QtCore.QPointF(back, place.bottom())]))
 
     def rule(self, x: float, y: float, width: float, color: str = _RULE, thickness: float = 0.6) -> None:
         self.panel(x, y, width, thickness * _PT, color)
@@ -278,23 +289,38 @@ class _Scale:
 
     def __init__(self, scale: ColorScale, *, widest: float) -> None:
         self._bar = 7 * _PT
-        self._swatch = 9 * _PT if scale.above else 0.0
         self._scale = scale
+        self._left = 5 * _PT if scale.mark is not None else 0.0  # room for the arrow
+        outside = [text for color, text in ((scale.above, scale.above_label), (scale.below, scale.below_label)) if color]
         labels = [_Text(label, 7, widest) for label in scale.labels]
-        self._label = max((label.used_width() for label in labels), default=0.0) + 1 * _PT
+        self._label = 1 * _PT + max(
+            (label.used_width() for label in [*labels, *(_Text(text, 7, widest) for text in outside)]), default=0.0)
         self._labels = [_Text(label, 7, self._label) for label in scale.labels]
         self._title = _Text(scale.title, 7, widest, bold=True)
-        self.least = self._title.height + 4 * _PT + self._swatch + 1.15 * len(labels) * (
-            labels[0].height if labels else 0.0)
-        self.width = max(self._bar + 4 * _PT + self._label, self._title.used_width() + 1 * _PT)
+        self._note = _Text(scale.note, 7, widest) if scale.note else None
+        line = labels[0].height if labels else 0.0
+        # The value beside a color outside the scale keeps clear of the last value of the scale.
+        self._swatch = line + 0.5 * _SWATCH if scale.above else 0.0
+        self._tail = line + 0.5 * _SWATCH if scale.below else 0.0
+        self._foot = self._tail + (self._note.height + 3 * _PT if self._note else 0.0)
+        self.least = self._title.height + 4 * _PT + self._swatch + 1.15 * len(labels) * line + self._foot
+        self.width = self._left + max(
+            self._bar + 4 * _PT + self._label, self._title.used_width() + 1 * _PT,
+            self._note.used_width() + 1 * _PT if self._note else 0.0)
 
     def draw(self, canvas: _Canvas, x: float, y: float, height: float) -> None:
+        x += self._left
         canvas.text(self._title, x, y)
         line = self._labels[0].height if self._labels else 0.0
         top = y + self._title.height + 4 * _PT + self._swatch + line / 2
-        length = min(y + height - line / 2 - top, 130 * _PT)
-        if self._scale.above:
-            canvas.panel(x, top - self._swatch, self._bar, self._swatch - 1.5 * _PT, self._scale.above)
+        length = min(y + height - self._foot - line / 2 - top, 130 * _PT)
+        for color, text, place in (
+            (self._scale.above, self._scale.above_label, top - self._swatch),
+            (self._scale.below, self._scale.below_label, top + length + self._tail - _SWATCH),
+        ):
+            if color:
+                canvas.panel(x, place, self._bar, _SWATCH, color)
+                canvas.text(_Text(text, 7, self._label), x + self._bar + 4 * _PT, place + 0.5 * (_SWATCH - line))
         count = len(self._scale.colors)
         for index, color in enumerate(reversed(self._scale.colors)):
             # The bands overlap a little, so that no light line shows between them.
@@ -303,6 +329,12 @@ class _Scale:
         steps = max(len(self._labels) - 1, 1)
         for index, label in enumerate(reversed(self._labels)):
             canvas.text(label, x + self._bar + 4 * _PT, top + index * length / steps - line / 2)
+        if self._note:
+            below = top + length + self._tail + line / 2 + 3 * _PT
+            canvas.text(self._note, x, below)
+            if self._scale.mark is not None:
+                for middle in (top + (1.0 - self._scale.mark) * length, below + line / 2):
+                    canvas.arrow(x - 1 * _PT, middle, 4 * _PT, _ARROW)
 
 
 class _Figures(_Piece):

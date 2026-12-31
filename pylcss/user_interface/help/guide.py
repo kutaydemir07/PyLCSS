@@ -19,8 +19,8 @@ SECTIONS = {
     "Getting started": ("Start here", "Installation", "Projects and files", "Interface"),
     "CAE": (
         "Studies", "Geometry and materials", "Selecting faces", "Meshing", "Supports and loads",
-        "Structural and thermal FEA", "Modal analysis", "Crash", "Shape and size", "Topology optimization",
-        "Lattices", "Units and solvers"),
+        "Structural and thermal FEA", "Modal analysis", "Crash", "CFD", "Shape and size", "Topology optimization",
+        "Generative design", "Lattices", "Units and solvers"),
     "MDAO": ("System model", "Solution space", "Optimization", "Sensitivity analysis", "Surrogates"),
     "Support": ("Trusted files", "Troubleshooting", "About"),
 }

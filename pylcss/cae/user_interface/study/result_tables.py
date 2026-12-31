@@ -145,7 +145,12 @@ def chart_widget(chart: Chart) -> QtWidgets.QWidget:
         plot.addItem(pg.BarGraphItem(brush=series_color(bars.color), pen=None, name=bars.name, **size))
     if chart.names:
         plot.getAxis("left" if chart.lying else "bottom").setTicks([list(enumerate(chart.names))])
+    if chart.log_y and chart.levels:
+        plotted = [np.asarray(curve.y, dtype=float) for curve in chart.curves]
+        shown = np.log10(np.concatenate([*(y[y > 0.0] for y in plotted), [value for _name, value in chart.levels]]))
+        plot.setYRange(float(shown.min()) - 0.2, float(shown.max()))
     for name, value in chart.levels:
+        value = float(np.log10(value)) if chart.log_y else value
         plot.addItem(pg.InfiniteLine(
             pos=value, angle=0, label=name, labelOpts={"position": 0.02, "color": ink, "anchors": [(0, 1), (0, 0)]},
             pen=pg.mkPen(ink, width=1, style=QtCore.Qt.PenStyle.DashLine)))

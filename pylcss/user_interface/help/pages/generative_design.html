@@ -1,0 +1,64 @@
+<h1>Generative design</h1>
+<p>Compare materials, manufacturing methods and mass limits under the same loads. PyLCSS optimizes a separate shape for each combination, builds its CAD body and runs a linear static analysis on that body.</p>
+<h2>First study</h2>
+<p>Install CAE and CalculiX. If you already have CalculiX, enter the path to its executable under <b>Solver programs&hellip;</b>.</p>
+<ol>
+<li>Open <b>Bell crank</b> in the example browser. The gray plate defines the available space. The three bearing seats stay in the part. Red cylinders reserve clearance for the pivot and bolts.</li>
+<li>Inspect the fixed pivot and both rod loads. Under <b>Design criteria</b>, leave the minimum safety factor at 2. Choose <b>Run study</b>.</li>
+<li>In <b>Results</b>, select the milled and plate-cut designs with Ctrl and click <b>Compare</b>. Rotate either model and switch to displacement. Both views use the same camera and scale.</li>
+</ol>
+<h2>Geometry and loads</h2>
+<table>
+<tr><th>Body role</th><th>Use</th></tr>
+<tr><td>Design space</td><td>One solid envelope in which the optimizer can place material. Its material is the first material in the study.</td></tr>
+<tr><td>Preserved</td><td>Mounting pads, bearing seats and other interfaces. They must touch or intersect the envelope. Apply loads and supports to these faces wherever possible.</td></tr>
+<tr><td>Obstacle</td><td>Clearance for fasteners, tools or moving parts. An obstacle may cut the design space but cannot intersect a preserved solid or carry a load.</td></tr>
+</table>
+<p>Define separate load cases for conditions that occur at different times. Loads in one case act together. Weights affect the compliance objective. The analysis checks the limits in every case regardless of weight.</p>
+<h2>Design criteria</h2>
+<p><b>Minimize mass</b> adjusts the amount of material to meet the yield safety factor and optional displacement limit. The material needs a yield strength.</p>
+<p><b>Maximize stiffness</b> minimizes compliance at each mass limit. Enter values such as <code>180, 240, 300</code> and choose g, kg or a percentage of the available volume. The mass includes preserved material. Each limit applies to the finished shape.</p>
+<p>The study can include up to 200 combinations. Each material applies to the entire part. Start with a coarse mesh to check the setup. Use smaller elements to resolve thin features and compare results at more than one resolution. With an automatic element size, a thin plate gets whole elements through its thickness.</p>
+<h2>Manufacturing</h2>
+<table>
+<tr><th>Method</th><th>Effect on the design</th></tr>
+<tr><td>Unrestricted</td><td>Reference shape without process constraints. No processing cost is assigned.</td></tr>
+<tr><td>Additive</td><td>One design per build direction. The filter limits overhangs. Check residual overhangs, support removal and build orientation.</td></tr>
+<tr><td>3-axis milling</td><td>One design uses all selected tool directions. Cutter diameter, reach and holder diameter limit access. Check fixtures and toolpaths in CAM.</td></tr>
+<tr><td>2-axis cutting</td><td>One profile per cutting axis, with a constant section through the plate. Check the kerf, corner radii and minimum web width.</td></tr>
+<tr><td>Casting</td><td>One design per draw direction. A ± direction represents a split mold. Add draft, fillets and machining allowances in CAD.</td></tr>
+</table>
+<p>Process constraints apply to the optimization grid. Inspect the finished shape and its preserved features before specifying a manufacturing process.</p>
+<p>For a cost estimate, enter a material price per kg, a fixed cost per part and a processing rate. Milling charges for removed volume and cutting for cut area. Both include the full stock. Printing and casting use part volume.</p>
+<h2>Read the results</h2>
+<p>The optimizer can correct a candidate up to six times. It then goes on from the last shape with more or less material until the analysis agrees with the limits. Stopping a run keeps completed designs. A later run can reuse completed analyses with unchanged inputs. A failed analysis is retried.</p>
+<table>
+<tr><th>State</th><th>Interpretation</th></tr>
+<tr><td>Meets limits</td><td>The optimization converged, the geometry passed its checks and the analysis satisfied the specified limits.</td></tr>
+<tr><td>Outside limits</td><td>Review the reported limit, disconnected geometry or convergence issue. Check the model before increasing a mass allowance.</td></tr>
+<tr><td>Unverified</td><td>The analysis is missing, incomplete or unreliable. Review solver messages, equilibrium, material data and mesh quality.</td></tr>
+</table>
+<p>The dashed line on the mass versus displacement chart connects the Pareto front. For each of these designs, no other eligible design improves one value without worsening the other. The filter uses the full study. A star marks a favorite. <b>Export CSV&hellip;</b> writes the visible rows in their current order.</p>
+<p><b>Design stress</b> is the von Mises stress used for the yield check. <b>Peak nodal stress</b> includes local peaks. The check excludes a band of two voxel widths at supports and one at sharp internal edges, as well as the nodes of nearly flat elements. If no nodes remain, it uses the stress below which 99.9% of the volume lies. Review local peaks and refine the mesh around them.</p>
+<p>The minimum safety factor is yield strength divided by design stress. Stress and displacement can be governed by different load cases. The case list shows both values for each case. The detailed 3D view identifies the displayed case.</p>
+<p>The optimizer cannot change a preserved body. If the design stress is highest in such a body, the design lists its name under <b>Highest stress in</b>. More material elsewhere hardly helps then. Give the preserved body a thicker wall or a larger radius.</p>
+<h2>CAD body and export</h2>
+<p>Open a design with <b>Show in 3D</b>, inspect the load paths and check the clearances with <b>Show the obstacles</b>. Mass, stress and displacement belong to the CAD body, which you can export as STEP, STL or 3MF. The preserved bodies keep their exact faces in it. <b>Repeat the FEA</b> analyzes it again after you change the mesh settings.</p>
+<p>If no CAD body can be built or meshed, the analysis uses the smooth surface of the optimization. The design then has a warning, and <b>Geometry</b> under <b>FEA verification</b> says <b>Smooth surface</b>.</p>
+<p>Use these results for screening. A linear static calculation does not establish fatigue life, buckling resistance, strength across printed layers or a safe working load.</p>
+<h2>Other examples</h2>
+<ul>
+<li>Cantilever material selection compares steel and aluminum at two volume fractions.</li>
+<li>Tool access and part cost compares printing with milling around a cable slot.</li>
+<li>Robot gripper arm compares three mass limits under two operating conditions.</li>
+<li>Jet engine bracket uses the four published load cases of a design competition with a simplified envelope and fixture.</li>
+</ul>
+<h2>Sources</h2>
+<table>
+<tr><td>Stress limit</td><td>C.-Y. Lin and F.-M. Sheu, <a href="https://doi.org/10.1016/j.cad.2009.04.011">Adaptive volume constraint algorithm for stress limit-based topology optimization</a>, Computer-Aided Design 41 (2009), 685&ndash;694</td></tr>
+<tr><td>Stress peaks</td><td>G. B. Sinclair, <a href="https://doi.org/10.1115/1.1762503">Stress singularities in classical elasticity &ndash; I: Removal, interpretation, and analysis</a>, Applied Mechanics Reviews 57 (2004), 251&ndash;298</td></tr>
+<tr><td>Additive</td><td>M. Langelaar, <a href="https://doi.org/10.1007/s00158-016-1522-2">An additive manufacturing filter for topology optimization of print-ready designs</a>, Structural and Multidisciplinary Optimization 55 (2017), 871&ndash;883</td></tr>
+<tr><td>Milling</td><td>M. Langelaar, <a href="https://doi.org/10.1016/j.cma.2019.03.037">Topology optimization for multi-axis machining</a>, Computer Methods in Applied Mechanics and Engineering 351 (2019), 226&ndash;252</td></tr>
+<tr><td>Smooth surface</td><td>G. Taubin, <a href="https://doi.org/10.1145/218380.218473">A signal processing approach to fair surface design</a>, SIGGRAPH (1995), 351&ndash;358</td></tr>
+<tr><td>Comparison</td><td>M. F. Ashby, <a href="https://doi.org/10.1016/S1359-6454(99)00304-3">Multi-objective optimization in material design and selection</a>, Acta Materialia 48 (2000), 359&ndash;369</td></tr>
+</table>

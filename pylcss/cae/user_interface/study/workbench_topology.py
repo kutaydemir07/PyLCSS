@@ -7,13 +7,14 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtWidgets
 
 from pylcss.cae.design_studio.topology_optimization.geometry.cad_reconstruction import built_cad
 from pylcss.cae.studies.runner import prepare_density_settings
 from pylcss.cae.studies.study_result import StudyResult
 from pylcss.cae.studies.settings import StudyError
 from pylcss.cae.user_interface.lattice.results import is_lattice
+from pylcss.cae.user_interface.topology.jobs import can_auto_build_cad
 from pylcss.translation import tr, tr_message
 
 from .workers import StudyRunWorker
@@ -22,11 +23,25 @@ from .workers import StudyRunWorker
 class TopologyMixin:
     """Views, thresholds, CAD body and export of a topology result."""
 
+    def _maybe_auto_build_cad(self) -> None:
+        """Build the CAD body in the background for a topology or generative result shown in 3D."""
+        study = self.study
+        if study is None or study.kind not in {"topopt", "generative"} or self.result is None:
+            return
+        if self.worker is not None or self.topology_jobs.blocking():
+            return
+        if not self.shows_page("results") or (study.kind == "generative" and not self.design_in_view):
+            return
+        payload = self.result.case(self.active_case)
+        if not can_auto_build_cad(payload):
+            return
+        self.topology_jobs.build_cad(auto=True)
+
     def run_topology_job(self, kind: str) -> None:
         """Start a job on the shown result: "cad", "lattice", "fea" or "export"."""
-        if self.study is None or self.study.kind not in {"topopt", "lattice"} or self.result is None:
+        if self.study is None or self.study.kind not in {"topopt", "generative", "lattice"} or self.result is None:
             return
-        if self._execution_is_active() or self.topology_jobs.running():
+        if self._execution_is_active() or self.topology_jobs.blocking():
             return
         if kind == "cad":
             self.topology_jobs.build_cad()
@@ -39,7 +54,7 @@ class TopologyMixin:
 
     def _verify_result(self) -> None:
         """Run the FEA. It needs the CAD body, and a reopened result the material, supports and loads."""
-        result = self.result.primary
+        result = self.result.case(self.active_case)
         if not is_lattice(result) and built_cad(result) is None:
             self.topology_jobs.build_cad(then=self._verify_result)
             return
@@ -47,7 +62,12 @@ class TopologyMixin:
             self.build_geometry(then=self._verify_result)
             return
         try:
-            prepare_density_settings(self.study, self.cache)
+            if self.study.kind == "generative":
+                from pylcss.cae.studies.generative_design.exploration import prepare
+
+                prepare(self.study, self.cache)
+            else:
+                prepare_density_settings(self.study, self.cache)
         except StudyError as exc:
             QtWidgets.QMessageBox.warning(self, tr("Verify with FEA"), tr_message(exc))
             return
@@ -58,7 +78,7 @@ class TopologyMixin:
         from pylcss.cae.design_studio.topology_optimization.geometry.export_formats import topopt_export_formats
 
         settings = self.study.solver
-        formats = topopt_export_formats(self.result.primary)
+        formats = topopt_export_formats(self.result.case(self.active_case))
         if not formats:
             return
         filters = {"STEP": tr("STEP files (*.step *.stp)"), "STL": tr("STL files (*.stl)"), "3MF": tr("3MF files (*.3mf)"),
@@ -69,6 +89,10 @@ class TopologyMixin:
         last = str(settings.get_property("cad_export_format")).upper()
         current = last if last in formats else formats[0]
         name = Path(str(settings.get_property("cad_export_filename") or self.study.name)).with_suffix(suffixes[current][0])
+        if self.study.kind == "generative":
+            base = next((name.stem.removesuffix(f" {one}") for one in self.result.results
+                         if name.stem.endswith(f" {one}")), name.stem)
+            name = name.with_name(f"{base} {self.active_case}{name.suffix}")
         ordered = [current, *(fmt for fmt in formats if fmt != current)]
         path, chosen = QtWidgets.QFileDialog.getSaveFileName(
             self, tr("Export geometry"), str(name), ";;".join(filters[fmt] for fmt in ordered), filters[current],
@@ -93,7 +117,7 @@ class TopologyMixin:
         study = self.study
         if study is None or study.kind != "topopt" or self.result is None:
             return
-        if self._execution_is_active() or self.topology_jobs.running():
+        if self._execution_is_active() or self.topology_jobs.blocking():
             return
         solved = (self.result.primary or {}).get("solver_result")
         if solved is None:
@@ -101,18 +125,13 @@ class TopologyMixin:
         if self._task is not None or self._task_queue:
             self.statusBar().showMessage(tr("Wait for the geometry preparation to finish."), 8000)
             return
+        self.topology_jobs.cancel_background()
         study.solver.set_property("density_cutoff", float(cutoff))
         self._set_modified()
         solve_time = self.result.elapsed_s
         worker = StudyRunWorker(study, self.cache, self, solved_result=solved)
         self.worker = worker
-        worker.progress.connect(self._on_progress, QtCore.Qt.QueuedConnection)
-        worker.succeeded.connect(
-            lambda result: self._on_threshold_applied(result, solve_time), QtCore.Qt.QueuedConnection
-        )
-        worker.failed.connect(self._on_failed, QtCore.Qt.QueuedConnection)
-        worker.cancelled.connect(self._on_cancelled, QtCore.Qt.QueuedConnection)
-        worker.finished.connect(self._on_worker_finished, QtCore.Qt.QueuedConnection)
+        self._connect_study_worker(worker, lambda result: self._on_threshold_applied(result, solve_time))
         self._set_progress(tr("Rebuilding the result geometry"))
         worker.start()
         self._update_actions()
@@ -181,3 +200,5 @@ class TopologyMixin:
         self.results.show_result(payload)
         if self._results_header is not None:
             self._results_header.update_summary(payload)
+        if render_viewer:
+            self._maybe_auto_build_cad()

@@ -36,6 +36,38 @@ class Release:
 # Before raising a release, run tests/cae with it: later versions are not always
 # compatible. Gmsh 5.0.0, for example, does not mesh curved shells as PyLCSS expects.
 SOLVERS: dict[str, dict[str, Release]] = {
+    "openfoam": {
+        "Windows": Release(
+            name="OpenFOAM v2606",
+            url="https://dl.openfoam.com/source/v2606/OpenFOAM-v2606-windows-mingw.exe",
+            archive="OpenFOAM-v2606-windows-mingw.exe",
+            binary_glob="platforms/*/bin/blockMesh.exe",
+            env_var="PYLCSS_OPENFOAM",
+            sha256="020321d58b42e1d2ad0b616cdde17f92503608edd902388fb8c73e94e9cb1e25",
+        ),
+        "Linux": Release(
+            name="OpenFOAM v2606",
+            url="manual:see https://www.openfoam.com/download/openfoam-installation-on-linux",
+            archive="", binary_glob="blockMesh", env_var="PYLCSS_OPENFOAM",
+        ),
+        "Darwin": Release(
+            name="OpenFOAM v2606",
+            url="brew:gerlero/openfoam/openfoam@2606",
+            archive="", binary_glob="blockMesh", env_var="PYLCSS_OPENFOAM",
+        ),
+    },
+    "msmpi": {
+        # OpenFOAM needs it on Windows to use more than one processor core.
+        # Address and SHA-256 value: winget-pkgs, manifests/m/Microsoft/msmpi/10.1.12498.52.
+        "Windows": Release(
+            name="Microsoft MPI 10.1.3",
+            url="https://download.microsoft.com/download/7/2/7/72731ebb-b63c-4170-ade7-836966263a8f/msmpisetup.exe",
+            archive="msmpisetup.exe",
+            binary_glob="mpiexec.exe",
+            env_var="MSMPI_BIN",
+            sha256="47443829114d8d8670f77af98939fe876d33eceb35d0ce4e0e85efeec4d87213",
+        ),
+    },
     "ccx": {
         # dhondt.de has Windows builds of CalculiX. Its page lists only the latest
         # release, so an older file may disappear.
@@ -186,6 +218,16 @@ SOLVERS: dict[str, dict[str, Release]] = {
 }
 
 COMPONENT_LICENSES: dict[str, dict[str, str]] = {
+    "openfoam": {
+        "license": "GNU General Public License version 3 or later",
+        "license_url": "https://www.gnu.org/licenses/gpl-3.0.html",
+        "source_url": "https://dl.openfoam.com/source/v2606/OpenFOAM-v2606.tgz",
+    },
+    "msmpi": {
+        "license": "MIT License",
+        "license_url": "https://github.com/microsoft/Microsoft-MPI/blob/master/LICENSE.txt",
+        "source_url": "https://github.com/microsoft/Microsoft-MPI",
+    },
     "ccx": {
         "license": "GNU General Public License version 2 (upstream notices allow version 2 or later)",
         "license_url": "https://www.calculix.de/",
@@ -217,7 +259,9 @@ COMPONENT_LICENSES: dict[str, dict[str, str]] = {
 
 # What each program is for, as the question before an installation shows it.
 PURPOSES: dict[str, str] = {
-    "ccx": "CalculiX: FEA solver (10 MB)",
+    "openfoam": "OpenFOAM: solver for flow (CFD) studies (203 MB)",
+    "msmpi": "Microsoft MPI: lets OpenFOAM use several processor cores (8 MB, asks for administrator rights)",
+    "ccx": "CalculiX: solver for FEA, generative design, shape and size optimization (10 MB)",
     "opencourant": "OpenCourant: explicit solver for crash and impact (335 MB)",
     "freecad": "FreeCAD: parametric CAD program (1 GB, with its own Windows installer)",
     "gmsh": "Gmsh: mesh generator (39 MB, and 18 MB of source code on Windows)",

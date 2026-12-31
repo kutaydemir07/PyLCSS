@@ -42,7 +42,7 @@ _SSAA_MAX_CELLS = 1_500_000
 _SSAO_RADIUS_FRACTION = 0.025
 _SSAO_BIAS_FRACTION = 0.001
 # Base color for CAD geometry that does not ask for one of its own.
-_CAD_COLOR = (0.40, 0.51, 0.58)
+CAD_COLOR = (0.40, 0.51, 0.58)
 
 
 class RenderQualityMixin:
@@ -401,14 +401,14 @@ class RenderQualityMixin:
                 continue
             if getattr(actor, "_pylcss_material", None) == "cad":
                 self.apply_cad_material(
-                    actor, color=getattr(actor, "_pylcss_material_color", _CAD_COLOR)
+                    actor, color=getattr(actor, "_pylcss_material_color", CAD_COLOR)
                 )
         try:
             self._request_render()
         except Exception:
             _LOG.debug("A display update failed.", exc_info=True)
 
-    def apply_cad_material(self, actor, color=_CAD_COLOR):
+    def apply_cad_material(self, actor, color=CAD_COLOR):
         """Draw an actor as metal: physically based if the shaders work, otherwise with Phong shading.
         """
         if actor is None:

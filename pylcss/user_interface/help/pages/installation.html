@@ -4,8 +4,10 @@
 <table>
 <tr><th>Program</th><th>Needed for</th><th>Windows setup</th></tr>
 <tr><td>Gmsh</td><td>Meshing CAD geometry</td><td>Included</td></tr>
-<tr><td>CalculiX</td><td>FEA, shape and size optimization, and checking optimized designs with FEA</td><td>Optional, with CAE</td></tr>
+<tr><td>CalculiX</td><td>FEA, generative design, shape and size optimization, and checking topology results with FEA</td><td>Select with CAE to run these studies</td></tr>
 <tr><td>OpenCourant</td><td>Crash studies</td><td>Optional, with CAE</td></tr>
+<tr><td>OpenFOAM</td><td>CFD studies</td><td>Optional, with CAE</td></tr>
+<tr><td>Microsoft MPI</td><td>OpenFOAM on several processor cores</td><td>Optional, with OpenFOAM. Asks for administrator rights.</td></tr>
 <tr><td>FreeCAD</td><td>Parts modeled in FreeCAD</td><td>Optional, with CAE</td></tr>
 </table>
 <p>If a solver is already on the computer, open CAE, choose <b>Solver programs&hellip;</b> in the main menu and enter its path. An empty field makes PyLCSS look for an environment variable, then its own <code>external_solvers</code> folder, then the system <code>PATH</code>.</p>
@@ -13,6 +15,8 @@
 <pre>python scripts/install_solvers.py
 python scripts/install_solvers.py --only ccx
 python scripts/install_solvers.py --only opencourant
+python scripts/install_solvers.py --only openfoam
+python scripts/install_solvers.py --only msmpi
 python scripts/install_solvers.py --only freecad
 python scripts/install_solvers.py --only gmsh</pre>
 <div class="note">An MDAO function block that runs a CAE study needs CAE, MDAO and the solver that the study uses.</div>
@@ -23,7 +27,7 @@ PyLCSS.exe --workspace cae
 PyLCSS.exe Bracket.pylcss</pre>
 <p>From a source installation, use <code>python -m pylcss.main</code> with the same options.</p>
 <h2>Running studies without the interface</h2>
-<p>A study of a project, or one saved with <b>Export study&hellip;</b>, can be checked, solved or written as CalculiX input from the command line:</p>
+<p>A study of a project, or one saved with <b>Export study&hellip;</b>, can be checked, solved or written as solver input from the command line:</p>
 <pre>python -m pylcss.cae.cli info bracket.study
 python -m pylcss.cae.cli check bracket.study
 python -m pylcss.cae.cli run bracket.study --out-json summary.json

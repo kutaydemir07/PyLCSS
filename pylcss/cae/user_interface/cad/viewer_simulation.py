@@ -10,13 +10,13 @@ from vtkmodules.util.numpy_support import vtk_to_numpy
 
 from pylcss.translation import tr
 
+from .condition_moment import moment_of
 from .result_colors import SAFETY_FACTOR_TOP, result_colors, safety_factor_colors
 from .result_fields import (
     activate_modal_mode, available_result_fields, cycle_note, field_unit, result_deformation_scale, result_field_name,
     ply_masks, result_visible_masks, shown_field,
 )
-from .result_values import NodalValues, nodal_values
-from .stress_scale import stress_range
+from .result_values import NodalValues, nodal_values, yield_strength
 from .viewer_animation import ShapeMotion
 from .viewer_probe import DrawnField
 from .vtk_mesh import build_surface_polydata, mesh_skin, surface_with_normals, vtk_scalar_array
@@ -30,14 +30,14 @@ _SOLVED = frozenset({"fea", "external_solver", "modal"})
 
 
 def _shown_elements(data, hidden_parts, field, ply):
-    """``(elements, nodes)`` as masks, without hidden parts and deleted elements; None for all."""
-    cells, nodes = ply_masks(data, ply) if ply else result_visible_masks(data, hidden_parts)
+    """Mask of the elements, without hidden parts and deleted elements; None for all."""
+    cells, _nodes = ply_masks(data, ply) if ply else result_visible_masks(data, hidden_parts)
     failed = data.get("failed_cell")
     if failed is not None and field != "Failed Elements":
         left = np.asarray(failed, dtype=float).reshape(-1) < 0.5
         if left.any() and not left.all():
             cells = left if cells is None else cells & left
-    return cells, nodes
+    return cells
 
 
 def _nodal_movement(data, mesh):
@@ -67,6 +67,7 @@ class SimulationRenderingMixin:
         self._awaited_display = None
         if self._crash_frames and kind not in {"crash", "crash_frame"}:
             self.stop_crash_playback()
+        self.stop_flow()
         self._offer_result_settings(data)
         if kind == "crash" and data.get("frames"):
             self.start_crash_playback(data)
@@ -122,7 +123,7 @@ class SimulationRenderingMixin:
         if not hasattr(mesh, "p"):
             return
         field = self._field_to_draw(result)
-        elements, nodes = _shown_elements(result, self._hidden_result_parts, field, self._shown_ply)
+        elements = _shown_elements(result, self._hidden_result_parts, field, self._shown_ply)
         skin = mesh_skin(mesh, elements)
         if skin is None:
             return
@@ -142,7 +143,8 @@ class SimulationRenderingMixin:
         mapper = vtk.vtkDataSetMapper()  # A section puts the cut volume in the place of the surface.
         mapper.SetInputData(surface)
         if drawn is not None:
-            self._color_by(mapper, drawn, result, field, skin.nodes, nodes)
+            shown = np.unique(vtk_to_numpy(volume.GetCells().GetConnectivityArray()))
+            self._color_by(mapper, drawn, result, field, shown)
         actor = self._add_model(mapper)
         if drawn is None:
             actor.GetProperty().SetColor(0.72, 0.76, 0.78)
@@ -158,9 +160,7 @@ class SimulationRenderingMixin:
             self._update_section_cut()
         if drawn is not None:
             unit = field_unit(field, drawn.name)
-            self._find_result_extrema(
-                drawn.values, unit, places.T, skin.nodes, np.unique(vtk_to_numpy(
-                    volume.GetCells().GetConnectivityArray())))
+            self._find_result_extrema(drawn.values, unit, places.T, skin.nodes, shown)
             if result.get("type") in _SOLVED | {"crash_frame"}:
                 self._set_probed_field(DrawnField(
                     mesh, tr("Relative displacement") if field.startswith("Mode ") else shown_field(field), unit,
@@ -171,6 +171,7 @@ class SimulationRenderingMixin:
         if moved and self._show_undeformed:
             self._render_undeformed_overlay(mesh, visible_cells=elements)
 
+        self._bc_moment = moment_of(result, field)
         if self._cached_bc_data is not None:
             supports, loads, vectors = self._cached_bc_data
             self.render_bc_overlays(
@@ -217,36 +218,33 @@ class SimulationRenderingMixin:
             return field if field in fields else fields[0]
         return field
 
-    def _field_range(self, result, field, values, skin, nodes):
-        """``(low, high, note)`` of the colors, with a note where the highest stress lies above them."""
-        if field == "Von Mises Stress":
-            return stress_range(
-                values if nodes is None else values[nodes], str(result.get("stress_location") or ""),
-                self._stress_scale_choice)
-        on_skin = values[skin]
-        on_skin = on_skin[np.isfinite(on_skin)]
-        return (float(on_skin.min()), float(on_skin.max()), "") if on_skin.size else (0.0, 1.0, "")
+    @staticmethod
+    def _field_range(values, shown):
+        """The lowest and the highest value at the nodes *shown* of the drawn elements.
 
-    def _color_by(self, mapper, drawn: NodalValues, result, field, skin, nodes):
-        """Color the points by the values, with a legend. *nodes* masks those of the shown parts."""
-        title, above = drawn.title, False
-        low, high, note = self._field_range(result, field, drawn.values, skin, nodes)
-        top = max(high, float(np.nanmax(drawn.values[skin], initial=low)))
-        if "_scalar_range" in result:
-            low, high = result["_scalar_range"]
-            above = bool(result.get("_goes_above_range"))
-        elif self._played_result is not None:
-            low, high, note = self._range_over_time(field, skin, nodes) or (low, high, note)
+        It includes the nodes inside, so that it ends at the values of the tables and fits a section too.
+        """
+        known = values[shown]
+        known = known[np.isfinite(known)]
+        return (float(known.min()), float(known.max())) if known.size else (0.0, 1.0)
+
+    def _color_by(self, mapper, drawn: NodalValues, result, field, shown):
+        """Color the points by the values, with a legend. *shown* are the nodes of the drawn elements."""
+        title = drawn.title
+        ends = result.get("_scalar_range")
+        if ends is None and self._played_result is not None:
+            ends = self._range_over_time(field, shown)
+        lowest, highest = ends or self._field_range(drawn.values, shown)
         if drawn.name == "SafetyFactor":
             low, high = 0.0, SAFETY_FACTOR_TOP  # a color means the same factor in every result
             colors = safety_factor_colors(self._contour_bands)
         else:
+            low, high = self._limited_range(field, field_unit(field, drawn.name), lowest, highest)
             high = high if high - low >= 1e-10 else low + 1.0
+            slack = 1e-6 * (high - low)
             colors = result_colors(self._contour_bands, uniform=self._uniform_colors,
-                                   clipped=bool(note) or above or top > high + 1e-6 * (high - low))
+                                   below=lowest < low - slack, above=highest > high + slack)
         if field == "Von Mises Stress":
-            if note:
-                title = tr("Von Mises stress (MPa)\nscale: {note}", note=note)
             if result.get("stress_imag") is not None:
                 title += "\n" + tr("Largest in a cycle")
         elif field.startswith("Mode "):
@@ -262,7 +260,8 @@ class SimulationRenderingMixin:
         # of a clipped legend then lie where the field has that value.
         mapper.InterpolateScalarsBeforeMappingOn()
         mapper.SetLookupTable(colors)
-        self._show_legend(title, low, high, colors)
+        self._show_legend(title, low, high, colors, lowest=lowest, highest=highest,
+                          strength=yield_strength(result) if field == "Von Mises Stress" else 0.0)
 
     # -- the shape without load ----------------------------------------------------
     def _clear_undeformed_overlay(self):

@@ -33,7 +33,7 @@ from common import LINUX, SetupError, Log, step  # noqa: E402
 
 PARTS = {"both": ("mdao", "cae"), "cae": ("cae",), "mdao": ("mdao",)}
 PROGRAMS = {
-    "calculix": "CalculiX, for FEA, shape and size optimization (GPL v2 or later, 20 MB)",
+    "calculix": "CalculiX, required for generative design, FEA and shape or size optimization (GPL v2 or later, 20 MB)",
     "opencourant": "OpenCourant, for crash and impact (AGPL v3 or later, 335 MB)",
     "freecad": "FreeCAD, for drawing parametric parts (LGPL v2.1, 1 GB)",
 }
@@ -201,7 +201,7 @@ def ask_for_parts(installed: dict) -> str:
     choices = {"1": "both", "2": "cae", "3": "mdao"}
     print("\nWhat do you want to install?\n"
           "  1  CAE and MDAO\n"
-          "  2  CAE: CAD and simulation\n"
+          "  2  CAE: CAD, simulation and generative design\n"
           "  3  MDAO: system modeling and optimization")
     number = next(key for key, name in choices.items() if name == default)
     while True:

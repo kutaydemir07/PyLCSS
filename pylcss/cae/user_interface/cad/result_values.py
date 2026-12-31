@@ -11,13 +11,22 @@ import numpy as np
 
 from .result_fields import CRASH_FIELDS, PLASTIC_STRAIN_FIELD, derived_nodal_field
 
-__all__ = ["NodalValues", "nodal_values"]
+__all__ = ["NodalValues", "nodal_values", "yield_strength"]
 
 
 class NodalValues(NamedTuple):
     values: np.ndarray
     name: str  # of the array in the 3D view
     title: str  # of the legend
+
+
+def yield_strength(data: Mapping[str, Any]) -> float:
+    """The yield strength in MPa that the von Mises stress is compared with.
+
+    0 if there is none, if the parts have different ones or if another criterion decides.
+    """
+    decides = "Von Mises" in str(data.get("safety_factor_basis") or "Von Mises")
+    return float(data.get("yield_strength") or 0.0) if decides else 0.0
 
 
 def _safety_factor(data: Mapping[str, Any]) -> np.ndarray | None:

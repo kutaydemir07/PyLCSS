@@ -1,0 +1,94 @@
+{
+  "format": "pylcss-study",
+  "version": 1,
+  "kind": "cfd",
+  "name": "Quick start: pipe tee",
+  "description": "Water flows through a pipe with a branch. A short run to learn the workflow.",
+  "parts": [
+    {
+      "name": "Part",
+      "geometry": {
+        "source": "CadQuery Script",
+        "code": "# Pipe with a branch, dimensions in mm. bore and branch_bore are the inner diameters.\nlength, branch_length, wall = 240, 110, 4\nmiddle = length / 2\n\npipe = cq.Workplane(\"YZ\").circle(bore / 2 + wall).extrude(length)\nbranch = cq.Workplane(\"XY\").center(middle, 0).circle(branch_bore / 2 + wall).extrude(branch_length)\nbores = (cq.Workplane(\"YZ\").circle(bore / 2).extrude(length)\n         .union(cq.Workplane(\"XY\").center(middle, 0).circle(branch_bore / 2).extrude(branch_length)))\nresult = pipe.union(branch).cut(bores)\n",
+        "parameters": "bore = 40\nbranch_bore = 30",
+        "inner_space": true
+      },
+      "material": {
+        "name": "Material",
+        "settings": {}
+      },
+      "shell_section": {
+        "shell_thickness": 0.0
+      }
+    }
+  ],
+  "solver": {
+    "region": "Space inside the part",
+    "fluid": "Water",
+    "fineness": "Coarse",
+    "iterations": 500
+  },
+  "boundaries": [
+    {
+      "name": "Inlet",
+      "settings": {
+        "inlet_by": "Volume flow",
+        "developed": true,
+        "volume_flow": 10.0
+      },
+      "selection": {
+        "part": "Part",
+        "selector_type": "Direction",
+        "direction": "<X"
+      }
+    },
+    {
+      "name": "Outlet",
+      "settings": {
+        "boundary_type": "Outlet"
+      },
+      "selection": {
+        "part": "Part",
+        "selector_type": "Direction",
+        "direction": ">X"
+      }
+    },
+    {
+      "name": "Branch",
+      "settings": {
+        "boundary_type": "Outlet",
+        "volume_flow": 3.0,
+        "outlet_by": "Volume flow"
+      },
+      "selection": {
+        "part": "Part",
+        "selector_type": "Direction"
+      }
+    }
+  ],
+  "info": {
+    "copyright": "Copyright (c) 2026 Kutay Demir.",
+    "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+    "group": "Getting started",
+    "title": "Quick start: pipe tee",
+    "problem": "Water flows through a pipe with a branch. Calculate the pressure loss and see where the flow separates.",
+    "loads": [
+      "Inlet: 10 m³/h with the velocity profile of a long pipe",
+      "Branch: 3 m³/h leave here",
+      "Outlet: ambient pressure"
+    ],
+    "design_variables": [
+      "bore: inner diameter of the pipe, 40 mm",
+      "branch_bore: inner diameter of the branch, 30 mm"
+    ],
+    "result": [
+      "Pressure loss 712 Pa. The flow separates at the near side of the branch, so that most of its water runs along the far side.",
+      "The run takes half a minute."
+    ],
+    "simplifications": [
+      "Smooth walls",
+      "Steady flow with a turbulence model",
+      "Coarse mesh for a short run"
+    ]
+  }
+}

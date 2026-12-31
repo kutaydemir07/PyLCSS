@@ -65,13 +65,15 @@ Name: "custom"; Description: "Custom installation"; Flags: iscustom
 
 [Components]
 Name: "mdao"; Description: "PyLCSS MDAO: system modeling and optimization"; Types: both mdao; ExtraDiskSpaceRequired: 500000000
-Name: "cae"; Description: "PyLCSS CAE: CAD and simulation"; Types: both cae; ExtraDiskSpaceRequired: 1000000000
+Name: "cae"; Description: "PyLCSS CAE: CAD, simulation and generative design"; Types: both cae; ExtraDiskSpaceRequired: 1000000000
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Shortcuts:"
 Name: "solvers"; Description: "Download solvers for CAE"; GroupDescription: "Optional third-party programs (each has its own license):"; Flags: checkablealone unchecked; Components: cae
-Name: "solvers\calculix"; Description: "CalculiX, for FEA (GPL v2 or later)"; Flags: unchecked; Components: cae
+Name: "solvers\calculix"; Description: "CalculiX, required for generative design, FEA and shape or size optimization (GPL v2 or later)"; Flags: unchecked; Components: cae
 Name: "solvers\opencourant"; Description: "OpenCourant, for crash and impact (AGPL v3 or later)"; Flags: unchecked; Components: cae
+Name: "solvers\openfoam"; Description: "OpenFOAM, for flow (CFD) studies (GPL v3 or later, 203 MB)"; Flags: unchecked; Components: cae
+Name: "solvers\openfoam\msmpi"; Description: "Microsoft MPI, so that OpenFOAM uses several processor cores (MIT, 8 MB, needs administrator rights)"; Flags: unchecked; Components: cae
 Name: "freecad"; Description: "FreeCAD, for drawing parametric parts (LGPL v2.1, 1 GB, has its own installer)"; GroupDescription: "Optional third-party programs (each has its own license):"; Flags: unchecked; Components: cae
 
 [Files]
@@ -433,6 +435,8 @@ begin
   begin
     InstallSolver('solvers\calculix', 'ccx', 'Installing CalculiX');
     InstallSolver('solvers\opencourant', 'opencourant', 'Installing OpenCourant');
+    InstallSolver('solvers\openfoam', 'openfoam', 'Installing OpenFOAM');
+    InstallSolver('solvers\openfoam\msmpi', 'msmpi', 'Installing Microsoft MPI');
     InstallSolver('freecad', 'freecad', 'Installing FreeCAD');
   end;
 end;

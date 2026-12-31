@@ -14,7 +14,7 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .conditions import LoadSettings, SupportSettings
+from .conditions import FlowBoundarySettings, LoadSettings, SupportSettings
 from .crash_impact import ImpactSettings
 from .meshing import CRASH_MESH_TYPES
 from .selection import SelectionSettings
@@ -56,6 +56,10 @@ def study_to_dict(study: Study) -> dict[str, Any]:
             data["mesh_controls"] = [control.to_dict() for control in study.mesh_controls]
     if study.uses_supports:
         data["supports"] = [support.to_dict() for support in study.supports]
+    if study.uses_boundaries:
+        data["boundaries"] = [boundary.to_dict() for boundary in study.boundaries]
+        if study.mesh_controls:
+            data["mesh_controls"] = [control.to_dict() for control in study.mesh_controls]
     if study.uses_loads:
         data["loads"] = [load.to_dict() for load in study.loads]
     if study.impact is not None:
@@ -135,6 +139,7 @@ def fill_study(study: Study, data: dict[str, Any]) -> None:
         study.selection_sets[str(name)] = SelectionSettings(str(name), settings)
     study.supports = [condition_from_dict(SupportSettings, item) for item in data.get("supports") or []]
     study.loads = [condition_from_dict(LoadSettings, item) for item in data.get("loads") or []]
+    study.boundaries = [condition_from_dict(FlowBoundarySettings, item) for item in data.get("boundaries") or []]
     if study.kind == "crash":
         impact = data.get("impact") or {}
         study.impact = condition_from_dict(ImpactSettings, impact)
@@ -142,6 +147,10 @@ def fill_study(study: Study, data: dict[str, Any]) -> None:
     study.load_cases = [
         LoadCase.from_dict(item, number) for number, item in enumerate(data.get("load_cases") or [], start=1)]
     settings = dict(data.get("solver") or {})
+    if study.kind == "generative":
+        from .generative_design.legacy import migrate_design_settings
+
+        migrate_design_settings(study, settings)
     study.solver.update(settings)
     migrate = getattr(study.solver, "migrate_saved_settings", None)
     if migrate is not None:

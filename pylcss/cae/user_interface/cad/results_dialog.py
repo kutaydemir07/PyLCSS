@@ -51,7 +51,7 @@ __all__ = ["DetailedResultsWidget"]
 
 def _has_tables(data: dict[str, Any]) -> bool:
     """Whether the window shows the tables of the report instead of its own."""
-    return is_fea(data) or data.get("type") == "topopt_voxel"
+    return is_fea(data) or data.get("type") in {"topopt_voxel", "cfd"}
 
 
 def _fmt(value: Any, unit: str = "") -> str:

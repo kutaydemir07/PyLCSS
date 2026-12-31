@@ -8,7 +8,7 @@ import ast
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
-from .units import STUDY_RESULT_UNITS, STUDY_SETTING_UNITS, UnitError, conversion_parameters
+from .units import UnitError, conversion_parameters, study_result_unit, study_setting_unit
 
 __all__ = ["StudyCall", "find_study_call", "write_study_call"]
 
@@ -23,7 +23,7 @@ class StudyCall:
     each setting, ``results`` the field of the result for each output.
     """
 
-    analysis: str  # the function of ``cad``: fea, impact, topopt or lattice
+    analysis: str  # the function of ``cad``: fea, impact, topopt, lattice or cfd
     path: str
     case: str = ""
     parameters: Mapping[str, str] = field(default_factory=dict)
@@ -37,7 +37,7 @@ def write_study_call(call: StudyCall, units: Mapping[str, str] | None = None) ->
     lines = [f"{_RESULT} = cad.{call.analysis}(", f"    {call.path!r},"]
     if call.settings:
         lines.append("    _settings={")
-        lines += [f"        {key!r}: {_converted(name, units.get(name), _setting_unit(key))},"
+        lines += [f"        {key!r}: {_converted(name, units.get(name), study_setting_unit(call.analysis, key))},"
                   for key, name in call.settings.items()]
         lines.append("    },")
     if call.case:
@@ -45,13 +45,9 @@ def write_study_call(call: StudyCall, units: Mapping[str, str] | None = None) ->
     lines += [f"    {parameter}={_converted(name, _length(units.get(name)), 'mm')},"
               for parameter, name in call.parameters.items()]
     lines.append(")")
-    lines += [f"{output} = {_converted(f'{_RESULT}.{result}', STUDY_RESULT_UNITS.get(result), units.get(output))}"
+    lines += [f"{output} = {_converted(f'{_RESULT}.{result}', study_result_unit(result), units.get(output))}"
               for output, result in call.results.items()]
     return "\n".join(lines) + "\n"
-
-
-def _setting_unit(key: str) -> str | None:
-    return STUDY_SETTING_UNITS.get(key.rpartition("::")[2])
 
 
 def _length(unit: str | None) -> str | None:

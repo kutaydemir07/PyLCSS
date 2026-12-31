@@ -357,6 +357,7 @@ _NAMES = (
     "Part", "Design space", "Face sizing", "Load Case", "Envelope (Max)", "Impact", "Support", "Load", "Force",
     "System", "Product", "Study", "Function / Discipline", "Design Variable", "Quantity of Interest",
     "Intermediate Variable", "Whole model", "Mesh", "Solver", "Body", "Step",
+    "Inlet", "Outlet", "Opening", "Wall", "Walls", "Symmetry", "Ground",
 )
 
 
@@ -428,6 +429,13 @@ def _collect_examples(found: Collector) -> None:
         data = json.loads(path.read_text(encoding="utf-8"))
         info = data.get("info") or {name[1:]: value for name, value in data.items() if name.startswith("_")}
         place = path.relative_to(ROOT).as_posix()
+        if path.suffix == ".study" and data.get("kind") == "generative":
+            # The results use the same names as the setup. Translate only the displayed
+            # labels, leaving the identifiers in selections and load cases unchanged.
+            found.add(data["name"], place, NAME_CONTEXT)
+            for group in ("parts", "supports", "loads", "load_cases"):
+                for item in data.get(group, []):
+                    found.add(item["name"], place, NAME_CONTEXT)
         for name, value in info.items():
             if name in ("copyright", "license", "group"):
                 continue
@@ -444,7 +452,9 @@ def _file_of(module: str) -> str:
 
 
 def _settings_blocks() -> Iterator[type]:
-    import pylcss.cae.studies.model  # noqa: F401 - loads every block
+    import pylcss.cae.studies.cfd  # noqa: F401 - these three load every block
+    import pylcss.cae.studies.model  # noqa: F401
+    import pylcss.cae.user_interface.flow.view_settings  # noqa: F401
     from pylcss.cae.studies.settings import SettingsBlock
 
     waiting = [SettingsBlock]

@@ -13,6 +13,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from .releases import Release
+from .windows import run_as_administrator
 
 _REGISTRY_FOLDERS = tuple(
     hive + view for hive in ("HKLM", "HKCU")
@@ -27,7 +28,7 @@ def run_installer(release: Release, installer: Path) -> dict[str, str]:
     print("  Then follow the installer. This script waits until it closes and then")
     print("  looks for FreeCAD.")
     # Not silent: a refused prompt or a virus scanner that blocks it would give no message.
-    code = _run_as_administrator(installer)
+    code = run_as_administrator(installer)
     if code != 0:
         print(f"  ! The installer stopped with code {code}. It may have been cancelled,\n"
               "    denied administrator rights or blocked by antivirus software.")
@@ -41,23 +42,6 @@ def run_installer(release: Release, installer: Path) -> dict[str, str]:
             "  \"PYLCSS_FREECAD_EXE\": \"C:/path/to/FreeCAD.exe\"")
     print(f"[{release.name}] found: {found[release.env_var]}")
     return found
-
-
-def _run_as_administrator(installer: Path) -> int:
-    """Start the installer and wait for it. Returns its exit code, 1602 if the user refuses.
-
-    ``subprocess`` cannot ask for administrator rights; ``Start-Process -Verb RunAs`` does.
-    """
-    path = str(installer).replace("'", "''")  # an apostrophe in a PowerShell string
-    script = (f"try {{ $p = Start-Process -FilePath '{path}' -Verb RunAs -Wait -PassThru;"
-              " if ($null -eq $p) { exit 1602 } else { exit $p.ExitCode } }"
-              " catch { Write-Error $_; exit 1602 }")
-    run = subprocess.run(
-        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
-        capture_output=True, text=True, encoding="utf-8", errors="replace")
-    if run.stderr.strip():
-        print(f"  PowerShell: {run.stderr.strip()}")
-    return run.returncode
 
 
 def find_installed(release: Release) -> dict[str, str]:

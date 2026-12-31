@@ -9,14 +9,28 @@ PyLCSS (Low-Code System Solutions) is a desktop program for engineering design,
 simulation and optimization. It has two parts, CAE and MDAO, which you can
 install together or separately. Both work on the same project.
 
-**CAE** builds or imports parts and runs structural, thermal, modal and
-crash analyses with CalculiX and OpenCourant. It also optimizes shape, size and
-topology, and generates lattices for additive manufacturing.
+**CAE** builds or imports parts and runs structural, thermal, modal, crash and
+flow (CFD) analyses with CalculiX, OpenCourant and OpenFOAM. It also optimizes
+shape, size and topology, and generates lattices for additive manufacturing.
+**Generative design** compares materials and manufacturing methods for a common
+set of loads. Minimize mass under stress and displacement limits or maximize
+stiffness at specified masses. CalculiX checks the CAD body of every design. The
+results show which load case governs each limit.
 
 **MDAO** connects design variables and functions into a system model drawn as a
 block diagram. With that model it computes solution spaces, runs single- and
 multi-objective optimization, analyzes the sensitivity to each variable and
 trains surrogate models. A CAE study can be one of the functions.
+
+## Generative design
+
+Select **CAE** and **CalculiX** in setup. If CalculiX is already installed,
+set its path under **Solver programs**. Open the [bell crank](data/cad_environment/generative_design/03_bell_crank.study)
+to compare a free-form design, a milled part and a profile cut from plate.
+In **Results**, select two to four designs with Ctrl and click **Compare**.
+Check the peak stresses and refine the FEA mesh before using a design.
+The [guide](pylcss/user_interface/help/pages/generative_design.html) covers
+the assumptions, load cases and other examples.
 
 ## Installation
 
@@ -24,8 +38,9 @@ trains surrogate models. A CAE study can be one of the functions.
 
 Download and run [PyLCSS-4.0.0-Setup-x64.exe](PyLCSS-4.0.0-Setup-x64.exe).
 Choose CAE, MDAO or both, then start PyLCSS from the Start menu. Setup includes
-the Gmsh mesher. CalculiX, OpenCourant and FreeCAD are optional downloads that
-you can select in setup.
+the Gmsh mesher. CalculiX, OpenCourant, OpenFOAM and FreeCAD are optional
+downloads that you can select in setup. With Microsoft MPI, also optional,
+OpenFOAM uses several processor cores.
 
 Setup downloads up to 600 MB of Python packages, so it needs an internet
 connection. CAE and MDAO together use about 2 GB of disk space.
@@ -81,8 +96,8 @@ python -m pylcss.main
 
 Install `.[mdao]` or `.[cae]` to get only one of them.
 
-CAE also needs external programs. This command asks for each of Gmsh, CalculiX,
-OpenCourant and FreeCAD whether to install it:
+CAE also needs external programs. This command lists the programs available
+for your platform and asks which to install:
 
 ```powershell
 python scripts/install_solvers.py
@@ -93,12 +108,14 @@ Add `--only` to install one of them:
 | Option | Program | Needed for |
 |---|---|---|
 | `--only gmsh` | Gmsh | Meshing |
-| `--only ccx` | CalculiX | FEA, shape and size optimization |
+| `--only ccx` | CalculiX | FEA, shape and size optimization, generative design |
 | `--only opencourant` | OpenCourant | Crash studies |
+| `--only openfoam` | OpenFOAM v2606 | Flow (CFD) studies |
+| `--only msmpi` | Microsoft MPI | OpenFOAM on several processor cores (Windows) |
 | `--only freecad` | FreeCAD | Parts modeled in FreeCAD |
 
 If Gmsh is already installed, set `PYLCSS_GMSH_EXE` to its path instead. Paths to
-CalculiX and OpenCourant can be set in CAE, in the main menu under
+CalculiX, OpenCourant and OpenFOAM can be set in CAE, in the main menu under
 **Solver programs…**.
 
 ## Help

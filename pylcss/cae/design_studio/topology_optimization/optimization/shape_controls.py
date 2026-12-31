@@ -121,11 +121,10 @@ def check_shape_controls(part: np.ndarray, solid: np.ndarray, problem: TopologyO
         sections = np.moveaxis(state, "XYZ".index(problem.extrusion_axis), 0)
         sections = sections[sections.any(axis=(1, 2))]
         if not np.all(sections == sections[0]):
-            raise ValueError("Extrusion needs a constant cross-section of design space "
-                             "and non-design regions along its axis.")
-    if problem.draw_direction != "None":
-        occupied = np.moveaxis(state > 0, draw_sides(problem.draw_direction)[0], 0)
-        before = np.logical_or.accumulate(occupied, axis=0)
-        after = np.logical_or.accumulate(occupied[::-1], axis=0)[::-1]
-        if np.any(before & after & ~occupied):
-            raise ValueError("A draw direction needs a design space without gaps along that direction.")
+            raise ValueError(f"The part has different cross-sections along {problem.extrusion_axis}. Cutting or extruding "
+                             "it needs the same section everywhere, also of the material to keep and of the holes.")
+
+
+def has_cross_holes(solid: np.ndarray, direction: str) -> bool:
+    """Whether the shape has holes that no die of this draw direction can make, such as holes across it."""
+    return bool(np.any(material_behind(solid, direction) & ~solid))

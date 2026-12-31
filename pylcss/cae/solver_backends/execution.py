@@ -408,11 +408,15 @@ def _child_environment(
     if not extra_path_dirs and not extra_env:
         return None
     environment = os.environ.copy()
+    if extra_env:
+        if os.name == "nt" and any(str(key).upper() == "PATH" for key in extra_env):
+            for key in [k for k in environment if k.upper() == "PATH"]:
+                del environment[key]
+        environment.update({str(key): str(value) for key, value in extra_env.items()})
     prepend = os.pathsep.join(str(path) for path in extra_path_dirs if path)
     if prepend:
-        environment["PATH"] = prepend + os.pathsep + environment.get("PATH", "")
-    if extra_env:
-        environment.update({str(key): str(value) for key, value in extra_env.items()})
+        current = environment.get("PATH", "")
+        environment["PATH"] = prepend + (os.pathsep + current if current else "")
     return environment
 
 
@@ -425,6 +429,7 @@ def run_process(
     stdout_file: Path | None = None,
     cancel_callback: Callable[[], bool] | None = None,
     on_cycle: Callable[[str], None] | None = None,
+    log_tail_bytes: int | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a solver; it can be stopped by the user or by the time limit."""
     command = [str(arg) for arg in args]
@@ -490,7 +495,12 @@ def run_process(
                 watcher.join(timeout=2.0)
 
             try:
-                stdout = log_path.read_text(encoding="utf-8", errors="replace")
+                if log_tail_bytes is None:
+                    stdout = log_path.read_text(encoding="utf-8", errors="replace")
+                else:
+                    with log_path.open("rb") as stream:
+                        stream.seek(max(0, log_path.stat().st_size - log_tail_bytes))
+                        stdout = stream.read().decode("utf-8", errors="replace")
             except OSError:
                 stdout = ""
             return subprocess.CompletedProcess(command, returncode, stdout=stdout)

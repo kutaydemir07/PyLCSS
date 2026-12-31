@@ -4,24 +4,33 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Any
 
 import numpy as np
 from PySide6 import QtCore, QtWidgets
 
-from pylcss.cae.user_interface.number_input import announce
-from pylcss.translation import tr
-from pylcss.user_interface.common.choices import add_choices, choose, chosen, shown_value
+from pylcss.cae.user_interface.number_input import NumberFormatError, announce, parse_decimal
+from pylcss.translation import tr, tr_message
+from pylcss.user_interface.common.choices import add_choices, choose, chosen
 
+from .result_colors import CONTOUR_BANDS
 from .result_fields import (
     DEFORMATION_CHOICES, MODE_SHAPE_CHOICES, activate_modal_mode, available_result_fields, chosen_deformation_scale,
     deformation_choices, deformation_label, ply_choices, result_deformation_scale,
 )
-from .stress_scale import STRESS_SCALE_CHOICES, parse_stress_scale
 
 __all__ = ["ResultSettingsMixin"]
 
 _STATIC = frozenset({"fea", "external_solver"})
+_WITHOUT_LIMITS = frozenset({"Safety Factor", "Failed Elements", "Deformed Shape", "Default View"})
+_FULL_RANGE = None, None
+
+
+def _scale_ends(limits: tuple[float | None, float | None], lowest: float, highest: float) -> tuple[float, float]:
+    """The entered ends of a color scale; the lowest or highest value where there is none."""
+    low, high = limits
+    return lowest if low is None else low, highest if high is None else high
 
 
 class ResultSettingsMixin:
@@ -32,9 +41,13 @@ class ResultSettingsMixin:
         self._active_result_mode: str | None = None
         self._hidden_result_parts: set[str] = set()
         self._shown_ply = 0  # of a laminate; 0 for all
-        self._contour_bands: int | None = None  # None for a continuous color scale
+        self._contour_bands: int | None = CONTOUR_BANDS  # None for a continuous color scale
         self._uniform_colors = False
-        self._stress_scale_choice: str | float = "Auto"  # or another preset, or MPa
+        # Lower and upper end of the colors that were entered for a field; None for its own lowest or highest value.
+        self._color_limits: dict[str, tuple[float | None, float | None]] = {}
+        self._limited_field = ""  # the field that they are entered for now, "" for none
+        self._limits_on_screen: tuple | None = None
+        self._limited_values = "", 0.0, 1.0  # unit, lowest and highest value of that field
         self._show_undeformed = False
         self._undeformed_actor = None
         self._last_simulation_mesh = None
@@ -63,21 +76,18 @@ class ResultSettingsMixin:
         self._scale_combo.currentIndexChanged.connect(
             lambda _index: self.set_deformation_scale(chosen(self._scale_combo)))
 
-        self._stress_scale_label = QtWidgets.QLabel(tr("Color scale maximum"))
-        self._stress_scale_combo = QtWidgets.QComboBox()
-        self._stress_scale_combo.setAccessibleName(tr("Upper limit of the stress colors"))
-        self._stress_scale_combo.setToolTip(
-            tr("Upper end of the stress color scale. Auto cuts off isolated peaks. Peak shows the "
-               "full range. P99.5, P99 and P95 stop at that percentile of the nodal values. Type a "
-               "number to set the limit in MPa. The tables and the min / max markers still show the "
-               "maximum."))
-        self._stress_scale_combo.setEditable(True)
-        self._stress_scale_combo.setInsertPolicy(QtWidgets.QComboBox.NoInsert)
-        add_choices(self._stress_scale_combo, STRESS_SCALE_CHOICES)
-        self._stress_scale_combo.setMinimumContentsLength(5)
-        self._stress_scale_combo.setMaximumWidth(96)
-        self._stress_scale_combo.activated.connect(lambda _index: self._stress_scale_entered())
-        self._stress_scale_combo.lineEdit().editingFinished.connect(self._stress_scale_entered)
+        self._color_limits_label = QtWidgets.QLabel(tr("Color scale"))
+        self._color_limit_edits = []
+        for name, hint in ((tr("Lower end of the color scale"), tr("Minimum")),
+                           (tr("Upper end of the color scale"), tr("Maximum"))):
+            edit = QtWidgets.QLineEdit()
+            edit.setAccessibleName(name)
+            edit.setPlaceholderText(hint)
+            edit.setToolTip(tr("{name}. Leave it empty for the full range. Values outside the scale get a color of "
+                               "their own, and the legend still names the lowest and highest value.", name=name))
+            edit.setMaximumWidth(84)
+            edit.editingFinished.connect(partial(self._color_limits_entered, edit))
+            self._color_limit_edits.append(edit)
 
         self._ply_combo = QtWidgets.QComboBox()
         self._ply_combo.setAccessibleName(tr("Ply"))
@@ -89,7 +99,7 @@ class ResultSettingsMixin:
         self._workbench_field_combo = None
         self._result_row.addWidget(self._ply_combo)
         self._result_row.addStretch(1)
-        for widget in (self._scale_label, self._scale_combo, self._stress_scale_label, self._stress_scale_combo):
+        for widget in (self._scale_label, self._scale_combo, self._color_limits_label, *self._color_limit_edits):
             self._result_row.addWidget(widget)
             widget.hide()
         bar.hide()
@@ -109,14 +119,15 @@ class ResultSettingsMixin:
         self._refresh_result_bar()
 
     def _refresh_result_bar(self) -> None:
-        combos = (self._scale_combo, self._stress_scale_combo, self._workbench_field_combo)
-        self.result_bar.setVisible(any(combo is not None and not combo.isHidden() for combo in combos))
+        entries = (self._scale_combo, *self._color_limit_edits, self._workbench_field_combo)
+        self.result_bar.setVisible(any(entry is not None and not entry.isHidden() for entry in entries))
 
     def _offer_result_settings(self, data: Any) -> None:
         """Show the settings that change something for *data*, which is drawn next."""
         self._offer_increments(data)
         result = data if isinstance(data, dict) else {}
         kind = result.get("type")
+        self._offer_color_limits(result)
         if kind == "crash_frame":
             return
         if available_result_fields(result) in ([], ["Default View"]):
@@ -127,9 +138,7 @@ class ResultSettingsMixin:
         # The player shows the way to the load; the cycle of a harmonic response has no other view.
         animated = moves and kind in _STATIC | {"modal"} and (
             self._played_result is None or result.get("harmonic_phase_deg") is not None)
-        colored = kind in _STATIC and result.get("stress") is not None and not envelope
         for widget, shown in ((self._scale_label, moves), (self._scale_combo, moves),
-                              (self._stress_scale_label, colored), (self._stress_scale_combo, colored),
                               (self._btn_animate, animated)):
             widget.setVisible(shown)
         self._list_plies(result)
@@ -138,6 +147,32 @@ class ResultSettingsMixin:
             self.set_result_animation(False)
         if moves and kind in _STATIC | {"modal", "crash"}:
             self._list_deformation_scales(result)
+
+    def _offer_color_limits(self, result: dict[str, Any]) -> None:
+        """Show the ends of the color scale if the field of *result* has a scale of its own."""
+        kind = result.get("type")
+        field = self._field_to_draw(result) if kind in _STATIC | {"crash", "crash_frame"} else ""
+        # Views that are compared with each other share a given scale.
+        given = "_scalar_range" in result and kind != "crash_frame"
+        self._limited_field = "" if given or field in _WITHOUT_LIMITS else field
+        for widget in (self._color_limits_label, *self._color_limit_edits):
+            widget.setVisible(bool(self._limited_field))
+
+    def _limited_range(self, field: str, unit: str, lowest: float, highest: float) -> tuple[float, float]:
+        """The ends of the colors of a drawn field with values from *lowest* to *highest*."""
+        if field != self._limited_field:
+            return lowest, highest
+        self._limited_values = unit, lowest, highest
+        limits = self._color_limits.get(field, _FULL_RANGE)
+        if (field, limits) != self._limits_on_screen:  # an animation leaves alone what is being typed
+            self._show_color_limits(limits)
+        low, high = _scale_ends(limits, lowest, highest)
+        return (low, high) if low < high else (lowest, highest)
+
+    def _show_color_limits(self, limits: tuple[float | None, float | None]) -> None:
+        self._limits_on_screen = self._limited_field, limits
+        for edit, limit in zip(self._color_limit_edits, limits):
+            edit.setText("" if limit is None else f"{limit:.10g} {self._limited_values[0]}".strip())
 
     def _list_plies(self, data: dict[str, Any]) -> None:
         plies, combo = ply_choices(data), self._ply_combo
@@ -179,6 +214,9 @@ class ResultSettingsMixin:
         """Draw the result on the screen again, with *changes* to its data."""
         if self._crash_frames:
             self._render_crash_frame(self.player.index())
+        elif self._flow_scene is not None:
+            self._flow_scene.recolor()
+            self._request_render()
         elif self._last_result_data:
             field = self._active_result_mode or self._last_result_data.get("visualization_mode")
             self.render_simulation({**self._last_result_data, "visualization_mode": field, **changes})
@@ -208,22 +246,22 @@ class ResultSettingsMixin:
         else:
             self._redraw_result(_scale_choice=str(choice).strip(), deformation_scale=scale, disp_scale=scale)
 
-    def _stress_scale_entered(self) -> None:
-        """Draw the stress with another upper end of the color scale."""
-        combo, kept = self._stress_scale_combo, self._stress_scale_choice
-
-        def text_of(value):
-            return shown_value(value) if isinstance(value, str) else f"{value:g} MPa"
-
-        entered = combo.currentText()
-        scale = parse_stress_scale(entered)
-        if scale is None:
-            announce(combo, tr("“{choice}” is not a stress scale. Choose Auto, Peak, P99.5, P99 or P95, or enter "
-                               "an upper limit in MPa. {kept} was kept.", choice=entered, kept=text_of(kept)))
-            scale = kept
-        combo.setCurrentText(text_of(scale))
-        if scale != kept:
-            self._stress_scale_choice = scale
+    def _color_limits_entered(self, edit: QtWidgets.QLineEdit) -> None:
+        """Draw the field with the entered ends of the color scale."""
+        kept = self._color_limits.get(self._limited_field, _FULL_RANGE)
+        unit, lowest, highest = self._limited_values
+        try:
+            limits = tuple(parse_decimal(entry.text(), unit) if entry.text().strip() else None
+                           for entry in self._color_limit_edits)
+            low, high = _scale_ends(limits, lowest, highest)
+            if limits != _FULL_RANGE and low >= high:
+                raise NumberFormatError("The lower end of the color scale must be below the upper end.")
+        except NumberFormatError as exc:
+            announce(edit, tr_message(exc))
+            limits = kept
+        self._show_color_limits(limits)
+        if limits != kept:
+            self._color_limits[self._limited_field] = limits
             self._redraw_result()
 
     def set_contour_style(self, bands: int | None, uniform_colors: bool) -> None:
@@ -243,7 +281,8 @@ class ResultSettingsMixin:
 
     def shows_result(self) -> bool:
         """Whether a result is drawn, and not a part or a mesh of the setup."""
-        return bool(self._crash_frames or self._last_result_data)
+        return bool(self._crash_frames or self._last_result_data or (
+            self._flow_scene is not None and self._flow_scene.is_result))
 
     def shown_increment(self) -> int | None:
         """Index of the stored increment that is drawn; None when the result names none."""

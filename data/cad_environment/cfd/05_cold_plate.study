@@ -1,0 +1,105 @@
+{
+  "format": "pylcss-study",
+  "version": 1,
+  "kind": "cfd",
+  "name": "Cold plate",
+  "description": "Water cools a plate through a U-shaped channel.",
+  "parts": [
+    {
+      "name": "Part",
+      "geometry": {
+        "source": "CadQuery Script",
+        "code": "# Water-cooled plate with a U-shaped channel, dimensions in mm.\n# channel is the side of the square channel, spacing the distance between its two legs.\nplate_length, plate_width, plate_height = 120, 80, 16\n\nplate = cq.Workplane(\"XY\").box(plate_length, plate_width, plate_height, centered=(False, True, True))\nturn = plate_length - 15 - spacing / 2\npath = (cq.Workplane(\"XY\").moveTo(0, -spacing / 2).lineTo(turn, -spacing / 2)\n        .threePointArc((turn + spacing / 2, 0), (turn, spacing / 2)).lineTo(0, spacing / 2))\nbore = cq.Workplane(\"YZ\", origin=(0, -spacing / 2, 0)).rect(channel, channel).sweep(path)\nresult = plate.cut(bore)\n",
+        "parameters": "channel = 10\nspacing = 40",
+        "inner_space": true
+      },
+      "material": {
+        "name": "Material",
+        "settings": {}
+      },
+      "shell_section": {
+        "shell_thickness": 0.0
+      }
+    }
+  ],
+  "solver": {
+    "region": "Space inside the part",
+    "fluid": "Water",
+    "heat_transfer": true,
+    "buoyancy": false,
+    "wall_treatment": "Resolved",
+    "fineness": "Custom",
+    "cell_size": 1.25,
+    "wall_cell_size": 1.25
+  },
+  "boundaries": [
+    {
+      "name": "Inlet",
+      "settings": {
+        "inlet_by": "Volume flow",
+        "volume_flow": 0.24
+      },
+      "selection": {
+        "part": "Part",
+        "picked_entity_indices": "6"
+      }
+    },
+    {
+      "name": "Outlet",
+      "settings": {
+        "boundary_type": "Outlet"
+      },
+      "selection": {
+        "part": "Part",
+        "picked_entity_indices": "4"
+      }
+    },
+    {
+      "name": "Channel walls",
+      "settings": {
+        "boundary_type": "Wall",
+        "heat": "Heat power",
+        "heat_power": 500.0
+      },
+      "selection": {
+        "part": "Part",
+        "picked_entity_indices": "0,1,2,3,5,7,8,9"
+      }
+    }
+  ],
+  "info": {
+    "copyright": "Copyright (c) 2026 Kutay Demir.",
+    "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+    "group": "Engineering",
+    "title": "Cold plate with a U-shaped channel",
+    "problem": "Electronics give 500 W to a cold plate. Water takes up the heat in a U-shaped channel. Calculate the temperature of the channel walls and the pressure loss.",
+    "loads": [
+      "Inlet: 4 L/min of water at 20 °C",
+      "Heat through the channel walls: 500 W, spread evenly",
+      "Outlet: ambient pressure"
+    ],
+    "design_variables": [
+      "channel: side of the square channel, 10 mm",
+      "spacing: distance between the two legs, 40 mm"
+    ],
+    "published": [
+      "Heat balance: the water gets 1.8 K warmer",
+      "Gnielinski's formula for a straight channel of this length: mean wall temperature 35.8 °C"
+    ],
+    "result": [
+      "Mean wall temperature 35.5 °C, hottest spot 57 °C",
+      "The water leaves with 21.8 °C. Pressure loss 238 Pa."
+    ],
+    "simplifications": [
+      "The heat is spread evenly over the channel walls; conduction in the plate is not calculated",
+      "Constant properties of water",
+      "Gravity is left out, because the pump moves the water"
+    ],
+    "sources": [
+      {
+        "name": "Gnielinski's formula for heat transfer in pipes",
+        "url": "https://en.wikipedia.org/wiki/Nusselt_number"
+      }
+    ]
+  }
+}

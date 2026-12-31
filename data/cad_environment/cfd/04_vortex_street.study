@@ -1,0 +1,64 @@
+{
+  "format": "pylcss-study",
+  "version": 1,
+  "kind": "cfd",
+  "name": "Vortex street",
+  "description": "Transient flow behind a cylinder that sheds vortices.",
+  "parts": [
+    {
+      "name": "Part",
+      "geometry": {
+        "source": "CadQuery Script",
+        "code": "# Cylinder across the flow, 10 mm in diameter\nresult = cq.Workplane(\"XY\").circle(5).extrude(2)\n",
+        "parameters": ""
+      },
+      "material": {
+        "name": "Material",
+        "settings": {}
+      },
+      "shell_section": {
+        "shell_thickness": 0.0
+      }
+    }
+  ],
+  "solver": {
+    "region": "Space around the part",
+    "two_dimensional": true,
+    "stream_speed": 0.1506,
+    "turbulence": "Laminar",
+    "fineness": "Coarse",
+    "time": "Transient",
+    "end_time": 11.0,
+    "saved_times": 165,
+    "courant": 2.0
+  },
+  "boundaries": [],
+  "info": {
+    "copyright": "Copyright (c) 2026 Kutay Demir.",
+    "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+    "group": "Engineering",
+    "title": "Vortex street behind a cylinder",
+    "problem": "Air flows slowly around a cylinder. Vortices leave its two sides in turn and make the force on it swing. Calculate how often.",
+    "loads": [
+      "Air at 0.151 m/s and 20 °C, cylinder with a diameter of 10 mm: Reynolds number 100"
+    ],
+    "published": [
+      "Strouhal number 0.164, which is 2.47 vortex pairs per second",
+      "Mean drag coefficient 1.35"
+    ],
+    "result": [
+      "2.43 vortex pairs per second, Strouhal number 0.161, 2% below the published value",
+      "Mean drag coefficient 1.31, 3% below the published value. The lift coefficient swings between -0.35 and 0.35."
+    ],
+    "simplifications": [
+      "Two-dimensional flow",
+      "Laminar flow"
+    ],
+    "sources": [
+      {
+        "name": "Flow past a cylinder at Reynolds number 100",
+        "url": "https://arxiv.org/pdf/1609.04364"
+      }
+    ]
+  }
+}

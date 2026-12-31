@@ -52,3 +52,12 @@ def step_type_of(analysis: str) -> str:
 def acts_in(kind: str, step_type: str) -> bool:
     """Whether a load of the type *kind* has an effect in a step of *step_type*."""
     return kind in STEP_LOADS.get(step_type, ())
+
+
+def support_acts_in(name: str, step_type: str) -> bool:
+    """Whether a support of the type *name* has an effect in a step of *step_type*."""
+    if name == "Fixed Temperature":
+        return step_type in ("Heat Transfer", "Coupled Thermo-Mechanical", "Uncoupled Thermo-Mechanical")
+    if name == "Submodel":
+        return step_type == "Submodel"
+    return step_type != "Heat Transfer"

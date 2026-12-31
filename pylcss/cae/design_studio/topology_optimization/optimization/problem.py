@@ -7,26 +7,35 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from ..models.study import VoxelBC
+
+if TYPE_CHECKING:
+    from .manufacturing_filter import Manufacturing
+    from .size_control import DesignLimits
 
 # The projection sharpens in doublings from the first to the last beta. A level ends when the goal
 # settles (after a short dwell) or after this number of iterations.
 PROJECTION_BETA_FIRST = 1.0
 PROJECTION_BETA_LAST = 16.0
 PROJECTION_LEVEL_ITERATIONS = 20
-# Stopping rule: relative change of the goal below 0.5 % (the default of OBJTOL in OptiStruct) in
-# three consecutive iterations, and at most 100 iterations.
-DEFAULT_MAX_ITERATIONS = 100
+# The run ends when the design is on the volume limit and the goal has changed by less than 0.5 % over
+# the last 15 iterations together. BESO also waits for the volume first and then compares the sum over
+# several iterations. OptiStruct (0.5 %, 0.1 % for a lattice) and Ansys (0.1 %) limit the change of each
+# of two or three iterations, and Ansys warns that this can end too early: the lattice example improved
+# by 0.2 % per iteration at iteration 50, and by 17 % in total until iteration 200.
+DEFAULT_MAX_ITERATIONS = 250
 DEFAULT_OBJECTIVE_TOLERANCE = 0.005
-DEFAULT_CONVERGENCE_PATIENCE = 3
+CONVERGENCE_WINDOW = 15
 
 MMA_FAMILY = {"MMA", "GCMMA"}
 SYMMETRY_AXES = ("None", "X", "Y", "Z", "XY", "XZ", "YZ", "XYZ")
 EXTRUSION_AXES = ("None", "X", "Y", "Z")
 # The direction in which the die is pulled off; "±" has one die on each side of the part.
+SIDES = ("+X", "-X", "+Y", "-Y", "+Z", "-Z")
 DRAW_DIRECTIONS = ("None", "+X", "-X", "±X", "+Y", "-Y", "±Y", "+Z", "-Z", "±Z")
 
 
@@ -51,15 +60,21 @@ class TopologyOptVoxelProblem:
 
     # Upper limit of the material as a fraction of the voxels of the part
     volfrac: float = 0.5
+    # With limits the volume is not given: it shrinks or grows until the stiffest design just meets them.
+    limits: DesignLimits | None = None
     # Volume of the voxels of the part over that of the CAD part. Studies state and report
     # fractions of the CAD part.
     grid_to_cad_volume: float = 1.0
     # Radius of the density filter in the unit of the edges
     rmin: float = 1.5
     minimum_solid_size: float = 0.0
+    # The surface keeps the volume of every member and not only that of the whole design.
+    keeps_member_volume: bool = False
     symmetry_axes: str = "None"
     extrusion_axis: str = "None"
     draw_direction: str = "None"
+    # The machine that has to make the design, or None for any shape
+    manufacturing: Manufacturing | None = None
 
     # Minimum compliance at a volume limit, or minimum mass at a stress limit
     objective_mode: str = "compliance"  # compliance | minimum_mass
@@ -77,9 +92,8 @@ class TopologyOptVoxelProblem:
 
     optimizer: str = "AUTO"  # AUTO | OC | MMA | GCMMA
     max_iter: int = DEFAULT_MAX_ITERATIONS
-    # The run ends when the goal changes less than ``tol`` in ``patience`` consecutive iterations.
+    # The run ends when the goal changes less than ``tol`` over the last CONVERGENCE_WINDOW iterations.
     tol: float = DEFAULT_OBJECTIVE_TOLERANCE
-    patience: int = DEFAULT_CONVERGENCE_PATIENCE
     # Density from which the material belongs to the final part; None keeps the optimized volume
     retained_threshold: float | None = None
     # Last beta of the projection that moves intermediate densities toward 0 or 1
@@ -217,9 +231,9 @@ class TopologyOptVoxelProblem:
 
     def _check_optimizer(self) -> None:
         self._choice("optimizer", "Optimizer", ("AUTO", "OC", "MMA", "GCMMA"))
-        self.max_iter, self.patience = int(self.max_iter), int(self.patience)
-        if self.max_iter < 1 or self.patience < 1:
-            raise ValueError("Maximum iterations and convergence patience must be at least 1.")
+        self.max_iter = int(self.max_iter)
+        if self.max_iter < 1:
+            raise ValueError("Maximum iterations must be at least 1.")
         if self._number("tol", "Convergence tolerance") <= 0.0:
             raise ValueError("Convergence tolerance must be greater than zero.")
         if self.retained_threshold is not None:

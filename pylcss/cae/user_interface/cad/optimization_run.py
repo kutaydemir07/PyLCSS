@@ -17,8 +17,6 @@ from pylcss.user_interface.common.language import dotted, listed
 STRESS_METRICS = {
     "Peak Nodal": tr("Maximum von Mises stress"),
     "Away From Supports": tr("Maximum von Mises stress away from the supports"),
-    "P99.5 (Robust)": tr("Von Mises stress at 99.5% of the volume"),
-    "P99 (Robust)": tr("Von Mises stress at 99% of the volume"),
 }
 _NEAR = 0.02  # a value this close to its limit or bound, as a share, is shown as being at it
 

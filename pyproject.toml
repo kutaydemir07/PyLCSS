@@ -106,3 +106,4 @@ include = '\.pyi?$'
 "pylcss.user_interface.help" = ["pages/*.html"]
 "pylcss.translation" = ["catalogs/*.po", "catalogs/*.mo"]
 "pylcss.cae.design_studio.freecad_bridge" = ["macros/*.FCMacro"]
+"pylcss.cae.design_studio.topology_optimization.geometry.cad_body" = ["quadriflow/*"]

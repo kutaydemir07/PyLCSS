@@ -15,7 +15,7 @@ from pathlib import Path
 from . import paths
 
 
-def unpack(archive: Path, folder: Path) -> None:
+def unpack(archive: Path, folder: Path, *, extract=None) -> None:
     """Unpack beside *folder* and swap, so that it is always complete."""
     if not folder.resolve().is_relative_to(paths.install_root().resolve()):
         raise SystemExit(f"{folder} is outside {paths.install_root()}, so nothing was replaced.")
@@ -26,7 +26,7 @@ def unpack(archive: Path, folder: Path) -> None:
     print(f"  -> unpacking {archive.name} -> {folder}")
     unpacking.mkdir(parents=True)
     try:
-        _extract(archive, unpacking)
+        (extract or _extract)(archive, unpacking)
         if folder.exists():
             os.replace(folder, previous)
         os.replace(unpacking, folder)

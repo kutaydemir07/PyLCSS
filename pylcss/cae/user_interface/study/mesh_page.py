@@ -34,7 +34,7 @@ class MeshPage(Page):
         def mesh_changed(name, _value):
             workbench.mark_dirty("mesh")
             if name == "mesh_type":
-                workbench.viewer.face_plane(self.study.is_plane)
+                workbench.viewer.face_plane(workbench.faced_axis())
                 QtCore.QTimer.singleShot(0, self, workbench.refresh_current_page)
 
         form.changed.connect(mesh_changed)

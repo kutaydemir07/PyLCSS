@@ -7,3 +7,7 @@ PyLCSS-*-Setup-x64.exe export-ignore
 PyLCSS-*.run binary export-ignore
 # Programs for Linux and macOS, also when they are checked out on Windows
 *.sh text eol=lf
+# Changes of source files that have these line endings
+*.patch text eol=lf
+# The library for the quads of a CAD body
+pylcss/**/quadriflow/quadriflow-* binary

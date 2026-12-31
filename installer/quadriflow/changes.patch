@@ -1,0 +1,414 @@
+diff --git a/src/flow.hpp b/src/flow.hpp
+index ab4a01c..bac9e19 100644
+--- a/src/flow.hpp
++++ b/src/flow.hpp
+@@ -8,16 +8,10 @@
+ 
+ #include "config.hpp"
+ 
+-#include <boost/graph/adjacency_list.hpp>
+-#include <boost/graph/boykov_kolmogorov_max_flow.hpp>
+-#include <boost/graph/edmonds_karp_max_flow.hpp>
+-#include <boost/graph/push_relabel_max_flow.hpp>
+-
+ #include <lemon/network_simplex.h>
+ #include <lemon/preflow.h>
+ #include <lemon/smart_graph.h>
+ 
+-using namespace boost;
+ using namespace Eigen;
+ 
+ namespace qflow {
+@@ -32,82 +26,6 @@ class MaxFlowHelper {
+     virtual void applyTo(std::vector<Vector2i>& edge_diff) = 0;
+ };
+ 
+-class BoykovMaxFlowHelper : public MaxFlowHelper {
+-   public:
+-    typedef int EdgeWeightType;
+-    typedef adjacency_list_traits<vecS, vecS, directedS> Traits;
+-    // clang-format off
+-    typedef adjacency_list < vecS, vecS, directedS,
+-        property < vertex_name_t, std::string,
+-        property < vertex_index_t, long,
+-        property < vertex_color_t, boost::default_color_type,
+-        property < vertex_distance_t, long,
+-        property < vertex_predecessor_t, Traits::edge_descriptor > > > > >,
+-
+-        property < edge_capacity_t, EdgeWeightType,
+-        property < edge_residual_capacity_t, EdgeWeightType,
+-        property < edge_reverse_t, Traits::edge_descriptor > > > > Graph;
+-    // clang-format on
+-
+-   public:
+-    BoykovMaxFlowHelper() { rev = get(edge_reverse, g); }
+-    void resize(int n, int m) {
+-        vertex_descriptors.resize(n);
+-        for (int i = 0; i < n; ++i) vertex_descriptors[i] = add_vertex(g);
+-    }
+-    int compute() {
+-        EdgeWeightType flow =
+-            boykov_kolmogorov_max_flow(g, vertex_descriptors.front(), vertex_descriptors.back());
+-        return flow;
+-    }
+-    void addDirectEdge(Traits::vertex_descriptor& v1, Traits::vertex_descriptor& v2,
+-                       property_map<Graph, edge_reverse_t>::type& rev, const int capacity,
+-                       const int inv_capacity, Graph& g, Traits::edge_descriptor& e1,
+-                       Traits::edge_descriptor& e2) {
+-        e1 = add_edge(v1, v2, g).first;
+-        e2 = add_edge(v2, v1, g).first;
+-        put(edge_capacity, g, e1, capacity);
+-        put(edge_capacity, g, e2, inv_capacity);
+-
+-        rev[e1] = e2;
+-        rev[e2] = e1;
+-    }
+-    void addEdge(int x, int y, int c, int rc, int v, int cost = 1) {
+-        Traits::edge_descriptor e1, e2;
+-        addDirectEdge(vertex_descriptors[x], vertex_descriptors[y], rev, c, rc, g, e1, e2);
+-        if (v != -1) {
+-            edge_to_variables[e1] = std::make_pair(v, -1);
+-            edge_to_variables[e2] = std::make_pair(v, 1);
+-        }
+-    }
+-    void applyTo(std::vector<Vector2i>& edge_diff) {
+-        property_map<Graph, edge_capacity_t>::type capacity = get(edge_capacity, g);
+-        property_map<Graph, edge_residual_capacity_t>::type residual_capacity =
+-            get(edge_residual_capacity, g);
+-
+-        graph_traits<Graph>::vertex_iterator u_iter, u_end;
+-        graph_traits<Graph>::out_edge_iterator ei, e_end;
+-        for (tie(u_iter, u_end) = vertices(g); u_iter != u_end; ++u_iter)
+-            for (tie(ei, e_end) = out_edges(*u_iter, g); ei != e_end; ++ei)
+-                if (capacity[*ei] > 0) {
+-                    int flow = (capacity[*ei] - residual_capacity[*ei]);
+-                    if (flow > 0) {
+-                        auto it = edge_to_variables.find(*ei);
+-                        if (it != edge_to_variables.end()) {
+-                            edge_diff[it->second.first / 2][it->second.first % 2] +=
+-                                it->second.second * flow;
+-                        }
+-                    }
+-                }
+-    }
+-
+-   private:
+-    Graph g;
+-    property_map<Graph, edge_reverse_t>::type rev;
+-    std::vector<Traits::vertex_descriptor> vertex_descriptors;
+-    std::map<Traits::edge_descriptor, std::pair<int, int>> edge_to_variables;
+-};
+-
+ class NetworkSimplexFlowHelper : public MaxFlowHelper {
+    public:
+     using Weight = int;
+diff --git a/src/hierarchy.cpp b/src/hierarchy.cpp
+index c333256..f772a01 100644
+--- a/src/hierarchy.cpp
++++ b/src/hierarchy.cpp
+@@ -61,7 +61,8 @@ void Hierarchy::Initialize(double scale, int with_scale) {
+     mCQw.resize(mV.size());
+ 
+     //Set random seed
+-    srand(rng_seed);
++    // The generator of the C library differs from system to system.
++    pcg32 rng(rng_seed);
+ 
+     mScale = scale;
+     for (int i = 0; i < mV.size(); ++i) {
+@@ -72,10 +73,9 @@ void Hierarchy::Initialize(double scale, int with_scale) {
+         for (int j = 0; j < mN[i].cols(); ++j) {
+             Vector3d s, t;
+             coordinate_system(mN[i].col(j), s, t);
+-            //rand() is not thread safe!
+-            double angle = ((double)rand()) / RAND_MAX * 2 * M_PI;
+-            double x = ((double)rand()) / RAND_MAX * 2 - 1.f;
+-            double y = ((double)rand()) / RAND_MAX * 2 - 1.f;
++            double angle = rng.nextDouble() * 2 * M_PI;
++            double x = rng.nextDouble() * 2 - 1.f;
++            double y = rng.nextDouble() * 2 - 1.f;
+             mQ[i].col(j) = s * std::cos(angle) + t * std::sin(angle);
+             mO[i].col(j) = mV[i].col(j) + (s * x + t * y) * scale;
+             if (with_scale) {
+@@ -638,251 +638,8 @@ void Hierarchy::DownsampleEdgeGraph(std::vector<Vector3i>& FQ, std::vector<Vecto
+ }
+ 
+ int Hierarchy::FixFlipSat(int depth, int threshold) {
+-    if (system("which minisat > /dev/null 2>&1")) {
+-        printf("minisat not found, \"-sat\" will not be used!\n");
+-        return 0;
+-    }
+-    if (system("which timeout > /dev/null 2>&1")) {
+-        printf("timeout not found, \"-sat\" will not be used!\n");
+-        return 0;
+-    }
+-
+-    auto& F2E = mF2E[depth];
+-    auto& E2F = mE2F[depth];
+-    auto& FQ = mFQ[depth];
+-    auto& EdgeDiff = mEdgeDiff[depth];
+-    auto& AllowChanges = mAllowChanges[depth];
+-
+-    // build E2E
+-    std::vector<int> E2E(F2E.size() * 3, -1);
+-    for (int i = 0; i < E2F.size(); ++i) {
+-        int f1 = E2F[i][0];
+-        int f2 = E2F[i][1];
+-        int t1 = 0;
+-        int t2 = 2;
+-        if (f1 != -1) while (F2E[f1][t1] != i) t1 += 1;
+-        if (f2 != -1) while (F2E[f2][t2] != i) t2 -= 1;
+-        t1 += f1 * 3;
+-        t2 += f2 * 3;
+-        if (f1 != -1) E2E[t1] = (f2 == -1) ? -1 : t2;
+-        if (f2 != -1) E2E[t2] = (f1 == -1) ? -1 : t1;
+-    }
+-
+-    auto IntegerArea = [&](int f) {
+-        Vector2i diff1 = rshift90(EdgeDiff[F2E[f][0]], FQ[f][0]);
+-        Vector2i diff2 = rshift90(EdgeDiff[F2E[f][1]], FQ[f][1]);
+-        return diff1[0] * diff2[1] - diff1[1] * diff2[0];
+-    };
+-
+-    std::deque<std::pair<int, int>> Q;
+-    std::vector<bool> mark_dedges(F2E.size() * 3, false);
+-    for (int f = 0; f < F2E.size(); ++f) {
+-        if (IntegerArea(f) < 0) {
+-            for (int j = 0; j < 3; ++j) {
+-                if (mark_dedges[f * 3 + j]) continue;
+-                Q.push_back(std::make_pair(f * 3 + j, 0));
+-                mark_dedges[f * 3 + j] = true;
+-            }
+-        }
+-    }
+-
+-    int mark_count = 0;
+-    while (!Q.empty()) {
+-        int e0 = Q.front().first;
+-        int depth = Q.front().second;
+-        Q.pop_front();
+-        mark_count++;
+-
+-        int e = e0, e1;
+-        do {
+-            e1 = E2E[e];
+-            if (e1 == -1) break;
+-            int length = EdgeDiff[F2E[e1 / 3][e1 % 3]].array().abs().sum();
+-            if (length == 0 && !mark_dedges[e1]) {
+-                mark_dedges[e1] = true;
+-                Q.push_front(std::make_pair(e1, depth));
+-            }
+-            e = (e1 / 3) * 3 + (e1 + 1) % 3;
+-            mark_dedges[e] = true;
+-        } while (e != e0);
+-        if (e1 == -1) {
+-            do {
+-                e1 = E2E[e];
+-                if (e1 == -1) break;
+-                int length = EdgeDiff[F2E[e1 / 3][e1 % 3]].array().abs().sum();
+-                if (length == 0 && !mark_dedges[e1]) {
+-                    mark_dedges[e1] = true;
+-                    Q.push_front(std::make_pair(e1, depth));
+-                }
+-                e = (e1 / 3) * 3 + (e1 + 2) % 3;
+-                mark_dedges[e] = true;
+-            } while (e != e0);
+-        }
+-
+-        do {
+-            e1 = E2E[e];
+-            if (e1 == -1) break;
+-            int length = EdgeDiff[F2E[e1 / 3][e1 % 3]].array().abs().sum();
+-            if (length > 0 && depth + length <= threshold && !mark_dedges[e1]) {
+-                mark_dedges[e1] = true;
+-                Q.push_back(std::make_pair(e1, depth + length));
+-            }
+-            e = e1 / 3 * 3 + (e1 + 1) % 3;
+-            mark_dedges[e] = true;
+-        } while (e != e0);
+-        if (e1 == -1) {
+-            do {
+-                e1 = E2E[e];
+-                if (e1 == -1) break;
+-                int length = EdgeDiff[F2E[e1 / 3][e1 % 3]].array().abs().sum();
+-                if (length > 0 && depth + length <= threshold && !mark_dedges[e1]) {
+-                    mark_dedges[e1] = true;
+-                    Q.push_back(std::make_pair(e1, depth + length));
+-                }
+-                e = e1 / 3 * 3 + (e1 + 2) % 3;
+-                mark_dedges[e] = true;
+-            } while (e != e0);
+-        }
+-    }
+-    lprintf("[FlipH] Depth %2d: marked = %d\n", depth, mark_count);
+-
+-    std::vector<bool> flexible(EdgeDiff.size(), false);
+-    for (int i = 0; i < F2E.size(); ++i) {
+-        for (int j = 0; j < 3; ++j) {
+-            int dedge = i * 3 + j;
+-            int edgeid = F2E[i][j];
+-            if (mark_dedges[dedge]) {
+-                flexible[edgeid] = true;
+-            }
+-        }
+-    }
+-    for (int i = 0; i < flexible.size(); ++i) {
+-        if (E2F[i][0] == E2F[i][1]) flexible[i] = false;
+-        if (AllowChanges[i] == 0) flexible[i] = false;
+-    }
+-
+-    // Reindexing and solve
+-    int num_group = 0;
+-    std::vector<int> groups(EdgeDiff.size(), -1);
+-    std::vector<int> indices(EdgeDiff.size(), -1);
+-    for (int i = 0; i < EdgeDiff.size(); ++i) {
+-        if (groups[i] == -1 && flexible[i]) {
+-            // group it
+-            std::queue<int> q;
+-            q.push(i);
+-            groups[i] = num_group;
+-            while (!q.empty()) {
+-                int e = q.front();
+-                q.pop();
+-                int f[] = {E2F[e][0], E2F[e][1]};
+-                for (int j = 0; j < 2; ++j) {
+-                    if (f[j] == -1) continue;
+-                    for (int k = 0; k < 3; ++k) {
+-                        int e1 = F2E[f[j]][k];
+-                        if (flexible[e1] && groups[e1] == -1) {
+-                            groups[e1] = num_group;
+-                            q.push(e1);
+-                        }
+-                    }
+-                }
+-            }
+-            num_group += 1;
+-        }
+-    }
+-
+-    std::vector<int> num_edges(num_group);
+-    std::vector<int> num_flips(num_group);
+-    std::vector<std::vector<int>> values(num_group);
+-    std::vector<std::vector<Vector3i>> variable_eq(num_group);
+-    std::vector<std::vector<Vector3i>> constant_eq(num_group);
+-    std::vector<std::vector<Vector4i>> variable_ge(num_group);
+-    std::vector<std::vector<Vector2i>> constant_ge(num_group);
+-    for (int i = 0; i < groups.size(); ++i) {
+-        if (groups[i] != -1) {
+-            indices[i] = num_edges[groups[i]]++;
+-            values[groups[i]].push_back(EdgeDiff[i][0]);
+-            values[groups[i]].push_back(EdgeDiff[i][1]);
+-        }
+-    }
+-    std::vector<int> num_edges_flexible = num_edges;
+-    std::map<std::pair<int, int>, int> fixed_variables;
+-    for (int i = 0; i < F2E.size(); ++i) {
+-        Vector2i var[3];
+-        Vector2i cst[3];
+-        int gind = 0;
+-        while (gind < 3 && groups[F2E[i][gind]] == -1) gind += 1;
+-        if (gind == 3) continue;
+-        int group = groups[F2E[i][gind]];
+-        int ind[3] = {-1, -1, -1};
+-        for (int j = 0; j < 3; ++j) {
+-            int g = groups[F2E[i][j]];
+-            if (g != group) {
+-                if (g == -1) {
+-                    auto key = std::make_pair(F2E[i][j], group);
+-                    auto it = fixed_variables.find(key);
+-                    if (it == fixed_variables.end()) {
+-                        ind[j] = num_edges[group];
+-                        values[group].push_back(EdgeDiff[F2E[i][j]][0]);
+-                        values[group].push_back(EdgeDiff[F2E[i][j]][1]);
+-                        fixed_variables[key] = num_edges[group]++;
+-                    } else {
+-                        ind[j] = it->second;
+-                    }
+-                }
+-            } else {
+-                ind[j] = indices[F2E[i][j]];
+-            }
+-        }
+-        for (int j = 0; j < 3; ++j) assert(ind[j] != -1);
+-        for (int j = 0; j < 3; ++j) {
+-            var[j] = rshift90(Vector2i(ind[j] * 2 + 1, ind[j] * 2 + 2), FQ[i][j]);
+-            cst[j] = var[j].array().sign();
+-            var[j] = var[j].array().abs() - 1;
+-        }
+-
+-        num_flips[group] += IntegerArea(i) < 0;
+-        variable_eq[group].push_back(Vector3i(var[0][0], var[1][0], var[2][0]));
+-        constant_eq[group].push_back(Vector3i(cst[0][0], cst[1][0], cst[2][0]));
+-        variable_eq[group].push_back(Vector3i(var[0][1], var[1][1], var[2][1]));
+-        constant_eq[group].push_back(Vector3i(cst[0][1], cst[1][1], cst[2][1]));
+-
+-        variable_ge[group].push_back(Vector4i(var[0][0], var[1][1], var[0][1], var[1][0]));
+-        constant_ge[group].push_back(Vector2i(cst[0][0] * cst[1][1], cst[0][1] * cst[1][0]));
+-    }
+-    int flip_before = 0, flip_after = 0;
+-    for (int i = 0; i < F2E.size(); ++i) {
+-        int area = IntegerArea(i);
+-        if (area < 0) flip_before++;
+-    }
+-
+-    for (int i = 0; i < num_group; ++i) {
+-        std::vector<bool> flexible(values[i].size(), true);
+-        for (int j = num_edges_flexible[i] * 2; j < flexible.size(); ++j) {
+-            flexible[j] = false;
+-        }
+-        SolveSatProblem(values[i].size(), values[i], flexible, variable_eq[i], constant_eq[i],
+-                        variable_ge[i], constant_ge[i]);
+-    }
+-
+-    for (int i = 0; i < EdgeDiff.size(); ++i) {
+-        int group = groups[i];
+-        if (group == -1) continue;
+-        EdgeDiff[i][0] = values[group][2 * indices[i] + 0];
+-        EdgeDiff[i][1] = values[group][2 * indices[i] + 1];
+-    }
+-    for (int i = 0; i < F2E.size(); ++i) {
+-        Vector2i diff(0, 0);
+-        for (int j = 0; j < 3; ++j) {
+-            diff += rshift90(EdgeDiff[F2E[i][j]], FQ[i][j]);
+-        }
+-        assert(diff == Vector2i::Zero());
+-
+-        int area = IntegerArea(i);
+-        if (area < 0) flip_after++;
+-    }
+-
+-    lprintf("[FlipH] FlipArea, Before: %d After %d\n", flip_before, flip_after);
+-    return flip_after;
++    // This step starts the program MiniSat, which PyLCSS does not have.
++    return 0;
+ }
+ 
+ void Hierarchy::PushDownwardFlip(int depth) {
+diff --git a/src/optimizer.cpp b/src/optimizer.cpp
+index 1c59ad0..222dc3d 100644
+--- a/src/optimizer.cpp
++++ b/src/optimizer.cpp
+@@ -1288,7 +1288,7 @@ void Optimizer::optimize_integer_constraints(Hierarchy& mRes, std::map<int, int>
+             } else if (supply < 20) {
+                 solver = std::make_unique<ECMaxFlowHelper>();
+             } else {
+-                solver = std::make_unique<BoykovMaxFlowHelper>();
++                solver = std::make_unique<NetworkSimplexFlowHelper>();
+             }
+ 
+ #ifdef WITH_GUROBI
+diff --git a/src/parametrizer-int.cpp b/src/parametrizer-int.cpp
+index 08fa36c..ad0e002 100644
+--- a/src/parametrizer-int.cpp
++++ b/src/parametrizer-int.cpp
+@@ -57,9 +57,7 @@ void Parametrizer::BuildIntegerConstraints() {
+     face_edgeOrients.resize(F.cols());
+ 
+     //Random number generator (for shuffling)
+-    std::random_device rd;
+-    std::mt19937 g(rd());
+-    g.seed(hierarchy.rng_seed);
++    std::mt19937 g(hierarchy.rng_seed);
+ 
+     // undirected edge to direct edge
+     std::vector<std::pair<int, int>> E2D(edge_diff.size(), std::make_pair(-1, -1));

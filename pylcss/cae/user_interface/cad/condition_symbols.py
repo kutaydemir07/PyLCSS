@@ -38,6 +38,7 @@ SYMBOL_PIXELS = {
 # The longest symbol covers at most this part of the model's diagonal.
 _MODEL_FRACTION = 0.20
 _HIDDEN_OPACITY = 0.28
+_FAINT_OPACITY = 0.35
 _LABEL_HEIGHT = 19.0
 _LABEL_CHARACTER = 8.6
 
@@ -181,8 +182,8 @@ class ConditionSymbolLayer:
         return bool(self._groups)
 
     # -- collecting ------------------------------------------------------------
-    def add(self, kind, points, directions, color, *, lift=None, ratio=1.0, on_top=False):
-        """Place symbols of *kind* at *points*, pointing along *directions*."""
+    def add(self, kind, points, directions, color, *, lift=None, ratio=1.0, on_top=False, faint=False):
+        """Place symbols of *kind* at *points*, pointing along *directions*; *faint* for a load that is zero."""
         points = np.asarray(points, dtype=float).reshape(-1, 3)
         directions = np.broadcast_to(np.asarray(directions, dtype=float), points.shape)
         if not len(points):
@@ -190,7 +191,7 @@ class ConditionSymbolLayer:
         lengths = np.linalg.norm(directions, axis=1, keepdims=True)
         lift = np.zeros_like(points) if lift is None else np.broadcast_to(np.asarray(lift, dtype=float), points.shape)
         ratios = np.broadcast_to(np.asarray(ratio, dtype=float), (len(points),))
-        key = (kind, tuple(float(value) for value in color), bool(on_top))
+        key = (kind, tuple(float(value) for value in color), bool(on_top), bool(faint))
         self._pending.setdefault(key, []).append(
             (points, directions / np.maximum(lengths, 1e-300), lift, ratios))
 
@@ -217,7 +218,7 @@ class ConditionSymbolLayer:
     def build(self):
         """Create the actors: (actor, drawn on top of the scene) pairs."""
         props = []
-        for (kind, color, on_top), parts in self._pending.items():
+        for (kind, color, on_top, faint), parts in self._pending.items():
             group = _Group(kind, *(np.concatenate([part[i] for part in parts]) for i in range(4)))
             data = vtk.vtkPolyData()
             points = vtk.vtkPoints()
@@ -251,8 +252,8 @@ class ConditionSymbolLayer:
                 look.SetAmbient(0.72)
                 look.SetDiffuse(0.34)
                 look.SetSpecular(0.0)
-                if foreground and not on_top:
-                    look.SetOpacity(_HIDDEN_OPACITY)
+                look.SetOpacity((_FAINT_OPACITY if faint else 1.0) * (
+                    _HIDDEN_OPACITY if foreground and not on_top else 1.0))
                 props.append((actor, foreground))
             self._groups.append(group)
         self._pending = {}

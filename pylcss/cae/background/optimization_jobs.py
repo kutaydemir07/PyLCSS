@@ -64,7 +64,8 @@ def run_topology_optimization(
     """
     return _finish(settings, lambda: run_job(
         optimize_topology, settings.name(), settings.values(), dict(settings.inputs or {}), solved_result,
-        progress_callback=progress_callback, keep_files=True, **_stop_requests(cancel_callback, keep_design)))
+        progress_callback=progress_callback, keep_files=True,
+        **_stop_requests(cancel_callback, keep_design)))
 
 
 def optimize_topology(

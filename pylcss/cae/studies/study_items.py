@@ -27,6 +27,10 @@ def _saved_number(value: Any) -> float:
         return float("nan")
 
 
+# What a body is in a generative design study
+DESIGN_SPACE, PRESERVED, OBSTACLE = BODY_ROLES = ("Design space", "Preserved", "Obstacle")
+
+
 @dataclass
 class Part:
     """One body of the study: its geometry, material and shell section."""
@@ -36,6 +40,7 @@ class Part:
     material: MaterialSettings = field(default_factory=MaterialSettings)
     section: ShellSectionSettings = field(default_factory=ShellSectionSettings)
     beam_section: BeamSectionSettings = field(default_factory=BeamSectionSettings)
+    role: str = DESIGN_SPACE
 
     def to_dict(self) -> dict[str, Any]:
         data = {
@@ -49,6 +54,8 @@ class Part:
         beam_section = self.beam_section.to_dict()["settings"]
         if beam_section:
             data["beam_section"] = beam_section
+        if self.role != DESIGN_SPACE:
+            data["role"] = self.role
         return data
 
     @classmethod
@@ -63,6 +70,7 @@ class Part:
             ),
             section=ShellSectionSettings("Shell section", data.get("shell_section") or {}),
             beam_section=BeamSectionSettings("Beam Section", data.get("beam_section") or {}),
+            role=data["role"] if data.get("role") in BODY_ROLES else DESIGN_SPACE,
         )
 
 

@@ -10,6 +10,7 @@ from PySide6 import QtCore, QtWidgets
 
 from pylcss.cae.studies.model import Study
 from pylcss.cae.studies.selection import SELECTOR_TYPES, SelectionSettings
+from pylcss.cae.studies.study_items import OBSTACLE
 from pylcss.cae.user_interface.entities import entity_count, entity_name
 from pylcss.translation import tr, tr_message, tr_name
 from pylcss.user_interface.common.theme_manager import set_look
@@ -24,13 +25,17 @@ _RULES = tuple(name for name in SELECTOR_TYPES if name != "Picked")
 
 def _selection_fields(study: Study, faces_only: bool = False) -> list:
     method = lambda *values: (lambda block: str(block.get_property("selector_type")) in values)  # noqa: E731
-    names = [part.name for part in study.parts]
+    generative = study.kind == "generative"
+    # An obstacle is empty space, so nothing acts on it.
+    names = [part.name for part in study.parts if not generative or part.role != OBSTACLE]
     fields = []
-    if len(names) > 1:
-        fields.append(Field("part", tr("Part"), items=["", *names], labels={"": tr("Choose part"), **{name: tr_name(name) for name in names}}))
+    if len(study.parts) > 1:
+        fields.append(Field(
+            "part", tr("Body") if generative else tr("Part"), items=["", *names],
+            labels={"": tr("Choose body") if generative else tr("Choose part"), **{name: tr_name(name) for name in names}}))
     if not faces_only:
         fields.append(Field("entity_type", tr("Entity")))
-    hide_mesh_condition = faces_only or study.kind == "topopt"
+    hide_mesh_condition = faces_only or study.kind in {"topopt", "generative"}
     # A face index changes whenever the CAD model is rebuilt, so new selections
     # use a geometric rule; a saved Index rule still shows as the current value.
     rules = [rule for rule in _RULES

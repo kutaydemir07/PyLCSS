@@ -9,11 +9,14 @@ from dataclasses import dataclass, field
 
 from pylcss.cae.studies.conditions import LoadSettings, SupportSettings
 from pylcss.cae.studies.model import Study
+from pylcss.cae.studies.study_items import DESIGN_SPACE
 from pylcss.cae.studies.value_labels import value_label
 from pylcss.cae.user_interface.cad.fea_quantities import Quantity, fea_quantities, stress_error
 from pylcss.cae.user_interface.cad.optimization_run import OptimizationRun
 from pylcss.cae.user_interface.cad.result_presentation import factor_value, metric_value
 from pylcss.cae.user_interface.entities import entity_count
+from pylcss.cae.user_interface.flow import steps as flow_steps
+from pylcss.cae.user_interface.generative.values import best_design_text, criteria_text
 from pylcss.cae.user_interface.topology.layout import minimizes_mass
 from pylcss.translation import mid_sentence, tr, tr_n, tr_name
 from pylcss.user_interface.common.choices import shown_value
@@ -37,7 +40,9 @@ __all__ = [
 ANALYSIS_TITLES = {
     "fea": tr("Analysis"),
     "crash": tr("Analysis"),
+    "cfd": tr("Analysis"),
     "topopt": tr("Optimization"),
+    "generative": tr("Design criteria"),
     "shape_opt": tr("Optimization"),
     "size_opt": tr("Optimization"),
     "lattice": tr("Lattice"),
@@ -97,11 +102,14 @@ def needs_pick(condition) -> bool:
 
 def issue_key(study: Study, issue: str) -> tuple | None:
     """The outline key of the item that *issue* is about."""
+    if study.kind == "cfd":
+        return flow_steps.issue_step(study, issue)
     for kind, conditions in (("support", study.supports), ("load", study.loads)):
         for condition in conditions:
             if issue.startswith(f"{condition.name()}:"):
                 return kind, condition
-    if issue.startswith(("Add a part", "Select exactly one source part", f"A {study.title} study has")):
+    if issue.startswith(("Add a part", "Select exactly one source part", f"A {study.title} study has",
+                         "Give one body the role", "Only one body can be")):
         return "parts", None
     if issue.startswith("Add a support") or "needs a support" in issue:
         return "supports", None
@@ -124,6 +132,9 @@ def issue_key(study: Study, issue: str) -> tuple | None:
 # Kinds of outline key that belong to each step.
 _STEP_KINDS = {
     "geometry": {"parts", "part", "connections", "selection_sets", "selection_set", "coordinate_system"},
+    "region": {"region"},
+    "fluid": {"fluid"},
+    "boundaries": {"boundaries", "boundary"},
     "mesh": {"mesh"},
     "supports": {"supports", "support"},
     "loads": {"loads", "load", "load_cases"},
@@ -167,6 +178,8 @@ def support_text(support: SupportSettings) -> str:
 
 def geometry_text(study: Study, part) -> str:
     """Material of *part*, or how its geometry is made when it has none."""
+    if study.kind == "generative" and part.role != DESIGN_SPACE:
+        return shown_value(part.role)
     if not study.uses_material:
         return shown_value(part.geometry.source)
     preset = str(part.material.get_property("preset") or "")
@@ -175,9 +188,10 @@ def geometry_text(study: Study, part) -> str:
 
 def _geometry_text(study: Study) -> str:
     if not study.parts:
-        return tr("Add a part")
+        return tr("Add a body") if study.kind == "generative" else tr("Add a part")
     if len(study.parts) > 1:
-        return tr_n("{count} part", "{count} parts", len(study.parts))
+        return (tr_n("{count} body", "{count} bodies", len(study.parts)) if study.kind == "generative"
+                else tr_n("{count} part", "{count} parts", len(study.parts)))
     part = study.parts[0]
     return listed((tr_name(part.name), mid_sentence(geometry_text(study, part))))
 
@@ -192,11 +206,15 @@ def _analysis_text(study: Study) -> str:
         return shown_value(kind)
     if study.kind == "crash":
         return tr("Explicit dynamics")
+    if study.kind == "cfd":
+        return flow_steps.solver_text(solver)
     if study.kind == "lattice":
         return tr("Unit cells and density")
     if study.kind in {"shape_opt", "size_opt"}:
         count = len(solver.enabled_variables())
         return tr_n("{count} design variable", "{count} design variables", count)
+    if study.kind == "generative":
+        return criteria_text(study)
     return tr("Minimize mass") if minimizes_mass(solver) else tr("Maximize stiffness")
 
 
@@ -206,6 +224,10 @@ def _answers(payload: dict) -> list[Quantity]:
 
 def _result_text(study: Study, payload: dict) -> str:
     """The first answer of the analysis, such as "Safety factor 2.62"."""
+    if study.kind == "cfd":
+        return flow_steps.result_text(payload)
+    if payload.get("design"):
+        return best_design_text(payload["design"])
     if payload.get("shape_opt"):
         run = OptimizationRun(payload["shape_opt"])
         if run.objective is not None:
@@ -258,10 +280,13 @@ def study_steps(
     if len(study.parts) > 1:
         for part in study.parts:
             hidden = part.name in hidden_parts
-            rows.append(Row(tr("{name} (hidden)", name=tr_name(part.name)) if hidden else tr_name(part.name), ("part", part),
+            name = tr_name(part.name)
+            if study.kind == "generative" and shown_value(part.role) not in name:
+                name = listed((name, mid_sentence(shown_value(part.role))))
+            rows.append(Row(tr("{name} (hidden)", name=name) if hidden else name, ("part", part),
                             attention=any(part is problem for problem in problem_items), muted=hidden))
     if not study.single_part:
-        rows.append(Row(tr("+ Add part"), adds="part"))
+        rows.append(Row(tr("+ Add body") if study.kind == "generative" else tr("+ Add part"), adds="part"))
     if has_connections(study):
         rows.append(Row(connections_label(study), ("connections", None)))
     if study.uses_calculix or study.selection_sets:
@@ -269,6 +294,23 @@ def study_steps(
         rows.append(Row(tr("+ Name a selection"), adds="selection_set"))
     rows.extend(Row(tr_name(entry["name"]), ("coordinate_system", entry["name"])) for entry in study.coordinate_systems)
     steps.append(Step(tr("Geometry"), geometry_key, state("geometry", not study.parts), _geometry_text(study), rows))
+
+    if study.kind == "cfd":
+        solver = study.solver
+        boundaries = [
+            Row(tr_name(item.name()) if item.is_enabled() else tr("{name} (suppressed)", name=tr_name(item.name())),
+                ("boundary", item), attention=any(item is problem for problem in problem_items),
+                muted=not item.is_enabled())
+            for item in study.boundaries]
+        # Without a condition a body in a stream has plain walls; a flow through a region needs its openings.
+        empty = not boundaries and not solver.is_external
+        steps += [
+            Step(tr("Flow region"), ("region", None), state("region", False), flow_steps.region_text(solver)),
+            Step(tr("Fluid"), ("fluid", None), state("fluid", False), flow_steps.fluid_text(solver)),
+            Step(tr("Boundary conditions"), ("boundaries", None), state("boundaries", empty),
+                 flow_steps.boundaries_text(study), [*boundaries, Row(tr("+ Add boundary condition"), adds="boundary")]),
+            Step(tr("Mesh"), ("mesh", None), state("mesh", False), flow_steps.mesh_text(solver, mesh_elements)),
+        ]
 
     if study.uses_mesh:
         size = f"{float(study.mesh.get_property('element_size') or 0.0):g} mm"
@@ -301,7 +343,7 @@ def study_steps(
         if cases > 1:
             text = listed((text, tr_n("{count} load case", "{count} load cases", cases)))
         rows = [*condition_rows("load", study.loads), Row(tr("+ Add load"), adds="load")]
-        if not modal and study.kind in {"fea", "topopt", "shape_opt", "size_opt"} and (count or cases):
+        if not modal and study.kind in {"fea", "topopt", "generative", "shape_opt", "size_opt"} and (count or cases):
             rows.append(Row(tr("Load cases ({cases})", cases=cases) if cases else tr("Load cases"), ("load_cases", None)))
         steps.append(Step(tr("Loads"), ("loads", None), state("loads", not count), text, rows))
 

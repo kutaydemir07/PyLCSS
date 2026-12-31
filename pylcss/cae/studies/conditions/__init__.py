@@ -1,8 +1,9 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.
-"""Supports and loads, each applied to a selection."""
+"""Supports, loads and the boundary conditions of a flow, each applied to a selection."""
 
 from .base import AXIS_DIRECTIONS, ConditionSettings, geometries_of
+from .flow import FLOW_BOUNDARY_TYPES, INLET, OPENING, OUTLET, SYMMETRY, WALL, FlowBoundarySettings
 from .loads import (
     BODY_LOAD_TYPES,
     FACE_ONLY_LOAD_TYPES,
@@ -30,15 +31,22 @@ __all__ = [
     "CRASH_SUPPORT_TYPES",
     "FACE_ONLY_LOAD_TYPES",
     "FEA_SUPPORT_TYPES",
+    "FLOW_BOUNDARY_TYPES",
     "FORCE_DIRECTIONS",
+    "INLET",
     "LOAD_KINDS",
     "LOAD_TYPES",
     "LOCAL_FRAME_SUPPORT_TYPES",
+    "OPENING",
+    "OUTLET",
     "SUPPORT_DEFAULT_NAMES",
     "SUPPORT_LABELS",
     "SUPPORT_TYPES",
+    "SYMMETRY",
     "TOPOPT_SUPPORT_TYPES",
+    "WALL",
     "ConditionSettings",
+    "FlowBoundarySettings",
     "LoadSettings",
     "SupportSettings",
     "geometries_of",

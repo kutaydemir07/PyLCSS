@@ -1,0 +1,152 @@
+{
+  "format": "pylcss-study",
+  "version": 1,
+  "kind": "generative",
+  "name": "Tool access and part cost",
+  "description": "A clamped beam of 100 x 20 x 40 mm has to leave a slot free for a cable. Compare printing with milling, in steel and in aluminum, and estimate what each part costs.",
+  "parts": [
+    {
+      "name": "Block",
+      "geometry": {
+        "description": "100 x 20 x 40 mm block.",
+        "width_y": 20.0,
+        "height_z": 40.0
+      },
+      "material": {
+        "name": "Structural steel",
+        "settings": {
+          "preset": "Steel (Structural)",
+          "yield_strength": 250.0
+        }
+      }
+    },
+    {
+      "name": "Clamp pad",
+      "role": "Preserved",
+      "geometry": {
+        "source": "Box",
+        "length_x": 10,
+        "width_y": 20,
+        "height_z": 40,
+        "translate_x": -45
+      }
+    },
+    {
+      "name": "Load pad",
+      "role": "Preserved",
+      "geometry": {
+        "source": "Box",
+        "length_x": 10,
+        "width_y": 20,
+        "height_z": 40,
+        "translate_x": 45
+      }
+    },
+    {
+      "name": "Cable slot",
+      "role": "Obstacle",
+      "geometry": {
+        "source": "Box",
+        "length_x": 12,
+        "width_y": 30,
+        "height_z": 10,
+        "translate_x": 15
+      }
+    }
+  ],
+  "solver": {
+    "goal": "Maximize stiffness",
+    "mass_targets": "55",
+    "mass_unit": "% of design space",
+    "voxel_size": 2.5,
+    "symmetry_axes": "None",
+    "additional_materials": [
+      "Aluminum 6061-T6"
+    ],
+    "methods": [
+      "3-axis milling",
+      "Additive"
+    ],
+    "tool_directions": [
+      "+Y",
+      "-Y"
+    ],
+    "tool_diameter": 5.0,
+    "tool_length": 30.0,
+    "build_directions": [
+      "+Z"
+    ],
+    "estimate_cost": true,
+    "currency": "EUR",
+    "material_prices": {
+      "Steel (Structural)": 4.0,
+      "Aluminum 6061-T6": 8.0
+    },
+    "method_costs": {
+      "3-axis milling": {
+        "fixed": 12.0,
+        "rate": 0.18
+      },
+      "Additive": {
+        "fixed": 6.0,
+        "rate": 0.8
+      }
+    }
+  },
+  "supports": [
+    {
+      "name": "Clamped end",
+      "settings": {},
+      "selection": {
+        "description": "Face at x = -50 mm",
+        "part": "Clamp pad",
+        "selector_type": "Direction",
+        "direction": "<X"
+      }
+    }
+  ],
+  "loads": [
+    {
+      "name": "Tip load 1 kN down",
+      "settings": {
+        "force_y": 0.0,
+        "force_z": -1000.0
+      },
+      "selection": {
+        "description": "Face at x = +50 mm",
+        "part": "Load pad",
+        "selector_type": "Direction",
+        "direction": ">X"
+      }
+    }
+  ],
+  "info": {
+    "copyright": "Copyright (c) 2026 Kutay Demir.",
+    "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+    "group": "Engineering",
+    "title": "Tool access and part cost",
+    "problem": "A clamped beam of 100 x 20 x 40 mm has to leave a slot free for a cable. Compare printing with milling, in steel and in aluminum, and estimate what each part costs.",
+    "loads": [
+      "1 kN down on the right end",
+      "The left end is fixed"
+    ],
+    "design_variables": [
+      "Material: structural steel or aluminum 6061-T6",
+      "Method: printing along +Z, or milling from +Y and -Y with a 5 mm cutter"
+    ],
+    "limits": [
+      "Highest stiffness with 55% of the block",
+      "The slot of 12 x 10 mm stays free",
+      "Safety factor of at least 2 against yield"
+    ],
+    "result": [
+      "Both methods give nearly the same deflection. It is 0.030 mm for steel and 0.091 to 0.092 mm for aluminum.",
+      "A printed beam costs about 41 EUR, a milled one about 21 EUR.",
+      "This run took 74 s on a 16-core computer while other studies were running."
+    ],
+    "simplifications": [
+      "The prices and rates are examples. Enter those of your supplier.",
+      "Rigid clamp, no screws and no contact"
+    ]
+  }
+}

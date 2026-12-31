@@ -53,8 +53,8 @@ class NonDesignPreview(QtCore.QObject):
         if layers is None:
             self._build(settings, part)
         else:
-            self._draw(layers)
             self.problem.emit("")
+            self._draw(layers)
 
     def _draw(self, layers: NonDesignLayers | None) -> None:
         bench = self._workbench

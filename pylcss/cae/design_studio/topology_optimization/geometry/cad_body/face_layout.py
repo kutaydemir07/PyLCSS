@@ -65,9 +65,9 @@ def face_borders(net: QuadNet) -> np.ndarray:
 def rectangles(net: QuadNet) -> list[Rectangle]:
     """Cover the net with rectangles that do not cross the borders of the CAD faces.
 
-    A ring is cut open, because a CAD face must not touch itself.
+    A CAD face must not touch itself, not even at a corner: Gmsh cannot mesh it. A ring is therefore cut open.
     """
-    twins, border = net.twins.tolist(), face_borders(net).tolist()
+    twins, border, origin = net.twins.tolist(), face_borders(net).tolist(), net.origin.tolist()
     taken = [False] * len(net)
 
     def across(half_edge: int) -> int:
@@ -110,12 +110,17 @@ def rectangles(net: QuadNet) -> list[Rectangle]:
         while (row := next_row(rows[-1], used)) is not None:
             rows.append(row)
             used.update(cell // 4 for cell in row)
-        if len(rows) > 1 and any(across(_turn(cell, 1)) // 4 in used for cell in rows[-1]):
-            used.difference_update(cell // 4 for cell in rows.pop())
-        while len(rows[0]) > 1 and any(across(row[-1]) // 4 in used for row in rows):
-            for row in rows:
-                used.remove(row.pop() // 4)
-        return rows
+        return apart(rows)
+
+    def apart(rows: list[list[int]]) -> list[list[int]]:
+        """The largest part of the rows, from their start, that has every corner only once."""
+        corners = np.array([[*(origin[_turn(cell, 3)] for cell in row), origin[row[-1]]] for row in rows]
+                           + [[*(origin[_turn(cell, 2)] for cell in rows[-1]), origin[_turn(rows[-1][-1], 1)]]])
+        sizes = sorted(np.ndindex(len(rows), len(rows[0])), key=lambda last: (last[0] + 1) * (last[1] + 1), reverse=True)
+        height, width = next(
+            ((row + 1, column + 1) for row, column in sizes
+             if len(np.unique(corners[:row + 2, :column + 2])) == (row + 2) * (column + 2)), (1, 1))
+        return [row[:width] for row in rows[:height]]
 
     result = []
     for quad in range(len(net)):

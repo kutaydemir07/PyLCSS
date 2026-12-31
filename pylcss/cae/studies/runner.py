@@ -5,6 +5,7 @@
 * FEA (``fea_run``): parts -> meshes -> supports and loads -> CalculiX for each load case
 * Crash (``crash_run``): parts -> meshes -> supports and impact -> OpenCourant
 * Topology optimization: design space -> supports and loads -> optimization -> surface
+* Generative design (``generative_design``): design space -> many optimizations, each with an FEA
 * Shape and size optimization (``shape_optimization``): FEA of many designs
 * Lattice infill: body -> lattice geometry
 """
@@ -35,25 +36,29 @@ def run_study(
     cache: GeometryCache | None = None,
     settings_runner: Callable[..., Any] | None = None,
     input_file_dir: str | None = None,
+    finish_callback: CancelCallback | None = None,
+    mesh_only: bool = False,
 ) -> StudyResult:
     """Run *study* and return its results; raise StudyError with the reason.
 
     *settings_runner* runs topology, lattice, shape and size studies in another way, for example in
-    a separate process, so that the window stays responsive. *input_file_dir* writes the CalculiX or
-    OpenCourant input of an FEA or crash study to that folder without starting the solver; each
-    result then names its ``input_file``.
+    a separate process, so that the window stays responsive. *input_file_dir* writes the CalculiX,
+    OpenCourant or OpenFOAM input to that folder without starting the solver; each
+    result then names its ``input_file``. *finish_callback* ends a CFD run early and keeps its
+    result, and *mesh_only* builds nothing but its mesh.
     """
     issues = study.issues()
     if issues:
         raise StudyError("\n".join(issues))
-    if input_file_dir and study.kind not in {"fea", "crash"}:
+    if input_file_dir and study.kind not in {"fea", "crash", "cfd"}:
         raise StudyError(f"{study.title} studies have no solver input file.")
     study.set_project_dir(study.project_dir)
     started = time.perf_counter()
     if input_file_dir:
         study.solver.input_file_dir = str(input_file_dir)
     try:
-        result = _run(study, cache or GeometryCache(), progress_callback, cancel_callback, settings_runner)
+        result = _run(
+            study, cache or GeometryCache(), progress_callback, cancel_callback, settings_runner, finish_callback, mesh_only)
     finally:
         if input_file_dir:
             study.solver.input_file_dir = None
@@ -66,11 +71,19 @@ def run_study(
     return result
 
 
-def _run(study, cache, progress_callback, cancel_callback, settings_runner) -> StudyResult:
+def _run(study, cache, progress_callback, cancel_callback, settings_runner, finish_callback, mesh_only) -> StudyResult:
+    if study.kind == "cfd":
+        from .cfd import run_cfd
+
+        return run_cfd(study, cache, progress_callback, cancel_callback, finish_callback, mesh_only=mesh_only)
     if study.kind == "fea":
         return run_fea(study, cache, progress_callback, cancel_callback)
     if study.kind == "crash":
         return run_crash_study(study, cache, progress_callback, cancel_callback)
+    if study.kind == "generative":
+        from .generative_design.exploration import explore
+
+        return explore(study, cache, progress_callback, cancel_callback, finish_callback)
     if study.kind in {"topopt", "lattice"}:
         return _run_density(study, cache, progress_callback, cancel_callback, settings_runner)
     if settings_runner is not None:

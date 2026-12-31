@@ -129,7 +129,7 @@ class TopologyOptimizationSettings(_TopologyExecutionMixin, DensityStudySettings
             items=["Weighted Sum", "Worst Case"],
         )
         self.create_property("max_iter", DEFAULT_MAX_ITERATIONS, widget_type="int")
-        # The run ends when the goal changes less than this share for three iterations.
+        # The run ends when the goal changes less than this share over the last 15 iterations.
         self.create_property("tol", DEFAULT_OBJECTIVE_TOLERANCE, widget_type="float")
 
         # Stress limits are resolved from the connected material.

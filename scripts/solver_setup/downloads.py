@@ -7,9 +7,23 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+import ssl
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+
+def ssl_context() -> ssl.SSLContext:
+    """Use the system CA store, falling back to pip's certifi bundle on standalone Pythons."""
+    context = ssl.create_default_context()
+    if not context.get_ca_certs():
+        try:
+            from pip._vendor import certifi
+
+            context.load_verify_locations(certifi.where())
+        except Exception:
+            pass
+    return context
 
 
 class DownloadError(SystemExit):
@@ -33,7 +47,7 @@ def download(url: str, target: Path, expected_sha256: str | None) -> None:
         url, headers={"User-Agent": "PyLCSS-install-solvers/1.0 (+https://github.com/)"})
     partial = target.with_name(target.name + ".part")
     try:
-        with urllib.request.urlopen(request, timeout=60) as response, open(partial, "wb") as out:
+        with urllib.request.urlopen(request, timeout=60, context=ssl_context()) as response, open(partial, "wb") as out:
             shutil.copyfileobj(response, out, 1024 * 1024)
             size = response.headers.get("Content-Length")
         received = partial.stat().st_size

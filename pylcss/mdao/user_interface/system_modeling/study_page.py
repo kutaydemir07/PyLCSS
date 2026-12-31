@@ -9,11 +9,12 @@ import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from PySide6 import QtCore, QtWidgets
 
 from pylcss.mdao.system_modeling.study_call import StudyCall, find_study_call, write_study_call
-from pylcss.mdao.system_modeling.units import STUDY_RESULT_UNITS, STUDY_SETTING_UNITS
+from pylcss.mdao.system_modeling.units import study_result_unit, study_setting_unit
 from pylcss.project.links import find_study
 from pylcss.translation import N_, tr, tr_message
 from pylcss.user_interface.common.ui_kit import FormRows, field_hint
@@ -25,7 +26,7 @@ __all__ = ["StudyPage"]
 logger = logging.getLogger(__name__)
 
 _ANALYSES = {"fea": N_("FEA study"), "impact": N_("Crash study"), "topopt": N_("Topology optimization"),
-             "lattice": N_("Lattice infill")}
+             "lattice": N_("Lattice infill"), "cfd": N_("CFD study")}
 _BODY = {"mass": N_("Mass"), "volume": N_("Volume")}
 _FREQUENCY = {"frequencies[0]": N_("First natural frequency")}
 _BUCKLING = {"buckling_factors[0]": N_("First buckling load factor")}
@@ -74,6 +75,14 @@ _RESULTS = {
         "relative_modulus": N_("Isotropic modulus"),
     },
 }
+_FLOW_INSIDE = {"pressure_loss": N_("Total pressure loss"), "mass_flow": N_("Mass flow")}
+_FLOW_AROUND = {
+    "drag": N_("Drag force"), "lift": N_("Lift force"),
+    "drag_coefficient": N_("Drag coefficient"), "lift_coefficient": N_("Lift coefficient"),
+}
+_FLOW_SIDE = {"side_force": N_("Side force"), "side_force_coefficient": N_("Side force coefficient")}
+_FLOW = {"max_velocity": N_("Highest velocity"), "min_pressure": N_("Lowest pressure")}
+_FLOW_HEAT = {"heat": N_("Heat into the fluid"), **_TEMPERATURES}
 _RESULTS_OF_FEA = {  # analyses that have no stress
     "Modal": {**_FREQUENCY, **_BODY},
     "Linear Buckling": {**_BUCKLING, **_BODY},
@@ -102,14 +111,27 @@ def _read_study(path: Path) -> _Study:
     results = _RESULTS.get(analysis, {})
     if analysis == "fea":
         results = _RESULTS_OF_FEA.get(str(study.solver.get_property("analysis_type")), results)
+    elif analysis == "cfd":
+        results = _flow_results(study)
     settings = {}
     for control in discover_override_controls(data):
         value = control["value"]
         number = f"{value:g}" if isinstance(value, float) else str(value)
-        unit = unit_text(STUDY_SETTING_UNITS.get(control["property"], ""))
+        unit = unit_text(study_setting_unit(analysis, control["key"]) or "")
         settings[control["key"]] = f"{control['item']}: {tr(control['label'])} ({f'{number} {unit}'.strip()})"
     return _Study(analysis, sorted(study.geometry_parameters()), settings, results,
                   [case.name for case in study.load_cases])
+
+
+def _flow_results(study: Any) -> dict[str, str]:
+    """The results of the whole flow, and those of its boundary conditions."""
+    from pylcss.cae.studies.flow_results import flow_result_names
+
+    solver = study.solver
+    results = {**(_FLOW_AROUND if solver.is_external else _FLOW_INSIDE),
+               **(_FLOW_SIDE if solver.is_external and not solver.get_property("two_dimensional") else {}),
+               **_FLOW, **(_FLOW_HEAT if solver.has_heat else {})}
+    return results | {key: f"{subject}: {tr(title)}" for key, (title, subject) in flow_result_names(study).items()}
 
 
 class StudyPage(QtWidgets.QScrollArea):
@@ -233,7 +255,7 @@ class StudyPage(QtWidgets.QScrollArea):
         sources += [(text, ("setting", key)) for key, text in study.settings.items()]
         results = []
         for result, label in study.results.items():
-            unit = unit_text(STUDY_RESULT_UNITS.get(result, ""))
+            unit = unit_text(study_result_unit(result) or "")
             results.append((f"{tr(label)} [{unit}]" if unit else tr(label), result))
         sides = ((sources, tr("Not used by the study")), (results, tr("Calculated in the code")))
         self._fields = ({}, {})

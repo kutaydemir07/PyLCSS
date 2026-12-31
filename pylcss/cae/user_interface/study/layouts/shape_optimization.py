@@ -8,6 +8,7 @@ from collections.abc import Collection
 
 from pylcss.cae.studies.model import Study
 from pylcss.cae.studies.shape_optimization import MORPH_VARIABLE_KINDS
+from pylcss.cae.studies.shape_optimization.settings import MOST_TRIALS, TRIALS_PER_VARIABLE
 from pylcss.translation import tr
 
 from ..forms import Field, Section
@@ -35,11 +36,9 @@ def shape_opt_solver_layout(study: Study, opened: Collection[str] = ()) -> list:
             limit("stress_limit_mpa", tr("Maximum von Mises stress (MPa)")),
             Field("stress_metric", tr("Stress is taken from"),
                   lambda block: limits_stress(block) or block.get_property("objective") == "Minimize Peak Stress",
-                  labels={"Peak Nodal": tr("All nodes"), "Away From Supports": tr("Nodes away from supports"),
-                          "P99.5 (Robust)": tr("99.5% of the volume"), "P99 (Robust)": tr("99% of the volume")},
+                  labels={"Peak Nodal": tr("All nodes"), "Away From Supports": tr("Nodes away from supports")},
                   tooltip=tr("At the edge of a rigid support the stress grows with every mesh refinement, so leave "
-                             "out the two elements next to it. Leaving out 0.5% or 1% of the volume ignores peaks at "
-                             "single nodes, for example at the edge of a bonded contact.")),
+                             "out the two elements next to it.")),
             Field("stress_design_margin_pct", tr("Safety margin (%)"), minimum=0.0, maximum=50.0,
                   special_zero=tr("None"), visible=limits_stress,
                   tooltip=tr("The optimization stays this far below the limit, because the stress on a new mesh of the "
@@ -53,8 +52,9 @@ def shape_opt_solver_layout(study: Study, opened: Collection[str] = ()) -> list:
                   tr("Adds a linear buckling analysis to every trial.")),
         ]),
         Section(tr("Search"), [
-            Field("budget", tr("Number of trials"), minimum=2, maximum=500,
-                  tooltip=tr("Every trial is an FEA. About 10 per design variable give a good design.")),
+            Field("budget", tr("Number of trials"), minimum=0, maximum=MOST_TRIALS, special_zero=tr("Automatic"),
+                  tooltip=tr("Every trial is an FEA. The search usually ends by itself after 10 to 25 trials per design "
+                             "variable. Automatic allows {count} per variable.", count=TRIALS_PER_VARIABLE)),
             Field("stall_limit", tr("Early stop"), minimum=0, maximum=500, special_zero=tr("Off"),
                   suffix=tr(" trials"),
                   tooltip=tr("Ends the search after so many trials in a row without a better design.")),

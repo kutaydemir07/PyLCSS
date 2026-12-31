@@ -101,6 +101,8 @@ def _study_analysis(data: Mapping[str, Any]) -> str:
     return {
         "crash": tr("Crash"),
         "topopt": tr("Topology optimization"),
+        "generative": tr("Generative design"),
+        "cfd": tr("CFD"),
         "shape_opt": tr("Shape optimization"),
         "size_opt": tr("Size optimization"),
         "lattice": tr("Lattice infill"),

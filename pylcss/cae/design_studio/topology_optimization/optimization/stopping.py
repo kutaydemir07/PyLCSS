@@ -6,8 +6,10 @@
 from __future__ import annotations
 
 import math
+from collections import deque
 
 from .problem import (
+    CONVERGENCE_WINDOW,
     PROJECTION_BETA_FIRST,
     PROJECTION_LEVEL_ITERATIONS,
     TopologyOptVoxelProblem,
@@ -49,7 +51,7 @@ class ProjectionSchedule:
 
 
 class ConvergenceTest:
-    """The goal changes less than the tolerance in several iterations and the limits are met.
+    """The goal has settled over a window of iterations, in which all designs meet the limits.
 
     The largest density change is not used: a single voxel that oscillates at the boundary would
     keep the run going until the maximum number of iterations.
@@ -57,30 +59,32 @@ class ConvergenceTest:
 
     def __init__(self, problem: TopologyOptVoxelProblem) -> None:
         self.tolerance = problem.tol
-        self.patience = problem.patience
         self.density_tolerance = max(2.0 * problem.tol, 0.015)
-        self.minimum_iterations = min(problem.max_iter, max(10, 2 * problem.patience))
         self.restart()
 
     def restart(self) -> None:
         """Count from the start again, because the problem has changed."""
-        self.objective_change: float | None = None
-        self._previous: float | None = None
-        self._settled_iterations = 0
+        self._goals: deque[float] = deque(maxlen=CONVERGENCE_WINDOW + 1)
+        # Number of the last iterations without interruption whose designs meet all limits
+        self._acceptable = 0
 
-    def update(self, iteration: int, objective: float, density_change: float, *,
-               iterations_at_level: int, acceptable: bool) -> bool:
+    @property
+    def objective_change(self) -> float | None:
+        """Relative change of the goal in the last iteration."""
+        return self._spread(2) if len(self._goals) > 1 else None
+
+    def _spread(self, count: int) -> float:
+        """Difference between the largest and the smallest of the last goals, relative to the last one."""
+        goals = list(self._goals)[-count:]
+        return (max(goals) - min(goals)) / max(abs(goals[-1]), 1e-12)
+
+    def update(self, objective: float, density_change: float, *, final_level: bool, acceptable: bool) -> bool:
         """Add one iteration; *acceptable* says whether its design meets all limits."""
-        if self._previous is None:
-            self._previous = objective
-            return False
-        self.objective_change = abs(objective - self._previous) / max(abs(objective), 1e-12)
-        self._previous = objective
-        settled = (
-            acceptable
-            and self.objective_change < self.tolerance
+        self._goals.append(objective)
+        self._acceptable = self._acceptable + 1 if acceptable else 0
+        return (
+            final_level
+            and self._acceptable > CONVERGENCE_WINDOW
             and density_change < self.density_tolerance
-            and iterations_at_level >= max(3, self.patience)
+            and self._spread(len(self._goals)) < self.tolerance
         )
-        self._settled_iterations = self._settled_iterations + 1 if settled else 0
-        return iteration >= self.minimum_iterations and self._settled_iterations >= self.patience

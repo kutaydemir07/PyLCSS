@@ -37,15 +37,19 @@ class JobCancelled(RuntimeError):
 
 
 class JobProcess:
-    """A process that runs jobs one after the other. With *prepared* it loads the solvers at its start."""
+    """A process that runs jobs one after the other. With *prepared* it loads the solvers at its start.
 
-    def __init__(self, *, prepared: bool = False) -> None:
+    *threads* is for processes that work at the same time; without it, one process uses most of the cores.
+    """
+
+    def __init__(self, *, prepared: bool = False, threads: int | None = None) -> None:
         self.jobs = 0
         self._log = tempfile.TemporaryFile()
         self._process = subprocess.Popen(
-            [sys.executable, "-m", "pylcss.cae.background.job_worker", *(["--prepare"] if prepared else [])],
+            [sys.executable, "-m", "pylcss.cae.background.job_worker", str(os.getpid()),
+             *(["--prepare"] if prepared else [])],
             stdin=subprocess.PIPE, stdout=self._log, stderr=self._log, text=True, encoding="utf-8",
-            cwd=_PROGRAM_FOLDER, **_process_options())
+            cwd=_PROGRAM_FOLDER, **_process_options(threads))
 
     def start_job(self, folder: JobFolder) -> None:
         self.jobs += 1
@@ -98,11 +102,11 @@ class JobProcess:
         self._log.close()
 
 
-def _process_options() -> dict:
+def _process_options(threads: int | None = None) -> dict:
     """The process leaves a processor core to the window, and Windows prefers the window."""
     options = headless_subprocess_kwargs()
     # A parallel loop is as slow as its last thread, which waits when another program has its core.
-    limit = max(1, min(_MOST_THREADS, (os.cpu_count() or 1) - 1))
+    limit = max(1, min(threads or _MOST_THREADS, _MOST_THREADS, (os.cpu_count() or 1) - 1))
     environment = os.environ.copy()
     for name in _THREAD_SETTINGS:
         try:
@@ -114,6 +118,31 @@ def _process_options() -> dict:
     if os.name == "nt":
         options["creationflags"] |= subprocess.BELOW_NORMAL_PRIORITY_CLASS
     return options
+
+
+class OwnProcess:
+    """Keeps one process for the jobs of one thread, so that not every job has to load the solvers again."""
+
+    def __init__(self, threads: int) -> None:
+        self._threads = threads
+        self._process: JobProcess | None = None
+
+    @contextmanager
+    def use(self) -> Iterator[JobProcess]:
+        """The process for one job. After an error or a stop, the next job gets a new one."""
+        if self._process is None or self._process.is_worn():
+            self.close()
+            self._process = JobProcess(prepared=True, threads=self._threads)
+        try:
+            yield self._process
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        process, self._process = self._process, None
+        if process is not None:
+            process.close()
 
 
 # -- the process that most jobs share ----------------------------------------------------

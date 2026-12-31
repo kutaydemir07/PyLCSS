@@ -23,7 +23,7 @@ if TYPE_CHECKING:  # pragma: no cover
 # Left, top, right and bottom margin of every page in the settings column.
 PAGE_MARGINS = (14, 12, 14, 14)
 # Pixels that the name of a result may take beside its value.
-_LONGEST_NAME = 176
+_LONGEST_NAME = 150
 
 
 def title_label(text: str) -> QtWidgets.QLabel:
@@ -58,12 +58,24 @@ def value_rows(section: SectionPanel) -> QtWidgets.QFormLayout:
     return form
 
 
+class _ResultLabel(QtWidgets.QLabel):
+    """Keep wrapped lines visible when a scroll bar reduces the space in a form."""
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().resizeEvent(event)
+        if self.wordWrap() and self.width() > 0:
+            height = self.heightForWidth(self.width())
+            if height > 0 and height != self.minimumHeight():
+                self.setMinimumHeight(height)
+
+
 def show_rows(form: QtWidgets.QFormLayout, rows: Iterable[tuple[str, ...]]) -> None:
     """Replace the rows of *form*. A third text of a row is the tool tip of its value."""
     while form.rowCount():
         form.removeRow(0)
+    form.setGeometry(QtCore.QRect())  # with the same rectangle as before, Qt gives a wrapped value one line only
     for name, text, *tip in rows:
-        value = QtWidgets.QLabel(text)
+        value = _ResultLabel(text)
         value.setWordWrap(True)
         value.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
         value.setToolTip(tip[0] if tip else "")
@@ -73,7 +85,7 @@ def show_rows(form: QtWidgets.QFormLayout, rows: Iterable[tuple[str, ...]]) -> N
 
 def add_value(form: QtWidgets.QFormLayout, name: str, value: QtWidgets.QLabel) -> None:
     """A row of *form*. A long name wraps, so that the value stays on one line."""
-    label = QtWidgets.QLabel(name)
+    label = _ResultLabel(name)
     form.addRow(label, value)
     label.ensurePolished()
     if label.sizeHint().width() > _LONGEST_NAME:

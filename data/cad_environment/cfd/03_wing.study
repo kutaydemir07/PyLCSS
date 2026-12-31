@@ -1,0 +1,66 @@
+{
+  "format": "pylcss-study",
+  "version": 1,
+  "kind": "cfd",
+  "name": "Wing with tip vortex",
+  "description": "Lift, drag and tip vortex of a rectangular wing.",
+  "parts": [
+    {
+      "name": "Part",
+      "geometry": {
+        "source": "CadQuery Script",
+        "code": "# Rectangular wing with the section NACA 0012, dimensions in mm\npoints = 60\n\ndef half_thickness(x):\n    return 0.6 * (0.2969 * x ** 0.5 - 0.1260 * x - 0.3516 * x ** 2 + 0.2843 * x ** 3 - 0.1036 * x ** 4)\n\nplaces = [(1 - math.cos(math.pi * i / points)) / 2 for i in range(points + 1)]\nupper = [(chord * x, chord * half_thickness(x)) for x in places[1:-1]]\nlower = [(x, -y) for x, y in reversed(upper)]\nsection = cq.Workplane(\"XZ\").moveTo(chord, 0).spline(\n    upper[::-1] + [(0, 0)] + lower[::-1] + [(chord, 0)], includeCurrent=True).close()\nresult = section.extrude(span / 2, both=True).rotate((0, 0, 0), (0, 1, 0), angle)\n",
+        "parameters": "chord = 300\nspan = 1200\nangle = 6"
+      },
+      "material": {
+        "name": "Material",
+        "settings": {}
+      },
+      "shell_section": {
+        "shell_thickness": 0.0
+      }
+    }
+  ],
+  "solver": {
+    "region": "Space around the part",
+    "stream_speed": 50.0,
+    "symmetry": "Through the middle of the part",
+    "reference_area_by": "Planform area",
+    "fineness": "Coarse",
+    "iterations": 1000
+  },
+  "boundaries": [],
+  "info": {
+    "copyright": "Copyright (c) 2026 Kutay Demir.",
+    "license": "Licensed under the PolyForm Shield License 1.0.0. See LICENSE file for details.",
+    "group": "Engineering",
+    "title": "Wing with tip vortex",
+    "problem": "Calculate the lift and the drag of a rectangular wing with the section NACA 0012. At the tip, air flows from the lower to the upper side and forms a vortex. It takes lift from the wing and adds drag.",
+    "loads": [
+      "Air at 50 m/s and 20 °C, Reynolds number 990,000"
+    ],
+    "design_variables": [
+      "chord: length in the direction of flow, 300 mm",
+      "span: from tip to tip, 1200 mm",
+      "angle: angle of attack, 6°"
+    ],
+    "published": [
+      "Helmbold's formula for the aspect ratio 4: lift coefficient 0.407"
+    ],
+    "result": [
+      "Lift coefficient 0.388, 5% below the formula. Lift 209 N, drag 15.7 N.",
+      "The two-dimensional airfoil would carry about 0.65 at this angle; the rest is lost at the tips."
+    ],
+    "simplifications": [
+      "Symmetric flow; half of the wing is calculated",
+      "Turbulent from the leading edge on",
+      "Flat wing tips"
+    ],
+    "sources": [
+      {
+        "name": "Helmbold's formula for straight wings (Embry-Riddle)",
+        "url": "https://eaglepubs.erau.edu/app/uploads/sites/21/2025/06/EQUATION-D-1-4.pdf"
+      }
+    ]
+  }
+}

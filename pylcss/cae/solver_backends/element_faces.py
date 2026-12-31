@@ -634,27 +634,6 @@ def nodal_integral(mesh: Any, field: np.ndarray, section: float | None = None) -
     return totals
 
 
-def element_volumes(mesh: Any) -> np.ndarray:
-    """Volume of every solid element, or area times thickness of a shell or plane element."""
-    from .tet10_geometry import tet10_volumes
-
-    xyz = np.asarray(mesh.p, dtype=float).T
-    volumes = []
-    for family, cells in element_blocks(mesh):
-        if family == "tet" and cells.shape[1] == 10:
-            volumes.append(tet10_volumes(xyz, cells))
-        elif family == "tet":
-            corners = xyz[cells]
-            volumes.append(np.abs(np.linalg.det(corners[:, 1:] - corners[:, :1])) / 6.0)
-        elif family in ("hex", "wedge"):
-            _, gradients, weights = _shape_rule(family, cells.shape[1] > _CORNERS[family])
-            corners = xyz[cells] - xyz[cells[:, :1]]
-            volumes.append(np.abs(np.linalg.det(np.einsum("qdk,ekc->eqdc", gradients, corners))) @ weights)
-        else:
-            volumes.append(_sheet_volumes(mesh, xyz[cells])[1].sum(axis=1))
-    return np.concatenate(volumes)
-
-
 def pressure_nodal_forces(
     mesh: Any,
     pairs: Sequence[tuple[int, int]],

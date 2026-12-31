@@ -15,6 +15,7 @@ from typing import Any
 
 from pylcss.cae.user_interface.cad.fea_probe import ProbeReading
 from pylcss.cae.user_interface.cad.result_presentation import analysis_label, result_notices
+from pylcss.cae.user_interface.generative.report import design_facts, designs_picture, designs_section
 from pylcss.translation import tr, tr_message, tr_name
 from pylcss.user_interface.report import Facts, Figure, Report, Section, typeset, write_report
 from pylcss.user_interface.report.charts import draw_charts
@@ -47,20 +48,28 @@ _FEA_KINDS = {
 def report_kind(study: Any, payload: Mapping[str, Any]) -> str:
     """What was calculated, such as "Linear buckling analysis"."""
     kind = str(getattr(study, "kind", "") or "")
+    if kind == "generative":
+        return tr("Generative design")
     if kind in {"shape_opt", "size_opt"}:
         return tr("Shape optimization") if kind == "shape_opt" else tr("Size optimization")
     if str(payload.get("type") or "") in {"fea", "external_solver"}:
         asked = study.solver.get_property("analysis_type") if kind == "fea" else None
         return _FEA_KINDS.get(str(asked or payload.get("analysis_type") or ""), _FEA_KINDS["Static Structural"])
+    if kind == "cfd":
+        return tr("Flow analysis")
     return analysis_label(dict(payload))
 
 
 def _warnings(payload: Mapping[str, Any], study_result: Any) -> list[str]:
     data = dict(payload)
-    notices = list(result_notices(data))
+    notices = [tr_message(check["advice"]) for check in data.get("checks") or [] if check["status"] != "good"
+               ] if data.get("type") == "cfd" else list(result_notices(data))
     if data.get("mesh_convergence"):
         notices.append(convergence_notice(data["mesh_convergence"]))
-    notices += [tr_message(text) for text in getattr(study_result, "warnings", None) or []]
+    if data.get("design"):
+        notices += [tr_message(text) for text in data.get("warnings", [])]
+    else:
+        notices += [tr_message(text) for text in getattr(study_result, "warnings", None) or []]
     run = data.get("shape_opt")
     notices += [tr_message(text) for text in run.get("notes") or []] if isinstance(run, Mapping) else []
     return list(dict.fromkeys(typeset(str(notice)) for notice in notices if notice))
@@ -73,11 +82,16 @@ def build_report(
     study_result: Any = None,
     probe: ProbeReading | None = None,
     snapshots: Sequence[Figure] = (),
+    designs: Sequence[Figure] = (),
 ) -> Report:
-    """The report of one result; without *snapshots* the model is drawn without a window."""
+    """The report of one result; without *snapshots* the model is drawn without a window.
+
+    *designs* are the pictures of all designs of a generative study.
+    """
     if not isinstance(payload, Mapping) or not payload:
         raise ValueError("There is no result to report. Run the study first.")
-    several = study_result is None or len(study_result.results) > 1
+    design = payload.get("design")
+    several = not design and (study_result is None or len(study_result.results) > 1)
     case = tr_name(payload.get("load_case") or "") if several else ""
     views = list(snapshots) or render_offscreen_snapshots(payload)
     setup = setup_blocks(study, payload)
@@ -87,7 +101,9 @@ def build_report(
     sections = [
         Section(tr("3D views"), views),
         Section(tr("Charts"), draw_charts(result_charts(payload, probe))),
-        Section(tr("Results"), result_blocks(payload, study_result=study_result, probe=probe)),
+        *(designs_section(study_result, design["name"], list(designs)) if design and study_result is not None else []),
+        Section(tr("Results"), [*(design_facts(design) if design else []),
+                                *result_blocks(payload, study_result=study_result, probe=probe)]),
         Section(tr("Model setup"), setup),
         Section(tr("Run and checks"), run_blocks(payload, study_result=study_result)),
     ]
@@ -115,5 +131,6 @@ def export_simulation_report_pdf(
     payload = reported_increment(payload, viewer)
     if snapshots is None:
         snapshots = capture_viewer_snapshots(viewer, payload)
+    designs = designs_picture(study_result.results, payload["bounds"]) if payload.get("design") and study_result else []
     return write_report(pdf_path, build_report(
-        study, payload, study_result=study_result, probe=probe, snapshots=snapshots))
+        study, payload, study_result=study_result, probe=probe, snapshots=snapshots, designs=designs))

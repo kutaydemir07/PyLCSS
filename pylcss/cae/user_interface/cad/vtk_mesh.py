@@ -14,8 +14,8 @@ from vtkmodules.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray,
 from pylcss.cae.solver_backends.vtk_grid import set_mixed_cells, vtk_points_from_array
 
 __all__ = [
-    "NODE_ARRAY", "MeshSkin", "build_surface_polydata", "line_polydata", "mesh_cells", "mesh_skin", "point_polydata",
-    "surface_triangles", "surface_with_normals", "vtk_cell_kinds", "vtk_scalar_array",
+    "NODE_ARRAY", "MeshSkin", "build_surface_polydata", "face_borders", "line_polydata", "mesh_cells", "mesh_skin",
+    "point_polydata", "surface_triangles", "surface_with_normals", "vtk_cell_kinds", "vtk_scalar_array",
 ]
 
 logger = logging.getLogger(__name__)
@@ -80,6 +80,16 @@ def line_polydata(points, lines):
     data.SetPoints(vtk_points_from_array(np.asarray(points).T))
     data.SetLines(_packed_cell_array(lines))
     return data
+
+
+def face_borders(vertices, triangles):
+    """Lines along the borders of the CAD faces, which each have vertices of their own."""
+    triangles = np.asarray(triangles, dtype=np.int64)
+    sides = np.sort(np.concatenate([triangles[:, [0, 1]], triangles[:, [1, 2]], triangles[:, [2, 0]]]), axis=1)
+    # A side inside a face belongs to two triangles.
+    numbers, count = np.unique(sides[:, 0] * len(vertices) + sides[:, 1], return_counts=True)
+    ends = numbers[count == 1]
+    return line_polydata(vertices, np.column_stack([ends // len(vertices), ends % len(vertices)]))
 
 
 def point_polydata(points):

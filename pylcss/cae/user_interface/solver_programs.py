@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import os
+
 from PySide6 import QtWidgets
 
 from pylcss.translation import tr, tr_message
@@ -13,12 +15,14 @@ SOLVER_PROGRAMS = (
     ("PYLCSS_CALCULIX_CCX", "CalculiX"),
     ("PYLCSS_OPENCOURANT_STARTER", tr("OpenCourant starter")),
     ("PYLCSS_OPENCOURANT_ENGINE", tr("OpenCourant engine")),
+    ("PYLCSS_OPENFOAM", "OpenFOAM (blockMesh)"),
 )
-_PROGRAM_FILTER = tr("Programs (*.exe);;All files (*)")
+_PROGRAM_FILTER = tr("Programs (*.exe);;All files (*)") if os.name == "nt" else tr("All files (*)")
 
 
 def _resolved_programs() -> dict[str, str | None]:
     from pylcss.cae.solver_backends.calculix import resolve_calculix_executable
+    from pylcss.cae.solver_backends.openfoam.runtime import native_program
     from pylcss.cae.solver_backends.opencourant_runtime import resolve_opencourant_executables
 
     starter, engine = resolve_opencourant_executables(None, None)
@@ -26,11 +30,12 @@ def _resolved_programs() -> dict[str, str | None]:
         "PYLCSS_CALCULIX_CCX": resolve_calculix_executable(None),
         "PYLCSS_OPENCOURANT_STARTER": starter,
         "PYLCSS_OPENCOURANT_ENGINE": engine,
+        "PYLCSS_OPENFOAM": native_program(),
     }
 
 
 class SolverProgramsDialog(QtWidgets.QDialog):
-    """Edit the CalculiX and OpenCourant program paths of this installation."""
+    """Edit the external solver paths of this installation."""
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         from pylcss.cae.solver_backends.execution import configured_solver_path

@@ -67,7 +67,10 @@ _SAFE_BUILTINS = {
 
 def sources_for(study: Study) -> tuple[str, ...]:
     """The kinds of geometry that the elements of the study can mesh."""
-    if not study.uses_calculix and study.kind != "topopt":
+    if study.kind == "cfd":
+        usable = _DRAWN_SOURCES | {"Box", "Cylinder", "Tube", "Mesh File"}
+        return tuple(source for source in GEOMETRY_SOURCES if source in usable)
+    if not study.uses_calculix and study.kind not in {"topopt", "generative"}:
         return GEOMETRY_SOURCES
     elements = study.mesh.get_property("mesh_type") if study.uses_calculix else ""
     if elements in {"Beam", "Truss"}:
@@ -119,6 +122,8 @@ class GeometrySettings(SettingsBlock):
         self.create_property("translate_z", 0.0, widget_type="float")
         self.create_property("rotation_axis", "Z", widget_type="combo", items=["X", "Y", "Z"])
         self.create_property("rotation_angle_deg", 0.0, widget_type="float")
+        # The flow region of a CFD study is the space inside the part, with its openings covered.
+        self.create_property("inner_space", False, widget_type="bool")
 
     @property
     def source(self) -> str:
@@ -241,6 +246,12 @@ def build_part_geometry(settings: GeometrySettings) -> Any:
     geometry = builder(settings)
     if source in MESH_SOURCES:
         return geometry
+    if settings.get_property("inner_space"):
+        import cadquery as cq
+
+        from .flow_volume import enclosed_space
+
+        geometry = cq.Workplane("XY").newObject([enclosed_space(geometry)])
     return _place(geometry, settings)
 
 

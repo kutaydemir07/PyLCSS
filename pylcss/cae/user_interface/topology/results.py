@@ -129,9 +129,14 @@ def fea_rows(result: Mapping[str, Any]) -> list[Row]:
         value = metric_value(stress, "MPa")
         rows.append((tr("Maximum von Mises stress"), tr("{value} {place}", value=value, place=site) if site else value))
     displacements = [case["peak_displacement"] for case in analysis.get("case_checks") or [analysis]]
-    checked = (tr("Maximum away from the supports") if analysis.get("checked_stress_place") == "away from supports"
-               else tr("Not exceeded in 99.9% of the volume"))
-    rows += _rows((checked, analysis.get("checked_stress") if site else None, "MPa", 1.0))
+    distances = [metric_value(distance, "mm") for distance in analysis.get("unchecked_distances_mm") or ()]
+    checked = {"away from supports": tr("Maximum away from the supports"),
+               "away from supports and sharp edges": distances and tr(
+                   "Maximum more than {support} from supports and {edge} from sharp edges",
+                   support=distances[0], edge=distances[1]),
+               }.get(analysis.get("checked_stress_place"), tr("Not exceeded in 99.9% of the volume"))
+    elsewhere = stress is not None and (analysis.get("checked_stress") or stress) < stress
+    rows += _rows((checked, analysis.get("checked_stress") if elsewhere else None, "MPa", 1.0))
     factor = analysis.get("minimum_yield_safety_factor", analysis.get("min_safety_factor"))
     if factor is not None:
         rows.append((tr("Minimum yield safety factor"), factor_value(factor)))

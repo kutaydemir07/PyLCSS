@@ -1,9 +1,9 @@
 # Copyright (c) 2026 Kutay Demir.
 # Licensed under the PolyForm Shield License 1.0.0. See LICENSE.
-"""Tetrahedra for the FEA of a lattice.
+"""Tetrahedra for the FEA of a lattice or of the recovered surface of a design.
 
-The surface of a lattice is made for the export: its triangles are much smaller than the walls and
-struts. The FEA gets a copy with edges of about the size of a wall, and Gmsh fills it.
+The surface is made for the export: its triangles are much smaller than the walls and struts. The FEA
+gets a copy with edges of about the size of a wall, and Gmsh fills it.
 """
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from .cad_gmsh_cli import (
-    ElementLimitError, _closed_volume, _filled_volume, _mesh_arrays, resolve_gmsh_executable,
+    ElementLimitError, TooCoarseError, _closed_volume, _filled_volume, _mesh_arrays, resolve_gmsh_executable,
 )
 from .mesh_untangling import untangled
 from .surface_mesh import decimate_surface, remesh_surface
@@ -83,7 +83,7 @@ def _shells(points, faces) -> _Shells:
     for tag in shells.keys() - bodies.keys():
         around = [body for body, shell in bodies.items() if shell.contains(shells[tag].vertices[:1])[0]]
         if not around:
-            raise ValueError("A cavity of the lattice lies outside of its material.")
+            raise ValueError("A cavity of the surface lies outside of its material.")
         cavities[min(around, key=lambda body: bodies[body].volume)].append(tag)
     return _Shells(tags, cavities)
 
@@ -108,7 +108,7 @@ def fill_surface(points, faces, folder: Path, *, largest_edge: float, timeout_s:
 
     executable = resolve_gmsh_executable()
     if executable is None:
-        raise ValueError("Meshing the lattice needs Gmsh.")
+        raise ValueError("Meshing the surface needs Gmsh.")
     shells = _shells(points, faces)
     folder.mkdir(parents=True, exist_ok=True)
     meshio.write(folder / "surface.msh", meshio.Mesh(points, [("triangle", faces)], cell_data={
@@ -119,10 +119,10 @@ def fill_surface(points, faces, folder: Path, *, largest_edge: float, timeout_s:
     result = run_process([executable, "mesh.geo", "-parse_and_exit", "-nopopup", "-v", "4"], cwd=folder,
                          timeout_s=timeout_s, stdout_file=folder / "gmsh.log", cancel_callback=cancel_callback)
     if result.returncode != 0 or not volume_file.is_file():
-        raise ValueError(f"Gmsh could not mesh the lattice (exit {result.returncode}).")
+        raise ValueError(f"Gmsh could not mesh the surface (exit {result.returncode}).")
     nodes, triangles, tetrahedra = _mesh_arrays(volume_file, volume=True)
     if len(triangles) != len(faces):
-        raise ValueError("Gmsh changed the surface of the lattice.")
+        raise ValueError("Gmsh changed the surface during the meshing.")
     return nodes, tetrahedra, _filled_volume(nodes, triangles, tetrahedra)
 
 
@@ -153,13 +153,13 @@ def lattice_tet_mesh(surface, element_size: float, directory, *, thinnest: float
             f"The mesh has {len(tetrahedra):,} elements, more than the limit of {max_elements:,}.")
     change = filled / volume - 1.0
     if abs(change) > _LARGEST_VOLUME_CHANGE:
-        raise ValueError(f"The FEA mesh has {change:+.1%} of the volume of the lattice. Use a smaller element size.")
+        raise TooCoarseError(f"The volume of the FEA mesh differs by {change:+.1%} from that of the surface. Use a smaller element size.")
     mesh = MeshTet(nodes.T, tetrahedra.T)
     if element_order == "C3D10":
         mesh = MeshTet2.from_mesh(mesh)
     quality = attach_mesh_quality(mesh)
     if not quality["solver_ready"]:
-        raise ValueError("The mesh of the lattice has collapsed elements.")
+        raise ValueError("The FEA mesh has collapsed elements.")
     mesh.surface_meshing_report = {
         "passed": True, "element_order": element_order, "element_count": len(tetrahedra), "quality": quality,
         "material_volume_mm3": filled, "volume_change": change, "surface_deviation_mm": deviation,

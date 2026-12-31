@@ -16,6 +16,7 @@ import numpy as np
 from .dimensions import optimized_study
 from .surface import clone_mesh_with_points, mesh_points_nx3
 from .responses import bonded_pairs, design_metrics, untied_nodes
+from .settings import SHAPE_OPT_STRESS_METRICS
 from .surface_distance import surface_deviation
 
 logger = logging.getLogger(__name__)
@@ -25,7 +26,9 @@ def evaluate_export_verification(
     specification: Mapping[str, Any], case_results: Mapping[str, Mapping[str, Any]],
 ) -> dict[str, Any]:
     """Evaluate the exported design against the same criteria on its independent mesh."""
-    metric = str(specification.get("stress_metric") or "Peak Nodal")
+    metric = str(specification.get("stress_metric"))
+    if metric not in SHAPE_OPT_STRESS_METRICS:  # older files can name a percentile of the volume
+        metric = "Peak Nodal"
     limits = {
         "Stress": float(specification.get("stress_limit_mpa") or 0.0),
         "Displacement": float(specification.get("displacement_limit_mm") or 0.0),

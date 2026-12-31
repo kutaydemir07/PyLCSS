@@ -1,0 +1,86 @@
+<h1>CFD</h1>
+<p>A CFD study calculates the flow of a gas or liquid through a part or around it, with or without heat. It uses OpenFOAM. The flow can be steady or transient, laminar or turbulent. Liquids have a constant density, and so do gases, except where heat changes it.</p>
+<h2>Flow region</h2>
+<p>The step <b>Flow region</b> says where the fluid is.</p>
+<table>
+<tr><th>Region</th><th>Use it for</th></tr>
+<tr><td>Space inside the part</td><td>A pipe, valve, housing or cold plate. The part is the solid. PyLCSS closes its openings with flat faces and takes the space between them. The conditions go on these faces.</td></tr>
+<tr><td>The part is the fluid</td><td>A part that was drawn in the shape of the fluid.</td></tr>
+<tr><td>Space around the part</td><td>A vehicle, wing or building in a freestream. PyLCSS puts a box around the part. Its size is automatic or entered.</td></tr>
+</table>
+<p>With <b>Two-dimensional flow</b>, the mesh is one cell thick. The part must have the same cross-section along the axis across the flow. Forces, flows and heat are those of the part with the depth it was drawn with.</p>
+<p>Around a part, set the direction and velocity of the freestream. A <b>Ground</b> can stand still, as in a wind tunnel, or move with the freestream, as under a car on the road. With a <b>Symmetry plane</b> through the middle of the part, only one half is calculated, and the forces are given for the whole part.</p>
+<h2>Fluid</h2>
+<p>Air, water and hydraulic oil have built-in properties for the temperature that you enter. <b>Custom</b> takes your own values. Turn on <b>Heat transfer</b> to calculate temperatures, and <b>Buoyancy</b> if warm fluid should rise.</p>
+<table>
+<tr><th>Turbulence model</th><th>Suited to</th></tr>
+<tr><td>k-omega SST</td><td>Most flows, also with separation. This is the default.</td></tr>
+<tr><td>Realizable k-epsilon</td><td>Free jets and mixing</td></tr>
+<tr><td>Spalart-Allmaras</td><td>Wings with attached flow</td></tr>
+<tr><td>Laminar</td><td>Slow, small or viscous flows. In a pipe, Reynolds numbers below 2300.</td></tr>
+</table>
+<p><b>Near-wall treatment</b> decides how the thin layer at the wall is calculated. <b>Wall functions</b> need few cells. <b>Resolved</b> uses many thin layers and gives better heat transfer and separation.</p>
+<h2>Boundary conditions</h2>
+<p>Give every opening a condition. All other faces are smooth, insulated walls at rest.</p>
+<table>
+<tr><th>Condition</th><th>Given by</th></tr>
+<tr><td>Inlet</td><td>Velocity, volume flow, mass flow or total pressure. <b>Developed flow profile</b> starts with the profile of a long straight pipe.</td></tr>
+<tr><td>Outlet</td><td>Static pressure, volume flow or mass flow</td></tr>
+<tr><td>Opening</td><td>Pressure of the surroundings. Fluid may enter and leave.</td></tr>
+<tr><td>Wall</td><td>At rest, moving, rotating or frictionless, with roughness and heat</td></tr>
+<tr><td>Symmetry</td><td>Nothing. The face must be flat.</td></tr>
+</table>
+<p>Pressures are above or below that of the surroundings.</p>
+<h2>Mesh</h2>
+<p><b>Fineness</b> sets the cell size from the width of the openings or the length of the part. Cells get smaller towards the walls, around small radii and in the wake. Thin layers follow the walls. The first layer is as high as the chosen near-wall treatment needs, which the check of y+ confirms after the run.</p>
+<p>The page shows the expected number of cells while you change the settings. <b>Generate mesh</b> builds the mesh without solving, so that you can look at it first. <b>Add smaller cells on faces</b> refines the faces that you select.</p>
+<p>Before you rely on a result, repeat the run with a finer mesh and compare.</p>
+<h2>Analysis</h2>
+<p>A steady run ends when forces, flows and pressures no longer change, or when the residuals reach their limit. If the values swing forever, the flow is unsteady. Then choose <b>Transient</b>. The time step follows from the <b>Maximum Courant number</b>.</p>
+<p>During a run, the charts show the residuals and the monitored values. <b>Finish now</b> ends the run and keeps the result.</p>
+<p>On Windows, OpenFOAM uses several processor cores only if Microsoft MPI is installed. The Windows setup offers it, and so does this command:</p>
+<pre>python scripts/install_solvers.py --only msmpi</pre>
+<h2>Results</h2>
+<p>The view combines a cut plane, velocity arrows, streamlines, an isosurface and the values on the walls. In a transient run, the bar below the model plays the saved times. <b>On the cut plane</b> lists the mean velocity, pressure and flow through the plane.</p>
+<table>
+<tr><th>Value</th><th>Meaning</th></tr>
+<tr><td>Total pressure loss</td><td>Total pressure at the inlets minus that at the outlets, each averaged over the mass flow</td></tr>
+<tr><td>Drag and lift</td><td>Force on the part along and across the freestream. The coefficients refer to the reference area under <b>Flow region</b>.</td></tr>
+<tr><td>Heat into the fluid</td><td>For each heated or cooled wall, in W</td></tr>
+<tr><td>Mean temperature</td><td>For each opening, averaged over the mass flow</td></tr>
+<tr><td>y+</td><td>Height of the first layer relative to the friction at the wall</td></tr>
+</table>
+<p><b>Tables and charts</b> lists all values with their history. <b>Export</b> saves a PDF report, the monitored values as CSV and the flow field as VTU for ParaView.</p>
+<h2>Checking a run</h2>
+<p>A warning appears when a check does not pass.</p>
+<table>
+<tr><th>Check</th><th>Pass</th></tr>
+<tr><td>Failed mesh checks</td><td>0</td></tr>
+<tr><td>Maximum non-orthogonality</td><td>up to 70&deg;</td></tr>
+<tr><td>Maximum skewness</td><td>up to 4</td></tr>
+<tr><td>Wall layer coverage</td><td>80% or more</td></tr>
+<tr><td>Final residual of velocity and temperature</td><td>up to 0.001</td></tr>
+<tr><td>Final residual of pressure</td><td>up to 0.01</td></tr>
+<tr><td>Change over the last iterations</td><td>up to 1%</td></tr>
+<tr><td>Mass imbalance</td><td>up to 0.5%</td></tr>
+<tr><td>Heat imbalance</td><td>up to 2%</td></tr>
+<tr><td>y+ with wall functions</td><td>30 to 300 on average, below 300 on 95% of the wall area</td></tr>
+<tr><td>y+ with resolved walls</td><td>Below 5 on 95% of the wall area</td></tr>
+<tr><td>Mach number</td><td>up to 0.3</td></tr>
+<tr><td>Blockage of the region by the part</td><td>up to 5%</td></tr>
+</table>
+<h2>Using the results in a system model</h2>
+<p>A function of the system model can run a CFD study and pass on its results, such as the pressure loss, the drag, the highest temperature or the mean pressure at an opening. Flow rates, velocities, temperatures, heat and the named dimensions of the part can be its inputs. A run that did not converge gives an error instead of a value. One run takes minutes, so train a surrogate before you sample or optimize the model.</p>
+<h2>Not included</h2>
+<ul>
+<li>Heat conduction inside the solid. A wall can have a temperature, a heat flux or a heat transfer coefficient.</li>
+<li>Flow above Mach 0.3, shocks and combustion</li>
+<li>Two phases, such as water with a free surface</li>
+<li>Rotating machines with blades, fans and porous media</li>
+</ul>
+<h2>Methods</h2>
+<table>
+<tr><th>Topic</th><th>Source</th></tr>
+<tr><td>Turbulence model</td><td>F. R. Menter, <a href="https://doi.org/10.2514/3.12149">Two-equation eddy-viscosity turbulence models for engineering applications</a>, AIAA Journal 32 (1994), 1598&ndash;1605</td></tr>
+<tr><td>Solver</td><td><a href="https://www.openfoam.com/">OpenFOAM v2606</a>. Pressure and velocity are coupled with SIMPLEC in steady runs and PIMPLE in transient ones.</td></tr>
+</table>

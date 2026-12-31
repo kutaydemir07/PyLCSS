@@ -6,17 +6,28 @@
 from __future__ import annotations
 
 import numpy as np
+from scipy.ndimage import map_coordinates
 from skimage.measure import marching_cubes
 
 
-def design_outline(field: np.ndarray, part: np.ndarray, share: float,
-                   bounds: tuple[np.ndarray, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+def share_near(marked: np.ndarray, vertices: np.ndarray, bounds: tuple[np.ndarray, np.ndarray]) -> np.ndarray:
+    """1 at the *vertices* next to a voxel that is *marked*, and 0 away from them."""
+    lower, upper = (np.asarray(value, dtype=float) for value in bounds)
+    places = (vertices - lower) / (upper - lower) * np.asarray(marked.shape) - 0.5
+    # A vertex lies halfway between a voxel with material and an empty one.
+    return np.clip(2.0 * map_coordinates(marked.astype(np.float32), places.T, order=1, mode="nearest"), 0.0, 1.0)
+
+
+def design_outline(field: np.ndarray, part: np.ndarray, share: float, bounds: tuple[np.ndarray, np.ndarray],
+                   solid: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
     """Triangles around the densest voxels, which fill *share* of the *part*.
 
     The surface always has the volume of the design, also while all densities are still between 0
-    and 1.
+    and 1. The *solid* voxels of the non-design regions belong to it, but have no densities in the field.
     """
     lower, upper = (np.asarray(value, dtype=float) for value in bounds)
+    if solid is not None:
+        field = np.where(solid & part, max(1.0, float(field.max())), field)
     inside = np.sort(field[part])
     position = int(np.clip(round((1.0 - share) * len(inside)), 1, len(inside) - 1))
     level = 0.5 * float(inside[position - 1] + inside[position])

@@ -99,26 +99,6 @@ def measure_response_limits(case, payload, rows, scopes, stress_metric):
     return measured
 
 
-def _nodal_volumes(payload: Mapping[str, Any]) -> np.ndarray:
-    """Volume each node stands for: every element's volume shared equally by its nodes."""
-    from pylcss.cae.solver_backends.element_faces import element_blocks, element_volumes
-
-    cached = payload.get("_node_volumes")
-    if cached is not None:
-        return cached
-    mesh = payload["mesh"]
-    volumes = element_volumes(mesh)
-    weights = np.zeros(np.asarray(mesh.p).shape[1], dtype=float)
-    start = 0
-    for _family, cells in element_blocks(mesh):
-        share = volumes[start:start + len(cells)] / cells.shape[1]
-        np.add.at(weights, cells.ravel(), np.repeat(share, cells.shape[1]))
-        start += len(cells)
-    if isinstance(payload, dict):
-        payload["_node_volumes"] = weights
-    return weights
-
-
 def away_from_supports(payload: Mapping[str, Any]) -> np.ndarray:
     """Which nodes are not in the two element layers around the supports.
 
@@ -143,13 +123,6 @@ def away_from_supports(payload: Mapping[str, Any]) -> np.ndarray:
     return ~near
 
 
-def _weighted_percentile(values: np.ndarray, weights: np.ndarray, percent: float) -> float:
-    order = np.argsort(values)
-    cumulative = np.cumsum(weights[order])
-    index = int(np.searchsorted(cumulative, percent / 100.0 * cumulative[-1]))
-    return float(values[order][min(index, values.size - 1)])
-
-
 def stress_metric_value(
     payload: Mapping[str, Any],
     metric_name: str,
@@ -157,9 +130,7 @@ def stress_metric_value(
 ) -> tuple[float, float]:
     """The stress for the limit and the largest nodal stress of a CalculiX result.
 
-    Percentile metrics are weighted by the volume each node stands for, so "P99.5" is the
-    stress exceeded in 0.5 % of the material rather than at 0.5 % of the nodes (which would
-    change with local mesh density). *node_indices* restricts both to a region.
+    *node_indices* restricts both to a region.
     """
     if payload.get("stress") is None:
         raise StudyError("The solver returned no stress field.")
@@ -178,12 +149,7 @@ def stress_metric_value(
         keep &= away_from_supports(payload)
         if not np.any(keep):
             raise StudyError("A region with a stress limit lies next to a support. Take the stress from all nodes.")
-    metric_vals = vals[keep]
-    key = str(metric_name or "Peak Nodal")
-    for prefix, percent in (("P99.5", 99.5), ("P99", 99.0)):
-        if key.startswith(prefix):
-            return _weighted_percentile(metric_vals, _nodal_volumes(payload)[keep], percent), peak
-    return float(np.max(metric_vals)), peak
+    return float(np.max(vals[keep])), peak
 
 
 def design_metrics(payload: Mapping[str, Any], stress_metric: str) -> dict[str, Any]:
@@ -328,11 +294,10 @@ class Requirements:
         The largest part of the objective is the objective.
         """
         objective, ratios = [assessment.objective], []
-        by_zone = not self.stress_metric.startswith("P99")
-        if by_zone and self.objective == "Minimize Peak Stress":
+        if self.objective == "Minimize Peak Stress":
             objective = self._by_zone(assessment.objective, cases, lambda payload: payload["stress"])
         for name, ratio in assessment.ratios.items():
-            if by_zone and name == "Stress":
+            if name == "Stress":
                 ratios.extend(self._by_zone(ratio, cases, lambda payload: payload["stress"]))
             elif name == "Safety factor" and all(payload.get("safety_factor") is not None for payload in cases.values()):
                 ratios.extend(self._by_zone(ratio, cases, lambda payload: 1.0 / np.asarray(payload["safety_factor"])))

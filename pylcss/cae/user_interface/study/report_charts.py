@@ -14,6 +14,7 @@ from pylcss.cae.user_interface.cad.crash_curves import CrashHistory
 from pylcss.cae.user_interface.cad.fea_probe import ProbeReading
 from pylcss.cae.user_interface.cad.optimization_run import OptimizationRun
 from pylcss.cae.user_interface.cad.result_presentation import fea_result, format_number
+from pylcss.cae.user_interface.flow.tables import flow_charts
 from pylcss.cae.user_interface.topology.tables import iteration_charts
 from pylcss.translation import tr, tr_name
 from pylcss.user_interface.common.language import listed
@@ -46,6 +47,8 @@ def result_charts(payload: Mapping[str, Any], probe: ProbeReading | None = None)
     kind = str(data.get("type") or "").lower()
     if kind == "crash":
         return _crash_charts(data)
+    if kind == "cfd":
+        return flow_charts(data) + _probe_charts(probe)
     analysis = fea_result(data)
     charts = []
     if data.get("shape_opt"):

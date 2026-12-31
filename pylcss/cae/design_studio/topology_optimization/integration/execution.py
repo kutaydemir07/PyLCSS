@@ -17,7 +17,7 @@ from ..optimization.voxel_solver import TopologyOptVoxelSolver
 from .execution_output import course_of_run, topology_output
 from .execution_setup import PreparedTopologyStudy, prepare_topology_study
 from .geometry_mapping import bounds_payload
-from .live_outline import design_outline
+from .live_outline import design_outline, share_near
 
 logger = logging.getLogger(__name__)
 
@@ -53,9 +53,13 @@ class _Progress:
         started = time.perf_counter()
         if self.callback is None or started < self.next_outline:
             return
-        vertices, faces = design_outline(field, self.study.problem.design_domain, share, self.study.bounds)
+        solid = self.study.problem.passive_solid_mask if self.study.non_design_shapes else None
+        vertices, faces = design_outline(field, self.study.problem.design_domain, share, self.study.bounds, solid)
+        surface = {"vertices": vertices, "faces": faces}
+        if solid is not None:
+            surface["non_design"] = share_near(solid, vertices, self.study.bounds)
         self._send({"type": "topopt_voxel", "_preview": True, "visualization_mode": "Surface",
-                    "recovered_shape": {"vertices": vertices, "faces": faces},
+                    "recovered_shape": surface,
                     "bounds": bounds_payload(self.study.bounds)}, step - 1, self.steps)
         finished = time.perf_counter()
         self.next_outline = finished + max(OUTLINE_INTERVAL, 10.0 * (finished - started))

@@ -19,12 +19,15 @@ import numpy as np
 
 from pylcss.cae.solver_backends.base import SolverBackendError
 from pylcss.cae.studies.coordinate_systems import apply_to_support
+from pylcss.cae.solver_backends.calculix_step_cards import parse_step_targets
 from pylcss.cae.solver_backends.plane_section import AXISYMMETRIC
 from pylcss.cae.studies.mesh_selection import mesh_points, mesh_triangles
 from pylcss.cae.studies.condition_payloads import load_record, resolve_selection, selection_target
 from pylcss.cae.studies.settings import StudyError
+from pylcss.cae.studies.time_curves import add_time_behavior
 from pylcss.cae.user_interface.cad.boundary_visuals import direction_from_label, format_number
 from pylcss.cae.user_interface.cad.condition_marks import field_pressures, load_label, support_label
+from pylcss.cae.user_interface.cad.condition_moment import curve_peak
 from pylcss.cae.user_interface.cad.condition_patches import BodySurface, Patch, patch_of, with_line_normals
 from pylcss.translation import tr, tr_message, tr_name
 
@@ -78,6 +81,7 @@ class _Collector:
         self._mesh_surfaces: dict[str, BodySurface | None] = {}
         self._issues: list[str] | None = None
         self._edges: dict[int, Patch] = {}  # Edges of a 2D model, by the patch without normals.
+        self._half = np.zeros(3)  # half the size of the box around every part
         self._center, self._size = self._body()
 
     # -- geometry ----------------------------------------------------------------
@@ -101,6 +105,7 @@ class _Collector:
         if not lows:
             return [0.0, 0.0, 0.0], 1.0
         low, high = np.min(lows, axis=0), np.max(highs, axis=0)
+        self._half = 0.5 * (high - low)
         if self.study.is_plane and self.study.mesh.get_property("mesh_type") == AXISYMMETRIC:
             beyond = 0.1 * float(max(high[:2] - low[:2]))
             self.overlay.turning_axis = (float(low[1]) - beyond, float(high[1]) + beyond)
@@ -165,6 +170,11 @@ class _Collector:
             self._try(self._add_load, load)
         if study.impact is not None:
             self._try(self._add_impact, study.impact)
+        if study.kind == "cfd":
+            self._add_stream()
+            for item in study.boundaries:
+                if item.is_enabled() and not item.selection.lacks_picks():
+                    self._try(self._add_boundary, item)
         self._finish()
         return self.overlay
 
@@ -190,13 +200,33 @@ class _Collector:
             self._issues = self.study.issues()
         return any(issue.startswith(f"{name}:") for issue in self._issues)
 
+    def _course(self, condition: Any) -> dict[str, Any]:
+        """When a support or load acts: its time curve, its phase and the steps that it is limited to."""
+        study = self.study
+        if study.kind != "fea":
+            return {}
+        try:
+            behavior = add_time_behavior(study, condition, {})
+        except StudyError:
+            behavior = {}  # An unfinished curve is listed among the missing inputs.
+        course = {
+            "acts": (f"{condition.KIND}s", condition.name()),
+            "time_curve": behavior.get("time_curve"),
+            "phase": behavior.get("phase_deg"),
+        }
+        if study.solver.get_property("analysis_type") == "Multi-Step":
+            course["steps"] = parse_step_targets(condition.get_property("step_name"))
+        if condition.type_name() in ("Fixed Temperature", "Body Temperature"):
+            course["start"] = study.solver.initial_temperature()
+        return course
+
     def _add_support(self, support: Any) -> None:
         from pylcss.cae.solver_backends.calculix_supports import constraint_transform_spec
 
         part, target = selection_target(self.study, support, self.cache)
         record = apply_to_support(self.study, support, support.payload(resolve_selection(support, target)))
         kind = record["support_type"]
-        entry = {**self._entry(support, part, target, record), "kind": kind}
+        entry = {**self._entry(support, part, target, record), **self._course(support), "kind": kind}
         if not entry["patches"]:
             return
         entry["fixed_dofs"] = list(record.get("fixed_dofs") or [])
@@ -219,7 +249,7 @@ class _Collector:
 
     def _add_load(self, load: Any) -> None:
         part, target, record = self._load_record(load)
-        entry = {**self._entry(load, part, target, record), "load_name": load.name()}
+        entry = {**self._entry(load, part, target, record), **self._course(load), "load_name": load.name()}
         entry.update(self._load_values(load, record, entry))
         body = entry["kind"] in ("gravity", "body_force", "rotation") or not load.needs_selection()
         if body:
@@ -248,23 +278,17 @@ class _Collector:
         if kind in _FIELD_PRESSURES:
             return self._pressure_field(load, record, entry)
         if kind == "heat_flux":
-            return {"kind": "heat", "magnitude": float(record["magnitude"]),
-                    "text": f"q {format_number(record['magnitude'])} kW/m²"}
+            return {"kind": "heat", "quantity": kind, "magnitude": float(record["magnitude"])}
         if kind == "concentrated_heat_flux":
-            return {"kind": "heat", "magnitude": float(record["magnitude"]),
-                    "text": f"Q {format_number(1e-3 * float(record['magnitude']))} W"}
+            return {"kind": "heat", "quantity": kind, "magnitude": float(record["magnitude"])}
         if kind == "convection":
-            return {"kind": "exchange", "text": tr("CONVECTION {sink_temperature} °C",
-                                                   sink_temperature=format_number(record['sink_temperature']))}
+            return {"kind": "exchange", "quantity": kind, "magnitude": float(record["sink_temperature"])}
         if kind == "radiation":
-            return {"kind": "exchange", "text": tr("RADIATION {ambient_temperature} °C",
-                                                   ambient_temperature=format_number(record['ambient_temperature']))}
+            return {"kind": "exchange", "quantity": kind, "magnitude": float(record["ambient_temperature"])}
         if kind == "body_temperature":
-            return {"kind": "temperature", "text": tr("BODY {temperature} °C",
-                                                      temperature=format_number(record['temperature']))}
+            return {"kind": "temperature", "quantity": kind, "magnitude": float(record["temperature"])}
         if kind == "heat_generation":
-            return {"kind": "temperature", "text": tr("HEAT {magnitude} kW/m³",
-                                                      magnitude=format_number(1e3 * float(record['magnitude'])))}
+            return {"kind": "temperature", "quantity": kind, "magnitude": float(record["magnitude"])}
         if kind == "bolt_pretension":
             return {"kind": "pretension", "magnitude": float(record["force"])}
         vector = [float(value) for value in record["vector"]]
@@ -322,6 +346,46 @@ class _Collector:
         entry["label"] = load_label(entry)
         self.overlay.load_vectors.append(entry)
 
+    def _add_stream(self) -> None:
+        """An arrow that meets the front of a body in a stream."""
+        solver = self.study.solver
+        if not solver.is_external:
+            return
+        try:
+            stream = solver.stream()
+        except StudyError:
+            return  # listed among the missing inputs
+        speed = float(np.linalg.norm(stream))
+        along = stream / speed
+        self.overlay.load_vectors.append({
+            "kind": "stream", "name": "Stream", "part": None, "part_is_mesh": False, "patches": [],
+            "body_center": self._center, "body_size": self._size, "vector": stream.tolist(),
+            "origin": np.asarray(self._center) - along * float(np.abs(along) @ self._half),
+            "label": f"{format_number(speed)} m/s"})
+
+    def _add_boundary(self, item: Any) -> None:
+        """A boundary condition of a flow."""
+        from pylcss.cae.user_interface.flow.steps import boundary_value
+
+        part, target = selection_target(self.study, item, self.cache)
+        found = resolve_selection(item, target)
+        values = item.solver_values(heat=self.study.solver.has_heat)
+        kind = values["kind"]
+        entry = self._entry(item, part, target, {"geometries": found["entities"] if found else []})
+        if not entry["patches"]:
+            return
+        warm = kind == "wall" and values.get("heat", "adiabatic") != "adiabatic"
+        entry["kind"] = "warm_wall" if warm else kind
+        if values.get("vector") is not None:
+            entry["vector"] = values["vector"]
+        elif values.get("axis") is not None:
+            axis = np.asarray(values["axis"]) * (1.0 if values["omega"] >= 0.0 else -1.0)
+            origin = 1000.0 * np.asarray(values["origin"])
+            entry["axis"] = axis.tolist()
+            entry["origin"] = origin + float((np.asarray(self._center) - origin) @ axis) * axis
+        entry["label"] = " ".join(text for text in (tr_name(item.name()), boundary_value(item)) if text)
+        self.overlay.load_vectors.append(entry)
+
     # -- what depends on all conditions ----------------------------------------------
     def _finish(self) -> None:
         """Let conditions on one face take turns and size the forces against each other."""
@@ -341,10 +405,11 @@ class _Collector:
         for index, entry in enumerate(on_body):
             entry["body_turn"] = (index, len(on_body))
         forces = [entry for entry in self.overlay.load_vectors if entry["kind"] in ("force", "bearing")]
-        largest = max((entry["magnitude"] for entry in forces), default=0.0)
-        for entry in forces:
+        peaks = [entry["magnitude"] * abs(curve_peak(entry.get("time_curve"))) for entry in forces]
+        largest = max(peaks, default=0.0)
+        for entry, peak in zip(forces, peaks):
             # Three decades span the lengths: a ten times larger force is one step longer.
-            entry["ratio"] = 1.0 + 0.15 * max(np.log10(max(entry["magnitude"] / largest, 1e-3)), -3.0)
+            entry["ratio"] = 1.0 + 0.15 * max(np.log10(max(peak / largest, 1e-3)), -3.0) if largest else 1.0
 
 
 def load_entry_for_case(entry: dict[str, Any], case) -> dict[str, Any] | None:

@@ -98,8 +98,8 @@
     ],
     "sources": [
       {
-        "name": "NAFEMS LE1 in the Abaqus Benchmarks Guide",
-        "url": "https://docs.software.vt.edu/abaqusv2024/English/SIMACAEBMKRefMap/simabmk-c-le1.htm"
+        "name": "The Standard NAFEMS Benchmarks (1990)",
+        "url": "https://www.nafems.org/publications/resource_center/p18/"
       }
     ]
   }

@@ -25,7 +25,6 @@
   ],
   "solver": {
     "stress_limit_mpa": 800.0,
-    "budget": 60,
     "design_variables": [
       {
         "name": "Half-width of the body at the small bore",
@@ -121,7 +120,7 @@
       "Start, end and both end radii of the slot"
     ],
     "limits": [
-      "Von Mises stress at most 800 MPa",
+      "Von Mises stress at most 800 MPa, with a safety margin of 3%: 776 MPa",
       "Minimum mass"
     ],
     "published": [
@@ -129,7 +128,7 @@
       "The initial shapes in the literature differ slightly, so only the trend can be compared"
     ],
     "result": [
-      "0.784 kg to 0.47 kg (-41%) at 796 MPa, after 60 trials in about 80 seconds"
+      "0.784 kg to about 0.475 kg (-39%) at about 775 MPa, after 60 to 120 trials"
     ],
     "simplifications": [
       "Straight outer edges, one load case, no fatigue",

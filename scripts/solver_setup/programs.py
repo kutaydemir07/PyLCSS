@@ -10,7 +10,7 @@ import shutil
 import urllib.parse
 from pathlib import Path
 
-from . import freecad, paths
+from . import freecad, msmpi, paths
 from .archives import unpack
 from .downloads import DownloadError, download, matches
 from .notices import is_outdated, print_license, write_notice
@@ -55,7 +55,9 @@ def _install_release(key: str, release: Release, force: bool) -> dict[str, str]:
         return {}
     folder = paths.install_root() / key
     archive = folder / release.archive
-    if archive.suffix == ".exe":
+    if key == "msmpi":
+        return _install_message_library(key, release, archive, force)
+    if archive.suffix == ".exe" and key != "openfoam":
         return _install_with_installer(key, release, archive, force)
 
     unpacked = folder / "unpacked"
@@ -64,7 +66,12 @@ def _install_release(key: str, release: Release, force: bool) -> dict[str, str]:
         print(f"[{release.name}] already installed in {unpacked}. Use --force to install it again.")
     else:
         _fetch(release, archive, force)
-        unpack(archive, unpacked)
+        if key == "openfoam":
+            from .openfoam import unpack_mingw
+
+            unpack_mingw(archive, unpacked)
+        else:
+            unpack(archive, unpacked)
         write_notice(key, release, folder)
     _remove_unused(key, unpacked, archive)
     if key == "gmsh" and platform.system() == "Windows":
@@ -85,6 +92,17 @@ def _install_with_installer(key: str, release: Release, installer: Path, force: 
     _fetch(release, installer, force)
     write_notice(key, release, installer.parent)
     return freecad.run_installer(release, installer)
+
+
+def _install_message_library(key: str, release: Release, installer: Path, force: bool) -> dict[str, str]:
+    if msmpi.is_installed() and not force:
+        print(f"[{release.name}] already installed.")
+        return {}
+    _fetch(release, installer, force)
+    write_notice(key, release, installer.parent)
+    msmpi.run_installer(release, installer)
+    installer.unlink(missing_ok=True)
+    return {}
 
 
 def _executables(release: Release, folder: Path) -> dict[str, str]:
@@ -125,6 +143,8 @@ def _remove_unused(key: str, folder: Path, archive: Path) -> None:
         unused = [path for path in folder.glob("*/*_gui") if path.is_dir()]
     elif key == "ccx":
         unused = [path for path in folder.rglob("*") if path.name.lower() == "tetgen.exe"]
+    elif key == "openfoam":
+        unused = []
     else:
         return
     for path in unused:

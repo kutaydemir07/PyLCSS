@@ -72,9 +72,10 @@ def build(system: str, output: Path) -> Path:
     python = downloads["python"]
     archive = BUILD / "cache" / f"python-{python['build']}-{system}.tar.gz"
     download(python[system]["url"], archive, python[system]["sha256"])
-    with tarfile.open(archive) as content:
-        content.extractall(staging, filter="tar")
-    (staging / "python" / "BUILD").write_text(f"{python['version']}+{python['build']}\n", encoding="utf-8")
+    # Copy the verified runtime directly between archives. Extracting it on a Windows build
+    # host would lose the executable bits and may turn python3's symbolic link into a copy.
+    (staging / "python").mkdir()
+    (staging / "python" / "BUILD").write_text(f"{python['version']}+{python['build']}\n", encoding="utf-8", newline="\n")
     for folder, texts in downloads["licenses"].items():
         for name, entry in texts.items():
             cached = BUILD / "cache" / folder / name
@@ -82,11 +83,13 @@ def build(system: str, output: Path) -> Path:
             target = staging / "licenses" / folder / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(cached, target)
-    shutil.copyfile(next((staging / "python" / "lib").glob("python3.*/LICENSE.txt")),
-                    staging / "licenses" / "bundled" / f"Python-{python['version']}" / "LICENSE.cpython.txt")
+    license_path = staging / "licenses" / "bundled" / f"Python-{python['version']}" / "LICENSE.cpython.txt"
+    with tarfile.open(archive) as content:
+        license_file = next(entry for entry in content if Path(entry.name).match("python/lib/python3.*/LICENSE.txt"))
+        license_path.write_bytes(content.extractfile(license_file).read())
 
     payload = BUILD / f"{system}.tar.gz"
-    pack(staging, payload)
+    pack(staging, payload, archive)
     description, name, kernel, machine = SYSTEMS[system]
     number = version(ROOT)
     target = output / f"PyLCSS-{number}-{name}.run"
@@ -124,7 +127,7 @@ def draw_icons(source: Path, target: Path) -> None:
     square.resize((256, 256), Image.Resampling.LANCZOS).save(target / "pylcss-256.png")
 
 
-def pack(folder: Path, target: Path) -> None:
+def pack(folder: Path, target: Path, runtime: Path) -> None:
     built = int(time.time())
 
     def plain(entry: tarfile.TarInfo) -> tarfile.TarInfo:
@@ -140,6 +143,13 @@ def pack(folder: Path, target: Path) -> None:
           tarfile.open(fileobj=compressed, mode="w", format=tarfile.PAX_FORMAT) as archive):
         for path in sorted(folder.iterdir()):
             archive.add(path, path.name, filter=plain)
+        with tarfile.open(runtime) as contents:
+            for entry in contents:
+                if entry.name in ("python", "python/BUILD"):
+                    continue
+                if not entry.name.startswith("python/") or ".." in Path(entry.name).parts:
+                    raise ValueError(f"Unexpected runtime path: {entry.name}")
+                archive.addfile(plain(entry), contents.extractfile(entry) if entry.isfile() else None)
 
 
 def write_setup(target: Path, payload: Path, values: dict[str, str]) -> None:
@@ -153,7 +163,7 @@ def write_setup(target: Path, payload: Path, values: dict[str, str]) -> None:
     target.write_bytes(header.replace("@OFFSET@", f"{offset:08d}").encode() + content)
     target.chmod(0o755)
     checksum = hashlib.sha256(target.read_bytes()).hexdigest()
-    target.with_name(target.name + ".sha256").write_text(f"{checksum}  {target.name}\n", encoding="ascii")
+    target.with_name(target.name + ".sha256").write_text(f"{checksum}  {target.name}\n", encoding="ascii", newline="\n")
 
 
 if __name__ == "__main__":

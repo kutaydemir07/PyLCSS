@@ -39,6 +39,8 @@ class RecoveredDesign:
     error: str = ""
     # The smooth field lost a connection of the design, so the projected densities were used.
     from_projected_density: bool = False
+    # What the surface was made from. A CAD body of the same design does not have to make it again.
+    recovery: SurfaceRecovery | None = None
 
     @property
     def volume(self) -> float | None:
@@ -87,17 +89,18 @@ def recover_design(
                   else gaussian_filter(projected, STEP_SMOOTHING, mode="nearest"))
         threshold = 0.5 if fixed is None else fixed
         level = filtered_level(threshold, *projection) if smooth else threshold
-        surface, part, error = None, study.part, ""
+        surface, part, error, smoothed = None, study.part, "", None
         try:
             stage("Meshing the solid surface")
             recovery = SurfaceRecovery(
                 values, design_space, study.bounds, design_domain_shape(study.part), study.non_design_shapes,
-                study.sharp_faces)
-            if fixed is None:
+                study.sharp_faces, projected if problem.keeps_member_volume else None)
+            # Members that keep their own volume need no level that gives the volume of the whole design.
+            if fixed is None and not problem.keeps_member_volume:
                 level = recovery.level_with_volume(volume)
                 threshold = float(project(level, *projection)) if smooth else level
-            smooth = recovery.smoothed(level)
-            surface, part = smooth.surface(0.0), smooth.boundary.shape
+            smoothed = recovery.smoothed(level)
+            surface, part = smoothed.surface(0.0), smoothed.boundary.shape
         except InterruptedError:
             raise
         except Exception as exc:
@@ -106,7 +109,7 @@ def recover_design(
         return RecoveredDesign(
             surface, values, level, threshold,
             material_body_sizes(projected, threshold, inside, problem.passive_solid_mask), part,
-            error, from_projected_density=not smooth)
+            error, from_projected_density=not smooth, recovery=smoothed)
 
     design = recover(smooth=True)
     if design.wrong_bodies == 0:
